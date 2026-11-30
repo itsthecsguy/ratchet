@@ -1184,8 +1184,11 @@ pub struct HandlerSpec {
     pub event: HookEventName,
     /// Entry `matcher`: an exact tool name for tool events, `None` otherwise.
     pub matcher: Option<String>,
-    /// Handler `if` in permission-rule syntax, e.g. `Bash(npm *)` or
-    /// `Edit(**/.env*)`. One rule only; `None` means every call of the tool.
+    /// Handler `if` in permission-rule syntax, e.g. `Bash(npm *)`. One rule
+    /// only; `None` means every call of the tool. `pre_tool_use_handlers`
+    /// no longer emits one: a filter is matched against the input as the
+    /// agent typed it, which a wrapped command or an aliased path defeats.
+    /// Hooks blocks written by older versions may still carry it.
     pub if_filter: Option<String>,
     /// `async: true`: only shadow rules are served by this handler.
     pub is_async: bool,

@@ -167,7 +167,10 @@ expect_contains "hooks block: PostToolUse evidence" '"PostToolUse"' "$settings"
 expect_contains "hooks block: SessionStart" '"SessionStart"' "$settings"
 expect_contains "hooks block: exec form names the binary" "\"$bin\"" "$settings"
 expect_contains "hooks block: stamped" '"--stamp"' "$settings"
-expect_contains "hooks block: if filter for .env" 'Edit(**/.env)' "$settings"
+# A glob filter compares the typed path, so a write through a symlink would
+# never start the hook: write handlers see every call.
+expect_absent "hooks block: write handlers are not filtered by glob" 'Edit(**/.env)' "$settings"
+expect_absent "hooks block: no handler carries an if filter" '"if"' "$settings"
 o="$(rt doctor)"; c=$?
 expect_code "doctor is clean" 0 "$c" "$o"
 commit_all "ratchet checks"
@@ -375,7 +378,7 @@ for pat in npm yarn; do
 done
 after="$(grep -c . "$RATCHET_STATE_DIR"/*/events.jsonl)"
 check "two handlers on one compound command log each finding once" test "$((after - before))" -eq 2
-check "the hooks block passes --pattern" grep -q '"--pattern"' "$repo/.claude/settings.local.json"
+check "the hooks block registers no per-pattern handler" bash -c "! grep -q '\"--pattern\"' '$repo/.claude/settings.local.json'"
 
 echo "== invalid checks.yaml is a labelled config state"
 cp "$repo/.ratchet/checks.yaml" "$work/checks.good"

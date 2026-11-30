@@ -4,6 +4,11 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Write rules reached through a symlink.** A `when: write` rule is now judged against the file a path resolves to as well as the path the agent typed: a file symlink, a symlinked directory (including a new file beneath it), a chain of links, a link whose target does not exist yet (`notes.txt -> .env.local`), and a link from outside the repository that points into it. `ratchet try --write` reports the same. Hard links cannot be detected.
+- **Claude Code never started the hook for an aliased path.** Write handlers were registered with a per-glob `if` filter (`Write(**/.env*)`), which compares the path as typed, so a write to `cfg/new.json` with `cfg -> secrets` skipped Ratchet entirely. Write handlers are now registered without a filter at every level; an existing hooks block is rewritten by the next `ratchet` command.
+- **The agent could mute the rule that was holding it.** `ratchet wrong`, `off`, `demote`, `uninstall` and `git-hook uninstall` are refused when the agent runs them through its shell tool, like `ratchet approve` already was (also behind `sh -c`, `env`, `eval`, or an absolute path). A plan with only `when: finish` or `when: commit` rules at `ask`/`enforce` now registers the shell pre-hook this needs; before, it had none. `--help` on those commands is still allowed.
+
 ## [0.1.1] - 2026-11-29
 
 ### Added

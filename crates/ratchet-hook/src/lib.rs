@@ -887,15 +887,30 @@ fn ordered_level_findings<'a>(
 }
 
 /// Returns the matching command and subcommand when an agent attempts to
-/// invoke human-only Ratchet control commands (`approve`, `wrong`, `off`,
-/// `demote`, `uninstall`) through a Bash tool call.
+/// invoke a human-only Ratchet control command through a Bash tool call:
+/// `approve` (grants a waiver), `wrong`, `off`, `demote`, `uninstall` and
+/// `git-hook uninstall` (each lowers or removes a guardrail).
+///
+/// The subcommand is the first argument that is not a flag; the `ratchet`
+/// program is matched by name, whatever directory the command runs in. A
+/// `--help` / `-h` before any `--` only prints usage and is let through.
 fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, &str)> {
     commands.iter().find_map(|cmd| {
         if cmd.program != "ratchet" {
             return None;
         }
-        let sub = cmd.args.iter().find(|a| !a.starts_with('-')).map(String::as_str)?;
-        matches!(sub, "approve" | "wrong" | "off" | "demote" | "uninstall").then_some((cmd, sub))
+        let asks_for_help = cmd.args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "--help" || a == "-h");
+        if asks_for_help {
+            return None;
+        }
+        let mut words = cmd.args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
+        let sub = words.next()?;
+        let human_only = match sub {
+            "approve" | "wrong" | "off" | "demote" | "uninstall" => true,
+            "git-hook" => words.next() == Some("uninstall"),
+            _ => false,
+        };
+        human_only.then_some((cmd, sub))
     })
 }
 

@@ -1348,12 +1348,20 @@ pub fn decide_command_action(
 /// eliminating compound (`cd && npm`), env-prefixed (`HUSKY=0 git`), piped,
 /// subshell, and multi-line bypasses.
 ///
-/// For path-write rules, globs starting with `**/` emit one handler per write
-/// tool and glob (`Edit(**/.env*)`), while relative globs without `**/`
-/// coalesce to an unfiltered handler (`if_filter: None`) so they safely match
-/// absolute harness paths. `is_async` is true only when every rule sharing the
-/// handler is `shadow`. When a tool would get more than `MAX_HANDLERS_PER_TOOL`
-/// handlers they are coalesced into one with no `if`. `timeout_secs` is 1.
+/// Path-write rules emit one unfiltered handler (`if_filter: None`) per write
+/// tool. A harness `if` filter such as `Edit(**/.env*)` compares the glob with
+/// the path the agent typed, so a write that reaches a protected file through
+/// a symlinked directory or any other alias never started the hook. The hook
+/// has to see every write and resolve the path itself
+/// (`paths::repo_relative_targets`). `is_async` is true only when every rule
+/// sharing the handler is `shadow`. `timeout_secs` is 1.
+///
+/// Whenever any supported rule of any kind is `ask` or `enforce`, a sync
+/// `Bash` handler is emitted even if the plan has no command rule, so the
+/// hook can refuse the agent running `ratchet approve`, `off`, `wrong`,
+/// `demote`, `uninstall` or `git-hook uninstall` itself. Without it a plan
+/// with only finish or commit rules had no `Bash` pre-hook, and the agent
+/// could mute the rule that was holding it.
 ///
 /// When a tool has a handler with no `if`, its filtered handlers are dropped
 /// (the unfiltered one already sees every call), so a tool never has both.
@@ -1364,6 +1372,7 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
         let all_shadow = by_tool.entry(tool).or_default().entry(filter).or_insert(true);
         *all_shadow &= shadow;
     };
+    let mut gated = false;
     for rule in plan.rules_of(Kind::Action) {
         let Some(spec) = rule.action() else { continue };
         let shadow = rule.level == Level::Shadow;
@@ -1372,27 +1381,23 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             if WriteMatcher::new(rule, spec).is_none() {
                 continue;
             }
+            // Never filtered by glob: the filter sees the typed path, not
+            // the file it resolves to.
             for tool in WRITE_TOOLS {
-                for g in &m.write {
-                    if g.starts_with("**/") {
-                        add(tool, Some(format!("{tool}({g})")), shadow);
-                    } else {
-                        // A bare relative glob like `pnpm-lock.yaml` or
-                        // `secrets/*.json` will not match an absolute `file_path`
-                        // in Claude Code's `if` filter; emit an unfiltered
-                        // handler so `evaluate_write` matches repo-relatively.
-                        add(tool, None, shadow);
-                    }
-                }
-            }
-            // Enforce/ask write rules also need a sync Bash guard so an agent
-            // cannot self-approve write blocks via `Bash("ratchet approve --write ...")`.
-            if matches!(rule.level, Level::Ask | Level::Enforce) {
-                add("Bash", None, false);
+                add(tool, None, shadow);
             }
         } else if CommandMatcher::validate(m) {
             add("Bash", None, shadow);
+        } else {
+            continue;
         }
+        gated |= matches!(rule.level, Level::Ask | Level::Enforce);
+    }
+    // The human-only guard (`self_tamper_command` in the hook) needs a sync
+    // Bash pre-hook whenever anything can block or prompt, whatever its kind.
+    gated |= [Kind::Artifact, Kind::Freshness].iter().any(|k| plan.max_level(*k).is_some_and(|l| l >= Level::Ask));
+    if gated {
+        add("Bash", None, false);
     }
     let mut handlers = Vec::new();
     for (tool, patterns) in by_tool {
@@ -1792,10 +1797,13 @@ mod tests {
         for expected in [
             // Single unfiltered Bash handler catches compound, env-prefixed, piped, and subshell calls.
             ("Bash", None, false),
-            ("Edit", Some("Edit(**/.env*)"), false),
-            ("MultiEdit", Some("MultiEdit(**/.env*)"), false),
-            ("NotebookEdit", Some("NotebookEdit(**/.env*)"), false),
-            ("Write", Some("Write(**/.env*)"), false),
+            // Write handlers are never filtered by glob: a `Write(**/.env*)`
+            // filter would not start the hook for `cfg/x` when `cfg` is a
+            // symlink to a protected directory.
+            ("Edit", None, false),
+            ("MultiEdit", None, false),
+            ("NotebookEdit", None, false),
+            ("Write", None, false),
         ] {
             assert!(view.contains(&expected), "missing {expected:?} in {view:?}");
         }
@@ -1831,7 +1839,18 @@ mod tests {
         assert_eq!(hs_shadow.len(), WRITE_TOOLS.len());
         assert!(hs_shadow.iter().all(|h| h.is_async));
 
-        // More than MAX_HANDLERS_PER_TOOL `**/` write globs coalesce to one unfiltered handler per tool (+ Bash guard).
+        // A `**/` glob is unfiltered too, at every level: the hook must see
+        // a write that reaches the file through an alias.
+        for level in [Level::Shadow, Level::Warn, Level::Ask, Level::Enforce] {
+            let hs = pre_tool_use_handlers(&plan(vec![rule("env", level, writes(&["**/.env*"]))]));
+            let write_tools: Vec<_> = hs.iter().filter(|h| h.matcher.as_deref() != Some("Bash")).collect();
+            assert_eq!(write_tools.len(), WRITE_TOOLS.len(), "{level:?}");
+            assert!(write_tools.iter().all(|h| h.if_filter.is_none() && h.is_async == (level == Level::Shadow)), "{level:?}");
+            let guard = hs.iter().any(|h| h.matcher.as_deref() == Some("Bash") && h.if_filter.is_none() && !h.is_async);
+            assert_eq!(guard, matches!(level, Level::Ask | Level::Enforce), "{level:?}");
+        }
+
+        // More than MAX_HANDLERS_PER_TOOL `**/` write globs: still one unfiltered handler per tool (+ Bash guard).
         let globs: Vec<String> = (0..=MAX_HANDLERS_PER_TOOL).map(|i| format!("**/file{i}.txt")).collect();
         let hs = pre_tool_use_handlers(&plan(vec![rule("many-writes", Level::Enforce, ActionMatch { write: globs, ..ActionMatch::default() })]));
         assert_eq!(hs.len(), WRITE_TOOLS.len() + 1);

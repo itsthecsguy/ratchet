@@ -447,8 +447,16 @@ mod tests {
         let (write_shadow, _) = hooks_entry(&plan(&[&WRITE.replace("enforce", "shadow")]), "/r", "s").unwrap();
         assert_eq!(events(&write_shadow), ["PreToolUse"]);
         assert!(write_shadow["PreToolUse"][0]["matcher"].as_str().unwrap().starts_with("write_file|"));
+        // An enforced finish-only plan hooks `run_command` too, and nothing
+        // else before a tool call: the agent must not mute the rule that is
+        // holding it (`ratchet wrong`, `off`, `demote`).
         let (fresh, _) = hooks_entry(&plan(&[FRESH]), "/r", "s").unwrap();
-        assert_eq!(events(&fresh), ["SessionStart", "PostToolUse", "Stop"]);
+        assert_eq!(events(&fresh), ["SessionStart", "PreToolUse", "PostToolUse", "Stop"]);
+        assert_eq!(fresh["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(fresh["PreToolUse"][0]["matcher"], "run_command");
+        // At shadow nothing can block, so there is nothing to guard.
+        let (fresh_shadow, _) = hooks_entry(&plan(&[&FRESH.replace("enforce", "shadow")]), "/r", "s").unwrap();
+        assert_eq!(events(&fresh_shadow), ["SessionStart", "PostToolUse", "Stop"]);
     }
 
     #[test]

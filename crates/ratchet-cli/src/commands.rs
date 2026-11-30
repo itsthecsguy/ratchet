@@ -2543,7 +2543,21 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         } else {
             raw_path.trim_start_matches("./").replace('\\', "/")
         };
-        let findings = compiled.evaluate_write("Write", &rel);
+        let mut findings = compiled.evaluate_write("Write", &rel);
+        // Same as the hook: a path that reaches another file through a
+        // symlink is also judged as that file.
+        let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let abs = if p.is_absolute() { p.to_path_buf() } else { root.join(&rel) };
+        for target in paths::repo_relative_targets(&root, &cwd, &abs.to_string_lossy()) {
+            if target == rel {
+                continue;
+            }
+            for f in compiled.evaluate_write("Write", &target) {
+                if !findings.iter().any(|have| have.rule_id == f.rule_id) {
+                    findings.push(f);
+                }
+            }
+        }
         ("write", rel, findings, Vec::new())
     } else {
         let cmd_str = join_try_command(command_parts);
