@@ -569,6 +569,18 @@ pub fn render_config_line(skipped: Option<usize>, detail: &str) -> String {
     }
 }
 
+/// The once-per-session line for personal rules that a repository rule
+/// with the same id replaced. `detail` is the first of them; its file
+/// paths come from the repository, so it is sanitized and cut.
+pub fn render_replaced_line(count: usize, detail: &str) -> String {
+    let detail = truncate_bytes(&sanitize(detail), 200);
+    if count == 1 {
+        format!("ratchet: 1 personal rule is replaced by a repository rule here ({detail}). Run ratchet status.")
+    } else {
+        format!("ratchet: {count} personal rules are replaced by repository rules here ({detail}). Run ratchet status.")
+    }
+}
+
 /// The once-per-session label:
 /// `ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.`
 /// (`1 check` in the singular.)

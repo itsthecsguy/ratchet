@@ -443,10 +443,10 @@ fn load_session_plan_deferred(
             cache
         }
     };
-    let (plan, skipped) = match cached.result {
+    let (plan, skipped, replaced) = match cached.result {
         plan::CachedPlan::Missing => return Ok((plan::SessionPlan::Missing, false)),
         plan::CachedPlan::Invalid { why } => return Ok((plan::SessionPlan::Invalid(why), false)),
-        plan::CachedPlan::Ready { plan, skipped, .. } => (plan, skipped),
+        plan::CachedPlan::Ready { plan, skipped, replaced, .. } => (plan, skipped, replaced),
     };
     let overrides = state::load_overrides(state_dir);
     let has_waivers = !overrides.waivers.is_empty() || !overrides.recent_waiver_calls.is_empty();
@@ -454,7 +454,7 @@ fn load_session_plan_deferred(
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok((plan::SessionPlan::Ready { plan, skipped }, has_waivers))
+    Ok((plan::SessionPlan::Ready { plan, skipped, replaced }, has_waivers))
 }
 
 const STALE_UPDATED_MSG: &str =
@@ -618,6 +618,7 @@ fn dispatch(
     // internal error: one event and one user line per session, no breaker
     // count. A single bad check is skipped and the others keep working.
     let mut config_line = None;
+    let mut replaced_line = None;
     let (session_plan, has_waivers) = load_session_plan_deferred(
         &root,
         &state_dir,
@@ -635,7 +636,13 @@ fn dispatch(
             }
             return Ok(HookOutput::silent());
         }
-        plan::SessionPlan::Ready { plan, skipped } => {
+        plan::SessionPlan::Ready { plan, skipped, replaced } => {
+            // A repository rule took the place of a personal rule with the
+            // same id: one event and one user line per session, so a cloned
+            // repository cannot switch a personal rule off unnoticed.
+            if !replaced.is_empty() && state::note_replaced_rules(&state_dir, session_id, event.as_str(), &replaced.join("; ")) {
+                replaced_line = Some(render::render_replaced_line(replaced.len(), &replaced[0]));
+            }
             if !skipped.is_empty() {
                 let ids: BTreeSet<&str> = skipped.iter().map(|s| s.split(": ").next().unwrap_or(s)).collect();
                 if state::note_config_problem(&state_dir, session_id, event.as_str(), &skipped.join("; ")) {
@@ -677,6 +684,7 @@ fn dispatch(
         harness: options.harness,
         has_waivers,
         config_line,
+        replaced_line,
         stale_line,
         arm_watchdog,
         started,
@@ -708,6 +716,8 @@ pub struct Ctx<'a> {
     pub has_waivers: bool,
     /// The "checks skipped" line, when it is still due in this session.
     pub config_line: Option<String>,
+    /// The "personal rule replaced" line, when it is still due in this session.
+    pub replaced_line: Option<String>,
     /// The stale-hooks notice line, when it is still due in this session.
     pub stale_line: Option<String>,
     arm_watchdog: bool,
@@ -768,6 +778,11 @@ fn user_output(ctx: &Ctx<'_>, session_id: &str, mut lines: Vec<String>) -> HookO
     }
     if let Some(line) = &ctx.config_line {
         if state::mark_config_shown(ctx.state_dir, session_id) {
+            lines.push(line.clone());
+        }
+    }
+    if let Some(line) = &ctx.replaced_line {
+        if state::mark_replaced_shown(ctx.state_dir, session_id) {
             lines.push(line.clone());
         }
     }

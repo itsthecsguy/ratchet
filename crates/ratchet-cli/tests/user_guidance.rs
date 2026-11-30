@@ -101,14 +101,23 @@ impl Env {
 
     /// `bash` with extra environment variables for the hook process.
     fn bash_with(&self, command: &str, vars: &[(&str, &std::path::Path)]) -> Out {
+        self.tool_with("s1", "Bash", serde_json::json!({ "command": command }), vars)
+    }
+
+    /// One PreToolUse call of `tool` in session `session`.
+    fn tool(&self, session: &str, tool: &str, input: serde_json::Value) -> Out {
+        self.tool_with(session, tool, input, &[])
+    }
+
+    fn tool_with(&self, session: &str, tool: &str, input: serde_json::Value, vars: &[(&str, &std::path::Path)]) -> Out {
         let payload = serde_json::json!({
-            "session_id": "s1",
+            "session_id": session,
             "transcript_path": "/nowhere/transcript.jsonl",
             "cwd": self.dir.to_str().unwrap(),
             "permission_mode": "default",
             "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": command },
+            "tool_name": tool,
+            "tool_input": input,
             "tool_use_id": "t1",
         });
         let mut cmd = self.command(&["hook", "PreToolUse"]);
@@ -547,4 +556,80 @@ fn propose_prompt_and_audit_leave_out_personal_rules() {
     let out = env.ok(&["audit", "--json", "--no-sessions"]);
     let doc: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
     assert_eq!(doc["rules_checked"], serde_json::json!(1), "{out}");
+}
+
+const USER_ENV_RULE_MD: &str = "# Me\n\n## no-env-write\nNever write env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/a.ts\nbad: .env\n```";
+
+/// A personal `when: write` rule guards the write tools.
+#[test]
+fn a_personal_write_rule_guards_the_write_tools() {
+    let env = Env::new("write-read");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write(".env", "SECRET=1\n");
+    env.write("src/a.ts", "export {};\n");
+    env.write_home(".agents/AGENTS.md", USER_ENV_RULE_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["init", "--yes"]);
+    let path = |rel: &str| env.dir.join(rel).to_str().unwrap().to_owned();
+
+    let write = env.tool("s1", "Write", serde_json::json!({ "file_path": path(".env"), "content": "X=1\n" }));
+    assert!(is_denied(&write) && write.stdout.contains("no-env-write"), "{}", write.stdout);
+    assert!(write.stdout.contains("~/.agents/AGENTS.md"), "the personal file is cited\n{}", write.stdout);
+    let edit = env.tool("s1", "Edit", serde_json::json!({ "file_path": path(".env"), "old_string": "1", "new_string": "2" }));
+    assert!(is_denied(&edit), "{}", edit.stdout);
+
+    let write = env.tool("s1", "Write", serde_json::json!({ "file_path": path("src/a.ts"), "content": "export {};\n" }));
+    assert!(!is_denied(&write), "{}", write.stdout);
+}
+
+const REPO_BUN_ONLY_MD: &str = "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n";
+
+/// A repository rule replacing a personal rule is told in the agent
+/// session too, once per session, whether the plan cache was written by a
+/// command (`sync`) or by a hook.
+#[test]
+fn a_replaced_personal_rule_is_told_once_per_session_by_the_hook() {
+    let env = Env::new("replaced-hook");
+    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+    let note = "1 personal rule is replaced by a repository rule here";
+    let bash = |session: &str| env.tool(session, "Bash", serde_json::json!({ "command": "ls" }));
+
+    // The cache `sync` wrote.
+    let first = bash("s1");
+    assert!(first.stdout.contains(note) && first.stdout.contains("~/.agents/AGENTS.md:6"), "{}", first.stdout);
+    assert!(!is_denied(&first), "a note, never a decision\n{}", first.stdout);
+    assert!(!bash("s1").stdout.contains(note), "once per session");
+    let events = std::fs::read_to_string(find_events(&env.state)).unwrap();
+    assert_eq!(events.matches("personal-rule-replaced").count(), 1, "{events}");
+
+    // The cache a hook builds: the personal file changed, no command ran.
+    env.write_home(".agents/AGENTS.md", &format!("{USER_AGENTS_MD}\nEdited.\n"));
+    let second = bash("s2");
+    assert!(second.stdout.contains(note), "{}", second.stdout);
+    assert!(!bash("s2").stdout.contains(note), "once per session");
+
+    // Without the repository rule there is nothing to tell.
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    assert!(!bash("s3").stdout.contains("replaced"), "no note without a replaced rule");
+}
+
+/// `events.jsonl` under the state directory.
+fn find_events(state: &std::path::Path) -> PathBuf {
+    fn walk(dir: &std::path::Path) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = walk(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().is_some_and(|n| n == "events.jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+    walk(state).expect("an events.jsonl")
 }

@@ -263,7 +263,7 @@ The loaded plan:
 
 1. the rules of `.ratchet/checks.yaml`, in file order, if the file exists;
 2. then the block rules of the scanned files, in (file path, line) order;
-3. then the block rules of the opt-in user-wide files, in list order. A user-wide rule whose id the repository already defines is replaced by the repository rule, and `status`, `sync`, `doctor`, `promote` and `demote` print a note naming it; it is never dropped silently.
+3. then the block rules of the opt-in user-wide files, in list order. A user-wide rule whose id the repository already defines is replaced by the repository rule, and `status`, `sync`, `doctor`, `promote` and `demote` print a note naming it, and the hooks show one line per agent session and log one `personal-rule-replaced` event; it is never dropped silently.
 
 A problem in a user-wide file never stops a command. An unknown key or a block that does not compile is a note: that rule is left out and the rest load. When two user-wide files define the same id, the first listed file wins and the other definition is a note. The same problem in a repository file stays an error, as in the table below. A repository scenario may not target a rule that only a user-wide file defines (E001).
 
@@ -287,7 +287,7 @@ This is the existing rule: fail open in session, fail closed in CI.
 Budget: PreToolUse p50 at most 5 ms. A hook never parses markdown or YAML when the cache is fresh.
 
 - **File.** `<state_dir>/plan.cache.json` (`plan_io::PlanCache`), JSON through the existing `serde_json` (no new dependency). The state directory is per repository and per machine and is never committed.
-- **Content.** `v` (cache format, 2), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins }` with quote lines already filled. Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read.
+- **Content.** `v` (cache format, 2), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins, replaced }` with quote lines already filled (`replaced`: one line per user-wide rule that a repository rule replaced, left out when empty). Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read.
 - **Inputs and key.** Each input is a path with a stamp, repo-relative unless it carries `user: true`:
   - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
   - `dir { mtime_ns }` for every directory that discovery listed (the three skill roots and their subdirectories), so a `SKILL.md` that appears or disappears is seen;

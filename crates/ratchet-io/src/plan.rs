@@ -44,6 +44,11 @@ pub struct Loaded {
     /// The scenario blocks of the guidance files, in (file, line) order,
     /// names unique.
     pub scenarios: Vec<Scenario>,
+    /// One line per personal rule that a repository rule with the same id
+    /// replaced (`<id>: the personal rule at ... is replaced by ...`). Also
+    /// among `warnings`; kept apart so the plan cache can hand it to the
+    /// hooks, which tell it once per session.
+    pub replaced: Vec<String>,
 }
 
 fn sidecar_origins(plan: &Plan) -> Origins {
@@ -279,6 +284,11 @@ fn user_warnings(combined: &Combined) -> Vec<Diagnostic> {
     skipped.chain(replaced).collect()
 }
 
+/// The replaced personal rules of `combined`, one `<id>: <message>` line each.
+fn replaced_lines(combined: &Combined) -> Vec<String> {
+    combined.replaced.iter().map(|(id, message)| format!("{id}: {message}")).collect()
+}
+
 /// Fills `from.line` of block rules that carry their own `from` (a `kind:`
 /// block with `from:`); every other block rule already has its block line.
 /// A personal rule's source is read with `read_user`, never under the
@@ -338,7 +348,8 @@ fn strict(
     }
     warnings.extend(user_warnings(&combined));
     fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, &user_guidance::read);
-    Ok(Some(Loaded { plan: combined.plan, warnings, origins: combined.origins, scenarios: combined.scenarios }))
+    let replaced = replaced_lines(&combined);
+    Ok(Some(Loaded { plan: combined.plan, warnings, origins: combined.origins, scenarios: combined.scenarios, replaced }))
 }
 
 /// The lenient policy (hooks): a rule that does not validate is skipped
@@ -367,7 +378,9 @@ fn lenient(
             }
         },
     };
-    let Combined { mut plan, origins, problems, user_problems, .. } = combine(sidecar, set, hashes, user);
+    let combined = combine(sidecar, set, hashes, user);
+    let replaced = replaced_lines(&combined);
+    let Combined { mut plan, origins, problems, user_problems, .. } = combined;
     // A scenario is not the hooks' business: only rule problems are told.
     skipped.extend(
         problems
@@ -415,7 +428,7 @@ fn lenient(
     if !user_unlined.is_empty() {
         fill_block_quote_lines(&mut plan, &origins, &|_| None, &user_guidance::read);
     }
-    CachedPlan::Ready { plan, skipped, origins }
+    CachedPlan::Ready { plan, skipped, origins, replaced }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +559,12 @@ pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
     let state_dir = paths::state_dir(root);
     if state_dir.is_dir() {
         let result = match &loaded {
-            Some(l) => CachedPlan::Ready { plan: l.plan.clone(), skipped: Vec::new(), origins: l.origins.clone() },
+            Some(l) => CachedPlan::Ready {
+                plan: l.plan.clone(),
+                skipped: Vec::new(),
+                origins: l.origins.clone(),
+                replaced: l.replaced.clone(),
+            },
             None => CachedPlan::Missing,
         };
         // Best effort: a cache that cannot be written is rebuilt by a hook.
@@ -573,8 +591,9 @@ pub enum SessionPlan {
     /// never counts toward the circuit breaker.
     Invalid(String),
     /// The usable rules, plus one `<id or file:line>: problem` line per
-    /// rule that did not validate and was left out.
-    Ready { plan: Plan, skipped: Vec<String> },
+    /// rule that did not validate and was left out, and one line per
+    /// personal rule that a repository rule replaced (`Loaded::replaced`).
+    Ready { plan: Plan, skipped: Vec<String>, replaced: Vec<String> },
 }
 
 /// The lenient loader of the hooks. HOT PATH: PreToolUse p50 <= 5 ms.
@@ -605,10 +624,10 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
             cache
         }
     };
-    let (plan, skipped) = match cached.result {
+    let (plan, skipped, replaced) = match cached.result {
         CachedPlan::Missing => return Ok(SessionPlan::Missing),
         CachedPlan::Invalid { why } => return Ok(SessionPlan::Invalid(why)),
-        CachedPlan::Ready { plan, skipped, .. } => (plan, skipped),
+        CachedPlan::Ready { plan, skipped, replaced, .. } => (plan, skipped, replaced),
     };
     let overrides = state::load_overrides(state_dir);
     let mut plan = plan.with_overrides(&overrides.wrong);
@@ -617,7 +636,7 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok(SessionPlan::Ready { plan, skipped })
+    Ok(SessionPlan::Ready { plan, skipped, replaced })
 }
 
 /// Parses rules from bytes read elsewhere (the base commit in CI), filling
@@ -628,7 +647,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
     let mut warnings = parsed.warnings;
     warnings.extend(checks::verify_quotes(&mut plan, read_source));
     let origins = sidecar_origins(&plan);
-    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new() })
+    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new(), replaced: Vec::new() })
 }
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
@@ -766,8 +785,14 @@ pub enum CachedPlan {
     /// checks.yaml cannot be used at all.
     Invalid { why: String },
     /// The usable rules (quote lines already filled) and one line per
-    /// skipped rule or block.
-    Ready { plan: Plan, skipped: Vec<String>, origins: Origins },
+    /// skipped rule or block. `replaced`: `Loaded::replaced`.
+    Ready {
+        plan: Plan,
+        skipped: Vec<String>,
+        origins: Origins,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaced: Vec<String>,
+    },
 }
 
 /// `<state_dir>/plan.cache.json`.
@@ -945,7 +970,7 @@ mod tests {
         let bad = "  - id: broken\n    kind: action\n    from: { source: A.md, quote: q }\n    level: shadow\n    match: { program: [yarn] }\n    message: m\n    bogus_key: 1\n";
         write(&root, CHECKS_FILE, &format!("ratchet: 1\nchecks:\n{good}{bad}"));
         match load_session_plan(&root, &root.join("state")).unwrap() {
-            SessionPlan::Ready { plan, skipped } => {
+            SessionPlan::Ready { plan, skipped, .. } => {
                 assert_eq!(plan.rules.len(), 1);
                 assert_eq!(plan.rules[0].id, "pnpm-only");
                 assert_eq!(skipped.len(), 1);
@@ -998,7 +1023,7 @@ mod tests {
 
     fn ready(root: &Path, state_dir: &Path) -> (Plan, Vec<String>) {
         match load_session_plan(root, state_dir).unwrap() {
-            SessionPlan::Ready { plan, skipped } => (plan, skipped),
+            SessionPlan::Ready { plan, skipped, .. } => (plan, skipped),
             other => panic!("{other:?}"),
         }
     }
@@ -1536,7 +1561,7 @@ bad: yarn add ms
         std::fs::create_dir_all(&state_dir).unwrap();
         let loaded = load_plan(&root).unwrap().unwrap();
         let cache = read_cache(&root, &state_dir).expect("fresh after a CLI load");
-        let CachedPlan::Ready { plan, skipped, origins } = cache.result else { panic!() };
+        let CachedPlan::Ready { plan, skipped, origins, .. } = cache.result else { panic!() };
         let mut expected = loaded.plan.clone();
         strip_fixtures(&mut expected);
         assert_eq!(plan, expected);
