@@ -906,7 +906,8 @@ enum HumanOnly {
     /// `sync --bin`, `init --bin`, or a `RATCHET_BIN=` assignment: points
     /// every hook at another program.
     HookBinary,
-    /// The subcommand is an expansion (`ratchet $cmd`), so it cannot be read.
+    /// The subcommand, or an argument of `sync` / `init` / `git-hook`, is an
+    /// expansion (`ratchet $cmd`, `ratchet sync $flag`), so it cannot be read.
     Unreadable,
 }
 
@@ -916,7 +917,7 @@ impl HumanOnly {
             HumanOnly::Approve => "Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself.",
             HumanOnly::Lower => "Only the human can disable, mute, or demote Ratchet rules. Tell the user why the rule fired so they can run the override themselves. Do not run it yourself.",
             HumanOnly::HookBinary => "Only the human can change which program the hooks call. Run `ratchet sync` without `--bin` or `RATCHET_BIN`, or tell the user. Do not run it yourself.",
-            HumanOnly::Unreadable => "This `ratchet` command hides its subcommand behind an expansion, so it cannot be checked. Write the subcommand literally.",
+            HumanOnly::Unreadable => "This `ratchet` command hides its subcommand or a flag behind an expansion, so it cannot be checked. Write it literally.",
         }
     }
 }
@@ -933,22 +934,31 @@ impl HumanOnly {
 /// words are taken verbatim (a trailing variadic argument), so in
 /// `ratchet approve psql -h db` the `-h` belongs to the approved command.
 fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, HumanOnly)> {
+    // `RATCHET_BIN` set anywhere on the line (`export`, `declare -x`,
+    // `env`, or a leading assignment) reaches a `ratchet` command on it.
+    let sets_hook_binary = commands.iter().any(|c| {
+        c.env.iter().any(|(name, _)| name == "RATCHET_BIN") || c.args.iter().any(|a| a.starts_with("RATCHET_BIN="))
+    });
+    let expands = |word: &str| word.contains('$') || word.contains('`');
     commands.iter().find_map(|cmd| {
         if cmd.program != "ratchet" {
             return None;
         }
-        if cmd.env.iter().any(|(name, _)| name == "RATCHET_BIN") {
+        if sets_hook_binary {
             return Some((cmd, HumanOnly::HookBinary));
         }
         let before_dashes = || cmd.args.iter().take_while(|a| a.as_str() != "--");
         let mut words = cmd.args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
         let sub = words.next()?;
-        if sub.contains('$') || sub.contains('`') {
+        if expands(sub) {
             return Some((cmd, HumanOnly::Unreadable));
         }
         let kind = match sub {
             "approve" => HumanOnly::Approve,
             "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
+            // These take only flags and fixed words, so an expansion among
+            // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
+            "git-hook" | "sync" | "init" if cmd.args.iter().any(|a| expands(a)) => HumanOnly::Unreadable,
             "git-hook" => match words.next() {
                 Some("uninstall") => HumanOnly::Lower,
                 _ => return None,
@@ -1076,9 +1086,18 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         if !approved {
             // A write denied under its resolved path (`secrets/new.json`) may
             // have been approved under the path the agent typed
-            // (`cfg/new.json`), or the other way round: either names it.
+            // (`cfg/new.json`), or the other way round. An approval stands
+            // in for a finding only when both name the same file: one typed
+            // path can also name two different files (`d/../.env` when `d`
+            // is a link), and approving one of them approves only that one.
             for alias in &write_targets {
-                let by_alias: Vec<(&str, &str, &str)> = needed.iter().map(|&(rule, _, kind)| (rule, alias.as_str(), kind)).collect();
+                let by_alias: Vec<(&str, &str, &str)> = needed
+                    .iter()
+                    .map(|&(rule, subject, kind)| {
+                        let same = kind == "write" && paths::same_write_target(ctx.root, subject, alias);
+                        (rule, if same { alias.as_str() } else { subject }, kind)
+                    })
+                    .collect();
                 if by_alias != needed && state::consume_waiver_batch(ctx.state_dir, &by_alias, tool_use_id, now) {
                     approved = true;
                     break;

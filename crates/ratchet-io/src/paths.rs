@@ -164,14 +164,16 @@ pub fn hook_binary_path() -> PathBuf {
 }
 
 /// Lexical normalisation: drops `.`, resolves `..` against earlier
-/// components. `None` when `..` would climb above the root.
+/// components. In an absolute path `..` at the root stays at the root, as
+/// in POSIX and in every path library a writing tool uses (`/a/../../b` is
+/// `/b`). `None` only when a relative path would climb above its start.
 fn normalize(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !out.has_root() {
                     return None;
                 }
             }
@@ -308,6 +310,20 @@ pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String>
     out
 }
 
+/// True when repo-relative paths `a` and `b` name the same file once
+/// symlinks are resolved (`cfg/new.json` and `secrets/new.json` with
+/// `cfg -> secrets`). Two readings of one typed path can name different
+/// files (`d/../.env` with `d` a link); those are not the same.
+pub fn same_write_target(root: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (resolve_write_target(&root.join(a)), resolve_write_target(&root.join(b))) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +339,12 @@ mod tests {
         assert_eq!(repo_relative(root, root, "../other/x"), None);
         assert_eq!(repo_relative(root, root, "/r/repo"), None);
         assert_eq!(repo_relative(root, root, ""), None);
+        // `..` at the filesystem root stays there, so a path that climbs
+        // past it and comes back down still names the file in the repo.
+        assert_eq!(repo_relative(root, root, "/nope/../../r/repo/secrets/new.json").as_deref(), Some("secrets/new.json"));
+        assert_eq!(repo_relative(root, root, "nope/../../../../../../../r/repo/.env").as_deref(), Some(".env"));
+        assert_eq!(normalize(Path::new("/../..")), Some(PathBuf::from("/")));
+        assert_eq!(normalize(Path::new("a/../..")), None);
     }
 
     #[cfg(unix)]
@@ -374,6 +396,19 @@ mod tests {
             repo_relative_targets(&dir, &dir, "deep-link/../cfg/new.json"),
             vec!["cfg/new.json", "secrets/cfg/new.json", "secrets/new.json"]
         );
+
+        // Climbing past the filesystem root and back into the repository,
+        // through a component that does not exist.
+        let climb = format!("nope/{}{}/secrets/new.json", "../".repeat(40), dir.strip_prefix("/").unwrap().display());
+        assert_eq!(repo_relative_targets(&dir, &dir, &climb), vec!["secrets/new.json"]);
+        let climb_link = format!("/nonexistent/../../{}/cfg/new.json", dir.strip_prefix("/").unwrap().display());
+        assert_eq!(repo_relative_targets(&dir, &dir, &climb_link), vec!["cfg/new.json", "secrets/new.json"]);
+
+        // Same file under two names, and two different files from one path.
+        assert!(same_write_target(&dir, "cfg/new.json", "secrets/new.json"));
+        assert!(same_write_target(&dir, "src/dangling.txt", ".env.local"));
+        assert!(!same_write_target(&dir, "prod.json", "secrets/prod.json"));
+        assert!(!same_write_target(&dir, "cfg/new.json", "secrets/other.json"));
 
         // A dangling directory link.
         symlink("secrets/not-yet", dir.join("later")).unwrap();

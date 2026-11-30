@@ -372,7 +372,21 @@ fn the_agent_cannot_point_the_hooks_at_another_program_or_hide_the_subcommand() 
         assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
         assert!(out.text().contains("which program the hooks call"), "{}", out.text());
     }
-    for attempt in ["ratchet $(echo off)", "s=off; ratchet $s", "ratchet `echo wrong` tests-fresh"] {
+    for attempt in [
+        "ratchet $(echo off)",
+        "s=off; ratchet $s",
+        "ratchet `echo wrong` tests-fresh",
+        // A flag or a fixed word hidden behind an expansion.
+        "f=--bin; ratchet sync $f /bin/true",
+        "ratchet sync $(echo --bin) /bin/true",
+        "f=--bin; ratchet init --yes $f /bin/true",
+        "x=uninstall; ratchet git-hook $x",
+        "ratchet git-hook $(echo uninstall)",
+        // `RATCHET_BIN` set elsewhere on the same line.
+        "export RATCHET_BIN=/bin/true; ratchet sync",
+        "declare -x RATCHET_BIN=/bin/true; ratchet sync",
+        "env RATCHET_BIN=/bin/true ratchet sync",
+    ] {
         let out = repo.bash(attempt);
         assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
     }
@@ -382,6 +396,10 @@ fn the_agent_cannot_point_the_hooks_at_another_program_or_hide_the_subcommand() 
         "ratchet init --yes",
         // `--bin` here belongs to cargo, inside a command `try` only reads.
         "ratchet try cargo build --bin server",
+        "ratchet try psql -h prod.db",
+        "ratchet git-hook status",
+        "ratchet lint \"$FILE\"",
+        "ratchet check --base \"$BASE\"",
     ] {
         let out = repo.bash(fine);
         assert!(out.is_allow(), "`{fine}` must be allowed: {out:?}");
@@ -441,6 +459,44 @@ fn an_approval_names_the_write_by_either_path_and_is_used_once() {
         // The approval does not cover another protected file.
         repo.ok(&["approve", "--write", approved_as]);
         assert!(repo.write_tool("Write", "secrets/other.json").is_deny());
+    }
+}
+
+#[test]
+fn an_approval_for_one_file_does_not_cover_another_file_named_by_the_same_path() {
+    // `d/../.env` names two files: `.env` (a tidied path) and `secrets/.env`
+    // (the kernel, climbing from the link's target). Approving `.env` must
+    // not waive the rule on `secrets/.env`.
+    let repo = Repo::new(
+        "approve-two-files",
+        "# Rules\n\n## no-env\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## protect-secrets\nNever edit secrets.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/secrets/**\nok: src/app.ts\nbad: secrets/prod.json\n```\n",
+    );
+    repo.write("secrets/deep/keep.txt", "x\n");
+    symlink("secrets/deep", repo.dir.join("d")).unwrap();
+    repo.ok(&["sync", "--harness", "claude"]);
+    let typed = format!("{}/d/../.env", repo.dir.display());
+    let call = || repo.call_as_claude("Write", json!({ "file_path": typed, "content": "x" }));
+    assert!(call().is_deny());
+    repo.ok(&["approve", "--write", ".env"]);
+    let out = call();
+    assert!(out.is_deny(), "`.env` was approved, not `secrets/.env`: {out:?}");
+    // The plain file it does name is allowed once.
+    let plain = repo.write_tool("Write", ".env");
+    assert!(!plain.is_deny(), "{plain:?}");
+    assert!(repo.write_tool("Write", ".env").is_deny());
+}
+
+#[test]
+fn climbing_past_the_filesystem_root_does_not_hide_the_file() {
+    let repo = Repo::new("root-climb", &write_rule("protect-secrets", "**/secrets/**", "enforce", "secrets/prod.json"));
+    repo.ok(&["sync", "--harness", "claude"]);
+    let inside = repo.dir.strip_prefix("/").unwrap().display().to_string();
+    for typed in [
+        format!("/nonexistent/../../{inside}/secrets/new.json"),
+        format!("{}/nope/{}{inside}/secrets/new.json", repo.dir.display(), "../".repeat(40)),
+    ] {
+        let out = repo.call_as_claude("Write", json!({ "file_path": typed, "content": "x" }));
+        assert!(out.is_deny(), "{typed}: {out:?}");
     }
 }
 

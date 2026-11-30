@@ -1570,6 +1570,15 @@ fn stale_stamp_logs_deferral_auto_resyncs_and_notifies_once_per_session() {
     assert_eq!(deferrals.len(), 1, "one stale-hooks deferral per session");
 
     // Stale stamp on SessionStart auto-resyncs `.claude/settings.local.json` atomically and emits updated notice.
+    // Undo the repair the PreToolUse calls above made (the block and the
+    // per-stamp debounce marker), so this call has to do the work itself.
+    std::fs::remove_file(dir.join(".claude/settings.local.json")).unwrap();
+    for entry in std::fs::read_dir(state_of(&dir)).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("auto-sync-") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap(), None);
     let start_payload = with(common(&dir, "s-start", "SessionStart"), json!({ "source": "startup" }));
     let start_out = ratchet_hook::handle_with(HookEventName::SessionStart, &start_payload, &sync_stale);
     assert_eq!(
