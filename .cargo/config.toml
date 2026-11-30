@@ -1,0 +1,7 @@
+# Tests must not see the developer's personal rules (`user-guidance` under
+# $XDG_CONFIG_HOME/ratchet or ~/.config/ratchet). RATCHET_CONFIG_DIR wins over
+# both; this directory does not exist, so no personal rules load. `force`
+# overrides a value already in the environment. Applies to `cargo test` and
+# `cargo run`; tests that need personal rules set their own value per command.
+[env]
+RATCHET_CONFIG_DIR = { value = ".cargo/no-user-config", relative = true, force = true }

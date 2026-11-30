@@ -37,7 +37,7 @@ impl Diagnostic {
         Diagnostic { severity: Severity::Error, rule_id: rule_id.map(str::to_owned), message: message.into() }
     }
 
-    fn warning(rule_id: Option<&str>, message: impl Into<String>) -> Diagnostic {
+    pub fn warning(rule_id: Option<&str>, message: impl Into<String>) -> Diagnostic {
         Diagnostic { severity: Severity::Warning, rule_id: rule_id.map(str::to_owned), message: message.into() }
     }
 }

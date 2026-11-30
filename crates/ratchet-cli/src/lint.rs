@@ -1098,7 +1098,7 @@ fn block_pos(file: &SkillFile, rule: &BlockRule) -> Pos {
 
 fn rule_line(rule: &BlockRule) -> u32 {
     match &rule.origin {
-        ratchet_core::skill::RuleOrigin::Block { line, .. } => *line,
+        ratchet_core::skill::RuleOrigin::Block { line, .. } | ratchet_core::skill::RuleOrigin::User { line, .. } => *line,
         ratchet_core::skill::RuleOrigin::Sidecar => rule.rule.from.line.unwrap_or(1),
     }
 }

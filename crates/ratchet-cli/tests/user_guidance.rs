@@ -1,0 +1,550 @@
+//! Opt-in user-wide rules: rule blocks in a guidance file outside the
+//! repository (`~/.agents/AGENTS.md`), listed in
+//! `~/.config/ratchet/user-guidance`, apply next to the repository's own.
+//!
+//! Each test has its own temp repository, home directory and state
+//! directory, and drives the built binary as a user and a harness would.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const REPO_CLAUDE_MD: &str = "# Project\n\n## no-force-push\nNever force-push.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: git push --force *, git push -f *\nok: git push origin main\nbad: git push --force origin main\n```\n";
+
+const USER_AGENTS_MD: &str = "# Me\n\n## bun-only\nUse Bun. Never npm or pnpm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *, pnpm *\nsay: Use bun (bun add, bun x).\nok: bun add ms\nbad: npm install ms\nbad: pnpm add ms\n```\n";
+
+struct Env {
+    dir: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Env {
+    fn new(name: &str) -> Env {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "ratchet-user-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let env = Env { dir: base.join("repo"), home: base.join("home"), state: base.join("state") };
+        std::fs::create_dir_all(&env.dir).unwrap();
+        std::fs::create_dir_all(&env.home).unwrap();
+        let out = Command::new("git").arg("-C").arg(&env.dir).args(["init", "-q", "-b", "main"]).output().unwrap();
+        assert!(out.status.success());
+        env
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn write_home(&self, rel: &str, text: &str) {
+        let path = self.home.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read_home(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.home.join(rel)).unwrap()
+    }
+
+    fn opt_in(&self, lines: &str) {
+        self.write_home(".config/ratchet/user-guidance", lines);
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ratchet"));
+        cmd.args(args)
+            .current_dir(&self.dir)
+            .env("HOME", &self.home)
+            .env("RATCHET_STATE_DIR", &self.state)
+            // The debug binary under CPU load misses the 100 ms hook watchdog
+            // and fails open; scale it as crates/ratchet-hook/tests/hooks.rs does.
+            .env("RATCHET_DEADLINE_SCALE", "20")
+            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
+            .env_remove("RATCHET_CONFIG_DIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("RATCHET")
+            .env_remove("GITHUB_ACTIONS");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let out = self.command(args).output().unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
+        out.stdout
+    }
+
+    fn bash(&self, command: &str) -> Out {
+        self.bash_with(command, &[])
+    }
+
+    /// `bash` with extra environment variables for the hook process.
+    fn bash_with(&self, command: &str, vars: &[(&str, &std::path::Path)]) -> Out {
+        let payload = serde_json::json!({
+            "session_id": "s1",
+            "transcript_path": "/nowhere/transcript.jsonl",
+            "cwd": self.dir.to_str().unwrap(),
+            "permission_mode": "default",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+            "tool_use_id": "t1",
+        });
+        let mut cmd = self.command(&["hook", "PreToolUse"]);
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(base) = self.dir.parent() {
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
+fn is_denied(out: &Out) -> bool {
+    out.stdout.contains("\"permissionDecision\":\"deny\"")
+}
+
+#[test]
+fn user_rules_are_ignored_until_opted_in() {
+    let env = Env::new("off");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.ok(&["init", "--yes"]);
+    assert!(!is_denied(&env.bash("npm install ms")), "no opt-in list: the personal file is not read");
+    assert!(is_denied(&env.bash("git push --force origin main")));
+}
+
+#[test]
+fn opted_in_user_rules_apply_next_to_the_repository_rules() {
+    let env = Env::new("on");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("# personal rules for every repository\n~/.agents/AGENTS.md\n~/.claude/CLAUDE.md\n");
+    env.ok(&["init", "--yes"]);
+
+    let status = env.ok(&["status"]);
+    assert!(status.contains("2 checks"), "{status}");
+
+    let denied = env.bash("npm install ms");
+    assert!(is_denied(&denied), "{}", denied.stdout);
+    assert!(denied.stdout.contains("Use bun (bun add, bun x)."), "{}", denied.stdout);
+    assert!(denied.stdout.contains("~/.agents/AGENTS.md:6"), "{}", denied.stdout);
+    assert!(is_denied(&env.bash("pnpm add ms")));
+    assert!(!is_denied(&env.bash("bun add ms")));
+    assert!(is_denied(&env.bash("git push --force origin main")), "repository rules still apply");
+
+    // A listed file that appears later is picked up without any command.
+    env.write_home(
+        ".claude/CLAUDE.md",
+        "# More\n\n## no-yarn\nNever yarn.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: bun add ms\nbad: yarn add ms\n```\n",
+    );
+    assert!(is_denied(&env.bash("yarn add ms")), "the cache saw the new file");
+
+    // Demote edits the personal file, not the repository.
+    let demote = env.ok(&["demote", "bun-only", "--reason", "trying pnpm this week"]);
+    assert!(demote.contains("bun-only: enforce -> warn in ~/.agents/AGENTS.md, reason recorded."), "{demote}");
+    assert!(env.read_home(".agents/AGENTS.md").contains("level: warn\nreason: trying pnpm this week\n"));
+    assert_eq!(std::fs::read_to_string(env.dir.join("CLAUDE.md")).unwrap(), REPO_CLAUDE_MD);
+
+    // Opting out again is one edit of the list.
+    env.opt_in("");
+    assert!(!is_denied(&env.bash("yarn add ms")));
+}
+
+#[test]
+fn a_repository_without_rules_still_gets_the_personal_rules() {
+    let env = Env::new("bare");
+    env.write("README.md", "# nothing here\n");
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["init", "--yes"]);
+    assert!(is_denied(&env.bash("npm install ms")));
+    let doctor = env.run(&["doctor"]);
+    assert!(!doctor.stdout.contains("rule block"), "{}", doctor.stdout);
+}
+
+#[test]
+fn doctor_counts_only_the_repository_rule_blocks() {
+    let env = Env::new("doctor");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+    let doctor = env.run(&["doctor"]);
+    assert!(doctor.stdout.contains("1 rule block parses (no .ratchet/checks.yaml) (2 checks)"), "{}", doctor.stdout);
+
+    // Personal rules only: no checks.yaml, no rule block of the repository's.
+    let bare = Env::new("doctor-bare");
+    bare.write("README.md", "# nothing here\n");
+    bare.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    bare.opt_in("~/.agents/AGENTS.md\n");
+    bare.ok(&["sync"]);
+    let doctor = bare.run(&["doctor"]);
+    assert!(
+        doctor.stdout.contains("no .ratchet/checks.yaml and no rule block; personal rules parse (1 check)"),
+        "{}",
+        doctor.stdout
+    );
+}
+
+#[test]
+fn a_repository_rule_with_the_same_id_wins() {
+    let env = Env::new("dup");
+    env.write(
+        "CLAUDE.md",
+        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
+    );
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["init", "--yes"]);
+    env.ok(&["status"]);
+    assert!(!is_denied(&env.bash("npm install ms")), "the personal rule is overridden");
+    assert!(is_denied(&env.bash("bun add ms")));
+}
+
+const IN_REPO_TILDE_AGENTS_MD: &str = "## in-repo-rule\nNever use deno.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: deno *\nok: bun add ms\nbad: deno run x\n```\n";
+
+const HOME_AGENTS_MD: &str = "## home-rule\nNever use yarn.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: bun add ms\nbad: yarn add ms\n```\n";
+
+const PNPM_CLAUDE_MD: &str = "# Project\n\nAlways use pnpm, never npm.\n";
+
+fn pnpm_repo(env: &Env) {
+    env.write("CLAUDE.md", PNPM_CLAUDE_MD);
+    env.write("package.json", "{\"name\":\"x\",\"packageManager\":\"pnpm@9.0.0\"}\n");
+    env.write("pnpm-lock.yaml", "");
+}
+
+fn checks_ids(env: &Env) -> Vec<String> {
+    let text = std::fs::read_to_string(env.dir.join(".ratchet/checks.yaml")).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.trim_start().trim_start_matches("- ").strip_prefix("id: "))
+        .map(|s| s.trim().to_string())
+        .collect()
+}
+
+/// A repository directory literally named `~` is a
+/// repository directory, never the home directory.
+#[test]
+fn a_repository_directory_named_tilde_is_never_the_home_directory() {
+    let env = Env::new("tilde");
+    env.write("~/AGENTS.md", IN_REPO_TILDE_AGENTS_MD);
+    env.write_home("AGENTS.md", HOME_AGENTS_MD);
+    // No user-guidance list: nothing personal is opted in.
+    env.ok(&["sync"]);
+    let status = env.ok(&["status", "--all"]);
+    assert!(status.contains("in-repo-rule"), "{status}");
+    assert!(!status.contains("home-rule"), "{status}");
+
+    assert!(is_denied(&env.bash("deno run x")), "the repository rule loads");
+    assert!(!is_denied(&env.bash("yarn add ms")), "the home rule does not");
+
+    let demote = env.ok(&["demote", "in-repo-rule", "--reason", "x"]);
+    assert!(demote.contains("in-repo-rule: enforce -> warn"), "{demote}");
+    let repo_file = std::fs::read_to_string(env.dir.join("~/AGENTS.md")).unwrap();
+    assert!(repo_file.contains("level: warn\nreason: x\n"), "{repo_file}");
+    let out = env.run(&["demote", "home-rule", "--reason", "x"]);
+    assert_ne!(out.code, 0, "home-rule is not a rule here\n{}{}", out.stdout, out.stderr);
+    assert_eq!(env.read_home("AGENTS.md"), HOME_AGENTS_MD, "the home file is untouched");
+}
+
+/// Personal rules do not count as "this repository
+/// already has rules".
+#[test]
+fn init_still_proposes_rules_in_a_new_repository_with_personal_rules() {
+    // The same repository without personal rules, as the baseline.
+    let bare = Env::new("fresh-base");
+    pnpm_repo(&bare);
+    bare.ok(&["init", "--yes"]);
+    let expected = checks_ids(&bare);
+    assert!(!expected.is_empty(), "baseline init wrote no checks");
+
+    let env = Env::new("fresh");
+    pnpm_repo(&env);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let init = env.ok(&["init", "--yes"]);
+    assert!(!init.contains("proposals skipped"), "{init}");
+    assert_eq!(checks_ids(&env), expected, "{init}");
+
+    // The personal rule still applies next to the new checks.
+    let status = env.ok(&["status"]);
+    assert!(status.contains(&format!("{} checks", expected.len() + 1)), "{status}");
+    assert!(is_denied(&env.bash("pnpm add ms")), "the personal rule applies");
+
+    // A second init sees the repository's checks.yaml, not the personal file.
+    let again = env.ok(&["init", "--yes"]);
+    assert!(again.contains(&format!("Found .ratchet/checks.yaml ({} check", expected.len())), "{again}");
+
+    // Doctor counts no personal rule as one of the repository's rule blocks.
+    let doctor = env.run(&["doctor"]);
+    assert!(!doctor.stdout.contains("rule block"), "{}", doctor.stdout);
+}
+
+/// A repository whose only rule blocks are personal, re-running init after a
+/// proposal whose id matches a personal rule: no E002, the repository wins.
+#[test]
+fn an_init_proposal_with_a_personal_rule_id_is_no_error() {
+    let probe = Env::new("collide-base");
+    pnpm_repo(&probe);
+    probe.ok(&["init", "--yes"]);
+    let ids = checks_ids(&probe);
+    let id = ids.first().expect("baseline init wrote no checks").clone();
+
+    let env = Env::new("collide");
+    pnpm_repo(&env);
+    env.write_home(".agents/AGENTS.md", &USER_AGENTS_MD.replace("## bun-only", &format!("## {id}")));
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let init = env.ok(&["init", "--yes"]);
+    assert_eq!(checks_ids(&env), ids, "{init}");
+    let status = env.ok(&["status"]);
+    assert!(status.contains("replaced by the repository rule"), "{status}");
+    assert!(!status.contains("E002"), "{status}");
+}
+
+/// Like `init`: a `setup` proposal whose id matches a personal rule is still
+/// written to the repository, and the repository rule wins.
+#[test]
+fn a_setup_proposal_with_a_personal_rule_id_is_still_written() {
+    let probe = Env::new("setup-collide-base");
+    pnpm_repo(&probe);
+    probe.ok(&["setup", "--yes"]);
+    let ids = checks_ids(&probe);
+    let id = ids.first().expect("baseline setup wrote no checks").clone();
+
+    let env = Env::new("setup-collide");
+    pnpm_repo(&env);
+    env.write_home(".agents/AGENTS.md", &USER_AGENTS_MD.replace("## bun-only", &format!("## {id}")));
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let setup = env.ok(&["setup", "--yes"]);
+    assert_eq!(checks_ids(&env), ids, "{setup}");
+    let status = env.ok(&["status"]);
+    assert!(status.contains("replaced by the repository rule"), "{status}");
+}
+
+/// Personal rules alone do not make `setup` treat the repository as
+/// configured: the starter packs still apply.
+#[test]
+fn setup_still_offers_starter_packs_in_a_new_repository_with_personal_rules() {
+    let starter = |env: &Env| {
+        env.write("package.json", "{\"name\":\"x\",\"packageManager\":\"pnpm@9.0.0\"}\n");
+        env.write("pnpm-lock.yaml", "");
+    };
+    let bare = Env::new("setup-fresh-base");
+    starter(&bare);
+    bare.ok(&["setup", "--yes"]);
+    let expected = checks_ids(&bare);
+    assert!(!expected.is_empty(), "baseline setup wrote no checks");
+
+    let env = Env::new("setup-fresh");
+    starter(&env);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let setup = env.ok(&["setup", "--yes"]);
+    assert_eq!(checks_ids(&env), expected, "{setup}");
+}
+
+/// `propose` rejects a duplicate of a repository rule, not of a personal one.
+#[test]
+fn a_proposed_rule_with_a_personal_rule_id_is_accepted() {
+    let env = Env::new("propose-collide");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let candidates = "## bun-only\nUse bun.\n\n```rule\nid: bun-only\nwhen: run\ndeny: yarn *\nsay: Use bun.\nok: bun add ms\nbad: yarn add ms\n```\n";
+    let mut child = env
+        .command(&["propose", "--stdin", "--no-hooks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(candidates.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("accept  bun-only"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A typo in a personal file is a note, not an error.
+#[test]
+fn a_typo_in_a_personal_file_is_a_note_and_the_repository_still_works() {
+    let env = Env::new("typo");
+    env.write("CLAUDE.md", &REPO_CLAUDE_MD.replace("level: enforce", "level: warn"));
+    env.write_home(".agents/AGENTS.md", &USER_AGENTS_MD.replace("say:", "sayy:"));
+    env.opt_in("~/.agents/AGENTS.md\n");
+
+    for args in [&["status"][..], &["sync"][..]] {
+        let out = env.run(args);
+        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
+        let all = format!("{}{}", out.stdout, out.stderr);
+        assert!(all.contains("note:") && all.contains("personal file"), "ratchet {args:?}\n{all}");
+    }
+    // `promote` and `demote` exit 0 and show the same note.
+    let promote = env.ok(&["promote", "no-force-push"]);
+    assert!(promote.contains("note:") && promote.contains("personal file"), "{promote}");
+    assert!(is_denied(&env.bash("git push --force origin main")), "the promoted repository rule enforces");
+    assert!(!is_denied(&env.bash("npm install ms")), "the broken personal rule is left out");
+    let demote = env.ok(&["demote", "no-force-push", "--reason", "x"]);
+    assert!(demote.contains("note:") && demote.contains("personal file"), "{demote}");
+}
+
+/// A repository rule replacing a personal rule is shown.
+#[test]
+fn a_replaced_personal_rule_is_shown_by_status_and_doctor() {
+    let env = Env::new("replaced");
+    env.write(
+        "CLAUDE.md",
+        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
+    );
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+    let expected = "the personal rule at ~/.agents/AGENTS.md:6 is replaced by the repository rule";
+    let status = env.ok(&["status"]);
+    assert!(status.contains("note:") && status.contains(expected), "{status}");
+    let doctor = env.run(&["doctor"]);
+    let all = format!("{}{}", doctor.stdout, doctor.stderr);
+    assert!(all.contains("note:") && all.contains(expected), "{all}");
+    assert!(all.contains("1 rule block parses"), "only the repository block counts\n{all}");
+}
+
+/// `ratchet add <pack>` does not treat a personal
+/// rule as one the repository already has.
+#[test]
+fn add_pack_writes_a_check_whose_id_only_a_personal_rule_has() {
+    let env = Env::new("add-pack");
+    env.write("README.md", "# nothing here\n");
+    env.write_home(".agents/AGENTS.md", REPO_CLAUDE_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    let out = env.ok(&["add", "git-hygiene"]);
+    assert!(!out.contains("Skipped already-present checks: no-force-push"), "{out}");
+    assert!(checks_ids(&env).contains(&"no-force-push".to_string()), "{out}\n{:?}", checks_ids(&env));
+}
+
+/// `status --json` carries the load notes.
+#[test]
+fn status_json_lists_the_load_notes() {
+    let env = Env::new("json-notes");
+    env.write(
+        "CLAUDE.md",
+        "# Project\n\n## bun-only\nUse npm here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n",
+    );
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+    let out = env.ok(&["status", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+    let notes = doc["notes"].as_array().unwrap_or_else(|| panic!("no notes array\n{out}"));
+    let expected = "the personal rule at ~/.agents/AGENTS.md:6 is replaced by the repository rule";
+    assert!(notes.iter().any(|n| n.as_str().is_some_and(|s| s.contains(expected))), "{out}");
+
+    let clean = Env::new("json-no-notes");
+    clean.write("CLAUDE.md", REPO_CLAUDE_MD);
+    clean.ok(&["sync"]);
+    let out = clean.ok(&["status", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["notes"], serde_json::json!([]), "{out}");
+}
+
+/// A hook never keeps a personal list that the
+/// config location no longer points to.
+#[test]
+fn hooks_drop_the_personal_list_when_the_config_location_changes() {
+    let env = Env::new("xdg");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    let xdg = env.home.join("xdg");
+    std::fs::create_dir_all(xdg.join("ratchet")).unwrap();
+    std::fs::write(xdg.join("ratchet/user-guidance"), "~/.agents/AGENTS.md\n").unwrap();
+    env.ok(&["init", "--yes"]);
+    assert!(is_denied(&env.bash_with("npm install ms", &[("XDG_CONFIG_HOME", &xdg)])), "the XDG list applies");
+    // XDG_CONFIG_HOME unset: the list is now ~/.config/ratchet/user-guidance, which does not exist.
+    assert!(!is_denied(&env.bash("npm install ms")), "the cache built with the XDG list is not reused");
+    assert!(is_denied(&env.bash_with("npm install ms", &[("XDG_CONFIG_HOME", &xdg)])), "and back again");
+    let other = env.home.join("other-config");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(!is_denied(&env.bash_with("npm install ms", &[("RATCHET_CONFIG_DIR", &other)])), "RATCHET_CONFIG_DIR moves it too");
+
+    // The same list under a fixed RATCHET_CONFIG_DIR, with HOME changed: its
+    // `~/` entry now points into a home without the personal file.
+    let fixed = env.home.parent().unwrap().join("fixed-config");
+    std::fs::create_dir_all(&fixed).unwrap();
+    std::fs::write(fixed.join("user-guidance"), "~/.agents/AGENTS.md\n").unwrap();
+    let elsewhere = env.home.parent().unwrap().join("other-home");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(is_denied(&env.bash_with("npm install ms", &[("RATCHET_CONFIG_DIR", &fixed)])), "the fixed list applies");
+    assert!(
+        !is_denied(&env.bash_with("npm install ms", &[("RATCHET_CONFIG_DIR", &fixed), ("HOME", &elsewhere)])),
+        "a new HOME moves the `~/` entry"
+    );
+    assert!(is_denied(&env.bash_with("npm install ms", &[("RATCHET_CONFIG_DIR", &fixed)])), "and back again");
+}
+
+/// `propose --prompt` and `audit` look at the repository's rules only: a
+/// personal rule is neither an existing id for a proposal nor a rule the
+/// audit counts.
+#[test]
+fn propose_prompt_and_audit_leave_out_personal_rules() {
+    let env = Env::new("prompt-audit");
+    env.write(
+        "CLAUDE.md",
+        "# Project\n\n## mine\nThe old deploy tool is gone.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: olddeploy *\nok: ls\nbad: olddeploy now\n```\n",
+    );
+    env.write_home(
+        ".agents/AGENTS.md",
+        "# Me\n\n## personal-zq7\nNever run zqmarker7 in any repository.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: zqmarker7 *\nok: bun add ms\nbad: zqmarker7 go\n```\n",
+    );
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+
+    let prompt = env.ok(&["propose", "--prompt"]);
+    let ids_line = prompt
+        .lines()
+        .find(|l| l.starts_with("- Existing rule IDs"))
+        .unwrap_or_else(|| panic!("no existing-ids line\n{prompt}"));
+    assert!(ids_line.contains("mine"), "{prompt}");
+    assert!(!prompt.contains("personal-zq7"), "{prompt}");
+    assert!(!prompt.contains("zqmarker7"), "{prompt}");
+
+    let out = env.ok(&["audit", "--json", "--no-sessions"]);
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+    assert_eq!(doc["rules_checked"], serde_json::json!(1), "{out}");
+}

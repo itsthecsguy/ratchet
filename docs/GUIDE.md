@@ -23,6 +23,28 @@ Common keys: `level` (`enforce`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `
 
 `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md` (repo root and subdirectories), `.claude/rules/**/*.md`, `.agents/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`, `.cursorrules`, `.windsurf/rules/**/*.md`, `.windsurfrules`, `.clinerules`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, and every `SKILL.md` under `skills/**` and `.<harness>/skills/**`.
 
+### Personal rules for every repository (opt-in)
+
+To keep rules you want everywhere in one place, list the files that hold them in `~/.config/ratchet/user-guidance` (one path per line, `~/` allowed):
+
+```text
+~/.agents/AGENTS.md
+~/.claude/CLAUDE.md
+```
+
+Their ` ```rule ` blocks then load in every repository on this machine, after the repository's own rules. Hook messages cite them as `~/.agents/AGENTS.md:12`, and `ratchet promote`/`demote` edit that file.
+
+- A repository rule with the same id wins. `ratchet status`, `sync`, `doctor`, `promote` and `demote` print a note naming the personal rule it replaced. `ratchet status --json` lists every note as a string in its `notes` array (empty when there is none).
+- A mistake in a personal file (say, an unknown key) is a note, not an error: that rule is left out and the rest load.
+- When two personal files define the same id, the first file listed wins and the other definition is a note.
+- Scenario blocks in personal files are not loaded.
+- `ratchet check` and `ratchet check --staged` apply personal rules, so a pre-commit hook can differ per machine. CI (`ratchet check --ci`) and `ratchet lint` never read them.
+- `ratchet init` and `ratchet setup` ignore them when they decide whether a new repository already has rules, so they still propose. A proposed rule with the id of a personal rule is still added to the repository, where it wins. The same holds for `ratchet add <pack>` and `ratchet propose`, and `ratchet audit` audits only the repository's rules.
+- Edits are picked up without a command where the repository already registers the hook the rule needs. A rule that needs a new hook (say, your first `when: write` rule in a repository that only has the shell hook) waits until `ratchet sync` or `ratchet status` runs there, or until the next Ratchet hook call there rewrites the hooks block; the harness applies it from the next session.
+- The list is found through `$RATCHET_CONFIG_DIR`, `$XDG_CONFIG_HOME` or `$HOME`. When the hook process sees a list location or home directory other than the one the plan cache was built with, it rebuilds, so a changed or unset variable never leaves the old list in force.
+
+Details: [SKILL-FORMAT.md section 5](SKILL-FORMAT.md#5-scanned-files-and-the-plan).
+
 `.ratchet/checks.yaml` is optional and loaded alongside inline rule blocks. See `examples/orders-service/.claude/skills/repo-conventions/SKILL.md` (rules omit `level:` so they default to `shadow` for safe benchmarking; add `level: enforce` or run `ratchet promote` to block) and `examples/ts-service/.ratchet/checks.yaml` for complete working examples.
 
 ---

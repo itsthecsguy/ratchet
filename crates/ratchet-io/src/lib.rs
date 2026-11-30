@@ -2,7 +2,8 @@
 //! form, `GIT_OPTIONAL_LOCKS=0`), the state directory, the event log, session
 //! records, the unified 9-harness hook adapter registry (`harness`), per-harness
 //! hook adapters (`settings`, `antigravity`, `codex`, `cursor`, `gemini`, `amp`,
-//! `copilot`, `opencode`, `windsurf`), guidance discovery (`skills`), plan
+//! `copilot`, `opencode`, `windsurf`), guidance discovery (`skills`), opt-in
+//! user-wide guidance (`user_guidance`), plan
 //! loading, transcript backtesting, and the watchdog.
 #![forbid(unsafe_code)]
 
@@ -23,6 +24,7 @@ pub mod settings;
 pub mod skills;
 pub mod state;
 pub mod transcript;
+pub mod user_guidance;
 pub mod watchdog;
 pub mod windsurf;
 

@@ -246,12 +246,28 @@ Files scanned, relative to the repository root:
 
 A file with no blocks contributes no rules. Files are ordered by path.
 
+**Opt-in user-wide guidance.** Rule blocks that should apply in every repository on a machine (for example "use Bun, never npm or pnpm") can live in a personal guidance file instead of being copied into each repository. Nothing outside the repository is read unless it is listed in `~/.config/ratchet/user-guidance` (`$XDG_CONFIG_HOME/ratchet/user-guidance` when that is set; `$RATCHET_CONFIG_DIR/user-guidance` overrides both): one path per line, `#` comments and blank lines ignored, `~/` and relative paths resolved against the home directory.
+
+```text
+~/.agents/AGENTS.md
+~/.claude/CLAUDE.md
+```
+
+A listed file is read like a scanned file (rule blocks, 1 MiB, UTF-8), except that a symlink is followed and its scenario blocks are not loaded. Its rules carry a user origin (`RuleOrigin::User`) and are named by `~/<path>` (or the absolute path outside the home directory) in origins, hook messages and `promote`/`demote`, which edit that file. The origin is a type, not read from the path: a file found by discovery is always a repository file, so a repository directory named `~` is just a repository directory.
+
+User-wide rules are local to the machine. `ratchet check` and `ratchet check --staged` apply them, so a git pre-commit hook can behave differently on each machine. `ratchet check --ci` (`load_plan_at`) and `ratchet lint` never read them. `ratchet init` and `ratchet setup` in a new repository do not count them as rules the repository already has: they still propose rules, and a proposal (or a `ratchet propose` candidate) with the id of a personal rule is not a duplicate; the repository rule then wins. `ratchet add <pack>` writes a pack check whose id only a personal rule has, `ratchet propose --prompt` does not list personal ids or quotes as taken, and `ratchet audit` neither audits personal rules nor reports them as configured: it judges the repository's coverage.
+
+Hooks still have to be installed in each repository (`ratchet init` / `ratchet sync`). A listed file that does not exist yet is watched, and the plan cache sees every edit, so a new personal rule needs no command where the repository already registers the hook it needs (a `when: run` rule where the shell hook is registered). A rule that needs a hook the repository has not registered (the first `when: write` rule in a repository that registered only the shell hook) does nothing there yet. `ratchet sync` or `ratchet status` rewrites the hooks block, and so does the next Ratchet hook call in that repository when it notices the block is out of date; the harness applies the new block from the next session.
+
 The loaded plan:
 
 1. the rules of `.ratchet/checks.yaml`, in file order, if the file exists;
-2. then the block rules, in (file path, line) order.
+2. then the block rules of the scanned files, in (file path, line) order;
+3. then the block rules of the opt-in user-wide files, in list order. A user-wide rule whose id the repository already defines is replaced by the repository rule, and `status`, `sync`, `doctor`, `promote` and `demote` print a note naming it; it is never dropped silently.
 
-`Loaded.origins` maps each rule id to `sidecar` or `block { file, line }`. `Loaded.scenarios` holds the scenarios. There is "no plan" (`load_plan` returns `None`, hooks stay silent) only when there is neither a checks file nor a rule block.
+A problem in a user-wide file never stops a command. An unknown key or a block that does not compile is a note: that rule is left out and the rest load. When two user-wide files define the same id, the first listed file wins and the other definition is a note. The same problem in a repository file stays an error, as in the table below. A repository scenario may not target a rule that only a user-wide file defines (E001).
+
+`Loaded.origins` maps each rule id to `sidecar`, `block { file, line }` (a repository file) or `user { file, line }` (an opt-in user-wide file). `Loaded.scenarios` holds the scenarios. There is "no plan" (`load_plan` returns `None`, hooks stay silent) only when there is neither a checks file nor a rule block.
 
 | Situation | CLI (`load_plan`), CI (`load_plan_at`) | Hooks (`load_session_plan`) |
 |---|---|---|
@@ -271,12 +287,14 @@ This is the existing rule: fail open in session, fail closed in CI.
 Budget: PreToolUse p50 at most 5 ms. A hook never parses markdown or YAML when the cache is fresh.
 
 - **File.** `<state_dir>/plan.cache.json` (`plan_io::PlanCache`), JSON through the existing `serde_json` (no new dependency). The state directory is per repository and per machine and is never committed.
-- **Content.** `v` (cache format, 1), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins }` with quote lines already filled. Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read.
-- **Inputs and key.** Each input is a repo-relative path with a stamp:
+- **Content.** `v` (cache format, 2), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins }` with quote lines already filled. Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read.
+- **Inputs and key.** Each input is a path with a stamp, repo-relative unless it carries `user: true`:
   - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
   - `dir { mtime_ns }` for every directory that discovery listed (the three skill roots and their subdirectories), so a `SKILL.md` that appears or disappears is seen;
-  - `absent` for a root file or skill root that does not exist, so its appearing is seen.
-- **Fresh** means: `v` and `binary` match, and one `stat` per input gives the recorded stamp. No file other than the cache itself is opened. A typical repository has under twenty inputs.
+  - `absent` for a root file or skill root that does not exist, so its appearing is seen;
+  - the opt-in user-wide list and every file it names (`file` or `absent`), keyed by `~/<path>` or the absolute path and marked `user: true` (stamped outside the repository), so opting in, opting out or editing a personal file is seen.
+- **List location.** `user_list` records where the opt-in list was looked for (`user_guidance::list_path`, from `$RATCHET_CONFIG_DIR`, `$XDG_CONFIG_HOME` or `$HOME`) and `user_home` the home directory its `~/` entries resolved against (`null` without a list location). The recorded user inputs describe that list only, so a hook that resolves another location or another home (a variable changed or unset) rebuilds instead of applying the old list.
+- **Fresh** means: `v`, `binary`, `user_list` and `user_home` match (both come from the environment, no file is read), and one `stat` per input gives the recorded stamp. No file other than the cache itself is opened. A typical repository has under twenty inputs.
 - **Stale or missing** in a hook: rebuild once in that hook process (discover, read, parse, compile leniently), use the result, and write the cache by atomic rename. A cache that cannot be written is not an error; the next hook rebuilds again. A corrupt cache is treated as missing. A hook never creates the state directory for the cache (a hook call that has nothing to say writes nothing): the cache is written only when the directory exists. `ratchet sync`, and so every command that installs hooks, creates it and writes the cache (`plan_io::warm_cache`).
 - **CLI commands** (`sync`, `promote`, `demote`, `init`, `status`, `doctor`, `test`) go through `load_plan`, which always compiles from the files (strictly) and then, when the state directory exists, refreshes the cache, so the first hook after an edit made through Ratchet is already warm. `ratchet lint` reads the files itself (it must report broken blocks, which `load_plan` refuses) and uses `plan_io::load_sidecar` for the checks.yaml rules.
 - **Stamps are taken before the files are read**, so a write that races a rebuild leaves an old stamp and the next call rebuilds; directories are listed again after they are stamped, and the build repeats when the two listings differ. An edit that keeps both size and mtime is not detected (file systems update mtime in steps of a few milliseconds, so this needs a same-size rewrite within that step of a rebuild); any CLI command repairs it.

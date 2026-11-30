@@ -306,15 +306,25 @@ pub enum RuleOrigin {
     Sidecar,
     /// A rule block: repo-relative file and the line of its opening fence.
     Block { file: String, line: u32 },
+    /// A rule block of an opt-in user-wide guidance file: the file as
+    /// `~/...` or an absolute path, and the line of its opening fence. A
+    /// variant of its own, so a repository path can never be taken for it.
+    User { file: String, line: u32 },
 }
 
 impl RuleOrigin {
-    /// The file a level edit touches, repo-relative.
+    /// The file a level edit touches: repo-relative, or for `User` the
+    /// personal file (`~/...` or absolute).
     pub fn file(&self) -> &str {
         match self {
             RuleOrigin::Sidecar => ".ratchet/checks.yaml",
-            RuleOrigin::Block { file, .. } => file,
+            RuleOrigin::Block { file, .. } | RuleOrigin::User { file, .. } => file,
         }
+    }
+
+    /// True for a rule of a personal (user-wide) guidance file.
+    pub fn is_user(&self) -> bool {
+        matches!(self, RuleOrigin::User { .. })
     }
 }
 

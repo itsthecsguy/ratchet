@@ -30,6 +30,9 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/ratchet-e2e.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 repo="$work/repo"
 export RATCHET_STATE_DIR="$work/state"
+# Ignore the user's personal rules (`user-guidance`); this beats $XDG_CONFIG_HOME and $HOME.
+mkdir "$work/config"
+export RATCHET_CONFIG_DIR="$work/config"
 export RATCHET_BIN="$bin"
 unset RATCHET GITHUB_ACTIONS GITHUB_BASE_REF CI_MERGE_REQUEST_DIFF_BASE_SHA CI_MERGE_REQUEST_TARGET_BRANCH_NAME BUILDKITE_PULL_REQUEST_BASE_BRANCH
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
