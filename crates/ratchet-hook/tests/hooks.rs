@@ -1532,6 +1532,8 @@ fn stale_stamp_logs_deferral_auto_resyncs_and_notifies_once_per_session() {
     assert!(!state_of(&dir).exists(), "matching stamp on pass creates no state");
 
     // Stale stamp on --async PreToolUse: logs 1 Deferral, emits silence, leaves notice for sync handler.
+    // It also repairs the block: a plan with only action rules has no
+    // SessionStart or Stop handler that could.
     let async_stale = ratchet_hook::Options { stamp: Some(stale.into()), quiet: true, ..Default::default() };
     assert_eq!(
         ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-pre", "pnpm i"), &async_stale),
@@ -1541,15 +1543,20 @@ fn stale_stamp_logs_deferral_auto_resyncs_and_notifies_once_per_session() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].kind, EventKind::Deferral);
     assert!(events[0].detail.contains("stale-hooks"), "{}", events[0].detail);
+    assert_eq!(
+        ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(),
+        Some(expected.as_str()),
+        "a stale PreToolUse rewrites the hooks block"
+    );
 
-    // Sync PreToolUse in the same session emits the manual notice once and does NOT duplicate the Deferral.
+    // Sync PreToolUse in the same session emits the updated notice once and does NOT duplicate the Deferral.
     let sync_stale = ratchet_hook::Options { stamp: Some(stale.into()), ..Default::default() };
     let msg = system_message(&ratchet_hook::handle_with(
         HookEventName::PreToolUse,
         &bash_payload(&dir, "s-pre", "pnpm i"),
         &sync_stale,
     ));
-    assert_eq!(msg, "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session.");
+    assert_eq!(msg, "ratchet: rules changed; hooks updated (new patterns apply from the next session).");
     assert_eq!(
         ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-pre", "pnpm i"), &sync_stale),
         HookOutput::silent(),

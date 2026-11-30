@@ -2535,24 +2535,15 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
     let (mode, input_str, findings, freshness_matches) = if let Some(raw_path) = write {
-        let p = Path::new(raw_path);
-        let rel = if p.is_absolute() {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-            paths::repo_relative(&root, &cwd, raw_path)
-                .unwrap_or_else(|| raw_path.replace('\\', "/"))
-        } else {
-            raw_path.trim_start_matches("./").replace('\\', "/")
-        };
-        let mut findings = compiled.evaluate_write("Write", &rel);
-        // Same as the hook: a path that reaches another file through a
-        // symlink is also judged as that file.
+        // Read the path as the hook reads a tool call: relative to the
+        // current directory, and judged both as typed and as resolved
+        // through symlinks.
         let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-        let abs = if p.is_absolute() { p.to_path_buf() } else { root.join(&rel) };
-        for target in paths::repo_relative_targets(&root, &cwd, &abs.to_string_lossy()) {
-            if target == rel {
-                continue;
-            }
-            for f in compiled.evaluate_write("Write", &target) {
+        let targets = paths::repo_relative_targets(&root, &cwd, raw_path);
+        let rel = targets.first().cloned().unwrap_or_else(|| raw_path.trim_start_matches("./").replace('\\', "/"));
+        let mut findings = compiled.evaluate_write("Write", &rel);
+        for target in targets.iter().skip(1) {
+            for f in compiled.evaluate_write("Write", target) {
                 if !findings.iter().any(|have| have.rule_id == f.rule_id) {
                     findings.push(f);
                 }

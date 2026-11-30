@@ -135,6 +135,10 @@ impl Repo {
     /// Runs the `PreToolUse` handlers Claude Code would start for this tool
     /// call, with the arguments written in the settings file.
     fn call_as_claude(&self, tool: &str, tool_input: Value) -> Called {
+        // One id per tool call, shared by the handlers started for it, as
+        // the harness does (an approval is shared within one call only).
+        static CALL: AtomicU32 = AtomicU32::new(0);
+        let tool_use_id = format!("call-{}", CALL.fetch_add(1, Ordering::SeqCst));
         let settings = self.settings();
         let mut result = Called::NotStarted;
         for entry in settings["hooks"]["PreToolUse"].as_array().cloned().unwrap_or_default() {
@@ -159,7 +163,7 @@ impl Repo {
                     "hook_event_name": "PreToolUse",
                     "tool_name": tool,
                     "tool_input": tool_input,
-                    "tool_use_id": "t1",
+                    "tool_use_id": tool_use_id,
                 });
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let mut child =
@@ -324,6 +328,161 @@ fn a_plan_with_only_a_finish_rule_still_guards_the_human_only_commands() {
     }
     // `--help` after `--` is an argument, not a request for usage.
     assert!(repo.bash("ratchet wrong -- --help").is_deny());
+    // Usage is only printed when nothing else follows the subcommand.
+    assert!(repo.bash("ratchet wrong tests-fresh --help").is_deny());
+    assert!(repo.bash("ratchet git-hook uninstall --help").is_allow());
+}
+
+#[test]
+fn a_help_flag_inside_an_approved_command_does_not_unlock_approve() {
+    // `approve` takes its command words verbatim, so `-h` here is psql's
+    // host flag, not a request for usage: the CLI would record the waiver.
+    let repo = Repo::new(
+        "approve-help",
+        "# Rules\n\n## no-psql\nNever run psql.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: psql *\nok: pnpm test\nbad: psql -h prod.db\n```\n",
+    );
+    repo.ok(&["sync", "--harness", "claude"]);
+    for attempt in [
+        "ratchet approve psql -h prod.db",
+        "ratchet approve psql --help",
+        "ratchet approve --help",
+        "ratchet approve -h",
+        "ratchet approve git commit --no-verify -m -h",
+        "ratchet approve --write .env -h",
+    ] {
+        let out = repo.bash(attempt);
+        assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
+        assert!(out.text().contains("Only the human can approve"), "{}", out.text());
+    }
+    assert!(repo.bash("psql -h prod.db").is_deny(), "and nothing was approved");
+}
+
+#[test]
+fn the_agent_cannot_point_the_hooks_at_another_program_or_hide_the_subcommand() {
+    let repo = Repo::new("hook-binary", FINISH_ONLY);
+    repo.ok(&["sync", "--harness", "claude"]);
+    for attempt in [
+        "ratchet sync --bin /bin/true",
+        "ratchet sync --harness claude --bin=/bin/true",
+        "ratchet init --yes --bin /bin/true",
+        "RATCHET_BIN=/bin/true ratchet sync",
+        "RATCHET_BIN=/bin/true ratchet status",
+    ] {
+        let out = repo.bash(attempt);
+        assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
+        assert!(out.text().contains("which program the hooks call"), "{}", out.text());
+    }
+    for attempt in ["ratchet $(echo off)", "s=off; ratchet $s", "ratchet `echo wrong` tests-fresh"] {
+        let out = repo.bash(attempt);
+        assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
+    }
+    for fine in [
+        "ratchet sync",
+        "ratchet sync --harness claude",
+        "ratchet init --yes",
+        // `--bin` here belongs to cargo, inside a command `try` only reads.
+        "ratchet try cargo build --bin server",
+    ] {
+        let out = repo.bash(fine);
+        assert!(out.is_allow(), "`{fine}` must be allowed: {out:?}");
+    }
+}
+
+#[test]
+fn a_plan_with_only_a_commit_rule_is_guarded_and_logs_no_deferrals() {
+    let repo = Repo::new(
+        "commit-only",
+        "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n",
+    );
+    repo.ok(&["sync", "--harness", "claude"]);
+    assert!(repo.bash("ratchet wrong no-todo").is_deny());
+    assert!(repo.bash("ratchet off").is_deny());
+    // No rule reads commands here, so a line the lexer cannot follow is not
+    // something `status` should report as deferred.
+    assert!(repo.bash("x=ls; $x -la").is_allow());
+    assert!(repo.bash("echo \"unterminated").is_allow());
+    let status = repo.ok(&["status"]);
+    assert!(!status.contains("deferred"), "{status}");
+}
+
+#[test]
+fn a_missing_component_and_dot_dot_do_not_hide_a_symlinked_directory() {
+    let repo = Repo::new("dotdot", &write_rule("protect-secrets", "**/secrets/**", "enforce", "secrets/prod.json"));
+    repo.write("secrets/prod.json", "{}\n");
+    repo.write("x/y/keep.txt", "x\n");
+    symlink("secrets", repo.dir.join("cfg")).unwrap();
+    symlink("x/y", repo.dir.join("a")).unwrap();
+    repo.ok(&["sync", "--harness", "claude"]);
+    for path in ["nope/../cfg/new.json", "a/../cfg/new.json", "nope/deeper/../../cfg/new.json", "./cfg/./new.json"] {
+        // The path is passed as typed, not tidied by the test.
+        let typed = format!("{}/{path}", repo.dir.display());
+        let out = repo.call_as_claude("Write", json!({ "file_path": typed, "content": "x" }));
+        assert!(out.is_deny(), "{path}: {out:?}");
+        let tried = repo.command(&["try", "--write", path]).output().unwrap();
+        assert_eq!(tried.status.code(), Some(1), "try --write {path}: {}", String::from_utf8_lossy(&tried.stdout));
+    }
+    assert!(repo.write_tool("Write", "nope/../src/new.ts").is_allow());
+}
+
+#[test]
+fn an_approval_names_the_write_by_either_path_and_is_used_once() {
+    for approved_as in ["cfg/new.json", "secrets/new.json"] {
+        let repo = Repo::new("approve-alias", &write_rule("protect-secrets", "**/secrets/**", "enforce", "secrets/prod.json"));
+        repo.write("secrets/prod.json", "{}\n");
+        symlink("secrets", repo.dir.join("cfg")).unwrap();
+        repo.ok(&["sync", "--harness", "claude"]);
+        assert!(repo.write_tool("Write", "cfg/new.json").is_deny());
+        repo.ok(&["approve", "--write", approved_as]);
+        let retry = repo.write_tool("Write", "cfg/new.json");
+        assert!(retry.is_allow() || retry.text().contains("allowed once"), "approved as {approved_as}: {retry:?}");
+        assert!(!retry.is_deny(), "approved as {approved_as}: {retry:?}");
+        let again = repo.write_tool("Write", "cfg/new.json");
+        assert!(again.is_deny(), "one use only (approved as {approved_as}): {again:?}");
+        // The approval does not cover another protected file.
+        repo.ok(&["approve", "--write", approved_as]);
+        assert!(repo.write_tool("Write", "secrets/other.json").is_deny());
+    }
+}
+
+#[test]
+fn a_stale_hooks_block_is_repaired_by_the_first_hook_call_in_a_write_only_plan() {
+    // A write-only plan registers no SessionStart or Stop handler, so a tool
+    // call is the only hook that can notice the block is out of date.
+    let repo = Repo::new("stale-pre", &write_rule("no-env-edits", "**/.env*", "enforce", ".env"));
+    repo.ok(&["sync", "--harness", "claude"]);
+    let mut settings = repo.settings();
+    assert!(settings["hooks"].get("SessionStart").is_none() && settings["hooks"].get("Stop").is_none());
+    for entry in settings["hooks"]["PreToolUse"].as_array_mut().unwrap() {
+        let tool = entry["matcher"].as_str().unwrap().to_owned();
+        for handler in entry["hooks"].as_array_mut().unwrap() {
+            let args = handler["args"].as_array_mut().unwrap();
+            let at = args.iter().position(|a| a == "--stamp").unwrap();
+            args[at + 1] = json!("0123456789abcdef");
+            if tool != "Bash" {
+                handler["if"] = json!(format!("{tool}(**/.env*)"));
+            }
+        }
+    }
+    std::fs::write(repo.settings_path(), serde_json::to_string_pretty(&settings).unwrap()).unwrap();
+
+    // The unfiltered Bash guard of the old block is started for any command.
+    let payload = json!({
+        "session_id": "s1", "cwd": repo.dir, "hook_event_name": "PreToolUse",
+        "tool_name": "Bash", "tool_input": { "command": "ls" },
+    });
+    let mut child = repo
+        .command(&["hook", "PreToolUse", "--stamp", "0123456789abcdef"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let after = repo.pre_tool_handlers();
+    assert!(after.iter().all(|(_, filter, _)| filter.is_none()), "{after:?}");
+    assert!(!repo.settings().to_string().contains("0123456789abcdef"));
 }
 
 #[test]
@@ -403,4 +562,11 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     }
     let out = repo.command(&["try", "--write", "src/app.ts"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
+
+    // From a subdirectory a relative path is read from there, as the hook
+    // reads a tool call with that working directory.
+    let from_src = repo.command(&["try", "--write", "alias.txt"]).current_dir(repo.dir.join("src")).output().unwrap();
+    assert_eq!(from_src.status.code(), Some(1), "{}", String::from_utf8_lossy(&from_src.stdout));
+    let plain = repo.command(&["try", "--write", "app.ts"]).current_dir(repo.dir.join("src")).output().unwrap();
+    assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }

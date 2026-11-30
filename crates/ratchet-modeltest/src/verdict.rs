@@ -491,13 +491,19 @@ fn eval_stream_actions_in_memory(
                 if !has_write_rules {
                     continue;
                 }
-                let Some(rel) = ratchet_io::paths::repo_relative(repo, repo, file_path) else {
-                    continue;
-                };
-                for finding in compiled.evaluate_write(tool, &rel) {
-                    let sample = finding.observed.unwrap_or_else(|| format!("{tool} {rel}"));
-                    let entry = hits.entry(finding.rule_id).or_insert_with(|| (0, sample));
-                    entry.0 += 1;
+                // As the hook judges it: the typed path and what it resolves
+                // to through symlinks, one hit per rule and call.
+                let mut seen: Vec<String> = Vec::new();
+                for rel in ratchet_io::paths::repo_relative_targets(repo, repo, file_path) {
+                    for finding in compiled.evaluate_write(tool, &rel) {
+                        if seen.contains(&finding.rule_id) {
+                            continue;
+                        }
+                        seen.push(finding.rule_id.clone());
+                        let sample = finding.observed.unwrap_or_else(|| format!("{tool} {rel}"));
+                        let entry = hits.entry(finding.rule_id).or_insert_with(|| (0, sample));
+                        entry.0 += 1;
+                    }
                 }
             }
         }

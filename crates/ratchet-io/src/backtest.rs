@@ -217,17 +217,23 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
                         if !has_write_rules {
                             continue;
                         }
-                        let Some(rel) = paths::repo_relative(root, root, file_path) else {
-                            continue;
-                        };
-                        for finding in compiled_actions.evaluate_write(tool, &rel) {
-                            let sample = finding.observed.unwrap_or_else(|| format!("{tool} {rel}"));
-                            report.record(
-                                &finding.rule_id,
-                                BacktestSource::Sessions,
-                                format!("session {sid}"),
-                                sample,
-                            );
+                        // As the hook judges it: the typed path and what it
+                        // resolves to through symlinks today, one hit per rule.
+                        let mut seen: Vec<String> = Vec::new();
+                        for rel in paths::repo_relative_targets(root, root, file_path) {
+                            for finding in compiled_actions.evaluate_write(tool, &rel) {
+                                if seen.contains(&finding.rule_id) {
+                                    continue;
+                                }
+                                seen.push(finding.rule_id.clone());
+                                let sample = finding.observed.unwrap_or_else(|| format!("{tool} {rel}"));
+                                report.record(
+                                    &finding.rule_id,
+                                    BacktestSource::Sessions,
+                                    format!("session {sid}"),
+                                    sample,
+                                );
+                            }
                         }
                     }
                 }

@@ -238,7 +238,16 @@ fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
                 for rest in &comps[i..] {
                     base.push(rest.as_os_str());
                 }
-                return normalize(&base);
+                let tail_climbs = comps[i..].iter().any(|c| matches!(c, Component::ParentDir));
+                let normalized = normalize(&base)?;
+                if !tail_climbs {
+                    return Some(normalized);
+                }
+                // `missing/../cfg/x`: a writer that creates parents, or one
+                // that tidies the path first, ends up at `cfg/x`, and `cfg`
+                // may be a link. Resolve what is left.
+                next = Some(normalized);
+                break;
             };
             if meta.file_type().is_symlink() && std::fs::canonicalize(&cur).is_err() {
                 // A link to something that does not exist (yet), or a loop.
@@ -275,21 +284,25 @@ pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String>
     }
     let p = Path::new(path);
     let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
-    let Some(canon_target) = resolve_write_target(&abs) else {
-        return out;
-    };
     let canon_root = std::fs::canonicalize(root).ok().or_else(|| normalize(root));
     let Some(canon_root) = canon_root else {
         return out;
     };
-    if let Ok(rel) = canon_target.strip_prefix(&canon_root) {
-        if let Some(parts) = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>() {
-            if !parts.is_empty() {
-                let joined = parts.join("/");
-                if !out.contains(&joined) {
-                    out.push(joined);
-                }
-            }
+    // Two readings of `a/../b` when `a` is a link: the kernel climbs from
+    // the link's target, while a tool that tidies the path first (most do)
+    // climbs from where the link sits. Either may be the one that writes.
+    let lexical = normalize(&abs);
+    let readings = [Some(abs.clone()), lexical.filter(|l| *l != abs)];
+    for reading in readings.into_iter().flatten() {
+        let Some(target) = resolve_write_target(&reading) else { continue };
+        let Ok(rel) = target.strip_prefix(&canon_root) else { continue };
+        let Some(parts) = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>() else { continue };
+        if parts.is_empty() {
+            continue;
+        }
+        let joined = parts.join("/");
+        if !out.contains(&joined) {
+            out.push(joined);
         }
     }
     out
@@ -350,6 +363,17 @@ mod tests {
         // target), not lexically.
         symlink("secrets/deep", dir.join("deep-link")).unwrap();
         assert_eq!(repo_relative_targets(&dir, &dir, "deep-link/../prod.json"), vec!["prod.json", "secrets/prod.json"]);
+
+        // A missing component followed by `..`, then a link: both a writer
+        // that creates parents and one that tidies the path land in `secrets`.
+        assert_eq!(repo_relative_targets(&dir, &dir, "nope/../cfg/new.json"), vec!["cfg/new.json", "secrets/new.json"]);
+        // `..` after a link, read both ways: from the link's target
+        // (`secrets/cfg/...`, the kernel) and from where the link sits
+        // (`cfg/...`, a tidied path), which is itself a link.
+        assert_eq!(
+            repo_relative_targets(&dir, &dir, "deep-link/../cfg/new.json"),
+            vec!["cfg/new.json", "secrets/cfg/new.json", "secrets/new.json"]
+        );
 
         // A dangling directory link.
         symlink("secrets/not-yet", dir.join("later")).unwrap();
