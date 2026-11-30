@@ -886,12 +886,16 @@ fn ordered_level_findings<'a>(
     selected
 }
 
-/// Returns the matching command when an agent attempts to invoke `ratchet approve`
-/// itself through a Bash tool call. Human-only approvals must never be self-granted.
-fn self_approval_command(commands: &[SimpleCommand]) -> Option<&SimpleCommand> {
-    commands.iter().find(|cmd| {
-        cmd.program == "ratchet"
-            && cmd.args.iter().find(|a| !a.starts_with('-')).map(String::as_str) == Some("approve")
+/// Returns the matching command and subcommand when an agent attempts to
+/// invoke human-only Ratchet control commands (`approve`, `wrong`, `off`,
+/// `demote`, `uninstall`) through a Bash tool call.
+fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, &str)> {
+    commands.iter().find_map(|cmd| {
+        if cmd.program != "ratchet" {
+            return None;
+        }
+        let sub = cmd.args.iter().find(|a| !a.starts_with('-')).map(String::as_str)?;
+        matches!(sub, "approve" | "wrong" | "off" | "demote" | "uninstall").then_some((cmd, sub))
     })
 }
 
@@ -914,13 +918,16 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
-            // Unconditionally prevent an agent from self-approving blocked commands.
+            // Unconditionally prevent an agent from self-approving or disabling Ratchet guardrails.
             if ctx.pattern.is_none() || ctx.pattern == Some("ratchet") {
-                if let Some(cmd) = self_approval_command(&lexed.commands) {
+                if let Some((cmd, sub)) = self_tamper_command(&lexed.commands) {
                     let text = render::sanitize(&cmd.text);
-                    let reason = format!(
-                        "ratchet: blocked `{text}`\n  why    Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself."
-                    );
+                    let why = if sub == "approve" {
+                        "Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself."
+                    } else {
+                        "Only the human can disable, mute, or demote Ratchet rules. Tell the user why the rule fired so they can run the override themselves. Do not run it yourself."
+                    };
+                    let reason = format!("ratchet: blocked `{text}`\n  why    {why}");
                     return Ok(HookOutput::deny(clip(&reason, DENY_MAX_BYTES)));
                 }
             }
@@ -952,20 +959,23 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         }
         ToolCall::Write { tool, file_path } => {
             let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
-            let findings = match paths::repo_relative(ctx.root, cwd, &file_path) {
-                Some(rel) => {
-                    let mut findings = action::evaluate_write(ctx.plan, &tool, &rel);
-                    // One handler per glob: the first matching glob of a
-                    // rule owns its finding.
-                    if let Some(glob) = ctx.pattern {
-                        findings.retain(|f| {
-                            ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
-                        });
-                    }
-                    findings
+            let mut findings = Vec::new();
+            let mut seen_rules = BTreeSet::new();
+            for rel in paths::repo_relative_targets(ctx.root, cwd, &file_path) {
+                let mut target_findings = action::evaluate_write(ctx.plan, &tool, &rel);
+                // One handler per glob: the first matching glob of a
+                // rule owns its finding.
+                if let Some(glob) = ctx.pattern {
+                    target_findings.retain(|f| {
+                        ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
+                    });
                 }
-                None => Vec::new(),
-            };
+                for f in target_findings {
+                    if seen_rules.insert(f.rule_id.clone()) {
+                        findings.push(f);
+                    }
+                }
+            }
             (findings, Vec::new())
         }
         ToolCall::Other { .. } => unreachable!(),

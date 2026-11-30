@@ -315,9 +315,46 @@ fn agent_cannot_self_approve_via_bash() {
         assert!(out.stdout.contains("Only the human can approve"), "{}", out.stdout);
     }
 
+    // Agents must also be blocked from disabling, muting, demoting, or uninstalling Ratchet.
+    for tamper in [
+        "ratchet wrong pnpm-only",
+        "ratchet off",
+        "ratchet demote pnpm-only --to warn --reason bypass",
+        "ratchet uninstall",
+        "sh -c 'ratchet off'",
+    ] {
+        let out = repo.claude_bash("s1", tamper);
+        assert_eq!(out.code, 0);
+        assert_eq!(
+            claude_decision(&out).as_deref(),
+            Some("deny"),
+            "agent must not be able to run `{tamper}`: {}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("Only the human can disable, mute, or demote"), "{}", out.stdout);
+    }
+
     // Normal non-approve ratchet commands remain allowed.
     let ok = repo.claude_bash("s1", "ratchet status");
     assert_eq!(claude_decision(&ok), None, "{}", ok.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_cannot_bypass_write_rule() {
+    let repo = seed_repo("symlink-write-bypass");
+    repo.write(".env", "SECRET=1\n");
+    std::fs::create_dir_all(repo.dir.join("src")).unwrap();
+    std::os::unix::fs::symlink(repo.dir.join(".env"), repo.dir.join("src/env-alias.txt")).unwrap();
+
+    let out = repo.claude_write("s1", "src/env-alias.txt");
+    assert_eq!(out.code, 0);
+    assert_eq!(
+        claude_decision(&out).as_deref(),
+        Some("deny"),
+        "symlink to .env must be denied: {}",
+        out.stdout
+    );
 }
 
 #[test]

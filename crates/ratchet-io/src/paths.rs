@@ -203,6 +203,63 @@ pub fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Resolves the canonical filesystem path for `abs`, falling back to the
+/// deepest existing ancestor when `abs` does not yet exist (so symlinks on
+/// parent directories still resolve for newly created files).
+fn canonicalize_best_effort(abs: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(abs) {
+        return Some(c);
+    }
+    let mut cur = abs;
+    let mut tail = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Ok(mut base) = std::fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                base.push(seg);
+            }
+            return normalize(&base);
+        }
+        cur = parent;
+    }
+    None
+}
+
+/// Returns all repo-relative targets for a write path: the lexical path (from
+/// `repo_relative`) plus, when symlink resolution maps the file or an existing
+/// parent directory to a different path inside the canonical repo root, that
+/// canonical repo-relative target as well.
+pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rel) = repo_relative(root, cwd, path) {
+        out.push(rel);
+    }
+    if path.is_empty() {
+        return out;
+    }
+    let p = Path::new(path);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let Some(canon_target) = canonicalize_best_effort(&abs) else {
+        return out;
+    };
+    let canon_root = std::fs::canonicalize(root).ok().or_else(|| normalize(root));
+    let Some(canon_root) = canon_root else {
+        return out;
+    };
+    if let Ok(rel) = canon_target.strip_prefix(&canon_root) {
+        if let Some(parts) = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>() {
+            if !parts.is_empty() {
+                let joined = parts.join("/");
+                if !out.contains(&joined) {
+                    out.push(joined);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +275,18 @@ mod tests {
         assert_eq!(repo_relative(root, root, "../other/x"), None);
         assert_eq!(repo_relative(root, root, "/r/repo"), None);
         assert_eq!(repo_relative(root, root, ""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_relative_targets_resolves_symlink_to_protected_file() {
+        let dir = crate::testutil::temp_dir("paths-write-symlink");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("src/alias.txt")).unwrap();
+        let targets = repo_relative_targets(&dir, &dir, "src/alias.txt");
+        assert_eq!(targets, vec!["src/alias.txt", ".env"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
