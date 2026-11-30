@@ -628,7 +628,7 @@ pub fn trace_fails(
     fixture: &TraceFixture,
     lex: &dyn Fn(&str) -> Vec<SimpleCommand>,
 ) -> bool {
-    let plan = Plan { version: crate::types::SCHEMA_VERSION, rules: vec![rule.clone()], source_hash: String::new() };
+    let plan = Plan { version: crate::types::SCHEMA_VERSION, rules: vec![rule.clone()], source_hash: String::new(), replaces_personal: false };
     let mut edits: BTreeMap<String, u64> = BTreeMap::new();
     let mut evidence: Vec<TestEvidence> = Vec::new();
     let mut verdict: Option<bool> = None;
@@ -776,7 +776,7 @@ mod tests {
     }
 
     fn plan(rules: Vec<Rule>) -> Plan {
-        Plan { version: 1, rules, source_hash: String::new() }
+        Plan { version: 1, rules, source_hash: String::new(), replaces_personal: false }
     }
 
     fn file(path: &str, hash: &str) -> FileChange {

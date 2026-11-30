@@ -1468,7 +1468,7 @@ mod tests {
     }
 
     fn plan(rules: Vec<Rule>) -> Plan {
-        Plan { version: 1, rules, source_hash: "0".repeat(64) }
+        Plan { version: 1, rules, source_hash: "0".repeat(64), replaces_personal: false }
     }
 
     #[test]

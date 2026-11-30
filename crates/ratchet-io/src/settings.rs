@@ -79,7 +79,8 @@ pub struct SyncReport {
 /// artifact or freshness rule, one `SessionStart` handler (timeout 2) and one
 /// `Stop` handler (timeout 10), both async only when every artifact and
 /// freshness rule is `shadow`. Evidence handlers are async only when every
-/// freshness rule is `shadow`.
+/// freshness rule is `shadow`. A plan with `replaces_personal` always has a
+/// sync `SessionStart` handler.
 pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
     let mut handlers = ratchet_core::action::pre_tool_use_handlers(plan);
     // Evidence recorders only need to be waited for once a freshness rule
@@ -107,6 +108,20 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
             if_filter: None,
             is_async: level == Level::Shadow,
             timeout_secs: 10,
+        });
+    }
+    // A replaced personal rule is told once per session. A plan whose
+    // handlers are all async (every rule `shadow`) or that registers no
+    // handler a session is sure to reach would never show it, so it gets a
+    // SessionStart handler the harness waits for.
+    if plan.replaces_personal {
+        handlers.retain(|h| h.event != HookEventName::SessionStart);
+        handlers.push(HandlerSpec {
+            event: HookEventName::SessionStart,
+            matcher: None,
+            if_filter: None,
+            is_async: false,
+            timeout_secs: 2,
         });
     }
     handlers.sort();

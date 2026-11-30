@@ -954,7 +954,7 @@ fn parse_inner(bytes: &[u8], lenient: bool) -> Result<(Parsed, Vec<Diagnostic>),
     if !errors.is_empty() {
         return Err(errors);
     }
-    Ok((Parsed { plan: Plan { version, rules, source_hash: hash_checks(bytes) }, warnings }, skipped))
+    Ok((Parsed { plan: Plan { version, rules, source_hash: hash_checks(bytes), replaces_personal: false }, warnings }, skipped))
 }
 
 /// Checks that each rule's `from.quote` is a verbatim substring of its

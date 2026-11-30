@@ -395,7 +395,7 @@ mod tests {
     }
 
     fn plan(rules: Vec<Rule>) -> Plan {
-        Plan { version: 1, rules, source_hash: String::new() }
+        Plan { version: 1, rules, source_hash: String::new(), replaces_personal: false }
     }
 
     #[test]

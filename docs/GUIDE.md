@@ -32,7 +32,7 @@ To keep rules you want everywhere in one place, list the files that hold them in
 ~/.claude/CLAUDE.md
 ```
 
-Their ` ```rule ` blocks then load in every repository on this machine, after the repository's own rules. Hook messages cite them as `~/.agents/AGENTS.md:12`, and `ratchet promote`/`demote` edit that file.
+Their ` ```rule ` blocks then load in every repository on this machine, after the repository's own rules. Hook messages cite them as `~/.agents/AGENTS.md:12`, and `ratchet promote`/`demote` edit that file (when it is a symlink, the file it points at; the link stays).
 
 - A repository rule with the same id wins. `ratchet status`, `sync`, `doctor`, `promote` and `demote` print a note naming the personal rule it replaced, and the hooks say so once per agent session (`ratchet: 1 personal rule is replaced by a repository rule here (...)`), so a cloned repository cannot switch a personal rule off unnoticed. `ratchet status --json` lists every note as a string in its `notes` array (empty when there is none).
 - A mistake in a personal file (say, an unknown key) is a note, not an error: that rule is left out and the rest load.

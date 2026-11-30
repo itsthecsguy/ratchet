@@ -1830,9 +1830,11 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
 
     // 3. Quick bounded audit across existing + proposed rules.
+    // The repository's rules only: a personal rule is not installed here,
+    // and a proposal with its id takes its place.
     let mut audit_rules: Vec<Rule> = configured
         .as_ref()
-        .map(|l| l.plan.rules.clone())
+        .map(|l| l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).cloned().collect())
         .unwrap_or_default();
     audit_rules.extend(kept.iter().map(|p| p.rule.clone()));
 
@@ -3823,7 +3825,7 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
 
 fn print_warnings(warnings: &[checks::Diagnostic]) {
     for w in warnings {
-        outln!("note: {w}");
+        outln!("note: {}", ratchet_core::render::sanitize(&w.to_string()));
     }
 }
 
@@ -4498,7 +4500,7 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
             };
             record("ok", format!("{what} ({})", plural(loaded.plan.rules.len(), "check", "checks")));
             for w in &loaded.warnings {
-                note(format!("note: {w}"));
+                note(format!("note: {}", ratchet_core::render::sanitize(&w.to_string())));
             }
             Some(loaded.plan)
         }
@@ -4872,7 +4874,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
             plural(changes.files.len(), "file", "files"),
         );
         for w in &warnings {
-            outln!("  note: {w}");
+            outln!("  note: {}", ratchet_core::render::sanitize(&w.to_string()));
         }
     }
 
@@ -5382,7 +5384,7 @@ mod tests {
         let p = catalogue::propose(&real_sentences("Always use pnpm, never npm.\n"), &tc);
         let mut rule = p.proposals[0].rule.clone();
         rule.level = Level::Enforce;
-        let plan = Plan { version: 1, rules: vec![rule.clone()], source_hash: String::new() };
+        let plan = Plan { version: 1, rules: vec![rule.clone()], source_hash: String::new(), replaces_personal: false };
         let fix = |command: &str| action::evaluate_command(&plan, &lex(command)).first().and_then(|f| f.fix.clone());
         assert_eq!(fix("npm ci").as_deref(), Some("pnpm install --frozen-lockfile"));
         assert_eq!(fix("npm install zod").as_deref(), Some("pnpm install zod"));

@@ -2611,6 +2611,7 @@ mod tests {
                         version: 1,
                         rules: vec![enforced],
                         source_hash: String::new(),
+                        replaces_personal: false,
                     };
                     if let Fixtures::Action { matching, .. } = &rule.tests {
                         for cmd in matching {

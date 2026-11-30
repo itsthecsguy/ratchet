@@ -246,7 +246,7 @@ Files scanned, relative to the repository root:
 
 A file with no blocks contributes no rules. Files are ordered by path.
 
-**Opt-in user-wide guidance.** Rule blocks that should apply in every repository on a machine (for example "use Bun, never npm or pnpm") can live in a personal guidance file instead of being copied into each repository. Nothing outside the repository is read unless it is listed in `~/.config/ratchet/user-guidance` (`$XDG_CONFIG_HOME/ratchet/user-guidance` when that is set; `$RATCHET_CONFIG_DIR/user-guidance` overrides both): one path per line, `#` comments and blank lines ignored, `~/` and relative paths resolved against the home directory.
+**Opt-in user-wide guidance.** Rule blocks that should apply in every repository on a machine (for example "use Bun, never npm or pnpm") can live in a personal guidance file instead of being copied into each repository. Nothing outside the repository is read unless it is listed in `~/.config/ratchet/user-guidance` (`$XDG_CONFIG_HOME/ratchet/user-guidance` when that is set; `$RATCHET_CONFIG_DIR/user-guidance` overrides both; a relative value is taken from the current directory): one path per line, `#` comments and blank lines ignored, `~/` and relative paths resolved against the home directory.
 
 ```text
 ~/.agents/AGENTS.md
@@ -263,7 +263,7 @@ The loaded plan:
 
 1. the rules of `.ratchet/checks.yaml`, in file order, if the file exists;
 2. then the block rules of the scanned files, in (file path, line) order;
-3. then the block rules of the opt-in user-wide files, in list order. A user-wide rule whose id the repository already defines is replaced by the repository rule, and `status`, `sync`, `doctor`, `promote` and `demote` print a note naming it, and the hooks show one line per agent session and log one `personal-rule-replaced` event; it is never dropped silently.
+3. then the block rules of the opt-in user-wide files, in list order. A user-wide rule whose id the repository already defines is replaced by the repository rule, and `status`, `sync`, `doctor`, `promote` and `demote` print a note naming it, and the hooks show one line per agent session and log one `personal-rule-replaced` event; it is never dropped silently. A plan with a replaced rule always registers a `SessionStart` handler the harness waits for, so the line is shown even when every remaining rule is `shadow`.
 
 A problem in a user-wide file never stops a command. An unknown key or a block that does not compile is a note: that rule is left out and the rest load. When two user-wide files define the same id, the first listed file wins and the other definition is a note. The same problem in a repository file stays an error, as in the table below. A repository scenario may not target a rule that only a user-wide file defines (E001).
 

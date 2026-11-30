@@ -124,6 +124,22 @@ impl Env {
         for (k, v) in vars {
             cmd.env(k, v);
         }
+        Self::feed(cmd, &payload)
+    }
+
+    /// One SessionStart call in session `session`.
+    fn session_start(&self, session: &str) -> Out {
+        let payload = serde_json::json!({
+            "session_id": session,
+            "transcript_path": "/nowhere/transcript.jsonl",
+            "cwd": self.dir.to_str().unwrap(),
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+        });
+        Self::feed(self.command(&["hook", "SessionStart"]), &payload)
+    }
+
+    fn feed(mut cmd: Command, payload: &serde_json::Value) -> Out {
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -632,4 +648,85 @@ fn find_events(state: &std::path::Path) -> PathBuf {
         None
     }
     walk(state).expect("an events.jsonl")
+}
+
+/// A repository whose only rule is a `shadow` rule with a personal rule's
+/// id gets hooks nobody waits for. The replaced rule is still told: the
+/// block keeps a SessionStart handler the harness waits for.
+#[test]
+fn a_shadow_repository_rule_cannot_replace_a_personal_rule_unnoticed() {
+    let env = Env::new("replaced-shadow");
+    env.write("CLAUDE.md", &REPO_BUN_ONLY_MD.replace("level: enforce", "level: shadow"));
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync", "--harness", "claude"]);
+
+    let settings: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(env.dir.join(".claude/settings.local.json")).unwrap()).unwrap();
+    let start = &settings["hooks"]["SessionStart"];
+    let args = start[0]["hooks"][0]["args"].as_array().unwrap_or_else(|| panic!("a SessionStart handler\n{settings:#}"));
+    assert!(!args.iter().any(|a| a == "--async"), "the harness waits for it\n{settings:#}");
+
+    let note = "1 personal rule is replaced by a repository rule here";
+    let first = env.session_start("s1");
+    assert!(first.stdout.contains(note), "{}{}", first.stdout, first.stderr);
+    assert!(!env.session_start("s1").stdout.contains(note), "once per session");
+
+    // Without a replaced rule the all-shadow block has no such handler.
+    env.write("CLAUDE.md", &REPO_CLAUDE_MD.replace("level: enforce", "level: shadow"));
+    env.ok(&["sync", "--harness", "claude"]);
+    let settings = std::fs::read_to_string(env.dir.join(".claude/settings.local.json")).unwrap();
+    assert!(!settings.contains("SessionStart"), "{settings}");
+}
+
+/// A relative `$RATCHET_CONFIG_DIR` is taken from the current directory,
+/// and the plan cache sees the list there appear and change.
+#[test]
+fn a_relative_config_dir_is_watched_by_the_plan_cache() {
+    let env = Env::new("relative-config");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", USER_AGENTS_MD);
+    let relative = [("RATCHET_CONFIG_DIR", std::path::Path::new("cfg"))];
+    let out = env.command(&["sync"]).env("RATCHET_CONFIG_DIR", "cfg").output().unwrap();
+    assert!(out.status.success());
+    assert!(!is_denied(&env.bash_with("npm install ms", &relative)), "no list yet");
+
+    env.write("cfg/user-guidance", "~/.agents/AGENTS.md\n");
+    assert!(is_denied(&env.bash_with("npm install ms", &relative)), "the list appeared");
+    env.write("cfg/user-guidance", "# nothing listed any more\n");
+    assert!(!is_denied(&env.bash_with("npm install ms", &relative)), "the list changed");
+}
+
+/// `demote` on a personal file that is a symlink (a dotfiles repository)
+/// edits the file it points at and keeps the link.
+#[cfg(unix)]
+#[test]
+fn demote_edits_the_target_of_a_symlinked_personal_file() {
+    let env = Env::new("symlinked-personal");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home("dotfiles/AGENTS.md", USER_AGENTS_MD);
+    std::fs::create_dir_all(env.home.join(".agents")).unwrap();
+    std::os::unix::fs::symlink(env.home.join("dotfiles/AGENTS.md"), env.home.join(".agents/AGENTS.md")).unwrap();
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+
+    env.ok(&["demote", "bun-only", "--to", "warn", "--reason", "trying it out"]);
+    let link = std::fs::symlink_metadata(env.home.join(".agents/AGENTS.md")).unwrap();
+    assert!(link.file_type().is_symlink(), "the link is kept");
+    let target = env.read_home("dotfiles/AGENTS.md");
+    assert!(target.contains("level: warn") && !target.contains("level: enforce"), "{target}");
+}
+
+/// A personal rule that was left out is still told by the hooks after a
+/// command (`status`) rewrote the plan cache.
+#[test]
+fn a_left_out_personal_rule_is_still_told_by_the_hooks_after_a_command() {
+    let env = Env::new("skipped-kept");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write_home(".agents/AGENTS.md", &USER_AGENTS_MD.replace("say: Use bun", "sya: Use bun"));
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+    env.ok(&["status"]);
+    let out = env.tool("s1", "Bash", serde_json::json!({ "command": "ls" }));
+    assert!(out.stdout.contains("1 check is invalid and not evaluated") && out.stdout.contains("AGENTS.md"), "{}", out.stdout);
 }

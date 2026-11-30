@@ -402,6 +402,12 @@ pub struct Plan {
     /// Lowercase hex SHA-256 of the `checks.yaml` bytes. The hooks block
     /// stamp is its first 16 characters.
     pub source_hash: String,
+    /// A repository rule took the place of a personal (user-wide) rule
+    /// with the same id. The hooks block then keeps a `SessionStart`
+    /// handler the harness waits for, so the session is told even when
+    /// every rule left is `shadow` and no other handler may speak.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaces_personal: bool,
 }
 
 impl Plan {

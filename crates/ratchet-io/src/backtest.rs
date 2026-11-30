@@ -175,6 +175,7 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
         version: SCHEMA_VERSION,
         rules: rules.to_vec(),
         source_hash: String::new(),
+        replaces_personal: false,
     };
     let compiled_actions = CompiledActionSet::new(&plan);
     let compiled_artifacts = CompiledArtifactSet::new(&plan);

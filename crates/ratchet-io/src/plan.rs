@@ -49,6 +49,10 @@ pub struct Loaded {
     /// among `warnings`; kept apart so the plan cache can hand it to the
     /// hooks, which tell it once per session.
     pub replaced: Vec<String>,
+    /// One `file:line: problem` line per personal rule that was left out
+    /// (also among `warnings`), in the form the plan cache keeps in
+    /// `CachedPlan::Ready::skipped`.
+    pub skipped: Vec<String>,
 }
 
 fn sidecar_origins(plan: &Plan) -> Origins {
@@ -270,7 +274,15 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
     }
     user_problems.sort();
     let source_hash = source_hash(sidecar_hash.as_deref(), set, hashes, user);
-    Combined { plan: Plan { version, rules, source_hash }, origins, scenarios, problems, user_problems, replaced }
+    let replaces_personal = !replaced.is_empty();
+    Combined {
+        plan: Plan { version, rules, source_hash, replaces_personal },
+        origins,
+        scenarios,
+        problems,
+        user_problems,
+        replaced,
+    }
 }
 
 /// The personal-file notes of `combined` as warnings: a rule that does not
@@ -282,6 +294,11 @@ fn user_warnings(combined: &Combined) -> Vec<Diagnostic> {
         .map(|d| Diagnostic::warning(None, format!("{} (personal file: left out)", d.headline())));
     let replaced = combined.replaced.iter().map(|(id, message)| Diagnostic::warning(Some(id), message.clone()));
     skipped.chain(replaced).collect()
+}
+
+/// One problem as the hooks tell it: `file:line: message`.
+fn skipped_line(d: &skill_types::Diagnostic) -> String {
+    format!("{}:{}: {}", d.file, d.line, d.message)
 }
 
 /// The replaced personal rules of `combined`, one `<id>: <message>` line each.
@@ -349,7 +366,15 @@ fn strict(
     warnings.extend(user_warnings(&combined));
     fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, &user_guidance::read);
     let replaced = replaced_lines(&combined);
-    Ok(Some(Loaded { plan: combined.plan, warnings, origins: combined.origins, scenarios: combined.scenarios, replaced }))
+    let skipped = combined.user_problems.iter().map(skipped_line).collect();
+    Ok(Some(Loaded {
+        plan: combined.plan,
+        warnings,
+        origins: combined.origins,
+        scenarios: combined.scenarios,
+        replaced,
+        skipped,
+    }))
 }
 
 /// The lenient policy (hooks): a rule that does not validate is skipped
@@ -387,7 +412,7 @@ fn lenient(
             .iter()
             .filter(|d| !in_scenario_block(set, d))
             .chain(&user_problems)
-            .map(|d| format!("{}:{}: {}", d.file, d.line, d.message)),
+            .map(skipped_line),
     );
     let is_user = |id: &str| origins.get(id).is_some_and(RuleOrigin::is_user);
     // Only rules that can speak need `from.line`; each source is read once.
@@ -478,8 +503,17 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
     let (found, mut inputs) = skills::discover_with_stamps(root)?;
     inputs.insert(paths::CHECKS_FILE.to_owned(), checks_stamp);
     // The opt-in list and every file it names, existing or not.
-    let user_inputs: BTreeMap<String, InputStamp> =
-        user.inputs().map(|source| (source.to_owned(), user_guidance::stamp(source))).collect();
+    // The list itself was stamped before it was read (`load_from`).
+    let user_inputs: BTreeMap<String, InputStamp> = user
+        .inputs()
+        .map(|source| {
+            let stamp = match (&user.config_stamp, user.config.as_deref()) {
+                (Some(stamp), Some(config)) if config == source => stamp.clone(),
+                _ => user_guidance::stamp(source),
+            };
+            (source.to_owned(), stamp)
+        })
+        .collect();
     let checks = read_checks(root)?;
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let set = skills::load_skill_set(&found.files, &|rel| {
@@ -561,7 +595,9 @@ pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
         let result = match &loaded {
             Some(l) => CachedPlan::Ready {
                 plan: l.plan.clone(),
-                skipped: Vec::new(),
+                // The personal rules left out: a hook served from this
+                // cache still has to say so.
+                skipped: l.skipped.clone(),
                 origins: l.origins.clone(),
                 replaced: l.replaced.clone(),
             },
@@ -647,7 +683,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
     let mut warnings = parsed.warnings;
     warnings.extend(checks::verify_quotes(&mut plan, read_source));
     let origins = sidecar_origins(&plan);
-    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new(), replaced: Vec::new() })
+    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new(), replaced: Vec::new(), skipped: Vec::new() })
 }
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
@@ -710,8 +746,12 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
     let block = match &origin {
         Some(RuleOrigin::Block { file, line }) => Some((root.join(file), file.clone(), *line)),
         // A personal rule is edited in its personal file, never under `root`.
+        // A personal file is often a symlink into a dotfiles repository:
+        // the file it points at is edited, the link stays.
         Some(RuleOrigin::User { file, line }) => {
-            Some((user_guidance::resolve(file).ok_or_else(|| anyhow!("cannot find {file}"))?, file.clone(), *line))
+            let path = user_guidance::resolve(file).ok_or_else(|| anyhow!("cannot find {file}"))?;
+            let path = std::fs::canonicalize(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            Some((path, file.clone(), *line))
         }
         Some(RuleOrigin::Sidecar) | None => None,
     };
@@ -1401,7 +1441,10 @@ bad: yarn add ms
         // Same list location (`$RATCHET_CONFIG_DIR` fixed), another `$HOME`:
         // the list's `~/` entries now name other files.
         write(&home, ".config/ratchet/user-guidance", "~/.agents/AGENTS.md\n");
-        let with_home = user_guidance::load_from(&list, Some(&home));
+        // `~/` sources are stamped through the process's own `$HOME`, which is
+        // not this test's `home`: drop the stamp taken at the list's real path
+        // so both sides of the comparison resolve the same way.
+        let with_home = UserGuidance { config_stamp: None, ..user_guidance::load_from(&list, Some(&home)) };
         assert_eq!(with_home.files, vec!["~/.agents/AGENTS.md".to_owned()]);
         write_cache(&state_dir, &cache_with(&root, &with_home)).unwrap();
         assert!(read_cache_with(&root, &state_dir, Some(&list), Some(&home)).is_some(), "the same home is fresh");

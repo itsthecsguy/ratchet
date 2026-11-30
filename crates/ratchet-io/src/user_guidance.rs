@@ -38,6 +38,9 @@ pub struct UserGuidance {
     /// The opt-in list itself, as a source string (`~/...` or absolute).
     /// `None` when no config directory can be found.
     pub config: Option<String>,
+    /// The stamp of the opt-in list, taken before it was read, so a list
+    /// that changes while it is read is seen as changed by the plan cache.
+    pub config_stamp: Option<InputStamp>,
     /// Where the opt-in list was looked for (`list_path` when it came from
     /// `load`). The plan cache records it: a cache built from another list
     /// location (`$XDG_CONFIG_HOME` or `$RATCHET_CONFIG_DIR` changed) is
@@ -66,10 +69,16 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// `$RATCHET_CONFIG_DIR` (tests), else `$XDG_CONFIG_HOME/ratchet`, else
-/// `~/.config/ratchet`. Not created.
+/// `~/.config/ratchet`. Not created. Always absolute: a relative
+/// `$RATCHET_CONFIG_DIR` is taken from the current directory (the plan
+/// cache stamps the list by this path), and without one there is no
+/// config directory.
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = env_path("RATCHET_CONFIG_DIR") {
-        return Some(dir);
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+        return std::env::current_dir().ok().filter(|cwd| cwd.is_absolute()).map(|cwd| cwd.join(dir));
     }
     // The XDG spec says a relative value is invalid and must be ignored.
     if let Some(dir) = env_path("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
@@ -149,8 +158,13 @@ pub fn list_path() -> Option<PathBuf> {
 
 /// The opt-in list at `config` with `home` for `~/`.
 pub fn load_from(config: &Path, home: Option<&Path>) -> UserGuidance {
+    let config_stamp = match std::fs::metadata(config) {
+        Ok(meta) => plan::stamp_from_meta(&meta),
+        Err(_) => InputStamp::Absent,
+    };
     let mut out = UserGuidance {
         config: Some(to_source(config, home)),
+        config_stamp: Some(config_stamp),
         list: Some(config.to_path_buf()),
         home: home.map(Path::to_path_buf),
         files: Vec::new(),
