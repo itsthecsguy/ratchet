@@ -21,7 +21,7 @@ Common keys: `level` (`enforce`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `
 
 ### Scanned guidance paths (unified across all 9 harnesses)
 
-`CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md` (repo root and subdirectories), `.claude/rules/**/*.md`, `.agents/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`, `.cursorrules`, `.windsurf/rules/**/*.md`, `.windsurfrules`, `.clinerules`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, and every `SKILL.md` under `skills/**` and `.<harness>/skills/**`.
+`CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md` (repo root and subdirectories), `.agents/AGENTS.md`, `.agent/AGENTS.md` (repo root), `.claude/rules/**/*.md`, `.agents/rules/**/*.md`, `.agent/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`, `.cursorrules`, `.windsurf/rules/**/*.md`, `.windsurfrules`, `.clinerules`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, and every `SKILL.md` under `skills/**` and `.<harness>/skills/**` (including `.agents/skills` and `.agent/skills`).
 
 ### Personal rules for every repository (opt-in)
 
@@ -45,13 +45,13 @@ Their ` ```rule ` blocks then load in every repository on this machine, after th
 
 Details: [SKILL-FORMAT.md section 5](SKILL-FORMAT.md#5-scanned-files-and-the-plan).
 
-`.ratchet/checks.yaml` is optional and loaded alongside inline rule blocks. See `examples/orders-service/.claude/skills/repo-conventions/SKILL.md` (rules omit `level:` so they default to `shadow` for safe benchmarking; add `level: enforce` or run `ratchet promote` to block) and `examples/ts-service/.ratchet/checks.yaml` for complete working examples.
+`.ratchet/checks.yaml` is optional and loaded alongside inline rule blocks. The agent never reads it, so a rule kept there is enforced by the hooks the same way and adds nothing to the prompt: useful with a small context window (a local model), where every always-loaded guidance line counts. The prose that explains the rule to the agent can then be as short as you like. See `examples/orders-service/.claude/skills/repo-conventions/SKILL.md` (rules omit `level:` so they default to `shadow` for safe benchmarking; add `level: enforce` or run `ratchet promote` to block) and `examples/ts-service/.ratchet/checks.yaml` for complete working examples.
 
 ---
 
 ## `ratchet lint [PATH...]` diagnostics
 
-Flags: `--all`, `--json`, `--strict` (warnings fail), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing). Exit 1 on errors, 2 on missing path.
+Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the paths of a guidance file that is in no git repository against `DIR`, for a workspace folder that holds several repositories), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing). Exit 1 on errors, 2 on missing path.
 
 | Code | Meaning |
 |---|---|
@@ -150,7 +150,7 @@ Where exit status is visible, it decides. When a test run is piped (`pnpm test 2
 ## Pre-commit, CI & Anti-Weakening
 
 - **`ratchet git-hook install`** adds a non-destructive pre-commit block running `ratchet check --staged`, plus `ratchet lint` whenever a guidance file or `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E005`).
-- **`ratchet ci init`** generates `.github/workflows/ratchet.yml` (`fetch-depth: 0`, `lint`, `test`, `check --ci`).
+- **`ratchet ci init`** generates `.github/workflows/ratchet.yml` (`fetch-depth: 0`, `lint`, `test`, `check --ci`). The workflow installs the release of the `ratchet` that wrote it (`RATCHET_VERSION`, and the installer from that tag); edit that one line to move to a newer release. `check --ci` runs for pull requests only, so a manual run (`workflow_dispatch`) still lints and tests.
 - **`ratchet check --ci`** evaluates rules from the **base commit** against `merge-base(base, head)..head` and rejects undeclared weakening (lowered level without `ratchet demote --reason "..."`, removed block/example, narrowed scope, or weaker matcher).
 
 ---

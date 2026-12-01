@@ -25,9 +25,10 @@ const SKIP_DIRS: [&str; 14] = [
 ];
 
 /// Hidden directories that may hold guidance across all 9 harnesses.
-const HIDDEN_OK: [&str; 10] = [
+const HIDDEN_OK: [&str; 11] = [
     ".claude",
     ".agents",
+    ".agent",
     ".cursor",
     ".github",
     ".windsurf",
@@ -97,7 +98,7 @@ pub fn classify_guidance(path: &str) -> Option<GuidanceKind> {
     if under(".claude/rules") {
         return Some(GuidanceKind::ClaudeRule);
     }
-    if under(".agents/rules") {
+    if under(".agents/rules") || under(".agent/rules") {
         return Some(GuidanceKind::AgentsRule);
     }
     if path == ".cursorrules" || under(".cursor/rules") {

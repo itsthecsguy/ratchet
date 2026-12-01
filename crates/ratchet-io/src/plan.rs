@@ -1472,6 +1472,8 @@ bad: yarn add ms
         assert_eq!(
             paths,
             [
+                ".agent/rules",
+                ".agent/skills",
                 ".agents/rules",
                 ".agents/skills",
                 ".claude/rules",

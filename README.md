@@ -158,6 +158,8 @@ allow (no rules matched) [dry-run — command not executed]
   ```
 - **Deterministic rules vs. subjective prose?**
   Shell actions (`when: run`), protected writes (`when: write`), diff patterns (`when: commit`), and test freshness (`when: finish`) enforce deterministically in ~1.8 ms. Subjective taste stays plain prose; `ratchet lint` separates the two explicitly, and `ratchet test --models` benchmarks real models on prose scenarios offline.
+- **Small context window (local models)?**
+  Keep the rules in `.ratchet/checks.yaml` instead of inline ` ```rule ` blocks. The agent never reads that file, so the hooks enforce the same rules in the same few milliseconds with no prompt tokens spent on them. It also holds diff checks such as `check: { diff: { modified_or_deleted: true } }` for files that must not change (pinned benchmarks, shipped migrations). See [docs/GUIDE.md](docs/GUIDE.md) and `examples/ts-service/.ratchet/checks.yaml`.
 - **Does it catch contradicting rules?**
   Yes — `E005` catches rule/example/`fix:`/finish conflicts and `W106` catches cross-file and lockfile contradictions (`pnpm`/`npm`, `uv`/`poetry`, `vitest`/`jest`, `biome`/`eslint`, `pytest`/`unittest`, `ruff`/`flake8`). `ratchet git-hook install` also runs `ratchet lint` on staged guidance files in `git pre-commit`.
 

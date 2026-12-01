@@ -287,6 +287,12 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     assert!(printed.contains("scripts/install.sh") && printed.contains("GITHUB_PATH"), "{printed}");
     assert!(!printed.contains("cargo install --locked ratchet-cli"), "{printed}");
     assert!(printed.contains("ratchet lint") && printed.contains("ratchet test") && printed.contains("ratchet check --ci"), "{printed}");
+    // The workflow installs this release, from this release's tag, and only
+    // compares against a base on a pull request.
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    assert!(printed.contains(&format!("RATCHET_VERSION: {tag}\n")), "{printed}");
+    assert!(printed.contains("ratchet/$RATCHET_VERSION/scripts/install.sh") && !printed.contains("/main/"), "{printed}");
+    assert!(printed.contains("if: github.event_name == 'pull_request'\n        run: ratchet check --ci"), "{printed}");
     assert!(!repo.dir.join(".github/workflows/ratchet.yml").exists());
 
     let init_out = repo.ok(&["init", "--yes", "--git-hook", "--ci"]);
@@ -357,4 +363,118 @@ fn audit_reports_shallow_clone_note() {
     let json = repo.ok(&["audit", "--no-sessions", "--json"]);
     let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(doc["shallow_repo"], true);
+}
+
+const NO_YARN: &str = "## no-yarn\nUse bun.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: bun add ms\nbad: yarn add ms\n```\n";
+
+/// Feeds one shell call to the `PreToolUse` hook and returns what it printed.
+fn pre_tool_use(repo: &Repo, command: &str) -> String {
+    use std::io::Write;
+    let input = serde_json::json!({
+        "session_id": "s1",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "cwd": repo.dir,
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+        .args(["hook", "PreToolUse"])
+        .current_dir(&repo.dir)
+        .env("RATCHET_STATE_DIR", &repo.state)
+        .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
+        .env_remove("RATCHET")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn the_singular_agent_directory_is_scanned_like_agents() {
+    let repo = Repo::new("agent-dir");
+    repo.write("README.md", "# hi\n");
+    repo.commit("init");
+    // Nothing yet: the hook builds a plan cache with no rules in it.
+    assert!(!pre_tool_use(&repo, "yarn add ms").contains("no-yarn"));
+
+    // A rule file appearing under `.agent/rules` is picked up by the next
+    // hook call, without a command in between.
+    repo.write(".agent/rules/pm.md", NO_YARN);
+    let denied = pre_tool_use(&repo, "yarn add ms");
+    assert!(denied.contains("no-yarn") && denied.contains(".agent/rules/pm.md"), "{denied}");
+    assert!(!pre_tool_use(&repo, "bun add ms").contains("no-yarn"));
+
+    // Skills and subdirectories too, in lint and in the plan.
+    repo.write(".agent/skills/deploy/SKILL.md", &format!("---\nname: deploy\ndescription: d\n---\n\n{}", NO_YARN.replace("no-yarn", "no-yarn-skill")));
+    repo.write("packages/web/.agent/rules/web.md", &NO_YARN.replace("no-yarn", "no-yarn-web"));
+    repo.write(".agent/AGENTS.md", &NO_YARN.replace("no-yarn", "no-yarn-agent-md"));
+    repo.write(".agents/AGENTS.md", &NO_YARN.replace("no-yarn", "no-yarn-agents-md"));
+    let lint = repo.run(&["lint", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&lint.stdout).unwrap_or_else(|e| panic!("{e}: {}", lint.stdout));
+    assert_eq!(json["summary"]["rules"], 5, "{}", lint.stdout);
+    let status = repo.ok(&["status"]);
+    for id in ["no-yarn", "no-yarn-skill", "no-yarn-web", "no-yarn-agent-md", "no-yarn-agents-md"] {
+        assert!(status.contains(id), "{status}");
+    }
+    // `check --ci` reads the same files from the base commit.
+    repo.commit("rules");
+    repo.write("x.txt", "x\n");
+    repo.commit("change");
+    let ci = repo.run(&["check", "--ci", "--base", "HEAD~1"]);
+    assert_eq!(ci.code, 0, "{}{}", ci.stdout, ci.stderr);
+}
+
+#[test]
+fn lint_does_not_look_for_a_script_after_a_cd() {
+    let repo = Repo::new("lint-cd");
+    repo.write("scripts/build.js", "x\n");
+    repo.write(
+        "AGENTS.md",
+        "# A\n\nRun `cd ../sibling && node scripts/sync.js` to sync the sibling.\n\nRun `node scripts/build.js`, never `node scripts/missing.js`.\n\nRun `echo \"café → ok\" && node scripts/build.js`.\n",
+    );
+    repo.commit("init");
+    let out = repo.run(&["lint"]);
+    assert!(!out.stdout.contains("scripts/sync.js"), "{}", out.stdout);
+    assert!(out.stdout.contains("`scripts/missing.js` does not exist"), "{}", out.stdout);
+    assert!(out.stdout.contains("1 stale reference"), "{}", out.stdout);
+}
+
+#[test]
+fn lint_root_checks_a_workspace_file_that_is_in_no_repository() {
+    // <base>/ws is not a repository; <base>/ws/app is.
+    let repo = Repo::new("lint-root");
+    let ws = repo.dir.parent().unwrap().join("ws");
+    let app = ws.join("app");
+    std::fs::create_dir_all(app.join("scripts")).unwrap();
+    std::fs::write(app.join("scripts/build.js"), "x\n").unwrap();
+    std::fs::write(app.join("AGENTS.md"), "# app\n\nRun `node scripts/build.js`.\n").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), "# ws\n\nSee `app/scripts/build.js` and `app/scripts/gone.js`.\n").unwrap();
+    let init = Command::new("git").arg("-C").arg(&app).args(["init", "-q", "-b", "main"]).output().unwrap();
+    assert!(init.status.success());
+    let lint = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+            .arg("lint")
+            .args(args)
+            .current_dir(&ws)
+            .env("RATCHET_STATE_DIR", &repo.state)
+            .output()
+            .unwrap();
+        (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    // Without a root the workspace file has nothing to be checked against.
+    let (_, plain) = lint(&[]);
+    assert!(plain.contains("0 stale references"), "{plain}");
+    // With one, its paths are; the file inside `app` keeps `app` as its root.
+    let (code, rooted) = lint(&["--root", "."]);
+    assert_eq!(code, 0, "{rooted}");
+    assert!(rooted.contains("AGENTS.md:3") && rooted.contains("`app/scripts/gone.js` does not exist"), "{rooted}");
+    assert!(!rooted.contains("app/scripts/build.js` does not exist") && !rooted.contains("app/AGENTS.md:"), "{rooted}");
+    assert!(rooted.contains("1 stale reference"), "{rooted}");
+    let (code, bad) = lint(&["--root", "nope"]);
+    assert_eq!(code, 2, "{bad}");
+    assert!(bad.contains("--root nope: not a directory"), "{bad}");
 }

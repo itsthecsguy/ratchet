@@ -339,6 +339,10 @@ enum Command {
         /// Preview `--fix` changes without modifying any files.
         #[arg(long, requires = "fix")]
         dry_run: bool,
+        /// Check paths in guidance files that are in no git repository against DIR
+        /// (a workspace folder that holds several repositories).
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
     },
     /// Run every rule's inline examples; with --models, run the scenarios against real agents.
     Test {
@@ -484,15 +488,16 @@ mod tests {
     #[test]
     fn lint_flags() {
         match parse(&["lint"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run } => {
-                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run);
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
+                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none());
             }
             _ => panic!("not lint"),
         }
-        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run } => {
+        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", ".."]).unwrap().command {
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
                 assert_eq!(paths.len(), 2);
                 assert!(json && strict && all && fix && rules && dry_run);
+                assert_eq!(root, Some(PathBuf::from("..")));
             }
             _ => panic!("not lint"),
         }

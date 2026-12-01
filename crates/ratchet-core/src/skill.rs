@@ -19,7 +19,7 @@ use crate::types::Rule;
 /// Guidance files read at the repo root.
 pub const ROOT_FILES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", "GEMINI.md"];
 /// Directories searched (recursively) for files named `SKILL.md`.
-pub const SKILL_DIRS: [&str; 3] = [".agents/skills", ".claude/skills", "skills"];
+pub const SKILL_DIRS: [&str; 4] = [".agents/skills", ".agent/skills", ".claude/skills", "skills"];
 /// The file name looked for under `SKILL_DIRS`.
 pub const SKILL_FILE_NAME: &str = "SKILL.md";
 /// Directory levels below a `SKILL_DIRS` entry that are searched.

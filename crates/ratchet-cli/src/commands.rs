@@ -141,8 +141,8 @@ pub fn run(command: Command) -> Result<i32> {
             force,
             json,
         }),
-        Command::Lint { paths, json, strict, all, fix, rules, dry_run } => {
-            lint_cmd(paths, json, strict, all, fix, rules, dry_run)
+        Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
+            lint_cmd(paths, json, strict, all, fix, rules, dry_run, root)
         }
         Command::Test { list_models: true, json, .. } => test_list_models(json),
         Command::Test { models, .. } if models.is_empty() => test(),
@@ -180,7 +180,7 @@ fn load(root: &Path) -> Result<plan_io::Loaded> {
     plan_io::load_plan(root)?.ok_or_else(|| {
         anyhow!(
             "no rules here: no {} and no ```rule block in CLAUDE.md, AGENTS.md, GEMINI.md, \
-             .claude/rules/*.md, .agents/rules/*.md or a SKILL.md; \
+             .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md or a SKILL.md; \
              run `ratchet init` first, or add a rule block",
             paths::CHECKS_FILE
         )
@@ -2085,6 +2085,7 @@ fn propose_prompt(root: &Path) -> Result<i32> {
         paths: Vec::new(),
         json: false,
         strict: false,
+        root: None,
     }) {
         for f in &input.files {
             for br in &f.compiled.rules {
@@ -3070,7 +3071,7 @@ fn add_pack(
         };
         append_inline_pack_rules(&root, &target_rel, &added)?;
         if !skills::is_guidance_path(&target_rel) {
-            outln!("note: `{target_rel}` is not in Ratchet's default scanned guidance paths (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules/*.md, .agents/rules/*.md, SKILL.md).");
+            outln!("note: `{target_rel}` is not in Ratchet's default scanned guidance paths (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md, SKILL.md).");
         }
         dest_label = target_rel;
     } else {
@@ -3192,7 +3193,12 @@ fn git_hook_cmd(action: GitHookAction) -> Result<i32> {
 
 const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 
-const CI_WORKFLOW_YAML: &str = "\
+/// The workflow installs the release this binary came from (`RATCHET_VERSION`
+/// and the installer of the same tag), so a later release cannot change what
+/// CI runs. `check --ci` compares against a pull request's base, so it only
+/// runs for pull requests.
+const CI_WORKFLOW_YAML: &str = concat!(
+    "\
 name: Ratchet
 
 on:
@@ -3212,9 +3218,13 @@ jobs:
           fetch-depth: 0
 
       - name: Install ratchet
+        env:
+          RATCHET_VERSION: v",
+    env!("CARGO_PKG_VERSION"),
+    "
         run: |
           if ! command -v ratchet >/dev/null 2>&1; then
-            curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
+            curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" | sh
             echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"
           fi
 
@@ -3225,8 +3235,10 @@ jobs:
         run: ratchet test
 
       - name: Check PR diff and no-weaken policy
+        if: github.event_name == 'pull_request'
         run: ratchet check --ci
-";
+"
+);
 
 fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: bool) -> Result<i32> {
     if print {
@@ -3263,6 +3275,7 @@ fn ci_cmd(action: CiAction) -> Result<i32> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lint_cmd(
     paths: Vec<PathBuf>,
     json: bool,
@@ -3271,6 +3284,7 @@ fn lint_cmd(
     fix: bool,
     rules: bool,
     dry_run: bool,
+    root: Option<PathBuf>,
 ) -> Result<i32> {
     if !fix && !rules {
         return if all {
@@ -3278,13 +3292,14 @@ fn lint_cmd(
                 paths,
                 json,
                 strict,
+                root,
                 show_all_prose: true,
             })
         } else {
-            crate::lint::run(&crate::lint::LintOptions { paths, json, strict })
+            crate::lint::run(&crate::lint::LintOptions { paths, json, strict, root })
         };
     }
-    let base = crate::lint::LintOptions { paths, json, strict };
+    let base = crate::lint::LintOptions { paths, json, strict, root };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;

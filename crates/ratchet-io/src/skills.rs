@@ -4,9 +4,10 @@
 //! Single source of truth (`classify_guidance`, `discover`, `discover_at`,
 //! `is_guidance_path`) covering all 9 supported coding-agent harnesses:
 //! - Root & nested `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`,
-//!   `AGENTS.override.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`
+//!   `AGENTS.override.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`;
+//!   at the root also `.agents/AGENTS.md` and `.agent/AGENTS.md`
 //! - Rules directories (recursive): `.claude/rules/**/*.md`,
-//!   `.agents/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`,
+//!   `.agents/rules/**/*.md`, `.agent/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`,
 //!   `.windsurf/rules/**/*.md`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`,
 //!   `.github/instructions/**/*.instructions.md`
 //! - Single root rule files: `.cursorrules`, `.windsurfrules`, `.clinerules`,
@@ -51,7 +52,9 @@ const NESTED_GUIDANCE_FILES: [&str; 6] = [
 
 /// Single-file guidance locations watched at repo root (in addition to
 /// `NESTED_GUIDANCE_FILES` and `.clinerules`, which may be a file OR dir).
-const EXTRA_ROOT_FILES: [&str; 5] = [
+const EXTRA_ROOT_FILES: [&str; 7] = [
+    ".agent/AGENTS.md",
+    ".agents/AGENTS.md",
     ".claude/CLAUDE.md",
     ".cursorrules",
     ".gemini/GEMINI.md",
@@ -60,7 +63,8 @@ const EXTRA_ROOT_FILES: [&str; 5] = [
 ];
 
 /// Top-level skill directories watched at repo root.
-const ALL_SKILL_DIRS: [&str; 10] = [
+const ALL_SKILL_DIRS: [&str; 11] = [
+    ".agent/skills",
     ".agents/skills",
     ".amp/skills",
     ".claude/skills",
@@ -75,7 +79,8 @@ const ALL_SKILL_DIRS: [&str; 10] = [
 
 /// Top-level rules directories watched at repo root and their accepted file
 /// suffixes (walked recursively up to `MAX_SKILL_DEPTH`).
-const RULES_DIRS: [(&str, &[&str]); 7] = [
+const RULES_DIRS: [(&str, &[&str]); 8] = [
+    (".agent/rules", &[".md"]),
     (".agents/rules", &[".md"]),
     (".amp/rules", &[".md"]),
     (".claude/rules", &[".md"]),
@@ -186,8 +191,8 @@ pub fn classify_guidance(rel: &str) -> Option<GuidanceMeta> {
         {
             return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
         }
-        // Nested `<prefix>/.claude/skills/**/SKILL.md` or `<prefix>/.agents/skills/**/SKILL.md`.
-        if let Some(pos) = dir_parts.windows(2).position(|w| matches!(w, [".claude", "skills"] | [".agents", "skills"])) {
+        // Nested `<prefix>/.claude/skills/**/SKILL.md` or `<prefix>/.agents/skills/**/SKILL.md` (also `.agent`).
+        if let Some(pos) = dir_parts.windows(2).position(|w| matches!(w, [".claude", "skills"] | [".agents", "skills"] | [".agent", "skills"])) {
             if pos > 0 && nested_dir_allowed(&dir_parts[..pos]) && sub_depth_ok(&dir_parts[pos + 2..]) {
                 return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
             }
@@ -242,11 +247,11 @@ pub fn classify_guidance(rel: &str) -> Option<GuidanceMeta> {
         return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
     }
 
-    // `.claude/rules/**/*.md` and `.agents/rules/**/*.md` at root or under an allowed nested directory.
+    // `.claude/rules/**/*.md`, `.agents/rules/**/*.md` and `.agent/rules/**/*.md` at root or under an allowed nested directory.
     if file.ends_with(".md") && dir_parts.len() >= 2 {
         if let Some(pos) = dir_parts
             .windows(2)
-            .position(|w| matches!(w, [".claude", "rules"] | [".agents", "rules"]))
+            .position(|w| matches!(w, [".claude", "rules"] | [".agents", "rules"] | [".agent", "rules"]))
         {
             let prefix = &dir_parts[..pos];
             let sub = &dir_parts[pos + 2..];
@@ -284,7 +289,9 @@ fn record_stamp(stamps: &mut Option<&mut BTreeMap<String, InputStamp>>, rel: &st
 
 /// Core top-level locations always recorded in `Discovery::absent` when missing
 /// so hook cache validation stays fast (minimal `stat` calls on every hook).
-const CORE_ABSENT_WATCHED: [&str; 12] = [
+const CORE_ABSENT_WATCHED: [&str; 14] = [
+    ".agent/rules",
+    ".agent/skills",
     ".agents/rules",
     ".agents/skills",
     ".claude/rules",
@@ -428,7 +435,7 @@ fn record_direct_file(
 }
 
 /// Scans a single directory during the nested walk, recording any matching
-/// nested guidance files and `.claude/`/`.agents/`/`.gemini/` rules or files,
+/// nested guidance files and `.claude/`/`.agents/`/`.agent/`/`.gemini/` rules or files,
 /// and returning child subdirectory names to descend into (sorted).
 fn scan_nested_dir(
     root: &Path,
@@ -445,7 +452,7 @@ fn scan_nested_dir(
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut subdirs: Vec<String> = Vec::new();
     let mut nested_claude = false;
-    let mut nested_agents = false;
+    let mut nested_agents: Vec<&str> = Vec::new();
     let mut nested_gemini = false;
     let mut extra_dot_skill_dirs: Vec<String> = Vec::new();
 
@@ -479,8 +486,8 @@ fn scan_nested_dir(
                 nested_claude = true;
                 continue;
             }
-            if !rel.is_empty() && name == ".agents" {
-                nested_agents = true;
+            if !rel.is_empty() && (name == ".agents" || name == ".agent") {
+                nested_agents.push(if name == ".agents" { ".agents" } else { ".agent" });
                 continue;
             }
             if !rel.is_empty() && name == ".gemini" {
@@ -516,12 +523,12 @@ fn scan_nested_dir(
             walk_skills(root, &skills_rel, 0, out, stamps);
         }
     }
-    if nested_agents {
-        let rules_rel = format!("{rel}/.agents/rules");
+    for agents in nested_agents {
+        let rules_rel = format!("{rel}/{agents}/rules");
         if std::fs::symlink_metadata(root.join(&rules_rel)).is_ok_and(|m| m.is_dir()) {
             walk_rules_dir(root, &rules_rel, &[".md"], 0, false, out, stamps);
         }
-        let skills_rel = format!("{rel}/.agents/skills");
+        let skills_rel = format!("{rel}/{agents}/skills");
         if std::fs::symlink_metadata(root.join(&skills_rel)).is_ok_and(|m| m.is_dir()) {
             walk_skills(root, &skills_rel, 0, out, stamps);
         }

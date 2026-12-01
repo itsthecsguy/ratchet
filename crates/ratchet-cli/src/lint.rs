@@ -68,6 +68,10 @@ pub struct LintOptions {
     pub paths: Vec<PathBuf>,
     pub json: bool,
     pub strict: bool,
+    /// `--root <DIR>`: the root for a guidance file that is in no git
+    /// repository (a workspace folder whose projects are the repositories).
+    /// A file inside a repository keeps that repository as its root.
+    pub root: Option<PathBuf>,
 }
 
 /// Extended options for `ratchet lint`, including `--all` (`show_all_prose`).
@@ -76,6 +80,8 @@ pub struct LintRunOptions {
     pub paths: Vec<PathBuf>,
     pub json: bool,
     pub strict: bool,
+    /// See `LintOptions::root`.
+    pub root: Option<PathBuf>,
     /// When false (the default), non-enforceable prose W102 warnings are
     /// collapsed into a summary line in text output.
     pub show_all_prose: bool,
@@ -425,6 +431,10 @@ impl RepoFacts for DiskFacts {
         // Asked only for a path about to be reported, so the child process
         // is rare. When git cannot answer, the path counts as ignored:
         // quiet when in doubt.
+        // A `--root` that is not a repository has no ignore rules to ask.
+        if root.join(".git").symlink_metadata().is_err() {
+            return false;
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         ratchet_io::git::is_ignored(root, rel, deadline).unwrap_or(true)
     }
@@ -659,13 +669,14 @@ pub fn run(options: &LintOptions) -> Result<i32> {
         paths: options.paths.clone(),
         json: options.json,
         strict: options.strict,
+        root: options.root.clone(),
         show_all_prose: false,
     })
 }
 
 /// `ratchet lint` with extended options (`--all` / `show_all_prose`).
 pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
-    let base = LintOptions { paths: options.paths.clone(), json: options.json, strict: options.strict };
+    let base = LintOptions { paths: options.paths.clone(), json: options.json, strict: options.strict, root: options.root.clone() };
     let input = collect(&base)?;
     if input.files.is_empty() && !options.json {
         eprintln!(
@@ -684,9 +695,10 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
 }
 
 /// Hidden directories that may hold guidance files when walking a directory.
-const WALK_HIDDEN_OK: [&str; 10] = [
+const WALK_HIDDEN_OK: [&str; 11] = [
     ".claude",
     ".agents",
+    ".agent",
     ".cursor",
     ".github",
     ".gemini",
@@ -929,6 +941,16 @@ fn read_guidance(path: &Path) -> Result<String, String> {
 pub fn collect(options: &LintOptions) -> Result<LintInput> {
     let cwd = std::env::current_dir().context("cannot read the current directory")?;
     let cwd_root = paths::repo_root(&cwd);
+    let fallback_root = match &options.root {
+        Some(dir) => {
+            let abs = if dir.is_absolute() { dir.clone() } else { cwd.join(dir) };
+            if !abs.is_dir() {
+                return Err(anyhow!("--root {}: not a directory", dir.display()));
+            }
+            Some(abs)
+        }
+        None => None,
+    };
     // (absolute path, path as the user would write it, named explicitly, known repo root if any)
     let mut found: Vec<(PathBuf, String, bool, Option<PathBuf>)> = Vec::new();
     if options.paths.is_empty() {
@@ -991,7 +1013,10 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             Ok(text) => text,
             Err(why) => return Err((given.clone(), why, *explicit)),
         };
-        let root = known_root.clone().or_else(|| abs.parent().and_then(paths::repo_root));
+        let root = known_root
+            .clone()
+            .or_else(|| abs.parent().and_then(paths::repo_root))
+            .or_else(|| fallback_root.clone());
         let rel = root.as_deref().and_then(|r| paths::repo_relative(r, &cwd, &abs.to_string_lossy()));
         // A root without a usable relative path cannot resolve anything.
         let root = if rel.is_some() { root } else { None };
@@ -1150,6 +1175,10 @@ fn is_under_skill_dir(path: &str) -> bool {
         || dir.starts_with(".agents/skills/")
         || dir.contains("/.agents/skills/")
         || dir.ends_with("/.agents/skills")
+        || dir == ".agent/skills"
+        || dir.starts_with(".agent/skills/")
+        || dir.contains("/.agent/skills/")
+        || dir.ends_with("/.agent/skills")
 }
 
 fn is_always_loaded(path: &str) -> bool {
@@ -2463,7 +2492,7 @@ fn describes_repo(rel: &str) -> bool {
     if name != SKILL_FILE_NAME {
         return true;
     }
-    rel.split('/').any(|part| part == ".claude" || part == ".agents")
+    rel.split('/').any(|part| part == ".claude" || part == ".agents" || part == ".agent")
 }
 
 fn is_specimen(rel: &str) -> bool {
@@ -2625,9 +2654,59 @@ fn is_script_path(token: &str) -> bool {
     SCRIPT_EXTENSIONS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
 }
 
+/// Where a `cd` / `pushd` in a command span stops later words from being
+/// read against this file's directory: `(any, leaves)`, each the byte offset
+/// just past the first such command. `any` is the first `cd <dir>` of any
+/// kind (a path after it is relative to `<dir>`); `leaves` is the first one
+/// that goes above or outside the repository (`..`, `/`, `~`, a variable, `-`),
+/// after which scripts and make targets belong to some other project. Either
+/// is the span's length when there is none.
+fn cd_cuts(span: &str) -> (usize, usize) {
+    let bytes = span.as_bytes();
+    let (mut any, mut leaves) = (span.len(), span.len());
+    let mut start = 0;
+    let mut i = 0;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        let sep = if at_end {
+            0
+        } else if bytes[i..].starts_with(b"&&") || bytes[i..].starts_with(b"||") {
+            2
+        } else if matches!(bytes[i], b';' | b'|' | b'\n') {
+            1
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut words = span[start..i].split_whitespace();
+        let mut program = words.next().unwrap_or("");
+        if program == "$" {
+            program = words.next().unwrap_or("");
+        }
+        if matches!(program.trim_start_matches('('), "cd" | "pushd") {
+            if let Some(dir) = words.next() {
+                let dir = dir.trim_matches(['"', '\'']);
+                any = any.min(i);
+                if dir.starts_with("..") || dir.starts_with(['/', '~', '$', '-']) {
+                    leaves = i;
+                    break;
+                }
+            }
+        }
+        if at_end {
+            break;
+        }
+        i += sep;
+        start = i;
+    }
+    (any, leaves)
+}
+
 /// Extracts `(byte_offset_in_span, path_token)` for script-path arguments
 /// (`*.sh`, `*.py`, `*.mjs`, `*.ts`, `*.js`) inside a multi-word command span.
+/// Words after a `cd` are relative to another directory and are left out.
 fn command_script_paths(span: &str) -> Vec<(usize, &str)> {
+    let span = &span[..cd_cuts(span).0];
     let mut out = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut prev_output_flag = false;
@@ -2668,6 +2747,9 @@ fn command_script_paths(span: &str) -> Vec<(usize, &str)> {
 /// The script and make-target references of a backticked span that holds
 /// a command line. Anything it is not sure about gives nothing.
 fn command_refs(span: &str) -> Vec<CommandRef> {
+    // After a `cd` out of the repository, `npm run x` and `make y` are
+    // another project's.
+    let span = &span[..cd_cuts(span).1];
     let mut out = Vec::new();
     for segment in span.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split([';', '|'])) {
         let mut tokens: Vec<&str> = segment.split_whitespace().collect();
@@ -4393,6 +4475,25 @@ mod tests {
     }
 
     const SIDECAR: &str = "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: { source: A.md, quote: q }\n    level: shadow\n    match: { program: [npm, npx] }\n    message: m\n";
+
+    #[test]
+    fn a_cd_stops_paths_and_a_cd_out_stops_commands() {
+        let paths = |s: &str| command_script_paths(s).into_iter().map(|(_, p)| p.to_owned()).collect::<Vec<_>>();
+        assert_eq!(paths("node scripts/build.js && cd ../b && node scripts/sync.js"), ["scripts/build.js"]);
+        assert_eq!(paths("cd ../b && node scripts/sync.js"), Vec::<String>::new());
+        assert_eq!(paths("(cd packages/web; node scripts/dev.js)"), Vec::<String>::new());
+        assert_eq!(paths("node scripts/a.js; node scripts/b.js"), ["scripts/a.js", "scripts/b.js"]);
+        // A bare `cd` and a word that only starts with `cd` change nothing.
+        assert_eq!(paths("cdk deploy scripts/a.js"), ["scripts/a.js"]);
+        assert_eq!(cd_cuts("cd && make x"), (12, 12));
+        // Bytes that are not ASCII are stepped over, not sliced.
+        assert_eq!(paths("echo \"café → thé\" && node scripts/a.js && cd ../b && node scripts/é.js"), ["scripts/a.js"]);
+        // Inside the repository: scripts and make targets are still read.
+        assert_eq!(command_refs("cd packages/web && make build").len(), 1);
+        assert_eq!(command_refs("cd ../sibling && make build").len(), 0);
+        assert_eq!(command_refs("make lint && cd ~/other && make build").len(), 1);
+        assert_eq!(command_refs("pushd /srv/app | make build").len(), 0);
+    }
 
     #[test]
     fn exit_status_follows_strict() {
