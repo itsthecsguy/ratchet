@@ -1,0 +1,425 @@
+//! Japanese guidance sentences: which ones state a rule. Japanese writes no
+//! spaces between words and puts the verb last, so the English word lists
+//! see nothing; here markers are substrings and the sentence ending
+//! (「〜しない」「〜すること」) carries the instruction.
+
+/// Markers that make a sentence an absolute rule wherever they stand
+/// (always, never, must, forbidden, required).
+const ABSOLUTE_MARKERS: &[&str] = &[
+    // Not bare 「絶対」: 「絶対パス」 is an absolute path.
+    "必ず", "常に", "絶対に", "決して", "一切", "禁止", "厳禁", "必須", "てはいけない", "ではいけない", "てはならない",
+    "ではならない", "てはだめ", "ちゃだめ", "なければならない", "なくてはならない", "ねばならない", "ないといけない",
+    "ないでください", "べからず", "てはいけません", "てはなりません", "なければなりません", "不可",
+];
+
+/// 「不可」 inside a longer word: 不可欠 (essential), 不可能 (impossible).
+const NOT_FUKA: &[char] = &['欠', '能', '逆', '避', '視', '解', '思', '変', '分', '抗', '侵'];
+
+/// Words that soften a rule: "if possible", "preferably", "as a rule".
+const HEDGE_MARKERS: &[&str] = &[
+    "なるべく", "できるだけ", "出来るだけ", "できれば", "可能なら", "可能であれば", "推奨", "望ましい", "ほうがよい",
+    "方がよい", "ほうが良い", "方が良い", "ほうがいい", "方がいい", "原則", "基本的に", "べき", "なるたけ",
+];
+
+/// Connectives that end a condition or reason clause: a marker before one
+/// of them belongs to that clause, not to the instruction
+/// (「必ず通る経路なら省く」).
+const CONDITION_ENDS: &[&str] =
+    &["なら", "場合", "ときは", "ときに", "とき、", "時は", "際は", "際に", "れば", "たら", "ので", "ため", "けれど", "のに"];
+
+/// Negative endings that state a fact, not an instruction: 「できない」
+/// (cannot), 「いない」 (is not), 「しかない」 (only), 「かもしれない」.
+const DESCRIPTIVE_NEGATIVES: &[&str] = &[
+    "できない", "出来ない", "いない", "しかない", "ではない", "じゃない", "がない", "もない", "はない", "しれない", "限らない",
+    "にならない", "切れない", "きれない", "かねない", "得ない", "されない", "られない", "わからない", "分からない", "できません",
+    "出来ません", "ありません", "いません", "されません", "られません", "しれません", "限りません", "わかりません", "分かりません",
+];
+
+/// Kana before 「ない」 in the negative of a verb (書かない, しない, 使わない).
+const NEGATIVE_STEMS: &str = "わかがさしたなばまらせけめれべねえへてで";
+
+/// Kana that end the dictionary form of a verb (する, 書く, 使う).
+const DICTIONARY_ENDS: &str = "うくぐすつぬぶむる";
+
+fn is_japanese_char(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}')
+}
+
+/// Does the text contain Japanese (kana or CJK ideographs)?
+pub fn is_japanese(text: &str) -> bool {
+    text.chars().any(is_japanese_char)
+}
+
+/// Is `sentence` written in Japanese: more kana and kanji than English
+/// words, outside code spans? 「この変数は never 型を返す」 and 「必ず git pull
+/// を実行する」 are Japanese, "Never translate 「設定」 in UI strings." is
+/// English. (A Japanese word takes two or three characters.)
+pub fn is_japanese_sentence(sentence: &str) -> bool {
+    let prose = sentence.split('`').step_by(2);
+    let (ja, en) = prose.fold((0, 0), |(ja, en), part| {
+        let words = part.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).count();
+        (ja + part.chars().filter(|c| is_japanese_char(*c)).count(), en + words)
+    });
+    ja > en
+}
+
+/// `sentence` without what trails its predicate: closing punctuation,
+/// emphasis, spaces, and parenthesized asides (「〜しない（理由: …）。」).
+/// A closing 」 stays: a sentence ending in a quotation (悪い例：「〜する」)
+/// ends in someone else's words.
+fn core(sentence: &str) -> &str {
+    let mut s = sentence;
+    loop {
+        let before = s;
+        s = s.trim_end_matches(|c: char| c.is_whitespace() || "。．.、,！!*_】:：".contains(c));
+        for (open, close) in [('（', '）'), ('(', ')')] {
+            if s.ends_with(close) {
+                // The matching opener of the last group.
+                let mut depth = 0usize;
+                for (i, c) in s.char_indices().rev() {
+                    if c == close {
+                        depth += 1;
+                    } else if c == open {
+                        depth -= 1;
+                        if depth == 0 {
+                            s = &s[..i];
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if s.len() == before.len() {
+            return s;
+        }
+    }
+}
+
+/// The char before the last `suffix.chars().count()` chars of `s`.
+fn char_before(s: &str, suffix: &str) -> Option<char> {
+    s.strip_suffix(suffix)?.chars().next_back()
+}
+
+/// Does `core` end in a prohibition or an obligation: 「〜しない」
+/// 「〜しないこと」「〜すること」「〜するな」「〜しません」? Returns the byte
+/// offset of the ending and the ending.
+fn rule_ending(core: &str) -> Option<(usize, &'static str)> {
+    let descriptive = |s: &str| DESCRIPTIVE_NEGATIVES.iter().any(|d| s.ends_with(d));
+    if let Some(before) = core.strip_suffix("こと") {
+        // 「〜すること」, or 「〜しないこと」 but not 「少ないこと」「できないこと」.
+        let stem = before.chars().next_back();
+        let negative = before.ends_with("ない") && char_before(before, "ない").is_some_and(|c| NEGATIVE_STEMS.contains(c));
+        let dictionary = stem.is_some_and(|c| DICTIONARY_ENDS.contains(c)) && !before.ends_with("いう");
+        if (dictionary || negative) && !descriptive(before) {
+            return Some((before.len(), "こと"));
+        }
+    }
+    for ending in ["ないで", "ないように"] {
+        if core.ends_with(ending) {
+            return Some((core.len() - ending.len(), ending));
+        }
+    }
+    if core.ends_with("ません") && !descriptive(core) {
+        return Some((core.len() - "ません".len(), "ません"));
+    }
+    if let Some(stem) = char_before(core, "ない") {
+        if NEGATIVE_STEMS.contains(stem) && !descriptive(core) {
+            return Some((core.len() - "ない".len(), "ない"));
+        }
+    }
+    // 「〜するな」: the prohibitive, not 「〜ような」「〜そうな」.
+    if let Some(stem) = char_before(core, "な") {
+        if DICTIONARY_ENDS.contains(stem) && !core.ends_with("ような") && !core.ends_with("そうな") {
+            return Some((core.len() - "な".len(), "な"));
+        }
+    }
+    None
+}
+
+/// Does `core` end in a plain instruction: the dictionary form of a verb
+/// (「〜する」「〜書く」) or a request (「〜してください」)? States of
+/// being (「ある」「いる」「できる」「なる」) are descriptions.
+fn plain_ending(core: &str) -> bool {
+    if core.ends_with("ください") {
+        return true;
+    }
+    // The polite form 「〜します」 of a procedure.
+    if core.ends_with("ます") {
+        return !["あります", "います", "できます", "なります", "されます", "られます"].iter().any(|d| core.ends_with(d));
+    }
+    let Some(last) = core.chars().next_back() else { return false };
+    DICTIONARY_ENDS.contains(last) && !["ある", "いる", "できる", "出来る", "なる", "される", "られる", "という", "いう"].iter().any(|d| core.ends_with(d))
+}
+
+/// Inside 「」, 『』 or a double quote at byte `at`: the text names or
+/// quotes something (「禁止」というラベル), the skill does not say it.
+fn quoted_at(sentence: &str, at: usize) -> bool {
+    let before = &sentence[..at];
+    let count = |c: char| before.matches(c).count();
+    count('「') > count('」') || count('『') > count('』') || before.matches('"').count() % 2 == 1 || count('“') > count('”')
+}
+
+/// Is this a question or a short label (「禁止:」「**必須**」), not a sentence?
+/// A masked code span (a run of spaces) counts as a word: 「`eval` は不可」
+/// is a sentence.
+fn not_a_sentence(sentence: &str, core: &str) -> bool {
+    let chars = core.chars().filter(|c| !c.is_ascii_punctuation() && !c.is_whitespace()).count();
+    let n = chars + core.split(|c: char| !c.is_whitespace()).filter(|s| !s.is_empty()).count();
+    core.ends_with(['？', '?', 'か']) || sentence.trim_end().trim_end_matches(['*', '_']).ends_with([':', '：']) && n <= 8 || n <= 3
+}
+
+/// The first absolute marker of `core` that is the skill's own word: not
+/// negated (「禁止ではなく」), not part of a longer word (「不可欠」), not
+/// quoted, not inside a condition clause. Every occurrence is tried.
+fn absolute_marker(core: &str) -> Option<(usize, &'static str)> {
+    let own = |at: usize, marker: &str| {
+        let after = &core[at + marker.len()..];
+        let negated = after.starts_with("ではな") || after.starts_with("じゃな") || (marker == "不可" && after.starts_with(NOT_FUKA));
+        // The condition must close the marker's own clause: 「必ず通る経路なら省く」,
+        // not 「禁止とし、必要な場合は…」 or 「必ず再現させるための…」.
+        let clause = after.split(['、', '，']).next().unwrap_or(after);
+        let conditional = CONDITION_ENDS.iter().any(|c| clause.match_indices(c).any(|(i, _)| !clause[i..].starts_with("ための")));
+        !negated && !conditional && !quoted_at(core, at)
+    };
+    ABSOLUTE_MARKERS
+        .iter()
+        .filter_map(|marker| core.match_indices(marker).find(|(at, _)| own(*at, marker)).map(|(at, _)| (at, *marker)))
+        .min_by_key(|(at, _)| *at)
+}
+
+/// The first marker of `sentence` that makes it an absolute Japanese rule:
+/// `(byte offset, marker)`. An ending (「〜しない」) counts as the marker
+/// 「ない」/「こと」; a sentence written all in bold (`**…する**`) counts as
+/// shouted. Hedged sentences (「なるべく」) are not absolute. `sentence` has
+/// its code spans masked.
+pub fn find_absolute(sentence: &str) -> Option<(usize, &'static str)> {
+    if !is_japanese(sentence) {
+        return None;
+    }
+    let core = core(sentence);
+    if not_a_sentence(sentence, core) || HEDGE_MARKERS.iter().any(|h| core.contains(h)) {
+        return None;
+    }
+    if let Some(found) = absolute_marker(core) {
+        return Some(found);
+    }
+    if let Some((at, ending)) = rule_ending(core) {
+        return (!quoted_at(core, at)).then_some((at, ending));
+    }
+    let instruction = plain_ending(core) || core.ends_with("だけ");
+    if let Some(at) = negative_continuative(core).filter(|_| instruction) {
+        return Some((at, "ず"));
+    }
+    // A bold instruction: 「**〜する。**」「**〜する**（補足）」「**〜する**: 詳細」.
+    let bold = sentence.trim_start().strip_prefix("**").and_then(|rest| rest.split_once("**")).map(|(inner, _)| inner);
+    if bold.is_some_and(|inner| plain_ending(self::core(inner))) {
+        return Some((sentence.find("**").unwrap_or(0), "**"));
+    }
+    // 「〜する（手元の設定を前提にしない）」: a prohibition in an aside.
+    asides(sentence).into_iter().filter(|(at, _)| !quoted_at(sentence, *at)).find_map(|(at, aside)| {
+        let (end, marker) = find_absolute(aside)?;
+        // Not 「測れない」「読めない」: in an aside the potential form describes.
+        let proper = marker != "ない" || aside[..end].chars().next_back().is_some_and(|c| ASIDE_STEMS.contains(c));
+        proper.then_some((at + end, marker))
+    })
+}
+
+/// Kana before 「ない」 in an aside that reads as a prohibition: the
+/// negative proper (使わない, しない), not the potential (測れない).
+const ASIDE_STEMS: &str = "わかがさしたなばまら";
+
+/// Words ending in ず that are not 「〜せず」 (without doing).
+const NOT_NEGATIVE_ZU: &[&str] = &[
+    "必ず", "まず", "よらず", "関わらず", "かかわらず", "限らず", "問わず", "思わず", "知らず", "わからず", "分からず",
+    "絶えず", "とりあえず", "相変わらず", "少なからず", "たまらず", "残らず", "意図せず", "期せず",
+];
+
+/// 「`add -A` せず、自分の編集だけ add する」: a negative continuative
+/// (〜せず、〜ずに) before an instruction says "do not". Byte offset of
+/// the ず.
+fn negative_continuative(core: &str) -> Option<usize> {
+    core.match_indices('ず').find_map(|(at, zu)| {
+        let stem = core[..at].chars().next_back()?;
+        // Mid-sentence only (a final 「〜ず」 is not followed by an
+        // instruction), and not 「少しずつ」「わずか」.
+        let next = core[at + zu.len()..].chars().next();
+        let joins = next.is_some_and(|c| c != 'つ' && c != 'か');
+        let word = &core[..at + zu.len()];
+        let ok = joins && NEGATIVE_STEMS.contains(stem) && !NOT_NEGATIVE_ZU.iter().any(|w| word.ends_with(w)) && !quoted_at(core, at);
+        ok.then_some(at)
+    })
+}
+
+/// The top-level parenthesized asides of `s`: (byte offset, content).
+fn asides(s: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '（' | '(' => {
+                if depth == 0 {
+                    start = i + c.len_utf8();
+                }
+                depth += 1;
+            }
+            '）' | ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push((start, &s[start..i]));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+
+/// Is a Japanese sentence a rule (`normative`), and is it softened
+/// (`hedged`)? A rule ends in an instruction or carries an absolute.
+pub fn classify(sentence: &str) -> (bool, bool) {
+    if !is_japanese(sentence) {
+        return (false, false);
+    }
+    let core = core(sentence);
+    if not_a_sentence(sentence, core) {
+        return (false, false);
+    }
+    let hedged = HEDGE_MARKERS.iter().any(|h| core.contains(h));
+    let normative = hedged
+        || absolute_marker(core).is_some()
+        || rule_ending(core).is_some()
+        || plain_ending(core);
+    (normative, hedged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolutes() {
+        let cases: &[(&str, Option<&str>)] = &[
+            // Rules.
+            ("失敗はユーザーに報告する。", None),
+            ("push を忘れない。", Some("ない")),
+            ("このディレクトリは読むだけにして、`--fix` は使わない", Some("ない")),
+            ("答えは必ず検証する", Some("必ず")),
+            ("変更履歴は常に先頭に書く。", Some("常に")),
+            ("`eval` の使用は禁止。", Some("禁止")),
+            ("main へ直接 push してはいけない。", Some("てはいけない")),
+            ("秘密を書かないこと。", Some("こと")),
+            ("作業前に pull すること", Some("こと")),
+            ("**ログを必ず残す。**", Some("必ず")),
+            ("**変更履歴は先頭に書く。**", Some("**")),
+            ("変更ごとに commit しない（まとめて1回）。", Some("ない")),
+            ("絶対パスを書かない", Some("ない")),
+            ("決して force push するな", Some("決して")),
+            ("force push するな", Some("な")),
+            ("ここは編集しないでください。", Some("ないでください")),
+            // Not rules, or not absolute.
+            ("この検査は言語によらず動く。", None),
+            ("この環境ではビルドできない。", None),
+            ("設定はまだ入っていない。", None),
+            ("なるべく小さく直さない。", None),
+            ("必ず通る経路なら省く。", None),
+            ("「必ず」という語を数える。", None),
+            ("**必須**", None),
+            ("禁止:", None),
+            ("push しないといけないのか？", None),
+            ("Never push.", None),
+            ("答えは1つしかない。", None),
+            ("ということ。", None),
+            ("この規則は全面禁止ではなく、目安である。", None),
+            ("この項目は増やすことができません。", None),
+            ("元のファイルは上書きしません。", Some("ません")),
+            ("悪い例：「テストを書かずにマージしない」。", None),
+            ("別の用途かもしれない。", None),
+            ("ここに置くとは限らない。", None),
+            ("main へ push してはいけません。", Some("てはいけません")),
+            ("`eval` は不可。", Some("不可")),
+            ("検証は不可欠である。", None),
+            ("`eval` の結果は表示されない。", None),
+            ("失敗したテストは消さずユーザーに報告する", Some("ず")),
+            ("`git add -A` せず、変更したファイルだけ add する", Some("ず")),
+            ("長いログは全文を貼らず、要点だけ", Some("ず")),
+            ("この検査は言語によらず、パスの誤りを拾う", None),
+            ("まず、設計書を読む", None),
+            ("**コードを書く前に `make lint` を走らせる**（`make fmt` も入っている）", Some("**")),
+            ("テストは CI で回す（手元の設定を前提にしない）。", Some("ない")),
+            ("件数は前もって決める（まれな失敗は少数では測れない）。", None),
+            ("終わったら commit する（理由はこう。ほかのファイルは add しない）", Some("ない")),
+            ("**許可は最小の範囲で登録する**: `Bash(npm test)`。", Some("**")),
+            ("**確認**: exit code を根拠にする。", None),
+            ("生成物への依存を残さない:", Some("ない")),
+            ("設定が意図せず変わっていないかを確認してください。", None),
+            ("Markdown で崩れやすいもの（繰り返し出る。書いた後で必ず探す）:", Some("必ず")),
+        ];
+        for (sentence, want) in cases {
+            let got = find_absolute(sentence);
+            assert_eq!(got.map(|(_, m)| m), *want, "{sentence}");
+            if let Some((at, m)) = got {
+                assert!(sentence[at..].starts_with(m) || m == "**", "{sentence}: offset {at}");
+            }
+            // `ratchet lint` masks code spans with spaces first.
+            assert_eq!(find_absolute(&masked(sentence)).map(|(_, m)| m), *want, "masked: {sentence}");
+        }
+    }
+
+    /// Code spans replaced by spaces, as `lint.rs::mask_code` does.
+    fn masked(s: &str) -> String {
+        s.split('`').enumerate().map(|(i, part)| if i % 2 == 1 { " ".repeat(part.len() + 2) } else { part.to_owned() }).collect()
+    }
+
+    #[test]
+    fn review_cases() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("`terraform apply` は禁止。", Some("禁止")),
+            ("`add -A` するな。", Some("な")),
+            ("タスクを実行する（必ず確認する）。", Some("必ず")),
+            ("タスクを実行する（**確認する**）。", Some("**")),
+            ("全面禁止ではなく、main への直接 push は禁止。", Some("禁止")),
+            ("「必ず」と書く必要はないが、ログは必ず出す。", Some("必ず")),
+            ("必ず再現させるための最小テストを書く。", Some("必ず")),
+            ("本番 DB への直接操作は禁止とし、変更が必要な場合はマイグレーションを使う。", Some("禁止")),
+            ("この構造体は不可変である。", None),
+            ("`eval` の結果は表示されません。", None),
+            ("なぜ落ちるのか分からない。", None),
+            ("制約は Windows でビルドできないこと。", None),
+            ("利点は依存が少ないこと。", None),
+            ("変更は少しずつコミットする。", None),
+            ("わずかな変更でもテストを書く。", None),
+            ("次の条件を満たすような", None),
+            ("悪い例：「テストを回す（手元の設定を前提にしない）」", None),
+            ("**閉じていない太字で始めて書く", None),
+        ];
+        for (sentence, want) in cases {
+            assert_eq!(find_absolute(sentence).map(|(_, m)| m), *want, "{sentence}");
+            assert_eq!(find_absolute(&masked(sentence)).map(|(_, m)| m), *want, "masked: {sentence}");
+        }
+        assert!(is_japanese_sentence("この変数は never 型を返す。"));
+        assert!(is_japanese_sentence("必ず git pull --rebase origin main を実行する。"));
+        assert!(is_japanese_sentence("必ず `cargo test --workspace --all-features` を走らせる"));
+        assert!(!is_japanese_sentence("Never translate 「設定」 in UI strings."));
+        assert!(!is_japanese_sentence("Never push to main."));
+        assert_eq!(classify("検証は不可欠である。"), (false, false));
+        assert_eq!(classify("この規則は全面禁止ではなく、目安である。"), (false, false));
+    }
+
+    #[test]
+    fn classifies() {
+        assert_eq!(classify("失敗はユーザーに報告する。"), (true, false));
+        assert_eq!(classify("なるべく小さく直す。"), (true, true));
+        assert_eq!(classify("この検査は言語によらず動いた。"), (false, false));
+        assert_eq!(classify("設定ファイルがある。"), (false, false));
+        assert_eq!(classify("Use pnpm."), (false, false));
+    }
+
+    #[test]
+    fn core_strips_asides() {
+        assert_eq!(core("書かない（理由: 重い（とても））。"), "書かない");
+        // Only the end matters: the predicate is last.
+        assert_eq!(core("**使う。**"), "**使う");
+    }
+}

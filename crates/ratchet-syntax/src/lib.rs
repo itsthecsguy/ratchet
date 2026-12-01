@@ -4,6 +4,7 @@
 
 pub mod checks;
 pub mod guidance;
+pub mod ja;
 pub mod skill;
 pub mod weaken;
 

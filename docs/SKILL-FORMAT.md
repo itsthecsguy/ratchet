@@ -393,6 +393,15 @@ An absolute counts only where it reads as an instruction. The test is positional
 
 Measured across public skill repositories: about nine in ten W102s are instructions or requirements on reading; the price is that some real claims phrased as descriptions are missed.
 
+**Japanese.** A sentence with more kana and kanji than English words (outside code spans) is read with the Japanese rules (`ratchet-syntax/src/ja.rs`) instead of the English ones, so an English word in it is a term (`この変数は never 型を返す`). Japanese has no spaces between words and puts the verb last, so markers are substrings and the ending carries the instruction. Sentences end at `。`, `！`, `？` (no space needed), not inside `「」`, `『』` or `（）`. A sentence is a claim when it has:
+
+- an absolute: `必ず`, `常に`, `絶対に`, `決して`, `一切`, `禁止`, `厳禁`, `必須`, `不可`, `〜てはいけない`, `〜てはならない`, `〜なければならない`, `〜ないでください`, ...;
+- a prohibitive or obligatory ending: `〜しない`, `〜しないこと`, `〜すること`, `〜するな`, `〜しません`;
+- a negative continuative before an instruction: `〜せず、〜する`;
+- a bold instruction (`**〜する。**`, `**〜する**: ...`), or one of the above in a parenthesized aside (`〜する（〜は使わない）`).
+
+Not: a descriptive negative (`できない`, `いない`, `かもしれない`, `とは限らない`, `されない`, `分からない`), a negated or longer word (`禁止ではない`, `不可欠`), a marker in quotes or in a condition clause that ends before the instruction (`必ず通る経路なら省く`), a hedged sentence (`なるべく`, `推奨`, `基本的に`), a question, or a short label (`禁止:`, `**必須**`). Plain instructions in the dictionary form (`〜する`) are not absolutes, as in English, but `ratchet init` reads them as rules. The `never_run` template also reads ``` `cmd` は使わない ```, ``` `cmd` を実行しない ``` and ``` `cmd` は禁止 ```.
+
 **W103: stale reference.** In prose only. Three kinds:
 
 - a backticked span that is a single token with a directory part and a file extension or a closing slash (`scripts/release.sh`, `docs/adr/`), and does not exist;

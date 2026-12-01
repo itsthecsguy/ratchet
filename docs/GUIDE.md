@@ -61,7 +61,7 @@ Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the 
 | `E004` | An `ok:` example the rule catches. |
 | `E005` | Rule conflict: an `ok:` example or `fix:` command caught by another rule, or a `when: run` rule denying a `when: finish` test command. |
 | `W101` | A rule missing an `ok:` or `bad:` example. |
-| `W102` | Unchecked claim: normative sentence (`never`, `always`, `must`, `do not`, `required`) not covered by a rule. By default only **enforceable** claims are printed and prose/judgment claims are summarized (`--all` prints all; `--json` includes `"enforceable": true|false`). Silent under `Advice`/`Preferences`/`Guidelines`/`Style`/`Notes` headings and after `<!-- ratchet: advice -->`. |
+| `W102` | Unchecked claim: normative sentence (`never`, `always`, `must`, `do not`, `required`; in Japanese `必ず`, `禁止`, `〜しない`, ... — see SKILL-FORMAT) not covered by a rule. By default only **enforceable** claims are printed and prose/judgment claims are summarized (`--all` prints all; `--json` includes `"enforceable": true|false`). Silent under `Advice`/`Preferences`/`Guidelines`/`Style`/`Notes` headings and after `<!-- ratchet: advice -->`. |
 | `W103` | Stale reference: backticked path whose directory exists and file does not, missing `package.json` script, or missing `Makefile` target. |
 | `W104` | Rule with no scenario (only in files that have a scenario, or with `--strict`). |
 | `W105` | Broken markdown link (`[label](path)`) or `@file` include pointing to a missing file. |
