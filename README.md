@@ -17,8 +17,8 @@
 
 **Typecheck your skills.** Turn `CLAUDE.md`, `AGENTS.md`, and `SKILL.md` guardrails into deterministic rules that lint in milliseconds and enforce at tool-call time (~1.8 ms) — across every coding agent you use.
 
-- **Typecheck skills (`ratchet lint`)** — catches unchecked claims (`W102`), stale paths/scripts (`W103`), broken links (`W105`), and cross-file or lockfile contradictions (`E005`, `W106`) in ~36 ms on a 35k-file repo.
-- **Enforce deterministically (`~1.8 ms`)** — blocks forbidden commands, protected writes, diff patterns, and skipped test runs *before* they happen, returning a concrete `fix:` command to the agent.
+- **Typecheck skills (`ratchet lint`)** — catches bad frontmatter (`E006`), dead globs (`W108`), unchecked claims (`W102`), stale paths/scripts/symbols/env vars (`W103`), broken links (`W105`), and cross-file or lockfile contradictions (`E005`, `W106`) in ~36 ms on a 35k-file repo.
+- **Enforce deterministically (`~1.8 ms`)** — blocks forbidden shell commands, shell/tool file writes (including pre-write `pattern:` content scans), reads of protected files through the read tool and the usual shell readers (`when: read`), MCP/tool calls (`when: tool`), diff/command checks (`check: { command: ... }`), and skipped test runs *before* they happen, with opt-in `on_opaque` and `fail_closed` hardening.
 - **Zero lock-in, zero API keys** — single ~5 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
 
 ````markdown
@@ -50,7 +50,7 @@ bad:  npm install
                   │
                   ▼  harness pauses BEFORE execution and pipes JSON to `ratchet`
   ratchet (5 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
-    • lexes the shell command deterministically (even inside `sh -c`, pipes, env prefixes)
+    • lexes the shell command deterministically (even inside `sh -c`, pipes, redirects, env prefixes)
     • matches against your rules -> returns `deny` + `fix: pnpm test`
                   │
                   ▼  command never executes; harness hands the error back to the model
@@ -157,7 +157,7 @@ allow (no rules matched) [dry-run — command not executed]
   ratchet propose --prompt | claude -p | ratchet propose --stdin
   ```
 - **Deterministic rules vs. subjective prose?**
-  Shell actions (`when: run`), protected writes (`when: write`), diff patterns (`when: commit`), and test freshness (`when: finish`) enforce deterministically in ~1.8 ms. Subjective taste stays plain prose; `ratchet lint` separates the two explicitly, and `ratchet test --models` benchmarks real models on prose scenarios offline.
+  Shell actions (`when: run`), protected writes (`when: write`, including shell write targets like `> .env` / `tee` / `sed -i` and optional `pattern:` content scans), reads of protected files (`when: read`: the read tool, and `cat` / `head` / `grep` / `source` / `< file` and similar in the shell; the hook reads the command's text, so a shell wildcard, an earlier `cd`, an interpreter such as `python -c`, or a recursive search is not followed), MCP/generic tool calls (`when: tool`), diff/command checks (`when: commit`, `check: { command: ... }`), and test freshness (`when: finish`) enforce deterministically in ~1.8 ms. Add `on_opaque: ask|deny` or `fail_closed: true` on high-stakes rules for strict fail-closed handling. Subjective taste stays plain prose; `ratchet lint` separates the two explicitly, and `ratchet test --models` benchmarks real models on prose scenarios offline.
 - **Small context window (local models)?**
   Keep the rules in `.ratchet/checks.yaml` instead of inline ` ```rule ` blocks. The agent never reads that file, so the hooks enforce the same rules in the same few milliseconds with no prompt tokens spent on them. It also holds diff checks such as `check: { diff: { modified_or_deleted: true } }` for files that must not change (pinned benchmarks, shipped migrations). See [docs/GUIDE.md](docs/GUIDE.md) and `examples/ts-service/.ratchet/checks.yaml`.
 - **Does it catch contradicting rules?**
@@ -170,12 +170,12 @@ allow (no rules matched) [dry-run — command not executed]
 | Command | Purpose |
 |---|---|
 | `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
-| `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E005`, `W101–W107`) and optionally auto-fix / insert rule blocks. |
-| `ratchet try [--write <PATH>] [--json] <COMMAND>` | Instant dry-run (~2 ms) against loaded rules without executing or modifying anything. |
+| `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E006`, `W101–W108`) including frontmatter, dead globs, stale symbols/env vars, and auto-fix. |
+| `ratchet try [--write <PATH> [--content <TEXT>] \| --read <PATH> \| --tool <NAME> [--args <JSON>]] [--json] [COMMAND]` | Instant dry-run (~2 ms) against loaded rules (including shell write targets and `on_opaque`) without executing anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |
 | `ratchet test [--models <spec,...> --runs N --enforce]` | Run inline `ok:`/`bad:` fixtures or benchmark scenarios against real coding agents. |
 | `ratchet add --list \| <pack> [--inline] [--level ...]` | Install curated starter packs (`git-hygiene`, `package-manager`, `secrets`, `ts-hygiene`, etc.). |
-| `ratchet approve [CMD] [--write <PATH>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command or file write once without turning the rule off (agent-proof). |
+| `ratchet approve ["CMD"] [--write <PATH>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command or file write once without turning the rule off; the agent cannot run it. With no command it approves the last blocked call. Quote the command to put Ratchet's flags after it (`ratchet approve "git push origin main" --uses 2`); unquoted, every word after the first is the command. |
 | `ratchet update [--check] [--version <TAG>] [--force] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). |
 | `ratchet status` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction telemetry, events, and hook health. |
 | `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
@@ -191,7 +191,7 @@ allow (no rules matched) [dry-run — command not executed]
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 529 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # 649 unit & integration tests
 cargo build --release                            # target/release/ratchet (~5 MB)
 bash scripts/e2e.sh target/release/ratchet       # 548 end-to-end checks across all 9 harnesses
 ```

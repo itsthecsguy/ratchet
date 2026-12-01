@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
 use crate::{paths, state};
@@ -110,8 +110,7 @@ fn render_plugin_inner(
     };
 
     let has_session_start = force_session_start || has(HookEventName::SessionStart, &[]);
-    let has_pre_tool =
-        has(HookEventName::PreToolUse, &["Bash"]) || has(HookEventName::PreToolUse, &WRITE_TOOLS);
+    let has_pre_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse);
     let has_post_tool = has(HookEventName::PostToolUse, &["Bash"]);
     let has_stop = has(HookEventName::Stop, &[]);
 

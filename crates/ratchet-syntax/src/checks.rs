@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use globset::GlobBuilder;
 use ratchet_core::types::{
-    ActionMatch, ActionSpec, ArtifactCheck, DiffCheck, DiffFixture, ExistedAt, Expect, Fixtures, FreshnessSpec,
-    Kind, Level, LineCheck, Plan, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep, MAX_CHECKS_BYTES,
-    SCHEMA_VERSION,
+    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, DiffCheck, DiffFixture, ExistedAt, Expect, Fixtures,
+    FreshnessSpec, Kind, Level, LineCheck, OpaquePolicy, Plan, Provenance, Rule, RuleSpec, Scope, TraceFixture,
+    TraceStep, MAX_CHECKS_BYTES, SCHEMA_VERSION,
 };
 use regex::Regex;
 use serde_yaml_ng::Value;
@@ -333,32 +333,51 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
         p.error("an action check needs `match`");
         return None;
     };
-    let m = fields(raw, "match", &["program", "subcommand", "flags", "pattern", "write"], p)?;
+    let m = fields(
+        raw,
+        "match",
+        &["program", "subcommand", "flags", "pattern", "write", "read", "tool", "content_pattern"],
+        p,
+    )?;
     let matcher = ActionMatch {
         program: word_list(m.get("program"), "match.program", p),
         subcommand: word_list(m.get("subcommand"), "match.subcommand", p),
         flags: word_list(m.get("flags"), "match.flags", p),
         pattern: m.get("pattern").and_then(|v| non_empty_string(v, "match.pattern", p)),
         write: glob_list(m.get("write"), "match.write", p),
+        read: glob_list(m.get("read"), "match.read", p),
+        tool: glob_list(m.get("tool"), "match.tool", p),
+        content_pattern: m.get("content_pattern").and_then(|v| non_empty_string(v, "match.content_pattern", p)),
     };
     if let Some(pattern) = &matcher.pattern {
         check_regex(pattern, "match.pattern", p);
     }
+    if let Some(pattern) = &matcher.content_pattern {
+        check_regex(pattern, "match.content_pattern", p);
+    }
     if let Some(flag) = matcher.flags.iter().find(|flag| !flag.starts_with('-')) {
         p.error(format!("`match.flags`: `{flag}` must start with `-`"));
     }
-    let command_part = !matcher.program.is_empty()
-        || !matcher.subcommand.is_empty()
-        || !matcher.flags.is_empty()
-        || matcher.pattern.is_some();
-    if matcher.is_path_write() && command_part {
-        p.error("`match.write` cannot be combined with `program`, `subcommand`, `flags` or `pattern`");
-    } else if !matcher.is_path_write() && !command_part {
-        p.error("`match` needs at least one of `program`, `subcommand`, `flags`, `pattern` or `write`");
+    let cmd_only = !matcher.program.is_empty() || !matcher.subcommand.is_empty() || !matcher.flags.is_empty();
+    let command_part = cmd_only || matcher.pattern.is_some();
+    let is_write = matcher.is_path_write();
+    let is_read = matcher.is_path_read();
+    let is_tool = matcher.is_tool_match();
+    if matcher.content_pattern.is_some() && !is_write {
+        p.error("`match.content_pattern` applies to path-write rules (`match.write`) only");
+    }
+    if is_write && (command_part || is_read || is_tool) {
+        p.error("`match.write` cannot be combined with `program`, `subcommand`, `flags`, `pattern`, `read` or `tool`");
+    } else if is_read && (command_part || is_tool) {
+        p.error("`match.read` cannot be combined with `program`, `subcommand`, `flags`, `pattern`, `write` or `tool`");
+    } else if is_tool && cmd_only {
+        p.error("`match.tool` cannot be combined with `program`, `subcommand`, `flags`, `write` or `read`");
+    } else if !is_write && !is_read && !is_tool && !command_part {
+        p.error("`match` needs at least one of `program`, `subcommand`, `flags`, `pattern`, `write`, `read` or `tool`");
     }
     if f.get("scope").is_some() {
-        if !matcher.is_path_write() {
-            p.error("`scope` applies to path-write action rules (`match.write`) only");
+        if !is_write && !is_read {
+            p.error("`scope` applies to path-write action rules (`match.write`) or path-read rules (`match.read`) only");
         } else {
             parse_scope(f, scope, p);
         }
@@ -378,8 +397,8 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
             }
             other => p.error(format!("`suggest` must be a mapping, found {}", type_name(other))),
         }
-        if matcher.is_path_write() {
-            p.error("`suggest` applies to command rules only; use `fix` for a path-write rule");
+        if is_write || is_read || is_tool {
+            p.error("`suggest` applies to command rules only; use `fix` instead");
         }
     }
     Some(RuleSpec::Action(ActionSpec { matcher, suggest }))
@@ -431,8 +450,54 @@ fn parse_artifact(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option
             }
             ArtifactCheck::Diff(DiffCheck { modified_or_deleted, added, existed_at })
         }
+        "command" => match body {
+            Value::String(_) => {
+                let command = non_empty_string(body, "check.command", p)?;
+                ArtifactCheck::Command(CommandCheck { command, timeout_secs: None })
+            }
+            Value::Mapping(_) => {
+                let c = fields(body, "check.command", &["command", "run", "timeout_secs", "tool", "args", "parse"], p)?;
+                let timeout_secs = match c.get("timeout_secs") {
+                    None => None,
+                    Some(Value::Number(n)) if n.as_u64().is_some_and(|v| v >= 1 && v <= u64::from(u32::MAX)) => {
+                        n.as_u64().map(|v| v as u32)
+                    }
+                    Some(_) => {
+                        p.error("`check.command.timeout_secs` must be a positive integer");
+                        None
+                    }
+                };
+                if let Some(parse_v) = c.get("parse") {
+                    let _ = non_empty_string(parse_v, "check.command.parse", p);
+                }
+                if c.contains_key("command") && c.contains_key("run") {
+                    p.error("`check.command` cannot specify both `command` and `run`");
+                }
+                let command = if let Some(v) = c.get("command") {
+                    non_empty_string(v, "check.command.command", p)?
+                } else if let Some(v) = c.get("run") {
+                    non_empty_string(v, "check.command.run", p)?
+                } else if let Some(v) = c.get("tool") {
+                    let tool = non_empty_string(v, "check.command.tool", p)?;
+                    let args = word_list(c.get("args"), "check.command.args", p);
+                    if args.is_empty() {
+                        tool
+                    } else {
+                        format!("{tool} {}", args.join(" "))
+                    }
+                } else {
+                    p.error("`check.command` needs `command` or `run`");
+                    return None;
+                };
+                ArtifactCheck::Command(CommandCheck { command, timeout_secs })
+            }
+            other => {
+                p.error(format!("`check.command` must be a string or mapping, found {}", type_name(other)));
+                return None;
+            }
+        },
         other => {
-            // TODO(slice): AST rules and command-backed linter checks.
+            // TODO(slice): AST rules.
             p.warnings.push(format!(
                 "check type `{other}` is not supported by this build; the rule is listed and skipped"
             ));
@@ -593,7 +658,19 @@ fn parse_tests(raw: &Value, spec: &RuleSpec, p: &mut Problems) -> Fixtures {
     }
 }
 
-const COMMON_KEYS: [&str; 9] = ["id", "kind", "from", "level", "max_level", "message", "fix", "reason", "tests"];
+const COMMON_KEYS: [&str; 11] = [
+    "id",
+    "kind",
+    "from",
+    "level",
+    "max_level",
+    "message",
+    "fix",
+    "reason",
+    "tests",
+    "on_opaque",
+    "fail_closed",
+];
 
 fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
     let Value::Mapping(raw) = item else {
@@ -701,6 +778,21 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
     }
     let fix = f.get("fix").and_then(|v| non_empty_string(v, "fix", p));
     let demote_reason = f.get("reason").and_then(|v| non_empty_string(v, "reason", p));
+    let on_opaque = f
+        .get("on_opaque")
+        .and_then(|v| string(v, "on_opaque", p))
+        .and_then(|s| {
+            let pol = OpaquePolicy::parse(&s);
+            if pol.is_none() {
+                p.error(format!("unknown on_opaque `{s}` (expected allow, ask or deny)"));
+            }
+            pol
+        })
+        .unwrap_or(OpaquePolicy::Allow);
+    let fail_closed = f
+        .get("fail_closed")
+        .and_then(|v| boolean(v, "fail_closed", p))
+        .unwrap_or(false);
 
     let mut scope = Scope::default();
     let spec = match kind? {
@@ -709,10 +801,11 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
         Kind::Freshness => parse_freshness(&f, &mut scope, p),
     };
     let supported = !matches!(&spec, Some(RuleSpec::Artifact(ArtifactCheck::Unsupported { .. })));
+    let is_command_check = matches!(&spec, Some(RuleSpec::Artifact(ArtifactCheck::Command(_))));
 
     let message = match f.get("message") {
         Some(v) => non_empty_string(v, "message", p),
-        None if supported => {
+        None if supported && !is_command_check => {
             p.error("missing `message`");
             None
         }
@@ -723,7 +816,7 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
         _ => Fixtures::None,
     };
     if let (Some(level), Some(_)) = (level, &spec) {
-        if supported && level > Level::Shadow && !tests.has_both_polarities() {
+        if supported && !is_command_check && level > Level::Shadow && !tests.has_both_polarities() {
             p.error(format!(
                 "level `{}` needs at least one passing and one failing fixture in `tests`",
                 level.as_str()
@@ -743,6 +836,8 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
         tests,
         demote_reason,
         max_level,
+        fail_closed,
+        on_opaque,
     })
 }
 
@@ -1083,6 +1178,12 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
     if let Some(reason) = &rule.demote_reason {
         line(format!("reason: {}", quoted(reason)));
     }
+    if rule.on_opaque != OpaquePolicy::Allow {
+        line(format!("on_opaque: {}", rule.on_opaque.as_str()));
+    }
+    if rule.fail_closed {
+        line(String::from("fail_closed: true"));
+    }
     match &rule.spec {
         RuleSpec::Action(action) => {
             let mut scope_entries = Vec::new();
@@ -1107,6 +1208,15 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
             }
             if !m.write.is_empty() {
                 entries.push(format!("write: {}", flow_list(&m.write)));
+            }
+            if !m.read.is_empty() {
+                entries.push(format!("read: {}", flow_list(&m.read)));
+            }
+            if !m.tool.is_empty() {
+                entries.push(format!("tool: {}", flow_list(&m.tool)));
+            }
+            if let Some(content_pattern) = &m.content_pattern {
+                entries.push(format!("content_pattern: {}", quoted(content_pattern)));
             }
             line(format!("match: {}", flow_map(&entries)));
             if !action.suggest.is_empty() {
@@ -1141,6 +1251,13 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
                     }
                     format!("diff: {}", flow_map(&entries))
                 }
+                ArtifactCheck::Command(c) => match c.timeout_secs {
+                    None => format!("command: {}", quoted(&c.command)),
+                    Some(t) => format!(
+                        "command: {}",
+                        flow_map(&[format!("run: {}", quoted(&c.command)), format!("timeout_secs: {t}")])
+                    ),
+                },
                 // The body of an unsupported check is not kept by this build.
                 ArtifactCheck::Unsupported { check_type } => format!("{}: {{}}", scalar(check_type)),
             };
@@ -1522,7 +1639,14 @@ mod tests {
         assert!(!clock.is_supported());
         assert_eq!(clock.scope.exclude, ["**/*.test.ts"]);
         let oxlint = plan.rule("oxlint").unwrap();
-        assert_eq!(oxlint.artifact(), Some(&ArtifactCheck::Unsupported { check_type: "command".into() }));
+        assert!(oxlint.is_supported());
+        assert_eq!(
+            oxlint.artifact(),
+            Some(&ArtifactCheck::Command(CommandCheck {
+                command: "oxlint --format=json -- {{files}}".into(),
+                timeout_secs: None,
+            }))
+        );
         assert_eq!(oxlint.message, "");
 
         let mocking = plan.rule("no-module-mocking").unwrap();
@@ -1551,7 +1675,7 @@ mod tests {
         }
 
         let warned: Vec<&str> = parsed.warnings.iter().filter_map(|w| w.rule_id.as_deref()).collect();
-        assert_eq!(warned, ["inject-clock", "oxlint"]);
+        assert_eq!(warned, ["inject-clock"]);
         assert!(parsed.warnings.iter().all(|w| w.severity == Severity::Warning));
     }
 
@@ -1862,5 +1986,117 @@ checks:
         let flow = "ratchet: 1\nchecks:\n  - { id: a, kind: action, from: { source: A.md, quote: q }, level: shadow, match: { program: [npm] }, message: m }\n";
         assert!(set_level(flow, "a", Level::Shadow, None).unwrap_err().message.contains("by hand"));
         assert!(set_level("nonsense: [", "a", Level::Shadow, None).is_err());
+    }
+
+    #[test]
+    fn gaps_2_5_6_checks_yaml_parse_validate_and_round_trip() {
+        let yaml = r#"ratchet: 1
+checks:
+  - id: strict-shell
+    kind: action
+    from: { source: CLAUDE.md, quote: "Never use npm." }
+    level: enforce
+    on_opaque: deny
+    fail_closed: true
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+
+  - id: no-secret-reads
+    kind: action
+    from: { source: CLAUDE.md, quote: "Never read secrets." }
+    level: enforce
+    scope: { exclude: ["**/.env.example"] }
+    match: { read: ["**/.env*", "secrets/**"] }
+    message: "Do not read {{file}}."
+    tests: { match: [".env"], no_match: [".env.example"] }
+
+  - id: no-prod-mcp
+    kind: action
+    from: { source: CLAUDE.md, quote: "Never drop prod tables." }
+    level: ask
+    match: { tool: ["mcp__prod__*"], pattern: "DROP\\s+TABLE" }
+    message: "Approval required for {{tool}}."
+    tests: { match: ["mcp__prod__sql"], no_match: ["mcp__dev__sql"] }
+
+  - id: no-aws-keys
+    kind: action
+    from: { source: CLAUDE.md, quote: "No hardcoded AWS keys." }
+    level: enforce
+    match: { write: ["src/**"], content_pattern: "AKIA[0-9A-Z]{16}" }
+    message: "Hardcoded key in {{file}}."
+    tests: { match: ["src/a.ts"], no_match: ["docs/a.md"] }
+
+  - id: clippy-check
+    kind: artifact
+    from: { source: CLAUDE.md, quote: "Clippy must pass." }
+    level: enforce
+    scope: { paths: ["**/*.rs"] }
+    check: { command: { run: "cargo clippy -- -D warnings", timeout_secs: 45 } }
+    message: "Clippy failed."
+
+  - id: fmt-check
+    kind: artifact
+    from: { source: CLAUDE.md, quote: "Format must pass." }
+    level: shadow
+    check: { command: "cargo fmt --check" }
+"#;
+        let parsed = parse(yaml);
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        let plan = &parsed.plan;
+        assert!(plan.has_fail_closed());
+        assert_eq!(plan.effective_opaque_policy(), OpaquePolicy::Deny);
+        assert!(plan.has_read_rules());
+        assert!(plan.has_tool_rules());
+        assert!(plan.has_write_content_rules());
+
+        let strict = plan.rule("strict-shell").unwrap();
+        assert_eq!(strict.on_opaque, OpaquePolicy::Deny);
+        assert!(strict.fail_closed);
+
+        let read_r = plan.rule("no-secret-reads").unwrap();
+        assert!(read_r.action().unwrap().matcher.is_path_read());
+
+        let tool_r = plan.rule("no-prod-mcp").unwrap();
+        assert!(tool_r.action().unwrap().matcher.is_tool_match());
+        assert_eq!(tool_r.action().unwrap().matcher.pattern.as_deref(), Some(r"DROP\s+TABLE"));
+
+        let content_r = plan.rule("no-aws-keys").unwrap();
+        assert_eq!(content_r.action().unwrap().matcher.content_pattern.as_deref(), Some("AKIA[0-9A-Z]{16}"));
+
+        let clippy = plan.rule("clippy-check").unwrap();
+        assert!(clippy.is_supported());
+        assert_eq!(
+            clippy.artifact(),
+            Some(&ArtifactCheck::Command(CommandCheck {
+                command: "cargo clippy -- -D warnings".into(),
+                timeout_secs: Some(45),
+            }))
+        );
+
+        let fmt = plan.rule("fmt-check").unwrap();
+        assert_eq!(
+            fmt.artifact(),
+            Some(&ArtifactCheck::Command(CommandCheck {
+                command: "cargo fmt --check".into(),
+                timeout_secs: None,
+            }))
+        );
+
+        // Writer round-trips every new field cleanly.
+        let rendered = render_checks(&plan.rules, &[]);
+        assert_eq!(parse(&rendered).plan.rules, plan.rules, "{rendered}");
+
+        // Validation rejects invalid values/combinations.
+        assert_error(&action("    on_opaque: maybe\n"), "unknown on_opaque `maybe`");
+        assert_error(&action("    fail_closed: yes\n"), "`fail_closed` must be `true` or `false`");
+        assert_error(
+            &action("").replace("program: [npm]", "program: [npm], content_pattern: \"x\""),
+            "`match.content_pattern` applies to path-write rules",
+        );
+        assert_error(
+            &action("").replace("program: [npm]", "read: [\".env\"], tool: [\"mcp__*\"]"),
+            "`match.read` cannot be combined",
+        );
     }
 }

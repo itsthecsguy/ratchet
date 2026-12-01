@@ -42,12 +42,26 @@ pub const ADVICE_HEADINGS: [&str; 5] = ["advice", "preferences", "guidelines", "
 // ---------------------------------------------------------------------------
 
 /// Keys valid in every shorthand rule block.
-pub const RULE_COMMON_KEYS: [&str; 9] = ["id", "when", "level", "say", "fix", "ok", "bad", "reason", "max_level"];
+pub const RULE_COMMON_KEYS: [&str; 11] = [
+    "id",
+    "when",
+    "level",
+    "say",
+    "fix",
+    "ok",
+    "bad",
+    "reason",
+    "max_level",
+    "on_opaque",
+    "fail_closed",
+];
 /// Extra keys per `when:` value.
 pub const RULE_RUN_KEYS: [&str; 3] = ["deny", "pattern", "use"];
-pub const RULE_WRITE_KEYS: [&str; 3] = ["deny", "in", "except"];
-pub const RULE_COMMIT_KEYS: [&str; 3] = ["pattern", "in", "except"];
-pub const RULE_FINISH_KEYS: [&str; 3] = ["require", "after", "scoped"];
+pub const RULE_WRITE_KEYS: [&str; 4] = ["deny", "in", "except", "pattern"];
+pub const RULE_READ_KEYS: [&str; 3] = ["deny", "in", "except"];
+pub const RULE_TOOL_KEYS: [&str; 2] = ["deny", "pattern"];
+pub const RULE_COMMIT_KEYS: [&str; 5] = ["pattern", "command", "timeout", "in", "except"];
+pub const RULE_FINISH_KEYS: [&str; 5] = ["require", "command", "timeout", "after", "scoped"];
 /// Keys whose value is split at top-level commas (commas inside `{}` do
 /// not split). Every other value is taken verbatim.
 pub const COMMA_LIST_KEYS: [&str; 5] = ["deny", "after", "in", "except", "rule"];
@@ -62,10 +76,14 @@ pub enum When {
     Run,
     /// A file tool is about to write a path: an action PATH-WRITE rule.
     Write,
-    /// A changed line at finish and in CI: an artifact line rule.
+    /// A file tool is about to read a path: an action PATH-READ rule.
+    Read,
+    /// An MCP or other tool is about to run: an action TOOL rule.
+    Tool,
+    /// A changed line or command check at finish and in CI: an artifact rule.
     /// `when: diff` is a synonym.
     Commit,
-    /// The agent says it is done: a freshness rule.
+    /// The agent says it is done: a freshness or command-check rule.
     Finish,
 }
 
@@ -74,6 +92,8 @@ impl When {
         match self {
             When::Run => "run",
             When::Write => "write",
+            When::Read => "read",
+            When::Tool => "tool",
             When::Commit => "commit",
             When::Finish => "finish",
         }
@@ -84,6 +104,8 @@ impl When {
         match s {
             "run" => Some(When::Run),
             "write" => Some(When::Write),
+            "read" => Some(When::Read),
+            "tool" => Some(When::Tool),
             "commit" | "diff" => Some(When::Commit),
             "finish" => Some(When::Finish),
             _ => None,
@@ -407,6 +429,8 @@ pub enum Code {
     E004,
     /// An `ok` example of one rule is caught by another rule.
     E005,
+    /// Malformed or invalid skill frontmatter.
+    E006,
     /// A rule has no examples.
     W101,
     /// Unchecked claim: prose with an absolute and no rule block in its section.
@@ -421,15 +445,18 @@ pub enum Code {
     W106,
     /// Exact duplicate instruction paragraph across guidance files.
     W107,
+    /// Dead frontmatter or rule scope glob matching zero files in the repo.
+    W108,
 }
 
 impl Code {
-    pub const ALL: [Code; 12] = [
+    pub const ALL: [Code; 14] = [
         Code::E001,
         Code::E002,
         Code::E003,
         Code::E004,
         Code::E005,
+        Code::E006,
         Code::W101,
         Code::W102,
         Code::W103,
@@ -437,6 +464,7 @@ impl Code {
         Code::W105,
         Code::W106,
         Code::W107,
+        Code::W108,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -446,6 +474,7 @@ impl Code {
             Code::E003 => "E003",
             Code::E004 => "E004",
             Code::E005 => "E005",
+            Code::E006 => "E006",
             Code::W101 => "W101",
             Code::W102 => "W102",
             Code::W103 => "W103",
@@ -453,14 +482,17 @@ impl Code {
             Code::W105 => "W105",
             Code::W106 => "W106",
             Code::W107 => "W107",
+            Code::W108 => "W108",
         }
     }
 
     /// `E...` codes are errors, `W...` codes are warnings.
     pub fn severity(self) -> Severity {
         match self {
-            Code::E001 | Code::E002 | Code::E003 | Code::E004 | Code::E005 => Severity::Error,
-            Code::W101 | Code::W102 | Code::W103 | Code::W104 | Code::W105 | Code::W106 | Code::W107 => Severity::Warning,
+            Code::E001 | Code::E002 | Code::E003 | Code::E004 | Code::E005 | Code::E006 => Severity::Error,
+            Code::W101 | Code::W102 | Code::W103 | Code::W104 | Code::W105 | Code::W106 | Code::W107 | Code::W108 => {
+                Severity::Warning
+            }
         }
     }
 }
@@ -555,7 +587,7 @@ mod tests {
 
     #[test]
     fn when_and_codes_round_trip() {
-        for w in [When::Run, When::Write, When::Commit, When::Finish] {
+        for w in [When::Run, When::Write, When::Read, When::Tool, When::Commit, When::Finish] {
             assert_eq!(When::parse(w.as_str()), Some(w));
         }
         assert_eq!(When::parse("diff"), Some(When::Commit));

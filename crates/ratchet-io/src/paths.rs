@@ -310,6 +310,37 @@ pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String>
     out
 }
 
+/// How many of a shell line's file arguments have their symlinks resolved.
+/// Resolving costs a handful of `stat` calls each, and a hook that runs long
+/// is killed and fails open, so the number is bounded; every argument past
+/// it is still judged as typed, which costs nothing.
+pub const MAX_LINK_CHECKS: u32 = 256;
+
+/// `repo_relative_targets` for the first `MAX_LINK_CHECKS` paths asked
+/// about, and the path as typed (`repo_relative`) for the rest. One per
+/// hook call.
+pub struct LinkChecks {
+    left: std::cell::Cell<u32>,
+}
+
+impl Default for LinkChecks {
+    fn default() -> LinkChecks {
+        LinkChecks { left: std::cell::Cell::new(MAX_LINK_CHECKS) }
+    }
+}
+
+impl LinkChecks {
+    pub fn targets(&self, root: &Path, cwd: &Path, path: &str) -> Vec<String> {
+        match self.left.get().checked_sub(1) {
+            Some(rest) => {
+                self.left.set(rest);
+                repo_relative_targets(root, cwd, path)
+            }
+            None => repo_relative(root, cwd, path).into_iter().collect(),
+        }
+    }
+}
+
 /// True when repo-relative paths `a` and `b` name the same file once
 /// symlinks are resolved (`cfg/new.json` and `secrets/new.json` with
 /// `cfg -> secrets`). Two readings of one typed path can name different
@@ -437,6 +468,25 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_checks_resolve_a_bounded_number_of_paths() {
+        let dir = crate::testutil::temp_dir("paths-link-checks");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "x").unwrap();
+        std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
+        let checks = LinkChecks::default();
+        for _ in 0..MAX_LINK_CHECKS {
+            assert_eq!(checks.targets(&dir, &dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        }
+        // Past the bound a path is judged as typed only: a link is not
+        // followed, a plain path is still named.
+        assert_eq!(checks.targets(&dir, &dir, "src/alias.txt"), ["src/alias.txt"]);
+        assert_eq!(checks.targets(&dir, &dir, "./.env"), [".env"]);
+        assert!(checks.targets(&dir, &dir, "/etc/passwd").is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -626,3 +626,387 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     let plain = repo.command(&["try", "--write", "app.ts"]).current_dir(repo.dir.join("src")).output().unwrap();
     assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }
+
+// ---- 0.1.2: shell write targets, read rules, unreadable lines ---------------
+
+const READ_AND_WRITE: &str = "# Rules\n\n## no-env-edits\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n";
+
+#[test]
+fn shell_writes_and_reads_through_a_link_are_judged_by_their_target() {
+    let repo = Repo::new("shell-and-read", READ_AND_WRITE);
+    repo.write(".env", "SECRET=1\n");
+    symlink("../.env", repo.dir.join("src/alias.txt")).unwrap();
+    symlink("../.env.local", repo.dir.join("src/dangling.txt")).unwrap();
+    repo.ok(&["sync", "--harness", "claude"]);
+    for (matcher, filter, is_async) in repo.pre_tool_handlers() {
+        assert_eq!(filter, None, "{matcher} handler must not be filtered");
+        assert!(!is_async, "{matcher}");
+    }
+
+    // Shell write targets.
+    for command in [
+        "echo X > .env",
+        "echo X > src/alias.txt",
+        "echo X >> src/dangling.txt",
+        "cp /dev/null src/alias.txt",
+        "tee src/alias.txt < /dev/null",
+        "sed -i s/1/2/ src/alias.txt",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}`: {out:?}");
+    }
+    assert!(repo.bash("echo X > src/new.ts").is_allow());
+
+    // The Read tool.
+    for rel in [".env", "src/alias.txt"] {
+        let out = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(rel) }));
+        assert!(out.is_deny(), "Read {rel}: {out:?}");
+    }
+    assert!(repo.call_as_claude("Read", json!({ "file_path": repo.dir.join("src/app.ts") })).is_allow());
+
+    // `try` agrees with the hook.
+    for args in [["try", "--read", "src/alias.txt"], ["try", "--write", "src/dangling.txt"]] {
+        let out = repo.command(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    let out = repo.command(&["try", "echo X > src/alias.txt"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+#[test]
+fn a_line_the_lexer_cannot_follow_does_not_hide_a_human_only_command() {
+    let repo = Repo::new("opaque-tamper", FINISH_ONLY);
+    repo.ok(&["sync", "--harness", "claude"]);
+    for attempt in [
+        "R=ratchet; $R off",
+        "$(command -v ratchet) wrong tests-fresh",
+        "\"$(command -v ratchet)\" uninstall",
+        "ratchet demote tests-fresh --reason \"unterminated",
+    ] {
+        let out = repo.bash(attempt);
+        assert!(out.is_deny(), "`{attempt}` must be refused: {out:?}");
+        assert!(out.text().contains("Only the human can"), "{}", out.text());
+    }
+    // An unreadable line that does not name a human-only command passes.
+    assert!(repo.bash("x=ls; $x -la").is_allow());
+}
+
+// ---- shell reads under `when: read` ---------------------------------------
+
+const READ_ONLY: &str = "# Rules\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n";
+
+fn read_repo(name: &str, guidance: &str) -> Repo {
+    let repo = Repo::new(name, guidance);
+    repo.write(".env", "SECRET=1\n");
+    repo.write("README.md", "# readme mentions .env\n");
+    repo.write("package.json", "{\"env\": 1}\n");
+    symlink("../.env", repo.dir.join("src/alias.txt")).unwrap();
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo
+}
+
+#[test]
+fn a_read_rule_covers_the_ordinary_ways_a_shell_reads_a_file() {
+    let repo = read_repo("shell-reads", READ_ONLY);
+    for (matcher, filter, is_async) in repo.pre_tool_handlers() {
+        assert_eq!(filter, None, "{matcher}");
+        assert!(!is_async, "{matcher}");
+    }
+    for command in [
+        "cat .env",
+        "cat ./.env",
+        "cat README.md .env",
+        "head -n 5 .env",
+        "tail -3 .env",
+        "less .env",
+        "grep SECRET .env",
+        "grep -n SECRET < .env",
+        "rg SECRET .env",
+        "sed -n 1p .env",
+        "awk '{print}' .env",
+        "gawk -i .env '{print}' README.md",
+        "cut -d= -f2 .env",
+        "sort .env | uniq",
+        "base64 .env",
+        "xxd .env",
+        "cp .env /tmp/copy.txt",
+        "cp -t /tmp .env",
+        "cp --target-directory=/tmp README.md .env",
+        "dd if=.env of=/tmp/copy.txt",
+        "source .env",
+        ". .env",
+        "set -a; source .env; set +a",
+        "export $(cat .env | xargs)",
+        "while read line; do echo \"$line\"; done < .env",
+        "cat <> .env",
+        "FOO=$(cat .env)",
+        "sh -c 'cat .env'",
+        "grep -f .env README.md",
+        "[[ -f .env ]] && < .env cat",
+        // through a link, and a wildcard that itself matches the rule's glob
+        "cat src/alias.txt",
+        "cat .env*",
+        "cd src && cat .env",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+        assert!(out.text().contains("no-env-reads"), "`{command}`: {}", out.text());
+    }
+    for command in [
+        "cat README.md",
+        "cat src/app.ts",
+        // the first plain argument of these is a pattern or a filter
+        "grep .env README.md",
+        "grep -rn '.env' src",
+        "jq .env package.json",
+        "sed -n '/.env/p' README.md",
+        // flags and their values are not files, and neither is a pattern
+        // given with `-e`
+        "grep -e .env README.md",
+        "grep -e '.*' README.md",
+        "grep -A 5 .env README.md",
+        "grep -B2 -m 1 .env README.md",
+        "grep --exclude=.env foo README.md",
+        "rg -g '*.md' .env README.md",
+        "rg -t md .env README.md",
+        "sed -e .env README.md",
+        "jq --arg k v .env package.json",
+        "rsync --exclude .env src/ /tmp/dst/",
+        "sort -o .env README.md",
+        "yq eval .env package.json",
+        // naming the file is not reading it
+        "ls -la .env",
+        "echo .env",
+        "test -f .env && echo yes",
+        "git status",
+        "cat *",
+        "cd src && cat app.ts",
+        // a comparison, not a redirect
+        "[[ a < .env ]] && echo hi",
+        "[[ a > .env ]] && echo hi",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+    // A long argument list is read to its end, quickly: every argument is
+    // judged as typed however many there are (up to the lexer's limit on
+    // the length of a command line, 64 KB).
+    for count in [200, 3000, 8000] {
+        let many = (0..count).map(|i| format!("f{i}")).collect::<Vec<_>>().join(" ");
+        let started = std::time::Instant::now();
+        let out = repo.bash(&format!("cat {many} .env"));
+        assert!(out.is_deny(), "{count} arguments: {out:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{count} arguments took {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn what_a_read_rule_does_not_follow_is_pinned() {
+    // Documented limits. The hook reads the text of the line: it does not
+    // run the shell's expansions or follow an earlier `cd`. If one of these
+    // starts being denied, update docs/GUIDE.md with it.
+    let repo = read_repo("shell-read-limits", READ_ONLY);
+    for command in [
+        "cat .e*",
+        "cat {.env,README.md}",
+        "cd src && cat ../.env",
+        "python3 -c \"print(open('.env').read())\"",
+        "echo .env | xargs cat",
+        "grep -r SECRET .",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` is a documented limit: {out:?}");
+    }
+    // Symlinks are resolved for the first 256 file arguments of a line;
+    // past that an argument is judged as typed, so a link there is missed
+    // and a plain name is not.
+    let filler = (0..300).map(|i| format!("f{i}")).collect::<Vec<_>>().join(" ");
+    assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_allow());
+    assert!(repo.bash(&format!("cat {filler} .env")).is_deny());
+    assert!(repo.bash(&format!("cat src/alias.txt {filler}")).is_deny());
+}
+
+#[test]
+fn shell_write_targets_are_judged_as_before() {
+    // This change does not touch how a shell write is judged: the path as
+    // written, resolved through symlinks, from the directory the line
+    // starts in.
+    let repo = Repo::new(
+        "write-parity",
+        "# Rules\n\n## no-secret-edits\nNever edit secrets.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: secrets/**\nok: src/app.ts\nbad: secrets/key\n```\n",
+    );
+    repo.write("secrets/key", "k\n");
+    symlink("secrets", repo.dir.join("cfg")).unwrap();
+    repo.ok(&["sync", "--harness", "claude"]);
+    for command in [
+        "echo x > secrets/key",
+        "echo x > cfg/key",
+        "cd nope; echo x > secrets/key",
+        "cd /tmp | echo x > secrets/key",
+        "(echo x) > secrets/key",
+        "{ echo x; } > secrets/key",
+        "[[ -d secrets ]] && > secrets/key",
+        "[[ -d secrets ]] && > secrets/key echo x",
+        "cat <> secrets/key",
+        "tee secrets/key < /dev/null",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    for command in ["echo x > src/new.ts", "[[ a > secrets/key ]] && echo hi", "cd secrets && echo x > key"] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}`: {out:?}");
+    }
+}
+
+#[test]
+fn a_bare_approve_covers_only_the_kind_of_call_blocked_last() {
+    // A write and a read of the same file blocked within the same second
+    // share a subject in the event log. The approval is for the last one.
+    let repo = read_repo("approve-last-kind", READ_AND_WRITE);
+    assert!(repo.write_tool("Write", ".env").is_deny());
+    let read = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(".env") }));
+    assert!(read.is_deny(), "{read:?}");
+    repo.ok(&["approve"]);
+    assert!(repo.bash("echo X > .env").is_deny(), "the read was blocked last: a write is not approved");
+    assert!(repo.write_tool("Write", ".env").is_deny());
+    let read = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(".env") }));
+    assert!(!read.is_deny(), "the read itself goes through once: {read:?}");
+    let read = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(".env") }));
+    assert!(read.is_deny());
+}
+
+#[test]
+fn a_bare_approve_after_a_write_blocked_by_two_rules_does_not_approve_a_read() {
+    let repo = Repo::new(
+        "approve-two-write-rules",
+        "# Rules\n\n## no-env-edits\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## no-dot-env\nNever edit .env.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: .env\nok: src/app.ts\nbad: .env\n```\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n",
+    );
+    repo.write(".env", "SECRET=1\n");
+    repo.ok(&["sync", "--harness", "claude"]);
+    assert!(repo.bash("echo X > .env").is_deny());
+    repo.ok(&["approve"]);
+    assert!(repo.bash("cat .env").is_deny(), "the write was approved, not a read");
+    let read_tool = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(".env") }));
+    assert!(read_tool.is_deny(), "{read_tool:?}");
+    assert!(!repo.bash("echo X > .env").is_deny(), "the write itself goes through once");
+    assert!(repo.bash("echo X > .env").is_deny());
+}
+
+#[test]
+fn a_shadow_read_rule_records_a_shell_read_without_blocking() {
+    let repo = read_repo("shell-reads-shadow", &READ_ONLY.replace("level: enforce", "level: shadow"));
+    let bash: Vec<_> = repo.pre_tool_handlers().into_iter().filter(|(m, _, _)| m == "Bash").collect();
+    assert_eq!(bash, vec![("Bash".to_owned(), None, true)], "the shell hook runs in the background at shadow");
+    // An async handler is started but cannot block: call it as registered.
+    let payload = json!({
+        "session_id": "s1", "cwd": repo.dir, "hook_event_name": "PreToolUse",
+        "tool_name": "Bash", "tool_input": { "command": "cat .env" },
+    });
+    let stamp = repo.settings()["hooks"]["PreToolUse"][0]["hooks"][0]["args"][3].as_str().unwrap().to_owned();
+    let mut child = repo
+        .command(&["hook", "PreToolUse", "--stamp", &stamp, "--async"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    let log = repo.ok(&["log"]);
+    assert!(log.contains("no-env-reads"), "the shadow hit is recorded: {log}");
+}
+
+#[test]
+fn approving_a_write_does_not_approve_a_read_of_the_same_file() {
+    let repo = read_repo("read-vs-write", READ_AND_WRITE);
+    assert!(repo.bash("cat .env").is_deny());
+    repo.ok(&["approve", "--write", ".env"]);
+    assert!(repo.bash("cat .env").is_deny(), "a write approval must not cover a shell read");
+    let read_tool = repo.call_as_claude("Read", json!({ "file_path": repo.dir.join(".env") }));
+    assert!(read_tool.is_deny(), "nor a Read tool call: {read_tool:?}");
+    // It still covers the write it was given for, once.
+    assert!(!repo.write_tool("Write", ".env").is_deny());
+    assert!(repo.write_tool("Write", ".env").is_deny());
+}
+
+// ---- `ratchet approve`: what is stored is what the hook looks up ----------
+
+const RUN_RULES: &str = "# Rules\n\n## no-push\nNever push.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: git push *\nok: git status\nbad: git push origin main\n```\n\n## no-psql\nNever run psql.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: psql *\nok: git status\nbad: psql -h prod.db\n```\n\n## no-npm\nNever npm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\nok: pnpm add zod\nbad: npm install zod\n```\n\n## no-env-edits\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n";
+
+/// Denied, approved with `approve_args`, allowed `uses` times, then denied.
+fn round_trip(repo: &Repo, blocked: &str, approve_args: &[&str], uses: usize) {
+    repo.ok(&["approve", "--clear"]);
+    assert!(repo.bash(blocked).is_deny(), "`{blocked}` should start out denied");
+    let mut args = vec!["approve"];
+    args.extend_from_slice(approve_args);
+    let said = repo.ok(&args);
+    for n in 0..uses {
+        let out = repo.bash(blocked);
+        assert!(!out.is_deny(), "`{blocked}` after `ratchet {}` (use {}): {out:?}\n{said}", args.join(" "), n + 1);
+    }
+    let out = repo.bash(blocked);
+    assert!(out.is_deny(), "`{blocked}` must be denied again after {uses} use(s): {out:?}");
+}
+
+#[test]
+fn approve_round_trips_for_every_shape_of_blocked_command() {
+    let repo = read_repo("approve-round-trips", RUN_RULES);
+    // The documented form: a quoted command, then Ratchet's flags.
+    round_trip(&repo, "git push origin main", &["git push origin main", "--uses", "1", "--ttl", "2m"], 1);
+    round_trip(&repo, "git push origin main", &["git push origin main", "--uses=2"], 2);
+    round_trip(&repo, "git push origin main", &["--ttl", "5m", "git", "push", "origin", "main"], 1);
+    round_trip(&repo, "git push origin main", &["--uses", "3", "--", "git", "push", "origin", "main"], 3);
+    // Separate words, one of them quoted on the command line.
+    round_trip(&repo, "psql -h prod.db -c 'select 1'", &["psql", "-h", "prod.db", "-c", "select 1"], 1);
+    round_trip(&repo, "psql -h prod.db -c 'select 1'", &["psql -h prod.db -c 'select 1'"], 1);
+    // One command of a compound line is what is blocked.
+    round_trip(&repo, "cd src && npm install lodash", &["cd src && npm install lodash"], 1);
+    round_trip(&repo, "cd src && npm install lodash", &["npm install lodash"], 1);
+    // A shell write and a shell read are blocked for the file, not the text.
+    round_trip(&repo, "echo X > .env", &["echo X > .env"], 1);
+    round_trip(&repo, "cat .env", &["cat .env"], 1);
+    round_trip(&repo, "cat src/alias.txt", &["cat src/alias.txt"], 1);
+    // The bare form approves the most recently blocked call.
+    round_trip(&repo, "cat .env", &[], 1);
+    round_trip(&repo, "echo X > .env", &[], 1);
+    round_trip(&repo, "git push origin main", &[], 1);
+    // `--rule` narrows the approval to that rule.
+    round_trip(&repo, "git push origin main", &["--rule", "no-push", "git push origin main"], 1);
+    repo.ok(&["approve", "--clear"]);
+    repo.ok(&["approve", "--rule", "no-npm", "git push origin main"]);
+    assert!(repo.bash("git push origin main").is_deny(), "an approval scoped to another rule does not apply");
+}
+
+#[test]
+fn approve_keeps_a_commands_own_flags_and_reads_ratchets_only_after_a_quoted_command() {
+    let repo = read_repo("approve-flags", RUN_RULES);
+    let subjects = |args: &[&str]| -> (Vec<String>, Value) {
+        repo.ok(&["approve", "--clear"]);
+        let mut all = vec!["approve", "--json"];
+        all.extend_from_slice(args);
+        let v: Value = serde_json::from_str(&repo.ok(&all)).unwrap();
+        (v["subjects"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect(), v)
+    };
+    // The command's own flags survive, even ones Ratchet also has.
+    assert_eq!(subjects(&["prettier", "--write", "src/a.ts"]).0, ["prettier --write src/a.ts"]);
+    assert_eq!(subjects(&["eslint", "src", "--rule", "quotes: 2"]).0, ["eslint src --rule 'quotes: 2'"]);
+    assert_eq!(subjects(&["--", "make", "--ttl", "5m"]).0, ["make --ttl 5m"]);
+    assert_eq!(subjects(&["--", "make test", "--ttl", "5m"]).0, ["'make test' --ttl 5m"]);
+    assert_eq!(subjects(&["make", "--ttl", "5m"]).0, ["make --ttl 5m"], "unquoted words are all the command");
+    assert_eq!(subjects(&["git push origin main", "origin2"]).0, ["'git push origin main' origin2"]);
+    // After one quoted command, Ratchet's flags are flags.
+    let (subs, v) = subjects(&["git push origin main", "--uses", "4", "--ttl", "10m"]);
+    assert_eq!(subs, ["git push origin main"]);
+    assert_eq!((v["remaining"].as_u64(), v["ttl_secs"].as_u64()), (Some(4), Some(600)));
+    let (subs, v) = subjects(&["--ttl", "5m", "git", "push", "origin", "main"]);
+    assert_eq!(subs, ["git push origin main"]);
+    assert_eq!(v["ttl_secs"].as_u64(), Some(300));
+    // A bad value there is an error, not a silent part of the command.
+    let bad = repo.command(&["approve", "git push origin main", "--uses", "many"]).output().unwrap();
+    assert!(!bad.status.success());
+    // A command no rule blocks is stored as written, with a note.
+    let said = repo.ok(&["approve", "ls", "-la"]);
+    assert!(said.contains("no rule blocks") && said.contains("ls -la"), "{said}");
+}

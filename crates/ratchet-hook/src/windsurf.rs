@@ -18,7 +18,7 @@ use std::time::Instant;
 use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
-use crate::{handle_claude_entry, Harness, Options};
+use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
 
 pub const HARNESS_ARG: &str = "windsurf";
 
@@ -31,12 +31,14 @@ fn normalize_event_name(event: &str) -> String {
 }
 
 /// Parses either a Windsurf Cascade hook event name (`pre_run_command`,
-/// `pre_write_code`, `post_run_command`, `post_write_code`,
-/// `post_cascade_response`) or a standard Ratchet hook event name.
+/// `pre_write_code`, `pre_read_code`, `pre_mcp_tool_use`, `post_run_command`,
+/// `post_write_code`, `post_cascade_response`) or a standard Ratchet hook event name.
 pub fn parse_event(event: &str) -> Option<HookEventName> {
     match normalize_event_name(event).as_str() {
         "sessionstart" => Some(HookEventName::SessionStart),
-        "preruncommand" | "prewritecode" | "pretooluse" => Some(HookEventName::PreToolUse),
+        "preruncommand" | "prewritecode" | "prereadcode" | "premcptooluse" | "pretooluse" => {
+            Some(HookEventName::PreToolUse)
+        }
         "postruncommand" | "postwritecode" | "posttooluse" => Some(HookEventName::PostToolUse),
         "posttoolusefailure" => Some(HookEventName::PostToolUseFailure),
         "postcascaderesponse" | "stop" => Some(HookEventName::Stop),
@@ -57,6 +59,12 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
+    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
+        if let Some(out) = fail_closed_on_corrupt(event, Harness::Windsurf, stdin, "corrupt hook payload") {
+            return out;
+        }
+        return HookOutput::silent();
+    }
     let translated = catch_unwind(AssertUnwindSafe(|| translate_input(event, stdin))).ok().flatten();
     let Some((inner_event, payload)) = translated else {
         return HookOutput::silent();
@@ -125,7 +133,25 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
     let inner = match event {
         HookEventName::SessionStart => HookEventName::SessionStart,
         HookEventName::PreToolUse => {
-            if action == "preruncommand"
+            if action == "prereadcode" {
+                let file_path = non_empty_str(info, "file_path")
+                    .or_else(|| non_empty_str(info, "path"))
+                    .or_else(|| non_empty_str(info, "target_file"))
+                    .or_else(|| non_empty_str(&payload, "file_path"))?;
+                out["tool_name"] = json!("Read");
+                out["tool_input"] = json!({ "file_path": file_path });
+            } else if action == "premcptooluse" {
+                let tool_name = non_empty_str(info, "mcp_tool_name")
+                    .or_else(|| non_empty_str(info, "tool_name"))
+                    .or_else(|| non_empty_str(&payload, "tool_name"))?;
+                let args = info
+                    .get("mcp_tool_arguments")
+                    .or_else(|| info.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| if info.is_object() { info.clone() } else { json!({}) });
+                out["tool_name"] = json!(tool_name);
+                out["tool_input"] = if args.is_object() { args } else { json!({}) };
+            } else if action == "preruncommand"
                 || (action != "prewritecode"
                     && (non_empty_str(info, "command_line").is_some()
                         || non_empty_str(info, "command").is_some()))
@@ -144,10 +170,15 @@ pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventN
                     .or_else(|| non_empty_str(info, "path"))
                     .or_else(|| non_empty_str(info, "target_file"))
                     .or_else(|| non_empty_str(&payload, "file_path"))?;
+                let mut input = json!({ "file_path": file_path });
+                copy_write_content(&mut input, info);
                 out["tool_name"] = json!("Write");
-                out["tool_input"] = json!({ "file_path": file_path });
+                out["tool_input"] = input;
             } else {
-                return None;
+                let tool_name =
+                    non_empty_str(info, "tool_name").or_else(|| non_empty_str(&payload, "tool_name"))?;
+                out["tool_name"] = json!(tool_name);
+                out["tool_input"] = if info.is_object() { info.clone() } else { json!({}) };
             }
             out["tool_use_id"] = json!(tool_use_id);
             HookEventName::PreToolUse

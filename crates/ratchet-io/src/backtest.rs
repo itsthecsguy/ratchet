@@ -298,6 +298,8 @@ mod tests {
             tests: Fixtures::None,
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: ratchet_core::types::OpaquePolicy::Allow,
         }
     }
 
@@ -320,6 +322,8 @@ mod tests {
             tests: Fixtures::None,
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: ratchet_core::types::OpaquePolicy::Allow,
         }
     }
 
@@ -336,6 +340,8 @@ mod tests {
             tests: Fixtures::None,
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: ratchet_core::types::OpaquePolicy::Allow,
         }
     }
 

@@ -594,3 +594,129 @@ fn conditional_commands_are_flagged() {
         assert!(!find(&cmds, "pnpm").conditional, "{line}");
     }
 }
+
+#[test]
+fn write_targets_from_redirections_and_mutating_commands() {
+    // Output redirections
+    assert_eq!(parse("echo hi > .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("echo hi >> secrets.txt")[0].write_targets, ["secrets.txt"]);
+    assert_eq!(parse("echo hi >| out.txt")[0].write_targets, ["out.txt"]);
+    assert_eq!(parse("cmd &> all.log")[0].write_targets, ["all.log"]);
+    assert_eq!(parse("cmd &>> all.log")[0].write_targets, ["all.log"]);
+    assert_eq!(parse("cmd 1> stdout.log 2> stderr.log")[0].write_targets, ["stdout.log", "stderr.log"]);
+    assert_eq!(parse("> .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("sh -c 'echo x > .env'")[1].write_targets, [".env"]);
+
+    // Ignored targets: /dev/null, fd duplications, input redirections
+    assert!(parse("cmd > /dev/null 2>&1")[0].write_targets.is_empty());
+    assert!(parse("cmd 2>/dev/null >&2")[0].write_targets.is_empty());
+    assert!(parse("cat < .env")[0].write_targets.is_empty());
+
+    // Known file-mutating commands
+    assert_eq!(find(&parse("echo x | tee -a .env other.txt"), "tee").write_targets, [".env", "other.txt"]);
+    assert!(find(&parse("echo x | tee /dev/null -"), "tee").write_targets.is_empty());
+    assert_eq!(parse("sed -i 's/a/b/' .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("sed -i.bak 's/a/b/' a.txt b.txt")[0].write_targets, ["a.txt", "b.txt"]);
+    assert_eq!(parse("sed -i '' 's/a/b/' .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("sed -i -e 's/a/b/' .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("sed --in-place 's/a/b/' .env")[0].write_targets, [".env"]);
+    assert!(parse("sed 's/a/b/' .env")[0].write_targets.is_empty());
+    assert_eq!(parse("cp -f src.txt .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("mv tmp.txt secrets/prod.env")[0].write_targets, ["tmp.txt", "secrets/prod.env"]);
+    assert_eq!(parse("mv .env backup.txt")[0].write_targets, [".env", "backup.txt"]);
+    assert_eq!(parse("mv -t backup .env")[0].write_targets, [".env", "backup/.env"]);
+    assert_eq!(parse("cp prod.json secrets/")[0].write_targets, ["secrets/prod.json", "secrets/"]);
+    assert_eq!(
+        parse("cp a.json prod.json secrets")[0].write_targets,
+        ["secrets/a.json", "secrets/prod.json", "secrets"]
+    );
+    assert_eq!(parse("cp -t secrets a.env b.env")[0].write_targets, ["secrets/a.env", "secrets/b.env"]);
+    assert_eq!(parse("touch -t 202501010000 .env a.txt")[0].write_targets, [".env", "a.txt"]);
+    assert_eq!(parse("truncate -s 0 .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("rm -rf .env lock.yaml")[0].write_targets, [".env", "lock.yaml"]);
+    assert_eq!(parse("unlink .env")[0].write_targets, [".env"]);
+    assert_eq!(parse("dd if=/dev/zero of=.env bs=1 count=1")[0].write_targets, [".env"]);
+    assert!(parse("dd if=a of=/dev/null")[0].write_targets.is_empty());
+
+    // Wrapped mutating command attaches targets to the inner command.
+    let wrapped = parse("sudo tee .env");
+    assert!(wrapped[0].write_targets.is_empty());
+    assert_eq!(wrapped[1].write_targets, [".env"]);
+}
+
+#[test]
+fn input_redirects_are_recorded_as_files_the_command_reads() {
+    let files = |line: &str| -> Vec<Vec<String>> { lex(line).commands.into_iter().map(|c| c.input_files).collect() };
+    assert_eq!(files("grep KEY < .env"), [vec![".env".to_owned()]]);
+    assert_eq!(files("sort <.env >out.txt"), [vec![".env".to_owned()]]);
+    assert_eq!(files("wc -l < a < b"), [vec!["a".to_owned(), "b".to_owned()]]);
+    // Not files: a duplicated descriptor, a here-document, a here-string,
+    // process substitution, and the null device.
+    for line in ["cat <&3", "cat <<EOF\nx\nEOF", "cat <<< text", "diff <(ls a) <(ls b)", "cmd < /dev/null"] {
+        assert!(files(line).iter().all(Vec::is_empty), "{line}: {:?}", files(line));
+    }
+    // An output redirect stays a write target only.
+    let l = lex("echo x > out.txt");
+    assert!(l.commands[0].input_files.is_empty());
+    assert_eq!(l.commands[0].write_targets, ["out.txt"]);
+}
+
+#[test]
+fn a_redirect_after_a_group_does_not_change_how_its_commands_are_classified() {
+    // `(pnpm test) < in.txt` and `(pnpm test) > out.log` used to start a
+    // second pipeline member, which marked the test run as piped and
+    // status-masked and so changed finish-rule evidence.
+    let plain = lex("(pnpm test)").commands;
+    for line in ["(pnpm test) < in.txt", "(pnpm test) > out.log", "(pnpm test) > out.log 2>&1", "(pnpm test) <> io.txt"] {
+        let got = lex(line).commands;
+        assert_eq!(got.len(), plain.len(), "{line}: {got:?}");
+        assert_eq!((got[0].program.as_str(), got[0].piped, got[0].status_masked), ("pnpm", plain[0].piped, plain[0].status_masked), "{line}");
+    }
+    let looped = lex("while read p; do pnpm test \"$p\"; done < pkgs.txt").commands;
+    let test_run = looped.iter().find(|c| c.program == "pnpm").unwrap();
+    let bare = lex("while read p; do pnpm test \"$p\"; done").commands;
+    let bare_run = bare.iter().find(|c| c.program == "pnpm").unwrap();
+    assert_eq!((test_run.piped, test_run.status_masked), (bare_run.piped, bare_run.status_masked));
+    // The file is still recorded, on the last command of the group.
+    assert!(looped.iter().any(|c| c.input_files == ["pkgs.txt"]), "{looped:?}");
+    assert!(lex("(a; b) > out.log").commands.iter().any(|c| c.program == "b" && c.write_targets == ["out.log"]));
+    // `<>` opens for reading and writing.
+    let rw = lex("cat <> .env").commands;
+    assert_eq!((rw[0].input_files.clone(), rw[0].write_targets.clone()), (vec![".env".to_owned()], vec![".env".to_owned()]));
+    // On its own, `> file` is still a write.
+    assert_eq!(lex("> out.txt").commands[0].write_targets, ["out.txt"]);
+
+    // After an operator a redirect opens a command of its own; it does not
+    // reach back to the command before the operator.
+    let after_and = lex("[[ -d src ]] && > src/secret.txt").commands;
+    assert_eq!(after_and.last().unwrap().write_targets, ["src/secret.txt"]);
+    assert!(after_and[0].write_targets.is_empty(), "{after_and:?}");
+    let leading = lex("[[ -f .env ]] && < .env cat").commands;
+    let cat = leading.iter().find(|c| c.program == "cat").expect("cat");
+    assert_eq!(cat.input_files, [".env"]);
+    let moved = lex("cd src && (cd /tmp && true) && > secret.txt echo x").commands;
+    let echo = moved.iter().find(|c| c.program == "echo").expect("echo");
+    assert_eq!((echo.depth, echo.write_targets.clone()), (0, vec!["secret.txt".to_owned()]));
+    assert!(moved.iter().filter(|c| c.program != "echo").all(|c| c.write_targets.is_empty()), "{moved:?}");
+    // And it still counts as a following command for the one before it:
+    // `pnpm test; > out` and `pnpm test | > out` do not leave the test run
+    // looking like the last, unmasked command.
+    for line in ["pnpm test; > /tmp/out.txt", "pnpm test | > /tmp/out.txt"] {
+        let got = lex(line).commands;
+        assert!(got[0].status_masked, "{line}: {got:?}");
+        assert_eq!(got.len(), 2, "{line}");
+    }
+    assert!(lex("pnpm test | > /tmp/out.txt").commands[0].piped);
+
+    // A group whose last command is already full of targets: the group's
+    // own redirect is not lost.
+    let full = format!("(echo x {}) > .env", (0..80).map(|i| format!("> f{i}")).collect::<Vec<_>>().join(" "));
+    assert!(lex(&full).commands.iter().any(|c| c.write_targets.iter().any(|t| t == ".env")), "{:?}", lex(&full).commands);
+
+    // Inside `[[ ... ]]`, `<` and `>` compare; after `]]` they redirect.
+    let test = lex("[[ a < .env ]] && echo hi").commands;
+    assert!(test.iter().all(|c| c.input_files.is_empty() && c.write_targets.is_empty()), "{test:?}");
+    let test = lex("[[ a > .env ]]").commands;
+    assert!(test.iter().all(|c| c.write_targets.is_empty()), "{test:?}");
+    assert_eq!(lex("[[ -f x ]] > out.txt").commands[0].write_targets, ["out.txt"]);
+}

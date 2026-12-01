@@ -730,3 +730,25 @@ fn a_left_out_personal_rule_is_still_told_by_the_hooks_after_a_command() {
     let out = env.tool("s1", "Bash", serde_json::json!({ "command": "ls" }));
     assert!(out.stdout.contains("1 check is invalid and not evaluated") && out.stdout.contains("AGENTS.md"), "{}", out.stdout);
 }
+
+const USER_ENV_READ_MD: &str = "# Me\n\n## no-env-read\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/a.ts\nbad: .env\n```\n";
+
+/// A personal `when: read` rule guards the read tool and shell readers.
+#[test]
+fn a_personal_read_rule_guards_the_read_tool_and_shell_readers() {
+    let env = Env::new("read");
+    env.write("CLAUDE.md", REPO_CLAUDE_MD);
+    env.write(".env", "SECRET=1\n");
+    env.write("src/a.ts", "export {};\n");
+    env.write_home(".agents/AGENTS.md", USER_ENV_READ_MD);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["init", "--yes"]);
+    let path = |rel: &str| env.dir.join(rel).to_str().unwrap().to_owned();
+
+    let read = env.tool("s1", "Read", serde_json::json!({ "file_path": path(".env") }));
+    assert!(is_denied(&read) && read.stdout.contains("no-env-read"), "{}", read.stdout);
+    assert!(is_denied(&env.bash("cat .env")), "a shell reader is covered too");
+    let read = env.tool("s1", "Read", serde_json::json!({ "file_path": path("src/a.ts") }));
+    assert!(!is_denied(&read), "{}", read.stdout);
+    assert!(!is_denied(&env.bash("cat src/a.ts")));
+}

@@ -32,7 +32,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Level, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Level, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -51,6 +51,8 @@ pub const SHELL_TOOL: &str = "run_command";
 /// `AbsolutePath`).
 pub const FILE_TOOLS: [&str; 6] =
     ["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file"];
+/// Tools that read a file path in Antigravity.
+pub const READ_FILE_TOOLS: [&str; 4] = ["read_file", "view_file", "view_file_outline", "view_code_item"];
 /// The value of `--harness` in the handler commands.
 pub const HARNESS_ARG: &str = "antigravity";
 
@@ -117,12 +119,20 @@ pub fn hooks_entry(plan: &Plan, binary: &str, stamp: &str) -> Option<(Value, usi
         entry.insert("SessionStart".into(), flat(HookEventName::SessionStart, START_TIMEOUT_SECS));
         count += 1;
     }
+    let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
     let mut pre = Vec::new();
-    if has(HookEventName::PreToolUse, &["Bash"]) {
-        pre.push(group(HookEventName::PreToolUse, SHELL_TOOL.to_owned()));
-    }
-    if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
-        pre.push(group(HookEventName::PreToolUse, FILE_TOOLS.join("|")));
+    if has_tool {
+        pre.push(group(HookEventName::PreToolUse, ".*".to_owned()));
+    } else {
+        if has(HookEventName::PreToolUse, &["Bash"]) {
+            pre.push(group(HookEventName::PreToolUse, SHELL_TOOL.to_owned()));
+        }
+        if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
+            pre.push(group(HookEventName::PreToolUse, FILE_TOOLS.join("|")));
+        }
+        if has(HookEventName::PreToolUse, &READ_TOOLS) {
+            pre.push(group(HookEventName::PreToolUse, READ_FILE_TOOLS.join("|")));
+        }
     }
     if !pre.is_empty() {
         count += pre.len();

@@ -29,7 +29,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -135,12 +135,19 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str) -> Vec<(&'static str, Val
         })
     };
 
+    let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
     let mut out = Vec::new();
     if has(HookEventName::PreToolUse, &["Bash"]) {
         out.push(("pre_run_command", item("pre_run_command")));
     }
     if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
         out.push(("pre_write_code", item("pre_write_code")));
+    }
+    if has(HookEventName::PreToolUse, &READ_TOOLS) {
+        out.push(("pre_read_code", item("pre_read_code")));
+    }
+    if has_tool {
+        out.push(("pre_mcp_tool_use", item("pre_mcp_tool_use")));
     }
     if has(HookEventName::PostToolUse, &["Bash"]) {
         out.push(("post_run_command", item("post_run_command")));

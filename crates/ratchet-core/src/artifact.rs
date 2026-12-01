@@ -244,7 +244,7 @@ impl CompiledArtifactSet {
                         check: CompiledCheck::Diff(check.clone()),
                     });
                 }
-                Some(ArtifactCheck::Unsupported { .. }) | None => {}
+                Some(ArtifactCheck::Command(_) | ArtifactCheck::Unsupported { .. }) | None => {}
             }
         }
         CompiledArtifactSet { rules }
@@ -347,7 +347,7 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
                     }
                 }
             }
-            Some(ArtifactCheck::Unsupported { .. }) | None => {}
+            Some(ArtifactCheck::Command(_) | ArtifactCheck::Unsupported { .. }) | None => {}
         }
     }
     sort_findings(&mut out);
@@ -375,6 +375,8 @@ mod tests {
             tests: Fixtures::None,
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: crate::types::OpaquePolicy::Allow,
         }
     }
 

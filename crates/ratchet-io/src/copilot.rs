@@ -37,7 +37,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -163,7 +163,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
     if force_session_start || has(HookEventName::SessionStart, &[]) {
         out.push(("sessionStart", item("sessionStart", START_TIMEOUT_SECS)));
     }
-    if has(HookEventName::PreToolUse, &["Bash"]) || has(HookEventName::PreToolUse, &WRITE_TOOLS) {
+    if specs.iter().any(|h| h.event == HookEventName::PreToolUse) {
         out.push(("preToolUse", item("preToolUse", TOOL_TIMEOUT_SECS)));
     }
     if has(HookEventName::PostToolUse, &["Bash"]) {

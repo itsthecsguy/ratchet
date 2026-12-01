@@ -14,12 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use ratchet_core::skill::{
     Block, BlockKind, BlockRule, Code, Compiled, Diagnostic, Entry, Example, Fence, Heading, Pos, ProseLine,
     RuleOrigin, Scenario, Section, SkillFile, When, ADVICE_HEADINGS, ADVICE_MARKER, COMMA_LIST_KEYS,
-    RULE_COMMIT_KEYS, RULE_COMMON_KEYS, RULE_FINISH_KEYS, RULE_INFO, RULE_RUN_KEYS, RULE_WRITE_KEYS, SCENARIO_INFO,
-    SCENARIO_KEYS,
+    RULE_COMMIT_KEYS, RULE_COMMON_KEYS, RULE_FINISH_KEYS, RULE_INFO, RULE_READ_KEYS, RULE_RUN_KEYS,
+    RULE_TOOL_KEYS, RULE_WRITE_KEYS, SCENARIO_INFO, SCENARIO_KEYS,
 };
 use ratchet_core::types::{
-    ActionMatch, ActionSpec, ArtifactCheck, Expect, Fixtures, FreshnessSpec, Kind, Level, LineCheck, Provenance,
-    Rule, RuleSpec, Scope, TraceFixture, TraceStep,
+    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, Expect, Fixtures, FreshnessSpec, Kind, Level, LineCheck,
+    OpaquePolicy, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 
 use crate::{checks, guidance};
@@ -473,7 +473,21 @@ fn block_pos(block: &Block) -> Pos {
 }
 
 /// Keys that may appear once in a rule block.
-const RULE_SINGLE_KEYS: [&str; 9] = ["id", "when", "level", "say", "fix", "reason", "max_level", "pattern", "scoped"];
+const RULE_SINGLE_KEYS: [&str; 13] = [
+    "id",
+    "when",
+    "level",
+    "say",
+    "fix",
+    "reason",
+    "max_level",
+    "on_opaque",
+    "fail_closed",
+    "pattern",
+    "command",
+    "timeout",
+    "scoped",
+];
 /// Keys that may appear once in a scenario block.
 const SCENARIO_SINGLE_KEYS: [&str; 3] = ["name", "task", "timeout"];
 
@@ -489,11 +503,15 @@ fn valid_rule_keys(when: Option<When>) -> Vec<&'static str> {
     match when {
         Some(When::Run) => add(&RULE_RUN_KEYS),
         Some(When::Write) => add(&RULE_WRITE_KEYS),
+        Some(When::Read) => add(&RULE_READ_KEYS),
+        Some(When::Tool) => add(&RULE_TOOL_KEYS),
         Some(When::Commit) => add(&RULE_COMMIT_KEYS),
         Some(When::Finish) => add(&RULE_FINISH_KEYS),
         None => {
             add(&RULE_RUN_KEYS);
             add(&RULE_WRITE_KEYS);
+            add(&RULE_READ_KEYS);
+            add(&RULE_TOOL_KEYS);
             add(&RULE_COMMIT_KEYS);
             add(&RULE_FINISH_KEYS);
         }
@@ -747,13 +765,20 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
     if !had {
         errors.push(e001(file, block_pos(block), "a `when: write` rule needs `deny:` with path globs").with_hint("e.g. `deny: **/pnpm-lock.yaml`"));
     }
+    let mut content_pattern = None;
+    if let Some(entry) = block.first("pattern") {
+        match checks::regex_problem(&entry.value) {
+            Some(why) => errors.push(e001(file, entry.value_pos, format!("`pattern` does not compile: {why}"))),
+            None => content_pattern = Some(entry.value.clone()),
+        }
+    }
     let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let tests = if examples.is_empty() {
         Fixtures::None
     } else {
         Fixtures::Action { matching: texts(examples, true), no_match: texts(examples, false) }
     };
-    let matcher = ActionMatch { write, ..ActionMatch::default() };
+    let matcher = ActionMatch { write, content_pattern, ..ActionMatch::default() };
     Some(Shape {
         kind: Kind::Action,
         spec: RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
@@ -762,11 +787,88 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
     })
 }
 
+fn read_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
+    let had = !list_items(block, "deny").is_empty();
+    let read = glob_items(file, block, "deny", errors);
+    if !had {
+        errors.push(e001(file, block_pos(block), "a `when: read` rule needs `deny:` with path globs").with_hint("e.g. `deny: .env, secrets/**`"));
+    }
+    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let tests = if examples.is_empty() {
+        Fixtures::None
+    } else {
+        Fixtures::Action { matching: texts(examples, true), no_match: texts(examples, false) }
+    };
+    let matcher = ActionMatch { read, ..ActionMatch::default() };
+    Some(Shape {
+        kind: Kind::Action,
+        spec: RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
+        scope,
+        tests,
+    })
+}
+
+fn tool_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
+    let had = !list_items(block, "deny").is_empty();
+    let tool = glob_items(file, block, "deny", errors);
+    if !had {
+        errors.push(e001(file, block_pos(block), "a `when: tool` rule needs `deny:` with tool globs").with_hint("e.g. `deny: mcp__prod__*`"));
+    }
+    let mut pattern = None;
+    if let Some(entry) = block.first("pattern") {
+        match checks::regex_problem(&entry.value) {
+            Some(why) => errors.push(e001(file, entry.value_pos, format!("`pattern` does not compile: {why}"))),
+            None => pattern = Some(entry.value.clone()),
+        }
+    }
+    let tests = if examples.is_empty() {
+        Fixtures::None
+    } else {
+        Fixtures::Action { matching: texts(examples, true), no_match: texts(examples, false) }
+    };
+    let matcher = ActionMatch { tool, pattern, ..ActionMatch::default() };
+    Some(Shape {
+        kind: Kind::Action,
+        spec: RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
+        scope: Scope::default(),
+        tests,
+    })
+}
+
+fn parse_timeout_secs(file: &str, block: &Block, errors: &mut Vec<Diagnostic>) -> Option<u32> {
+    let entry = block.first("timeout")?;
+    match entry.value.parse::<u32>() {
+        Ok(secs) if secs > 0 => Some(secs),
+        _ => {
+            errors.push(e001(
+                file,
+                entry.value_pos,
+                format!("`timeout` must be a positive number of seconds, found `{}`", clip(&entry.value, 40)),
+            ));
+            None
+        }
+    }
+}
+
 fn commit_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
     let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let has_pattern = block.first("pattern").is_some();
+    let has_command = block.first("command").is_some();
+    if has_pattern && has_command {
+        errors.push(e001(file, block_pos(block), "a `when: commit` rule cannot have both `pattern:` and `command:`"));
+        return None;
+    }
+    if let Some(cmd_entry) = block.first("command") {
+        let timeout_secs = parse_timeout_secs(file, block, errors);
+        let check = ArtifactCheck::Command(CommandCheck { command: cmd_entry.value.clone(), timeout_secs });
+        return Some(Shape { kind: Kind::Artifact, spec: RuleSpec::Artifact(check), scope, tests: Fixtures::None });
+    }
+    if let Some(t) = block.first("timeout") {
+        errors.push(e001(file, t.pos, "`timeout` only applies to `command:` rules"));
+    }
     let pattern = match block.first("pattern") {
         None => {
-            errors.push(e001(file, block_pos(block), "a `when: commit` rule needs `pattern:`").with_hint("a regex applied to each added line"));
+            errors.push(e001(file, block_pos(block), "a `when: commit` rule needs `pattern:` or `command:`").with_hint("a regex applied to each added line, or a linter `command:`"));
             String::new()
         }
         Some(entry) => {
@@ -789,8 +891,30 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     for entry in block.values("require") {
         push_unique(&mut commands, &entry.value);
     }
+    let has_command = block.first("command").is_some();
+    if !commands.is_empty() && has_command {
+        errors.push(e001(file, block_pos(block), "a `when: finish` rule cannot have both `require:` and `command:`"));
+        return None;
+    }
+    if let Some(cmd_entry) = block.first("command") {
+        if let Some(s) = block.first("scoped") {
+            errors.push(e001(file, s.pos, "`scoped` only applies to `require:` rules"));
+        }
+        let timeout_secs = parse_timeout_secs(file, block, errors);
+        let paths = glob_items(file, block, "after", errors);
+        let check = ArtifactCheck::Command(CommandCheck { command: cmd_entry.value.clone(), timeout_secs });
+        return Some(Shape {
+            kind: Kind::Artifact,
+            spec: RuleSpec::Artifact(check),
+            scope: Scope { paths, exclude: Vec::new() },
+            tests: Fixtures::None,
+        });
+    }
+    if let Some(t) = block.first("timeout") {
+        errors.push(e001(file, t.pos, "`timeout` only applies to `command:` rules"));
+    }
     if commands.is_empty() {
-        errors.push(e001(file, block_pos(block), "a `when: finish` rule needs `require:`").with_hint("e.g. `require: pnpm test`"));
+        errors.push(e001(file, block_pos(block), "a `when: finish` rule needs `require:` or `command:`").with_hint("e.g. `require: pnpm test`"));
     }
     let mut changed = glob_items(file, block, "after", errors);
     if changed.is_empty() {
@@ -867,7 +991,7 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
     let when = match block.first("when") {
         None => {
             errors.push(
-                e001(path, block_pos(block), "a rule block needs `when:` (run, write, commit or finish)")
+                e001(path, block_pos(block), "a rule block needs `when:` (run, write, read, tool, commit or finish)")
                     .with_hint("or write a full checks.yaml rule starting with `kind:`"),
             );
             None
@@ -878,7 +1002,7 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
                 errors.push(e001(
                     path,
                     entry.value_pos,
-                    format!("unknown `when` value `{}` (valid: run, write, commit, diff, finish)", clip(&entry.value, 40)),
+                    format!("unknown `when` value `{}` (valid: run, write, read, tool, commit, diff, finish)", clip(&entry.value, 40)),
                 ));
             }
             when
@@ -911,11 +1035,42 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
     };
     let level = level_of(path, block, "level", &mut errors);
     let max_level = level_of(path, block, "max_level", &mut errors);
+    let on_opaque = match block.first("on_opaque") {
+        None => OpaquePolicy::Allow,
+        Some(entry) => match OpaquePolicy::parse(&entry.value) {
+            Some(pol) => pol,
+            None => {
+                errors.push(e001(
+                    path,
+                    entry.value_pos,
+                    format!("unknown on_opaque `{}` (valid: allow, ask, deny)", clip(&entry.value, 40)),
+                ));
+                OpaquePolicy::Allow
+            }
+        },
+    };
+    let fail_closed = match block.first("fail_closed") {
+        None => false,
+        Some(entry) => match entry.value.as_str() {
+            "true" | "yes" => true,
+            "false" | "no" => false,
+            other => {
+                errors.push(e001(
+                    path,
+                    entry.value_pos,
+                    format!("`fail_closed` must be `true` or `false`, found `{}`", clip(other, 40)),
+                ));
+                false
+            }
+        },
+    };
     let examples = examples_of(block);
 
     let shape = match when {
         Some(When::Run) => run_shape(path, block, &examples, &mut errors),
         Some(When::Write) => write_shape(path, block, &examples, &mut errors),
+        Some(When::Read) => read_shape(path, block, &examples, &mut errors),
+        Some(When::Tool) => tool_shape(path, block, &examples, &mut errors),
         Some(When::Commit) => commit_shape(path, block, &examples, &mut errors),
         Some(When::Finish) => finish_shape(path, block, &examples, &mut errors),
         None => None,
@@ -926,7 +1081,13 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
     }
     let level = level.unwrap_or(Level::Shadow);
     if let Some(shape) = &shape {
-        if block.first("level").is_some() && level > Level::Shadow && !shape.tests.has_both_polarities() && errors.is_empty() {
+        let is_command_check = matches!(shape.spec, RuleSpec::Artifact(ArtifactCheck::Command(_)));
+        if block.first("level").is_some()
+            && !is_command_check
+            && level > Level::Shadow
+            && !shape.tests.has_both_polarities()
+            && errors.is_empty()
+        {
             let at = block.first("level").map(|e| e.value_pos).unwrap_or_else(|| block_pos(block));
             errors.push(
                 e001(path, at, format!("level `{}` needs at least one `ok:` and one `bad:` example", level.as_str()))
@@ -956,6 +1117,8 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
         tests: shape.tests,
         demote_reason: block.first("reason").map(|e| e.value.clone()),
         max_level,
+        fail_closed,
+        on_opaque,
     };
     // Whatever the checks above let through must still be a rule that
     // checks.yaml would accept.
@@ -1427,6 +1590,26 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
         push_kv(&mut out, "id", &rule.id);
     }
 
+    let push_common_meta = |out: &mut String, rule: &Rule| -> Option<()> {
+        push_kv(out, "level", rule.level.as_str());
+        if let Some(cap) = rule.max_level {
+            push_kv(out, "max_level", cap.as_str());
+        }
+        if let Some(reason) = &rule.demote_reason {
+            if !shorthand_scalar_safe(reason) {
+                return None;
+            }
+            push_kv(out, "reason", reason);
+        }
+        if rule.on_opaque != OpaquePolicy::Allow {
+            push_kv(out, "on_opaque", rule.on_opaque.as_str());
+        }
+        if rule.fail_closed {
+            push_kv(out, "fail_closed", "true");
+        }
+        Some(())
+    };
+
     match &rule.spec {
         RuleSpec::Action(spec) if spec.matcher.is_path_write() => {
             if !spec.suggest.is_empty() {
@@ -1439,23 +1622,62 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             {
                 return None;
             }
-            push_kv(&mut out, "when", "write");
-            push_kv(&mut out, "level", rule.level.as_str());
-            if let Some(cap) = rule.max_level {
-                push_kv(&mut out, "max_level", cap.as_str());
-            }
-            if let Some(reason) = &rule.demote_reason {
-                if !shorthand_scalar_safe(reason) {
+            if let Some(cp) = &spec.matcher.content_pattern {
+                if !shorthand_scalar_safe(cp) {
                     return None;
                 }
-                push_kv(&mut out, "reason", reason);
             }
+            push_kv(&mut out, "when", "write");
+            push_common_meta(&mut out, rule)?;
             push_kv(&mut out, "deny", &spec.matcher.write.join(", "));
+            if let Some(cp) = &spec.matcher.content_pattern {
+                push_kv(&mut out, "pattern", cp);
+            }
             if !rule.scope.paths.is_empty() {
                 push_kv(&mut out, "in", &rule.scope.paths.join(", "));
             }
             if !rule.scope.exclude.is_empty() {
                 push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
+            }
+        }
+        RuleSpec::Action(spec) if spec.matcher.is_path_read() => {
+            if !spec.suggest.is_empty() {
+                return None;
+            }
+            if spec.matcher.read.is_empty()
+                || !spec.matcher.read.iter().all(|g| list_item_safe(g))
+                || !rule.scope.paths.iter().all(|g| list_item_safe(g))
+                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
+            {
+                return None;
+            }
+            push_kv(&mut out, "when", "read");
+            push_common_meta(&mut out, rule)?;
+            push_kv(&mut out, "deny", &spec.matcher.read.join(", "));
+            if !rule.scope.paths.is_empty() {
+                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
+            }
+            if !rule.scope.exclude.is_empty() {
+                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
+            }
+        }
+        RuleSpec::Action(spec) if spec.matcher.is_tool_match() => {
+            if !spec.suggest.is_empty() || !rule.scope.paths.is_empty() || !rule.scope.exclude.is_empty() {
+                return None;
+            }
+            if spec.matcher.tool.is_empty() || !spec.matcher.tool.iter().all(|g| list_item_safe(g)) {
+                return None;
+            }
+            if let Some(pat) = &spec.matcher.pattern {
+                if !shorthand_scalar_safe(pat) {
+                    return None;
+                }
+            }
+            push_kv(&mut out, "when", "tool");
+            push_common_meta(&mut out, rule)?;
+            push_kv(&mut out, "deny", &spec.matcher.tool.join(", "));
+            if let Some(pat) = &spec.matcher.pattern {
+                push_kv(&mut out, "pattern", pat);
             }
         }
         RuleSpec::Action(spec) => {
@@ -1538,16 +1760,7 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             }
 
             push_kv(&mut out, "when", "run");
-            push_kv(&mut out, "level", rule.level.as_str());
-            if let Some(cap) = rule.max_level {
-                push_kv(&mut out, "max_level", cap.as_str());
-            }
-            if let Some(reason) = &rule.demote_reason {
-                if !shorthand_scalar_safe(reason) {
-                    return None;
-                }
-                push_kv(&mut out, "reason", reason);
-            }
+            push_common_meta(&mut out, rule)?;
             if !deny_items.is_empty() {
                 push_kv(&mut out, "deny", &deny_items.join(", "));
             }
@@ -1572,17 +1785,30 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
                 return None;
             }
             push_kv(&mut out, "when", "commit");
-            push_kv(&mut out, "level", rule.level.as_str());
-            if let Some(cap) = rule.max_level {
-                push_kv(&mut out, "max_level", cap.as_str());
-            }
-            if let Some(reason) = &rule.demote_reason {
-                if !shorthand_scalar_safe(reason) {
-                    return None;
-                }
-                push_kv(&mut out, "reason", reason);
-            }
+            push_common_meta(&mut out, rule)?;
             push_kv(&mut out, "pattern", &line.pattern);
+            if !rule.scope.paths.is_empty() {
+                push_kv(&mut out, "in", &rule.scope.paths.join(", "));
+            }
+            if !rule.scope.exclude.is_empty() {
+                push_kv(&mut out, "except", &rule.scope.exclude.join(", "));
+            }
+        }
+        RuleSpec::Artifact(ArtifactCheck::Command(cmd)) => {
+            if !shorthand_scalar_safe(&cmd.command) {
+                return None;
+            }
+            if !rule.scope.paths.iter().all(|g| list_item_safe(g))
+                || !rule.scope.exclude.iter().all(|g| list_item_safe(g))
+            {
+                return None;
+            }
+            push_kv(&mut out, "when", "commit");
+            push_common_meta(&mut out, rule)?;
+            push_kv(&mut out, "command", &cmd.command);
+            if let Some(t) = cmd.timeout_secs {
+                push_kv(&mut out, "timeout", &t.to_string());
+            }
             if !rule.scope.paths.is_empty() {
                 push_kv(&mut out, "in", &rule.scope.paths.join(", "));
             }
@@ -1601,16 +1827,7 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
                 return None;
             }
             push_kv(&mut out, "when", "finish");
-            push_kv(&mut out, "level", rule.level.as_str());
-            if let Some(cap) = rule.max_level {
-                push_kv(&mut out, "max_level", cap.as_str());
-            }
-            if let Some(reason) = &rule.demote_reason {
-                if !shorthand_scalar_safe(reason) {
-                    return None;
-                }
-                push_kv(&mut out, "reason", reason);
-            }
+            push_common_meta(&mut out, rule)?;
             for cmd in &spec.commands {
                 push_kv(&mut out, "require", cmd);
             }
@@ -1918,6 +2135,8 @@ mod tests {
             },
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: OpaquePolicy::Allow,
         };
         let rendered = render_rule_block(&run_rule, Some("pnpm-only"));
         assert!(rendered.starts_with("```rule\nwhen: run\n"), "{rendered}");
@@ -1950,6 +2169,8 @@ mod tests {
             },
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: OpaquePolicy::Allow,
         };
         let rendered = render_rule_block(&write_rule, Some("other-heading"));
         assert!(rendered.contains("id: no-lockfile-edits\n"), "{rendered}");
@@ -1978,6 +2199,8 @@ mod tests {
             },
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: OpaquePolicy::Allow,
         };
         let rendered = render_rule_block(&commit_rule, Some("no-ts-ignore"));
         assert!(rendered.contains("when: commit\n"), "{rendered}");
@@ -2018,6 +2241,8 @@ mod tests {
             ]),
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: OpaquePolicy::Allow,
         };
         let rendered = render_rule_block(&finish_rule, Some("tests-fresh"));
         assert!(rendered.contains("when: finish\n"), "{rendered}");
@@ -2060,6 +2285,8 @@ mod tests {
             ]),
             demote_reason: None,
             max_level: None,
+            fail_closed: false,
+            on_opaque: OpaquePolicy::Allow,
         };
         let rendered = render_rule_block(&diff_rule, Some("migrations-append-only"));
         assert!(rendered.contains("kind: artifact\n"), "{rendered}");

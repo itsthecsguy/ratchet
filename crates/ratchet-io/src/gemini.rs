@@ -52,7 +52,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -71,6 +71,8 @@ pub const HARNESS_ARG: &str = "gemini";
 pub const SHELL_MATCHER: &str = "run_shell_command";
 /// Tool matcher for file writes in Gemini CLI.
 pub const WRITE_MATCHER: &str = "write_file|replace";
+/// Tool matcher for file reads in Gemini CLI.
+pub const READ_MATCHER: &str = "read_file|read_many_files|Read|view_file";
 
 /// Gemini CLI hook timeouts are specified in milliseconds.
 const START_TIMEOUT_MS: u32 = 5_000;
@@ -182,25 +184,47 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
         ));
         count += 1;
     }
-    if has(HookEventName::PreToolUse, &["Bash"]) {
+    let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
+    if has_tool {
         out.push((
             "BeforeTool",
             json!({
-                "matcher": SHELL_MATCHER,
-                "hooks": [handler("ratchet-before-shell", "BeforeTool", TOOL_TIMEOUT_MS)],
+                "matcher": "*",
+                "hooks": [handler("ratchet-before-tool", "BeforeTool", TOOL_TIMEOUT_MS)],
             }),
         ));
         count += 1;
-    }
-    if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
-        out.push((
-            "BeforeTool",
-            json!({
-                "matcher": WRITE_MATCHER,
-                "hooks": [handler("ratchet-before-write", "BeforeTool", TOOL_TIMEOUT_MS)],
-            }),
-        ));
-        count += 1;
+    } else {
+        if has(HookEventName::PreToolUse, &["Bash"]) {
+            out.push((
+                "BeforeTool",
+                json!({
+                    "matcher": SHELL_MATCHER,
+                    "hooks": [handler("ratchet-before-shell", "BeforeTool", TOOL_TIMEOUT_MS)],
+                }),
+            ));
+            count += 1;
+        }
+        if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
+            out.push((
+                "BeforeTool",
+                json!({
+                    "matcher": WRITE_MATCHER,
+                    "hooks": [handler("ratchet-before-write", "BeforeTool", TOOL_TIMEOUT_MS)],
+                }),
+            ));
+            count += 1;
+        }
+        if has(HookEventName::PreToolUse, &READ_TOOLS) {
+            out.push((
+                "BeforeTool",
+                json!({
+                    "matcher": READ_MATCHER,
+                    "hooks": [handler("ratchet-before-read", "BeforeTool", TOOL_TIMEOUT_MS)],
+                }),
+            ));
+            count += 1;
+        }
     }
     if has(HookEventName::PostToolUse, &["Bash"]) {
         out.push((

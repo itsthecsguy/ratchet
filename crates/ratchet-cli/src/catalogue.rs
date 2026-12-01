@@ -472,6 +472,8 @@ impl<'a> Builder<'a> {
                 demote_reason: None,
                 // A hedged sentence allows exceptions: never above `warn`.
                 max_level: hedged.then_some(Level::Warn),
+                fail_closed: false,
+                on_opaque: ratchet_core::types::OpaquePolicy::Allow,
             },
             pack,
             hedged,
@@ -1948,6 +1950,8 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 },
                 demote_reason: None,
                 max_level: None,
+                fail_closed: false,
+                on_opaque: ratchet_core::types::OpaquePolicy::Allow,
             });
             out
         }
@@ -2000,6 +2004,8 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 },
                 demote_reason: None,
                 max_level: None,
+                fail_closed: false,
+                on_opaque: ratchet_core::types::OpaquePolicy::Allow,
             });
             out
         }

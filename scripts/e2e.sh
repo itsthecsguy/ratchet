@@ -841,7 +841,7 @@ Release with `scripts/release.sh`, then run `pnpm run deploy`.
 EOF
 o="$(cd "$repo7" && "$bin" lint 2>&1)"; c=$?
 expect_code "lint: a file with errors" 1 "$c" "$o"
-expect_contains "lint E001 unknown key, with the valid keys" 'CLAUDE.md:23:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, deny, pattern, use)' "$o"
+expect_contains "lint E001 unknown key, with the valid keys" 'CLAUDE.md:23:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, deny, pattern, use)' "$o"
 expect_contains "lint E001 hint" 'hint: did you mean `deny`?' "$o"
 expect_contains "lint E002 duplicate id" 'CLAUDE.md:29:1: error[E002]: rule `pnpm-only` is already defined at CLAUDE.md:6' "$o"
 expect_contains "lint E003 bad example not caught" 'CLAUDE.md:10:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg add ms' "$o"

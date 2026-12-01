@@ -16,7 +16,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -33,6 +33,8 @@ pub const HARNESS_ARG: &str = "codex";
 pub const SHELL_MATCHER: &str = "Bash";
 /// Tool matcher for file writes in Codex CLI.
 pub const WRITE_MATCHER: &str = "Write|Edit|MultiEdit|NotebookEdit|apply_patch";
+/// Tool matcher for file reads in Codex CLI.
+pub const READ_MATCHER: &str = "Read|read_file|view_file|View";
 
 const TOOL_TIMEOUT_SECS: u32 = 5;
 const START_TIMEOUT_SECS: u32 = 5;
@@ -161,25 +163,46 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str) -> (Vec<(&'static str, Va
         out.push(("SessionStart", json!({ "hooks": [handler(HookEventName::SessionStart, START_TIMEOUT_SECS)] })));
         count += 1;
     }
-    if has(HookEventName::PreToolUse, &["Bash"]) {
+    let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
+    if has_tool {
         out.push((
             "PreToolUse",
             json!({
-                "matcher": SHELL_MATCHER,
                 "hooks": [handler(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS)],
             }),
         ));
         count += 1;
-    }
-    if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
-        out.push((
-            "PreToolUse",
-            json!({
-                "matcher": WRITE_MATCHER,
-                "hooks": [handler(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS)],
-            }),
-        ));
-        count += 1;
+    } else {
+        if has(HookEventName::PreToolUse, &["Bash"]) {
+            out.push((
+                "PreToolUse",
+                json!({
+                    "matcher": SHELL_MATCHER,
+                    "hooks": [handler(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS)],
+                }),
+            ));
+            count += 1;
+        }
+        if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
+            out.push((
+                "PreToolUse",
+                json!({
+                    "matcher": WRITE_MATCHER,
+                    "hooks": [handler(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS)],
+                }),
+            ));
+            count += 1;
+        }
+        if has(HookEventName::PreToolUse, &READ_TOOLS) {
+            out.push((
+                "PreToolUse",
+                json!({
+                    "matcher": READ_MATCHER,
+                    "hooks": [handler(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS)],
+                }),
+            ));
+            count += 1;
+        }
     }
     if has(HookEventName::PostToolUse, &["Bash"]) {
         out.push((

@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "globset",
  "regex",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-hook"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ratchet-core",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-io"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ratchet-core",
@@ -264,7 +264,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-modeltest"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ratchet-core",
@@ -277,14 +277,14 @@ dependencies = [
 
 [[package]]
 name = "ratchet-shell"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ratchet-core",
 ]
 
 [[package]]
 name = "ratchet-syntax"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "globset",
  "ratchet-core",

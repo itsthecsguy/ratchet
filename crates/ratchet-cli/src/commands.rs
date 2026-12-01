@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
 use ratchet_core::types::{
-    normalize_deny_subject, ArtifactCheck, Event, EventKind, Expect, Finding, Fixtures, Kind, Level,
-    Plan, Rule, RuleSpec, Waiver, MAX_WAIVER_TTL_SECS,
+    normalize_deny_subject, ArtifactCheck, ChangeSet, Event, EventKind, Expect, Finding, Fixtures, Kind, Level,
+    OpaquePolicy, Plan, Rule, RuleSpec, Waiver, MAX_WAIVER_TTL_SECS,
 };
-use ratchet_core::{action, artifact, freshness};
+use ratchet_core::{action, artifact, freshness, render};
 use ratchet_io::harness::{self, HarnessId};
 use ratchet_io::{backtest, git, githook, paths, plan as plan_io, settings, skills, state};
 use ratchet_syntax::{checks, guidance, skill, weaken};
@@ -103,7 +103,15 @@ pub fn run(command: Command) -> Result<i32> {
             no_hooks,
             harness: harness.as_deref(),
         }),
-        Command::Try { write, json, command } => try_cmd(write.as_deref(), json, &command),
+        Command::Try { write, content, read, tool, args, json, command } => try_cmd(TryOptions {
+            write: write.as_deref(),
+            content: content.as_deref(),
+            read: read.as_deref(),
+            tool: tool.as_deref(),
+            args: args.as_deref(),
+            json,
+            command: &command,
+        }),
         Command::Promote { id, to, suggested } => {
             if suggested {
                 if id.is_some() {
@@ -126,6 +134,7 @@ pub fn run(command: Command) -> Result<i32> {
             clear,
             json,
             command: &command,
+            literal: approve_has_double_dash(&std::env::args().collect::<Vec<_>>()),
         }),
         Command::Status { json, all, since } => status(json, all, since.as_deref()),
         Command::Log { rule, limit, json } => log_events(rule.as_deref(), limit, json),
@@ -628,6 +637,22 @@ fn lex(s: &str) -> Vec<ratchet_core::types::SimpleCommand> {
     ratchet_shell::parse(s)
 }
 
+fn action_example_hit(rule: &Rule, spec: &ratchet_core::types::ActionSpec, s: &str) -> bool {
+    if spec.matcher.is_path_write() {
+        action::rule_matches_write(rule, s)
+    } else if spec.matcher.is_path_read() {
+        action::rule_matches_read(rule, s)
+    } else if spec.matcher.is_tool_match() {
+        let (tool, args) = match s.split_once(char::is_whitespace) {
+            Some((t, a)) => (t, a.trim()),
+            None => (s, ""),
+        };
+        action::rule_matches_tool(rule, tool, args)
+    } else {
+        action::rule_matches_commands(rule, &lex(s))
+    }
+}
+
 /// Runs a rule's inline fixtures through the same matchers the hooks use.
 pub fn run_fixtures(rule: &Rule) -> FixtureOutcome {
     if let RuleSpec::Artifact(ArtifactCheck::Unsupported { check_type }) = &rule.spec {
@@ -644,18 +669,11 @@ pub fn run_fixtures(rule: &Rule) -> FixtureOutcome {
     match (&rule.spec, &rule.tests) {
         (_, Fixtures::None) => return FixtureOutcome::None,
         (RuleSpec::Action(spec), Fixtures::Action { matching, no_match }) => {
-            let hit = |s: &str| {
-                if spec.matcher.is_path_write() {
-                    action::rule_matches_write(rule, s)
-                } else {
-                    action::rule_matches_commands(rule, &lex(s))
-                }
-            };
             for s in matching {
-                expect(hit(s), true, format!("match `{s}`"));
+                expect(action_example_hit(rule, spec, s), true, format!("match `{s}`"));
             }
             for s in no_match {
-                expect(hit(s), false, format!("no_match `{s}`"));
+                expect(action_example_hit(rule, spec, s), false, format!("no_match `{s}`"));
             }
         }
         (RuleSpec::Artifact(ArtifactCheck::Line(_)), Fixtures::Snippets { invalid, valid }) => {
@@ -686,15 +704,15 @@ pub fn run_fixtures(rule: &Rule) -> FixtureOutcome {
 /// Does `rule` catch this one example? The single-example form of
 /// `run_fixtures`, for `ratchet lint` (E003, E004, E005), through the same
 /// matchers the hooks use. `example` is a command line (`when: run`), a
-/// repo-relative path (`when: write`), one line of a file (`when: commit`)
+/// repo-relative path (`when: write` / `when: read`), a tool name (and
+/// optional JSON args) for `when: tool`, one line of a file (`when: commit`),
 /// or a trace in arrow form (`when: finish`, see
 /// `ratchet_syntax::skill::parse_trace`). `None` when the example cannot
-/// be evaluated: an unsupported check type, a diff check (its fixtures are
-/// not single strings), or a trace that does not parse.
+/// be evaluated: an unsupported check type, a diff/command check (its fixtures
+/// are not single strings), or a trace that does not parse.
 pub fn example_hit(rule: &Rule, example: &str) -> Option<bool> {
     match &rule.spec {
-        RuleSpec::Action(spec) if spec.matcher.is_path_write() => Some(action::rule_matches_write(rule, example)),
-        RuleSpec::Action(_) => Some(action::rule_matches_commands(rule, &lex(example))),
+        RuleSpec::Action(spec) => Some(action_example_hit(rule, spec, example)),
         RuleSpec::Artifact(ArtifactCheck::Line(_)) => Some(artifact::line_rule_matches(rule, example)),
         RuleSpec::Artifact(_) => None,
         RuleSpec::Freshness(_) => {
@@ -2551,41 +2569,125 @@ fn join_try_command(parts: &[String]) -> String {
         .join(" ")
 }
 
-fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<i32> {
-    if write.is_none() && command_parts.is_empty() {
-        bail!("specify a shell command or `--write <PATH>`");
+struct TryOptions<'a> {
+    write: Option<&'a str>,
+    content: Option<&'a str>,
+    read: Option<&'a str>,
+    tool: Option<&'a str>,
+    args: Option<&'a str>,
+    json: bool,
+    command: &'a [String],
+}
+
+fn normalize_cli_path(root: &Path, cwd: &Path, raw: &str) -> String {
+    if Path::new(raw).is_absolute() {
+        paths::repo_relative(root, cwd, raw).unwrap_or_else(|| raw.replace('\\', "/"))
+    } else {
+        raw.trim_start_matches("./").replace('\\', "/")
+    }
+}
+
+/// The repo-relative paths a `--write` / `--read` argument names, as the
+/// hook would see a tool call made from `cwd`: as typed, then as resolved
+/// through symlinks. Never empty: a path outside the repository is kept as
+/// written.
+fn cli_path_targets(root: &Path, cwd: &Path, raw: &str) -> Vec<String> {
+    let targets = paths::repo_relative_targets(root, cwd, raw);
+    if targets.is_empty() {
+        vec![normalize_cli_path(root, cwd, raw)]
+    } else {
+        targets
+    }
+}
+
+/// Everything the `PreToolUse` hook would find in one shell line: command
+/// rules, shell write targets against write rules, shell reads against read
+/// rules, and the `on_opaque` policy. `ratchet try` prints it; `ratchet
+/// approve <command>` approves exactly what it names.
+fn shell_line_findings(
+    plan: &Plan,
+    compiled: &action::CompiledActionSet,
+    root: &Path,
+    cwd: &Path,
+    cmd_str: &str,
+) -> (Vec<Finding>, ratchet_shell::Lexed) {
+    let lexed = ratchet_shell::lex(cmd_str);
+    let mut findings = compiled.evaluate_command(&lexed.commands);
+    findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| paths::repo_relative_targets(root, cwd, raw)));
+    if plan.has_read_rules() {
+        let links = paths::LinkChecks::default();
+        findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| links.targets(root, cwd, raw)));
+    }
+    if lexed.is_opaque() {
+        let opaque_level = match plan.effective_opaque_policy() {
+            OpaquePolicy::Allow => None,
+            OpaquePolicy::Ask => Some(Level::Ask),
+            OpaquePolicy::Deny => Some(Level::Enforce),
+        };
+        if let Some(level) = opaque_level {
+            let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
+            findings.push(action::opaque_finding(level, cmd_str, &reasons.join(", ")));
+        }
+    }
+    ratchet_core::types::sort_findings(&mut findings);
+    (findings, lexed)
+}
+
+fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
+    if opts.write.is_none() && opts.read.is_none() && opts.tool.is_none() && opts.command.is_empty() {
+        bail!("specify a shell command, `--write <PATH>`, `--read <PATH>`, or `--tool <NAME>`");
     }
     let root = find_root()?;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
     let loaded = load(&root)?;
     let state_dir = paths::state_dir(&root);
     let overrides = state::load_overrides(&state_dir);
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
-    let (mode, input_str, findings, freshness_matches) = if let Some(raw_path) = write {
+    let (mode, input_str, findings, freshness_matches) = if let Some(raw_path) = opts.write {
         // Read the path as the hook reads a tool call: relative to the
         // current directory, and judged both as typed and as resolved
         // through symlinks.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-        let targets = paths::repo_relative_targets(&root, &cwd, raw_path);
-        let rel = targets.first().cloned().unwrap_or_else(|| raw_path.trim_start_matches("./").replace('\\', "/"));
-        let mut findings = compiled.evaluate_write("Write", &rel);
-        for target in targets.iter().skip(1) {
-            for f in compiled.evaluate_write("Write", target) {
+        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let rel = targets[0].clone();
+        let mut findings: Vec<Finding> = Vec::new();
+        for target in &targets {
+            let mut found = compiled.evaluate_write("Write", target);
+            if let Some(text) = opts.content {
+                found.extend(action::evaluate_write_content(&loaded.plan, "Write", target, text));
+            }
+            for f in found {
                 if !findings.iter().any(|have| have.rule_id == f.rule_id) {
                     findings.push(f);
                 }
             }
         }
+        ratchet_core::types::sort_findings(&mut findings);
         ("write", rel, findings, Vec::new())
+    } else if let Some(raw_path) = opts.read {
+        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let rel = targets[0].clone();
+        let mut findings: Vec<Finding> = Vec::new();
+        for target in &targets {
+            for f in action::evaluate_read(&loaded.plan, "Read", target) {
+                if !findings.iter().any(|have| have.rule_id == f.rule_id) {
+                    findings.push(f);
+                }
+            }
+        }
+        ("read", rel, findings, Vec::new())
+    } else if let Some(tool_name) = opts.tool {
+        let raw_args = opts.args.unwrap_or("{}");
+        let findings = action::evaluate_tool(&loaded.plan, tool_name, raw_args);
+        ("tool", tool_name.to_owned(), findings, Vec::new())
     } else {
-        let cmd_str = join_try_command(command_parts);
-        let commands = ratchet_shell::parse(&cmd_str);
-        let findings = compiled.evaluate_command(&commands);
+        let cmd_str = join_try_command(opts.command);
+        let (findings, lexed) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &cmd_str);
 
         let mut fresh = Vec::new();
         for rule in loaded.plan.rules_of(Kind::Freshness) {
             let Some(spec) = rule.freshness() else { continue };
-            if let Some(run) = freshness::classify_test_run(&commands, &spec.commands) {
+            if let Some(run) = freshness::classify_test_run(&lexed.commands, &spec.commands) {
                 let classification = if run.may_not_run {
                     "conditional test run (may not run)"
                 } else if run.piped {
@@ -2617,10 +2719,24 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
     };
 
     let now = state::now_secs();
-    let tool_kind = if mode == "write" { "write" } else { "bash" };
+    let tool_kind = match mode {
+        "write" => "write",
+        "read" => "read",
+        "tool" => "tool",
+        _ => "bash",
+    };
     let is_waived = |f: &Finding| -> bool {
+        let f_kind = if mode == "command" && f.path.is_some() { "write" } else { tool_kind };
         let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or(&input_str);
-        overrides.waivers.iter().any(|w| w.matches(&f.rule_id, subject, tool_kind, now))
+        let stripped = f
+            .observed
+            .as_deref()
+            .and_then(|o| o.strip_prefix("opaque:").or_else(|| o.strip_prefix("tool:")));
+        overrides.waivers.iter().any(|w| {
+            w.matches(&f.rule_id, subject, f_kind, now)
+                || (f_kind != tool_kind && w.matches(&f.rule_id, subject, tool_kind, now))
+                || stripped.is_some_and(|s| w.matches(&f.rule_id, s, f_kind, now))
+        })
     };
 
     let enforce_count = findings.iter().filter(|f| effective_level(f) == Level::Enforce).count();
@@ -2649,7 +2765,7 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         "allow"
     };
 
-    if json {
+    if opts.json {
         let findings_json: Vec<serde_json::Value> = findings
             .iter()
             .map(|f| {
@@ -2693,10 +2809,11 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         });
         outln!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        let not_run = if mode == "write" {
-            "file not modified"
-        } else {
-            "command not executed"
+        let (target_noun, not_run) = match mode {
+            "write" => ("file write", "file not modified"),
+            "read" => ("file read", "file not read"),
+            "tool" => ("tool call", "tool not invoked"),
+            _ => ("tool call", "command not executed"),
         };
         if findings.is_empty() {
             outln!("allow (no rules matched) [dry-run — {not_run}]");
@@ -2716,22 +2833,17 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
                     outln!("    fix: {fix}");
                 }
             }
-            let verdict_detail = match (decision, mode) {
-                ("deny", "write") => "dry-run — would block file write; file not modified",
-                ("deny", _) => "dry-run — would block tool call; command not executed",
-                ("ask", "write") => "dry-run — would prompt for approval on file write; file not modified",
-                ("ask", _) => "dry-run — would prompt for approval on tool call; command not executed",
-                ("warn", "write") => "dry-run — would warn on file write; file not modified",
-                ("warn", _) => "dry-run — would warn on tool call; command not executed",
-                ("shadow", "write") => "dry-run — would log silently in shadow; file not modified",
-                ("shadow", _) => "dry-run — would log silently in shadow; command not executed",
-                ("allow", "write") => "dry-run — allowed once via ratchet approve; file not modified",
-                ("allow", _) => "dry-run — allowed once via ratchet approve; command not executed",
-                _ => "dry-run — not executed",
+            let action_phrase = match decision {
+                "deny" => format!("would block {target_noun}"),
+                "ask" => format!("would prompt for approval on {target_noun}"),
+                "warn" => format!("would warn on {target_noun}"),
+                "shadow" => "would log silently in shadow".to_string(),
+                "allow" => "allowed once via ratchet approve".to_string(),
+                _ => "not executed".to_string(),
             };
             let ask_part = if ask_count > 0 { format!(" · {ask_count} ask") } else { String::new() };
             outln!(
-                "{decision} ({verdict_detail}; {} matched: {} enforce{ask_part} · {} warn · {} shadow)",
+                "{decision} (dry-run — {action_phrase}; {not_run}; {} matched: {} enforce{ask_part} · {} warn · {} shadow)",
                 plural(findings.len(), "rule", "rules"),
                 enforce_count,
                 warn_count,
@@ -3682,6 +3794,89 @@ struct ApproveOptions<'a> {
     clear: bool,
     json: bool,
     command: &'a [String],
+    /// A `--` came before the command: every word after it is the command.
+    literal: bool,
+}
+
+/// True when `ratchet approve` was given `--` before its first command word
+/// (clap drops the `--`, so the raw arguments are read).
+pub fn approve_has_double_dash(raw_args: &[String]) -> bool {
+    let Some(at) = raw_args.iter().position(|a| a == "approve") else { return false };
+    let mut i = at + 1;
+    while let Some(arg) = raw_args.get(i) {
+        match arg.as_str() {
+            "--" => return true,
+            "--write" | "--rule" | "--ttl" | "--uses" => i += 2,
+            a if a.starts_with('-') => i += 1,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Ratchet's own flags written after a quoted command.
+#[derive(Default)]
+struct TrailingApproveFlags {
+    ttl: Option<String>,
+    uses: Option<u32>,
+    rule: Option<String>,
+    json: bool,
+}
+
+/// `ratchet approve "git push origin main" --uses 1 --ttl 2m`: clap hands
+/// over every word after the first as part of the command. When the command
+/// came as one quoted argument (it contains a space) and everything after it
+/// is one of Ratchet's flags, those are flags. In every other shape the
+/// words are the command, so its own flags survive
+/// (`approve prettier --write a.ts`, `approve eslint src --rule 'quotes: 2'`),
+/// as they do after `--`.
+fn split_trailing_approve_flags(command: &[String], literal: bool) -> Result<(&[String], TrailingApproveFlags)> {
+    let mut flags = TrailingApproveFlags::default();
+    let Some((first, rest)) = command.split_first() else { return Ok((command, flags)) };
+    if literal || rest.is_empty() || !first.contains(char::is_whitespace) {
+        return Ok((command, flags));
+    }
+    let mut i = 0;
+    while i < rest.len() {
+        let (name, inline) = match rest[i].split_once('=') {
+            Some((n, v)) => (n, Some(v.to_owned())),
+            None => (rest[i].as_str(), None),
+        };
+        if name == "--json" && inline.is_none() {
+            flags.json = true;
+            i += 1;
+            continue;
+        }
+        if matches!(name, "--list" | "--clear") {
+            // Ours, but they take no command (clap refuses them before one).
+            bail!("`{name}` cannot be used with a command; run `ratchet approve {name}` on its own");
+        }
+        if !matches!(name, "--ttl" | "--uses" | "--rule") {
+            // Not ours: the words belong to the command after all.
+            return Ok((command, TrailingApproveFlags::default()));
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                rest.get(i).cloned().ok_or_else(|| anyhow!("`{name}` after the command needs a value"))?
+            }
+        };
+        match name {
+            "--ttl" => flags.ttl = Some(value),
+            "--rule" => flags.rule = Some(value),
+            _ => {
+                let n: u32 = value
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=100).contains(n))
+                    .ok_or_else(|| anyhow!("--uses must be a number from 1 to 100 (got `{value}`)"))?;
+                flags.uses = Some(n);
+            }
+        }
+        i += 1;
+    }
+    Ok((&command[..1], flags))
 }
 
 fn format_remaining_secs(secs: u64) -> String {
@@ -3751,58 +3946,116 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
         return Ok(0);
     }
 
+    let (command, trailing) = split_trailing_approve_flags(opts.command, opts.literal)?;
+    let opts = ApproveOptions {
+        ttl: trailing.ttl.as_deref().unwrap_or(opts.ttl),
+        uses: trailing.uses.unwrap_or(opts.uses),
+        rule: trailing.rule.as_deref().or(opts.rule),
+        json: opts.json || trailing.json,
+        command,
+        ..opts
+    };
     let ttl_secs = parse_duration_secs(opts.ttl)?;
     if ttl_secs == 0 || ttl_secs > MAX_WAIVER_TTL_SECS {
         bail!("--ttl must be between 1s and 24h (got `{}`)", opts.ttl);
     }
 
     if let Some(rule_id) = opts.rule {
-        if let Ok(loaded) = load(&root) {
-            if loaded.plan.rule(rule_id).is_none() {
-                return Err(unknown_rule(&loaded.plan, rule_id));
+        if rule_id != "opaque-command" {
+            if let Ok(loaded) = load(&root) {
+                if loaded.plan.rule(rule_id).is_none() {
+                    return Err(unknown_rule(&loaded.plan, rule_id));
+                }
             }
         }
     }
 
-    let (rule_id, subject, tool_kind) = if let Some(raw_path) = opts.write {
+    // What to approve: one `(subject, tool kind)` per blocked thing, in the
+    // exact form the hook will look it up (`action::approval_key`).
+    let mut note: Option<String> = None;
+    let (rule_id, keys): (Option<String>, Vec<(String, String)>) = if let Some(raw_path) = opts.write {
         let p = Path::new(raw_path);
         let rel = if p.is_absolute() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-            paths::repo_relative(&root, &cwd, raw_path)
-                .unwrap_or_else(|| raw_path.replace('\\', "/"))
+            paths::repo_relative(&root, &cwd, raw_path).unwrap_or_else(|| raw_path.replace('\\', "/"))
         } else {
             raw_path.trim_start_matches("./").replace('\\', "/")
         };
         if rel.trim().is_empty() {
             bail!("--write path must not be empty");
         }
-        (opts.rule.map(str::to_owned), normalize_deny_subject(&rel), "write".to_owned())
+        (opts.rule.map(str::to_owned), vec![(normalize_deny_subject(&rel), "write".to_owned())])
     } else if !opts.command.is_empty() {
         let joined = join_try_command(opts.command);
-        let norm = normalize_deny_subject(&joined);
-        if norm.is_empty() {
+        if normalize_deny_subject(&joined).is_empty() {
             bail!("command to approve must not be empty");
         }
-        (opts.rule.map(str::to_owned), norm, "bash".to_owned())
+        // Ask the rules what this command is blocked for, as the hook will.
+        // The blocked thing is often not the line as typed: one command of a
+        // compound line, a word with its quotes removed, or the file a
+        // redirect writes.
+        let mut keys: Vec<(String, String)> = Vec::new();
+        if let Ok(loaded) = load(&root) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+            let compiled = action::CompiledActionSet::new(&loaded.plan);
+            let (findings, _) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &joined);
+            for f in findings.iter().filter(|f| matches!(f.level, Level::Ask | Level::Enforce)) {
+                if opts.rule.is_some_and(|only| only != f.rule_id) {
+                    continue;
+                }
+                let (subject, kind) = action::approval_key(&loaded.plan, f, "bash");
+                let key = (normalize_deny_subject(subject), kind.to_owned());
+                if !key.0.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            note = Some(format!(
+                "note: no rule blocks `{}` as written, so this approval only matches that exact text. If words after the command were meant as Ratchet's flags, quote the command or put the flags first.",
+                render::sanitize(&joined)
+            ));
+            keys.push((normalize_deny_subject(&joined), "bash".to_owned()));
+        }
+        (opts.rule.map(str::to_owned), keys)
     } else {
-        let Some((last_rule, last_detail)) = state::last_blocked_pre_tool_use(&state_dir)? else {
+        let Some(last) = state::last_blocked_call(&state_dir)? else {
             bail!(
                 "no recently blocked command or file write found; pass one explicitly, e.g. `ratchet approve \"npm install lodash\"` or `ratchet approve --write .env`"
             );
         };
-        let resolved_rule = opts.rule.map(str::to_owned).or(last_rule);
-        (resolved_rule, normalize_deny_subject(&last_detail), String::new())
+        // Keep the approval to the kind of call that was blocked last: a
+        // write of `.env` blocked by two rules must not come back as an
+        // approval to read it, and neither must a read blocked a moment
+        // after a write of the same file. Rules of another kind that
+        // blocked the same subject are left out; without a loadable plan
+        // the kind is left open, as before.
+        let mut kind = String::new();
+        if let Ok(loaded) = load(&root) {
+            if let Some(last_kind) = last.last_rule.as_deref().and_then(|rule| action::approval_kind_of_rule(&loaded.plan, rule)) {
+                kind = last_kind.to_owned();
+            }
+        }
+        let kinds = vec![kind];
+        let resolved_rule = opts.rule.map(str::to_owned).or(last.rule_id);
+        let subject = normalize_deny_subject(&last.detail);
+        (resolved_rule, kinds.into_iter().map(|kind| (subject.clone(), kind)).collect())
     };
 
-    let waiver = Waiver {
-        rule_id: rule_id.clone(),
-        subject: subject.clone(),
-        tool_kind: tool_kind.clone(),
-        created_at: now,
-        expires_at: now.saturating_add(ttl_secs),
-        remaining: opts.uses,
-    };
-    state::add_waiver(&state_dir, waiver.clone())?;
+    let mut waivers: Vec<Waiver> = Vec::new();
+    for (subject, tool_kind) in keys {
+        let waiver = Waiver {
+            rule_id: rule_id.clone(),
+            subject,
+            tool_kind,
+            created_at: now,
+            expires_at: now.saturating_add(ttl_secs),
+            remaining: opts.uses,
+        };
+        state::add_waiver(&state_dir, waiver.clone())?;
+        waivers.push(waiver);
+    }
+    let waiver = waivers[0].clone();
 
     if opts.json {
         outln!(
@@ -3815,6 +4068,7 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
                 "remaining": waiver.remaining,
                 "expires_at": waiver.expires_at,
                 "ttl_secs": ttl_secs,
+                "subjects": waivers.iter().map(|w| w.subject.as_str()).collect::<Vec<_>>(),
             }))?
         );
     } else {
@@ -3828,7 +4082,12 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
         if let Some(id) = &waiver.rule_id {
             outln!("  rule     {id}");
         }
-        outln!("  subject  {}", waiver.subject);
+        for w in &waivers {
+            outln!("  subject  {}", w.subject);
+        }
+        if let Some(note) = &note {
+            outln!("{note}");
+        }
         outln!("Next: tell your agent to retry; Ratchet will allow this without disabling the rule.");
     }
     Ok(0)
@@ -4797,6 +5056,189 @@ fn print_finding(f: &Finding, annotate: bool) {
     }
 }
 
+const DEFAULT_CMD_CHECK_TIMEOUT_SECS: u32 = 30;
+const MAX_CMD_CHECK_TIMEOUT_SECS: u32 = 300;
+const MAX_CMD_CHECK_OUTPUT: usize = 4096;
+const MAX_CMD_SNIPPET_BYTES: usize = 240;
+
+fn read_bounded(reader: &mut dyn Read, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max {
+                    let take = n.min(max - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
+    let pick = |raw: &[u8]| -> String {
+        let text = String::from_utf8_lossy(raw);
+        let clean = render::sanitize(&text);
+        clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let err = pick(stderr);
+    let out = pick(stdout);
+    let combined = match (err.is_empty(), out.is_empty()) {
+        (false, false) => format!("{err} | {out}"),
+        (false, true) => err,
+        (true, false) => out,
+        (true, true) => return String::new(),
+    };
+    render::truncate_bytes(&combined, MAX_CMD_SNIPPET_BYTES)
+}
+
+fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet, deadline: Instant) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for rule in plan.rules_of(Kind::Artifact) {
+        let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
+        let in_scope = if rule.scope.paths.is_empty() && rule.scope.exclude.is_empty() {
+            true
+        } else {
+            changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+        };
+        if !in_scope {
+            continue;
+        }
+        let timeout_secs = check.timeout_secs.unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS).clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
+        let cmd_deadline = (Instant::now() + Duration::from_secs(u64::from(timeout_secs))).min(deadline);
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(&check.command);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&check.command);
+            c
+        };
+        cmd.current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                findings.push(command_check_finding(
+                    rule,
+                    format!("failed to run `{}`: {e}", check.command),
+                    format!("{} (spawn error: {e})", check.command),
+                ));
+                continue;
+            }
+        };
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        if let Some(mut r) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let _ = out_tx.send(read_bounded(&mut r, MAX_CMD_CHECK_OUTPUT));
+            });
+        } else {
+            let _ = out_tx.send(Vec::new());
+        }
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        if let Some(mut r) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let _ = err_tx.send(read_bounded(&mut r, MAX_CMD_CHECK_OUTPUT));
+            });
+        } else {
+            let _ = err_tx.send(Vec::new());
+        }
+
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < cmd_deadline => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let drain_budget = Duration::from_millis(50);
+        let stdout = out_rx.recv_timeout(drain_budget).unwrap_or_default();
+        let stderr = err_rx.recv_timeout(drain_budget).unwrap_or_default();
+        let snippet = format_cmd_snippet(&stdout, &stderr);
+
+        if timed_out {
+            let detail = if snippet.is_empty() {
+                format!("timed out after {timeout_secs}s")
+            } else {
+                format!("timed out after {timeout_secs}s: {snippet}")
+            };
+            findings.push(command_check_finding(
+                rule,
+                detail.clone(),
+                format!("{} ({detail})", check.command),
+            ));
+            continue;
+        }
+        let Some(status) = status else {
+            findings.push(command_check_finding(
+                rule,
+                format!("failed while waiting for `{}`", check.command),
+                format!("{} (wait error)", check.command),
+            ));
+            continue;
+        };
+        if status.success() {
+            continue;
+        }
+        let exit_label = match status.code() {
+            Some(code) => format!("exit {code}"),
+            None => "killed by signal".to_string(),
+        };
+        let detail = if snippet.is_empty() {
+            exit_label
+        } else {
+            format!("{exit_label}: {snippet}")
+        };
+        findings.push(command_check_finding(
+            rule,
+            detail.clone(),
+            format!("{} ({detail})", check.command),
+        ));
+    }
+    findings
+}
+
+fn command_check_finding(rule: &Rule, detail: String, observed: String) -> Finding {
+    let base = rule.message.trim();
+    let message = if base.is_empty() {
+        detail
+    } else {
+        format!("{base} ({detail})")
+    };
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Artifact,
+        level: rule.level,
+        message,
+        fix: rule.fix.clone(),
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: Some(observed),
+        heuristic: false,
+    }
+}
+
 fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -4894,6 +5336,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     }
 
     let mut findings = artifact::evaluate_artifacts(&plan, &changes);
+    findings.extend(evaluate_command_checks(&root, &plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     if !json {
         for f in &findings {
@@ -5061,6 +5504,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
     };
     let changes = git::staged_changes(root, deadline)?;
     let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
     let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
@@ -5103,6 +5547,7 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
     };
     let changes = git::session_changes(root, &base, None, deadline)?;
     let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
     let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();

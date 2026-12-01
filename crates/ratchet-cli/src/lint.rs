@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use regex::{Regex, RegexBuilder};
@@ -87,6 +87,22 @@ pub struct LintRunOptions {
     pub show_all_prose: bool,
 }
 
+/// A glob pattern declared in YAML frontmatter (`globs:`, `paths:`, `applyTo:`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FrontmatterGlob {
+    key: String,
+    pattern: String,
+    line: u32,
+    col: u32,
+}
+
+/// Parsed YAML frontmatter summary kept per `LintFile` (avoids storing raw file text).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct FrontmatterData {
+    errors: Vec<Diagnostic>,
+    globs: Vec<FrontmatterGlob>,
+}
+
 /// One file to lint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LintFile {
@@ -112,6 +128,8 @@ pub struct LintFile {
     pub tree_names: BTreeSet<String>,
     /// Raw byte length of the file, used to estimate always-loaded tokens.
     pub raw_bytes: usize,
+    /// Validated frontmatter errors (`E006`) and extracted glob patterns (`W108`).
+    frontmatter: FrontmatterData,
 }
 
 impl LintFile {
@@ -121,7 +139,8 @@ impl LintFile {
         let compiled = if file.blocks.is_empty() { Compiled::default() } else { skill::compile_file(&file) };
         let tree_names = tree_names(&file, text);
         let raw_bytes = text.len();
-        LintFile { file, compiled, root, rel, tree_names, raw_bytes }
+        let frontmatter = parse_frontmatter(path, text);
+        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter }
     }
 }
 
@@ -226,11 +245,54 @@ pub trait RepoFacts: Sync {
     fn list_dir(&self, _root: &Path, _rel: &str) -> Vec<String> {
         Vec::new()
     }
+    /// Repo-relative file paths (`/` separators) for W108 zero-match glob
+    /// checks. `None` when unknown or too large to enumerate (skip W108).
+    fn repo_files(&self, _root: &Path) -> Option<Vec<String>> {
+        None
+    }
+    /// Reads a local source file (capped at 256 KiB) for W103 symbol checks.
+    fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
+        None
+    }
+    /// Environment variable names declared in `.env.example`, `.env.sample`,
+    /// or `.env.template` at `root`, paired with the primary template name.
+    /// `None` when none of those template files exist.
+    fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
+        None
+    }
 }
 
 /// `RepoFacts` over the real filesystem.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DiskFacts;
+
+/// Maximum byte size of a local source file read for W103 symbol checks.
+const MAX_SYMBOL_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum files enumerated for W108 glob matching before treating the repo as
+/// too large to index exhaustively.
+const MAX_REPO_INDEX_FILES: usize = 50_000;
+/// Template filenames consulted for W103 env-var reference checking.
+const ENV_EXAMPLE_FILES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+/// Directories skipped when indexing repository files for W108.
+const REPO_INDEX_SKIP_DIRS: [&str; 17] = [
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "coverage",
+    ".next",
+    ".turbo",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".ratchet",
+];
 
 /// Directories a repository walk never enters.
 const WALK_SKIP_DIRS: [&str; 3] = ["node_modules", "target", ".git"];
@@ -474,6 +536,106 @@ impl RepoFacts for DiskFacts {
         out.sort();
         out
     }
+
+    fn repo_files(&self, root: &Path) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut path = root.to_path_buf();
+        let mut rel = String::new();
+        if !walk_repo_files_dfs(&mut path, &mut rel, &mut out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn read_source_file(&self, root: &Path, rel: &str) -> Option<String> {
+        let path = under_root(root, rel)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SYMBOL_FILE_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn env_example_vars(&self, root: &Path) -> Option<(String, BTreeSet<String>)> {
+        let mut primary: Option<String> = None;
+        let mut vars = BTreeSet::new();
+        for name in ENV_EXAMPLE_FILES {
+            let path = root.join(name);
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() || meta.len() > MAX_SKILL_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if primary.is_none() {
+                primary = Some(name.to_owned());
+            }
+            parse_env_example(&text, &mut vars);
+        }
+        primary.map(|name| (name, vars))
+    }
+}
+
+/// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
+/// is exceeded.
+fn walk_repo_files_dfs(path: &mut PathBuf, rel: &mut String, out: &mut Vec<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(&*path) else { return true };
+    let mut subdirs: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            if !REPO_INDEX_SKIP_DIRS.contains(&name.as_str()) {
+                subdirs.push(name);
+            }
+        } else if kind.is_file() {
+            if out.len() >= MAX_REPO_INDEX_FILES {
+                return false;
+            }
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            out.push(child);
+        }
+    }
+    for name in subdirs {
+        path.push(&name);
+        let prev_len = rel.len();
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        let ok = walk_repo_files_dfs(path, rel, out);
+        rel.truncate(prev_len);
+        path.pop();
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts `KEY=...` environment variable names from `.env.example` /
+/// `.env.sample` / `.env.template` files (including `# OPTIONAL_KEY=...`
+/// commented entries so documented optional variables do not false-positive).
+fn parse_env_example(text: &str, out: &mut BTreeSet<String>) {
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            line = comment.trim_start();
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((lhs, _)) = line.split_once('=') else { continue };
+        let key = lhs.trim();
+        if !key.is_empty()
+            && key.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            out.insert(key.to_owned());
+        }
+    }
 }
 
 /// The explicit targets of a Makefile; `None` when the file can define
@@ -513,6 +675,26 @@ pub fn parse_make_targets(text: &str) -> Option<BTreeSet<String>> {
 }
 
 type PackageInfo = (Option<BTreeSet<String>>, BTreeSet<String>);
+type EnvExampleInfo = (String, BTreeSet<String>);
+type SourceFileCache = BTreeMap<(PathBuf, String), Option<Arc<String>>>;
+
+/// Cached file index for one repository (used by W108).
+struct RepoFileIndex {
+    files: Vec<String>,
+    /// True when the repo contains at least one non-guidance/non-meta file.
+    has_source_files: bool,
+}
+
+fn is_guidance_or_meta_file(rel: &str) -> bool {
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    if skills::classify_guidance(rel).is_some() {
+        return true;
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name == SKILL_FILE_NAME
+        || rel.starts_with(".ratchet/")
+        || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
+}
 
 /// `RepoFacts` answers kept for the run: a guidance file asks the same
 /// questions about its repository many times. Thread-safe so per-file checks
@@ -524,6 +706,9 @@ struct Cached<'a> {
     makefiles: Mutex<BTreeMap<(PathBuf, String), Makefile>>,
     toolchains: Mutex<BTreeMap<PathBuf, Toolchain>>,
     migration_dirs: Mutex<BTreeMap<PathBuf, Vec<String>>>,
+    repo_files: Mutex<BTreeMap<PathBuf, Option<Arc<RepoFileIndex>>>>,
+    source_files: Mutex<SourceFileCache>,
+    env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
 }
 
 impl<'a> Cached<'a> {
@@ -535,7 +720,50 @@ impl<'a> Cached<'a> {
             makefiles: Mutex::default(),
             toolchains: Mutex::default(),
             migration_dirs: Mutex::default(),
+            repo_files: Mutex::default(),
+            source_files: Mutex::default(),
+            env_examples: Mutex::default(),
         }
+    }
+
+    fn repo_files(&self, root: &Path) -> Option<Arc<RepoFileIndex>> {
+        {
+            let guard = self.repo_files.lock().unwrap();
+            if let Some(hit) = guard.get(root) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.repo_files(root).map(|files| {
+            let has_source_files = files.iter().any(|f| !is_guidance_or_meta_file(f));
+            Arc::new(RepoFileIndex { files, has_source_files })
+        });
+        let mut guard = self.repo_files.lock().unwrap();
+        guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+    }
+
+    fn source_file(&self, root: &Path, rel: &str) -> Option<Arc<String>> {
+        let key = (root.to_path_buf(), rel.to_owned());
+        {
+            let guard = self.source_files.lock().unwrap();
+            if let Some(hit) = guard.get(&key) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.read_source_file(root, rel).map(Arc::new);
+        let mut guard = self.source_files.lock().unwrap();
+        guard.entry(key).or_insert_with(|| computed).clone()
+    }
+
+    fn env_example(&self, root: &Path) -> Option<Arc<EnvExampleInfo>> {
+        {
+            let guard = self.env_examples.lock().unwrap();
+            if let Some(hit) = guard.get(root) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.env_example_vars(root).map(Arc::new);
+        let mut guard = self.env_examples.lock().unwrap();
+        guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
     }
 
     fn root_package_info(&self, root: &Path) -> Option<(Option<BTreeSet<String>>, BTreeSet<String>)> {
@@ -1339,6 +1567,8 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>) -> PerF
         0
     };
     diagnostics.extend(file.compiled.diagnostics.iter().cloned());
+    diagnostics.extend(file.frontmatter.errors.iter().cloned());
+    diagnostics.extend(check_dead_globs(file, cached));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
     let visible = visible_prose(&file.file);
@@ -2209,6 +2439,7 @@ pub fn check_unchecked_claims(file: &SkillFile) -> Vec<Diagnostic> {
         rel: None,
         tree_names: BTreeSet::new(),
         raw_bytes: 0,
+        frontmatter: FrontmatterData::default(),
     };
     let tc = Toolchain {
         package_manager: None,
@@ -2893,12 +3124,354 @@ pub fn check_stale_references(file: &LintFile, facts: &dyn RepoFacts) -> Vec<Dia
     stale_references_with_prose(file, &prose_lines, &Cached::new(facts))
 }
 
-fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
-    if file.root.is_none() || file.rel.is_none() {
-        return Vec::new();
+/// Source file extensions checked for stale symbol references (W103).
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "go", "java", "kt", "kts", "rb", "php", "cs",
+    "cpp", "cc", "cxx", "c", "h", "hpp", "swift", "scala", "ex", "exs", "zig", "lua", "sh", "bash", "zsh",
+];
+
+/// Standard library / common external PascalCase types excluded from W103 symbol checks.
+const COMMON_PASCAL_TYPES: &[&str] = &[
+    "HashMap", "BTreeMap", "HashSet", "BTreeSet", "PathBuf", "OsString", "OsStr", "VecDeque", "RefCell", "OnceLock",
+    "AtomicUsize", "AtomicBool", "AtomicU32", "AtomicU64", "AbortController", "EventEmitter", "FormData",
+    "SearchParams", "URLSearchParams", "NextRequest", "NextResponse", "ReactNode", "ReactElement", "TypeError",
+    "RangeError", "SyntaxError", "ReferenceError", "ErrorBoundary", "TypeScript", "JavaScript", "PostgreSQL",
+    "GraphQL", "OpenAI", "GitHub", "GitLab", "MacOS", "WebSocket", "LocalStorage", "SessionStorage", "ReadOnly",
+    "PartialEq", "PartialOrd", "DefaultHasher", "StringBuilder", "ArrayList", "LinkedList", "DateTime",
+];
+
+/// Generic single-word function names excluded even when written with `()`.
+const COMMON_CALL_NAMES: &[&str] = &[
+    "main", "init", "test", "lint", "build", "check", "start", "stop", "open", "read", "write", "save", "load",
+    "send", "emit", "exec", "eval", "exit", "kill", "wait", "sleep", "fetch", "parse", "print", "panic", "todo",
+    "drop", "clone", "copy", "push", "pop", "next", "prev", "keys", "values", "entries", "filter", "reduce", "slice",
+    "splice", "split", "join", "trim", "match", "replace", "search", "sort", "find", "some", "every", "includes",
+    "require", "import", "export", "return", "throw", "catch", "finally", "typeof", "sizeof", "unwrap", "expect",
+    "default", "from", "into", "format", "assert", "debug", "info", "warn", "error", "trace", "super", "self",
+    "this", "render", "close", "flush", "clear", "reset", "abort", "apply", "call", "bind", "then", "done", "fail",
+    "pass", "skip", "only",
+];
+
+/// External module/crate namespaces excluded for `ns::symbol` lookups.
+const EXTERNAL_NS: &[&str] = &[
+    "std", "core", "alloc", "tokio", "serde", "serde_json", "anyhow", "clap", "regex", "tracing", "log", "axum",
+    "actix", "sqlx", "diesel", "hyper", "reqwest", "futures", "chrono", "uuid", "itertools", "rand",
+];
+
+/// Common global/stdlib receivers excluded for `recv.method()` lookups.
+const STDLIB_RECEIVERS: &[&str] = &[
+    "console", "Math", "Object", "Array", "JSON", "Promise", "process", "window", "document", "fs", "path", "os",
+    "sys", "std", "fmt", "http", "vi", "jest", "expect", "test", "it", "describe", "assert", "ctx", "req", "res",
+    "app", "db", "git", "npm", "pnpm", "cargo", "str", "vec", "iter", "self", "this", "super",
+];
+
+/// Prohibition / migration words before a symbol that indicate it is forbidden
+/// or being replaced (so its absence from the target file is expected).
+const SYMBOL_PROHIBITION_WORDS: &[&str] = &[
+    "never", "not", "don't", "doesn't", "mustn't", "shouldn't", "avoid", "forbid", "forbids", "forbidden", "ban",
+    "bans", "banned", "prohibit", "prohibits", "prohibited", "disallow", "disallowed", "without", "instead",
+    "rather", "replace", "replacing", "replaced", "remove", "removing", "removed", "drop", "dropping", "dropped",
+    "migrate", "migrating", "migrated", "deprecate", "deprecated",
+];
+
+/// Well-known standard runtime / CI / Ratchet environment variables that never
+/// need to appear in `.env.example`.
+const STANDARD_ENV_VARS: &[&str] = &[
+    "PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "PWD", "OLDPWD", "TMPDIR", "EDITOR", "VISUAL",
+    "CI", "DEBUG", "VERBOSE", "TZ", "PORT", "HOST", "HOSTNAME",
+    "NODE_ENV", "NODE_OPTIONS", "NODE_PATH", "NPM_TOKEN", "PNPM_HOME",
+    "RUST_LOG", "RUST_BACKTRACE", "RUSTFLAGS", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_MANIFEST_DIR",
+    "GOPATH", "GOROOT", "GOBIN", "CGO_ENABLED", "GOOS", "GOARCH",
+    "PYTHONPATH", "VIRTUAL_ENV", "PIP_INDEX_URL", "UV_CACHE_DIR",
+    "JAVA_HOME", "ANDROID_HOME", "GRADLE_HOME",
+    "GITHUB_ACTIONS", "GITHUB_TOKEN", "GITHUB_WORKSPACE", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REPOSITORY",
+    "GITHUB_ACTOR", "GITHUB_EVENT_NAME", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_STEP_SUMMARY",
+    "GITLAB_CI", "CIRCLECI", "TRAVIS", "BUILDKITE", "VERCEL", "VERCEL_ENV", "VERCEL_URL", "NETLIFY",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
+    "GOOGLE_APPLICATION_CREDENTIALS", "GCP_PROJECT",
+    "DOCKER_HOST", "DOCKER_BUILDKIT", "COMPOSE_PROJECT_NAME",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "COLORTERM",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+    "RATCHET_STATE_DIR", "RATCHET_BIN", "RATCHET_VERSION", "RATCHET_MODEL", "RATCHET_LOG",
+    "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY",
+];
+
+/// Non-env ALL_CAPS tokens (HTTP statuses, SQL terms, encoding names, exit codes).
+const NON_ENV_ALL_CAPS: &[&str] = &[
+    "NOT_FOUND", "BAD_REQUEST", "INTERNAL_SERVER_ERROR", "TOO_MANY_REQUESTS", "SERVICE_UNAVAILABLE",
+    "METHOD_NOT_ALLOWED", "NO_CONTENT", "PRIMARY_KEY", "FOREIGN_KEY", "UTF_8", "ISO_8601", "SHA_256",
+    "HTTP_OK", "HTTP_STATUS", "EXIT_SUCCESS", "EXIT_FAILURE", "EXIT_CLEAN", "EXIT_PROBLEMS",
+];
+
+/// Generic prefixes too common to imply an env-var family by themselves.
+const GENERIC_ENV_PREFIXES: &[&str] = &[
+    "MAX", "MIN", "NEW", "OLD", "USE", "GET", "SET", "HAS", "RUN", "LOG", "APP", "API", "DEV", "ERR", "SQL",
+    "URL", "KEY", "JWT", "SSL", "TLS", "TCP", "UDP", "DNS", "CLI", "GUI", "DOM", "CSS", "SVG", "PDF", "PNG",
+    "JPG", "CSV", "XML", "TXT", "HTTP", "UTF", "ISO", "SHA", "EXIT",
+];
+
+fn is_source_file_path(token: &str) -> bool {
+    let trimmed = token.trim_end_matches('/');
+    let Some((_, ext)) = trimmed.rsplit_once('.') else { return false };
+    SOURCE_EXTENSIONS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
+}
+
+fn resolve_existing_source_file(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<String> {
+    if !is_source_file_path(token) {
+        return None;
     }
+    let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
+    let all = bases(rel);
+    let search: &[String] = if describes_repo(rel) { &all } else { &all[..all.len().min(1)] };
+    for base in search {
+        if let Some(joined) = join_rel(base, token) {
+            if !joined.is_empty() && facts.path_exists(root, &joined) {
+                return Some(joined);
+            }
+        }
+    }
+    None
+}
+
+fn prohibited_symbol_context(line: &str, at: usize) -> bool {
+    let clause = stance_clause_before(line, at.min(line.len())).to_ascii_lowercase();
+    clause
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .any(|w| SYMBOL_PROHIBITION_WORDS.contains(&w))
+}
+
+/// Extracts `(search_ident, display_ident)` when `span` looks like a concrete
+/// source-code symbol (`createBillingClient()`, `useAuthSession`, `parse_config`,
+/// `BillingClient`, `BillingService::create_client()`).
+fn extract_symbol_candidate(span: &str) -> Option<(&str, &str)> {
+    let raw = span.trim().trim_end_matches(['.', ',', ';', ':']);
+    if raw.is_empty() || raw.contains(['/', '\\']) {
+        return None;
+    }
+    let (callee, is_call) = if let Some(paren) = raw.find('(') {
+        if !raw.ends_with(')') || raw.contains('\n') {
+            return None;
+        }
+        (&raw[..paren], true)
+    } else {
+        (raw, false)
+    };
+    if callee.is_empty() || callee.contains(char::is_whitespace) {
+        return None;
+    }
+    let ident = if callee.contains("::") {
+        let mut parts = callee.split("::");
+        let first = parts.next()?;
+        if EXTERNAL_NS.contains(&first) {
+            return None;
+        }
+        let last = callee.rsplit("::").next()?;
+        if !callee.split("::").all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return None;
+        }
+        last
+    } else if let Some((recv, method)) = callee.rsplit_once('.') {
+        if !is_call || recv.is_empty() || recv.contains('.') || STDLIB_RECEIVERS.contains(&recv) {
+            return None;
+        }
+        if !recv.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        method
+    } else {
+        callee
+    };
+
+    if ident.len() < 4 || ident.starts_with("__") {
+        return None;
+    }
+    let bytes = ident.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    // Exclude ALL_CAPS constants/env vars/HTTP methods.
+    if bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_') {
+        return None;
+    }
+
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let is_camel = bytes[0].is_ascii_lowercase() && has_upper;
+    let is_snake = ident.contains('_') && has_lower && !ident.starts_with('_') && !ident.ends_with('_');
+    let is_multi_pascal = bytes[0].is_ascii_uppercase()
+        && has_lower
+        && bytes
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+        && !COMMON_PASCAL_TYPES.contains(&ident);
+
+    if is_camel || is_snake || is_multi_pascal {
+        return Some((ident, ident));
+    }
+    if is_call && has_lower && !COMMON_CALL_NAMES.contains(&ident) {
+        return Some((ident, ident));
+    }
+    None
+}
+
+/// Fast word-boundary identifier lookup in a source file.
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let start = from + pos;
+        let end = start + nb.len();
+        let left_ok = start == 0 || !is_ident(hb[start - 1]);
+        let right_ok = end == hb.len() || !is_ident(hb[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn is_env_var_name(tok: &str) -> bool {
+    if tok.len() < 5 || !tok.contains('_') || tok.starts_with('_') || tok.ends_with('_') {
+        return false;
+    }
+    let bytes = tok.as_bytes();
+    if !bytes[0].is_ascii_uppercase()
+        || !bytes.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return false;
+    }
+    let mut segments = 0usize;
+    let mut alpha_segments = 0usize;
+    for (idx, seg) in tok.split('_').enumerate() {
+        if seg.is_empty() {
+            return false;
+        }
+        if idx == 0 && seg.len() < 2 {
+            return false;
+        }
+        segments += 1;
+        if seg.bytes().any(|b| b.is_ascii_uppercase()) {
+            alpha_segments += 1;
+        }
+    }
+    segments >= 2 && alpha_segments >= 2
+}
+
+fn is_placeholder_or_non_env(var: &str) -> bool {
+    if STANDARD_ENV_VARS.contains(&var) || NON_ENV_ALL_CAPS.contains(&var) {
+        return true;
+    }
+    ["YOUR_", "MY_", "EXAMPLE_", "SAMPLE_", "FAKE_", "DUMMY_", "FOO_", "BAR_", "PLACEHOLDER_", "XXX_"]
+        .iter()
+        .any(|p| var.starts_with(p))
+}
+
+/// Extracts `(var_name, explicit_env_syntax)` from a backticked span.
+fn extract_env_var_candidate(span: &str) -> Option<(&str, bool)> {
+    let trimmed = span.trim().trim_end_matches(['.', ',', ';', ':']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("export ") {
+        let tok = rest.split_whitespace().next()?;
+        let lhs = tok.split_once('=').map(|(l, _)| l).unwrap_or(tok);
+        return is_env_var_name(lhs).then_some((lhs, true));
+    }
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let mut explicit = false;
+    let mut tok = trimmed;
+    if let Some(rest) = tok.strip_prefix('$') {
+        explicit = true;
+        tok = rest.strip_prefix('{').and_then(|s| s.strip_suffix('}')).unwrap_or(rest);
+    } else if let Some((lhs, _)) = tok.split_once('=') {
+        explicit = true;
+        tok = lhs;
+    }
+    is_env_var_name(tok).then_some((tok, explicit))
+}
+
+fn line_has_env_context(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains(".env")
+        || lower.contains("process.env")
+        || lower.contains("std::env")
+        || lower.contains("os.environ")
+        || lower.contains("os.getenv")
+        || lower.contains("dotenv")
+        || lower.contains("env-var")
+        || lower.contains("env_var")
+        || lower.contains("envvar")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| matches!(w, "env" | "environment" | "variable" | "variables" | "vars" | "export"))
+}
+
+fn shares_env_prefix(var: &str, catalog: &BTreeSet<String>) -> bool {
+    let Some((prefix, _)) = var.split_once('_') else { return false };
+    if prefix.len() < 3 || GENERIC_ENV_PREFIXES.contains(&prefix) {
+        return false;
+    }
+    let with_sep = format!("{prefix}_");
+    catalog.iter().any(|k| k.starts_with(&with_sep))
+}
+
+/// Extracts `(byte_offset, raw_target)` of markdown link targets on `line` for
+/// local source-file association in W103 symbol checks.
+fn markdown_link_source_files<'a>(
+    line: &'a str,
+    file: &LintFile,
+    facts: &dyn RepoFacts,
+) -> Vec<(usize, &'a str, String)> {
+    let mut out = Vec::new();
+    if !line.contains("](") {
+        return out;
+    }
+    let masked = mask_code(line);
+    let bytes = masked.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b']' && bytes.get(i + 1) == Some(&b'(') {
+            let start = i + 2;
+            if let Some(close_rel) = masked[start..].find(')') {
+                let raw = line[start..start + close_rel].trim();
+                let raw = raw.split_whitespace().next().unwrap_or("");
+                let clean = raw.trim_matches(['<', '>']);
+                let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
+                if let Some(tok) = path_token(path_part) {
+                    if let Some(resolved) = resolve_existing_source_file(file, facts, tok) {
+                        out.push((start, tok, resolved));
+                    }
+                }
+                i = start + close_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
+    let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
+        return Vec::new();
+    };
     let facts = cached.inner;
-    let rel = file.rel.as_deref().unwrap_or("");
     if is_specimen(rel) {
         return Vec::new();
     }
@@ -2908,7 +3481,11 @@ fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Ca
         if !line.text.as_bytes().contains(&b'`') {
             continue;
         }
-        for (at, span) in code_spans(&line.text) {
+        let spans = code_spans(&line.text);
+        let mut source_files: Vec<(usize, &str, String)> = Vec::new();
+        let mut path_span_offsets: Vec<usize> = Vec::new();
+
+        for &(at, span) in &spans {
             let lead = span.len() - span.trim_start().len();
             let pos = Pos::new(line.line, col_at(&line.text, at + lead));
             if span.trim().contains(char::is_whitespace) {
@@ -2928,12 +3505,106 @@ fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Ca
                         }
                     }
                 }
-            } else if let Some(token) = path_token(span).filter(|_| !illustrative(&line.text, at.saturating_sub(1))) {
-                if let Some(mut d) = stale_path(file, facts, token) {
-                    d.line = pos.line;
-                    d.col = pos.col;
-                    out.push(d);
+            } else if let Some(token) = path_token(span) {
+                path_span_offsets.push(at);
+                if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
+                    source_files.push((at, token, resolved));
+                } else if !illustrative(&line.text, at.saturating_sub(1)) {
+                    if let Some(mut d) = stale_path(file, facts, token) {
+                        d.line = pos.line;
+                        d.col = pos.col;
+                        out.push(d);
+                    }
                 }
+            }
+        }
+
+        // Also associate local source files referenced via markdown links on the same line.
+        source_files.extend(markdown_link_source_files(&line.text, file, facts));
+
+        let mut masked_line: Option<String> = None;
+
+        // Gap 4a: Stale symbol in an existing local source file mentioned on the same line.
+        if !source_files.is_empty() {
+            let loaded: Vec<(usize, &str, Option<Arc<String>>)> = source_files
+                .iter()
+                .map(|(off, tok, resolved)| (*off, *tok, cached.source_file(root, resolved)))
+                .collect();
+            let all_readable = loaded.iter().all(|(_, _, content)| content.is_some());
+            if all_readable {
+                let masked = masked_line.get_or_insert_with(|| mask_code(&line.text)).as_str();
+                for &(at, span) in &spans {
+                    if path_span_offsets.contains(&at) {
+                        continue;
+                    }
+                    if illustrative(masked, at.saturating_sub(1))
+                        || prohibited_symbol_context(masked, at.saturating_sub(1))
+                    {
+                        continue;
+                    }
+                    let Some((search_ident, display_ident)) = extract_symbol_candidate(span) else {
+                        continue;
+                    };
+                    let found_any = loaded
+                        .iter()
+                        .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, search_ident)));
+                    if !found_any {
+                        let nearest_file = loaded
+                            .iter()
+                            .min_by_key(|(off, _, _)| off.abs_diff(at))
+                            .map(|(_, tok, _)| *tok)
+                            .unwrap_or("");
+                        let lead = span.len() - span.trim_start().len();
+                        let pos = Pos::new(line.line, col_at(&line.text, at + lead));
+                        out.push(
+                            Diagnostic::new(
+                                Code::W103,
+                                &file.file.path,
+                                pos,
+                                format!("symbol `{display_ident}` not found in `{nearest_file}`"),
+                            )
+                            .with_hint(format!("update the symbol name or check `{nearest_file}`")),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Gap 4b: Stale env-var reference against `.env.example` / `.env.sample` / `.env.template`.
+        if commands {
+            let mut env_ctx: Option<bool> = None;
+            for &(at, span) in &spans {
+                let Some((var, explicit)) = extract_env_var_candidate(span) else { continue };
+                if is_placeholder_or_non_env(var) {
+                    continue;
+                }
+                let masked = masked_line.get_or_insert_with(|| mask_code(&line.text)).as_str();
+                if illustrative(masked, at.saturating_sub(1)) {
+                    continue;
+                }
+                let Some(catalog_arc) = cached.env_example(root) else { break };
+                let (template_name, catalog) = catalog_arc.as_ref();
+                if catalog.is_empty() || catalog.contains(var) {
+                    continue;
+                }
+                let has_ctx = explicit
+                    || *env_ctx.get_or_insert_with(|| line_has_env_context(&line.text))
+                    || shares_env_prefix(var, catalog);
+                if !has_ctx {
+                    continue;
+                }
+                let lead = span.len() - span.trim_start().len();
+                let pos = Pos::new(line.line, col_at(&line.text, at + lead));
+                let d = Diagnostic::new(
+                    Code::W103,
+                    &file.file.path,
+                    pos,
+                    format!("env var `{var}` is not declared in `{template_name}`"),
+                );
+                out.push(match nearest(var, catalog.iter()) {
+                    Some(close) => d.with_hint(format!("did you mean `{close}`?")),
+                    None => d.with_hint(format!("add `{var}` to `{template_name}` or update the reference")),
+                });
             }
         }
     }
@@ -3751,6 +4422,1220 @@ fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTreeMap<usize, 
 }
 
 // ---------------------------------------------------------------------------
+// E006 & W108: YAML frontmatter validation and zero-match glob detection
+// ---------------------------------------------------------------------------
+
+fn is_skill_md_path(path: &str) -> bool {
+    path.rsplit('/').next().unwrap_or(path) == SKILL_FILE_NAME
+}
+
+fn is_glob_frontmatter_key(key: &str) -> bool {
+    matches!(key, "globs" | "paths" | "applyTo")
+}
+
+/// Strips a trailing `# comment` from a YAML value when preceded by whitespace
+/// and outside single/double quotes.
+fn strip_yaml_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return raw[..i].trim_end();
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    raw.trim_end()
+}
+
+/// Parses a YAML top-level mapping key (`key:` or `"key":` or `'key':`),
+/// returning `(unquoted_key, rest_after_colon, value_byte_offset_in_line)`.
+fn parse_yaml_top_key(line: &str) -> Option<(String, &str, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' || bytes[0] == b'\'' {
+        let quote = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                if quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                let key = &line[1..i];
+                let after_q = &line[i + 1..];
+                let ws = after_q.len() - after_q.trim_start_matches(' ').len();
+                let rest = &after_q[ws..];
+                if let Some(after_colon) = rest.strip_prefix(':') {
+                    if after_colon.is_empty() || after_colon.starts_with([' ', '\t']) {
+                        let key_str = key.trim();
+                        if key_str.is_empty() {
+                            return None;
+                        }
+                        let val_off = i + 1 + ws + 1;
+                        return Some((key_str.to_owned(), after_colon, val_off));
+                    }
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    // Plain key: find first `:` followed by whitespace or end-of-line.
+    for (idx, b) in bytes.iter().enumerate() {
+        if *b == b':' && (idx + 1 == bytes.len() || matches!(bytes[idx + 1], b' ' | b'\t')) {
+            let key = line[..idx].trim_end();
+            if key.is_empty() {
+                return None;
+            }
+            // Plain frontmatter keys must be clean YAML key tokens (no spaces, no leading indicator chars).
+            if !key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/'))
+                || matches!(key.as_bytes()[0], b'-' | b'.')
+            {
+                return None;
+            }
+            return Some((key.to_owned(), &line[idx + 1..], idx + 1));
+        }
+    }
+    None
+}
+
+fn is_block_scalar_header(val: &str) -> bool {
+    let mut chars = val.chars();
+    let Some(first) = chars.next() else { return false };
+    if first != '|' && first != '>' {
+        return false;
+    }
+    let rest: String = chars.collect();
+    if rest.is_empty() {
+        return true;
+    }
+    // Optional chomping indicator (`-` or `+`) and/or single indent digit (`1`..=`9`).
+    let mut saw_chomp = false;
+    let mut saw_digit = false;
+    for c in rest.chars() {
+        if matches!(c, '-' | '+') && !saw_chomp {
+            saw_chomp = true;
+        } else if ('1'..='9').contains(&c) && !saw_digit {
+            saw_digit = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Inspects a quoted scalar starting with `quote` (`"` or `'`).
+/// Returns `Ok(Some((unquoted, trailing)))` when closed on the same line,
+/// `Ok(None)` when unclosed on this line (potential multi-line quoted scalar).
+fn scan_quoted_scalar(val: &str, quote: char) -> Option<(String, &str)> {
+    let bytes = val.as_bytes();
+    let q = quote as u8;
+    let mut i = 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if q == b'"' && bytes[i] == b'\\' {
+            if let Some(&next) = bytes.get(i + 1) {
+                match next {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    _ => {
+                        out.push('\\');
+                        out.push(next as char);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            return None;
+        }
+        if bytes[i] == q {
+            if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                out.push('\'');
+                i += 2;
+                continue;
+            }
+            return Some((out, &val[i + 1..]));
+        }
+        let ch = val[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Updates flow collection bracket/brace nesting depth across `text` outside quotes.
+/// Returns `Err(())` on unmatched closing `]` / `}`.
+fn update_flow_depth(text: &str, mut depth: usize) -> Result<usize, ()> {
+    let bytes = text.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => {
+                    depth = depth.checked_sub(1).ok_or(())?;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Ok(depth)
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(first) = trimmed.chars().next().filter(|c| *c == '"' || *c == '\'') {
+        if let Some((inner, trailing)) = scan_quoted_scalar(trimmed, first) {
+            if trailing.trim().is_empty() {
+                return inner;
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Splits a comma-separated glob list outside `{...}` brace groups and quotes.
+fn split_glob_items(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed, "[]" | "null" | "~") {
+        return Vec::new();
+    }
+    // Strip outer flow array brackets `[...]` or outer quotes around the full list.
+    let inner = if let Some(s) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        s.to_owned()
+    } else {
+        unquote_yaml_scalar(trimmed)
+    };
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut brace_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                cur.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            } else {
+                let ch = inner[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    cur.push('\'');
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            } else {
+                let ch = inner[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'{' => {
+                    brace_depth += 1;
+                    cur.push('{');
+                }
+                b'}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    cur.push('}');
+                }
+                b',' if brace_depth == 0 => {
+                    let item = unquote_yaml_scalar(&cur);
+                    if !item.is_empty() {
+                        out.push(item);
+                    }
+                    cur.clear();
+                }
+                _ => {
+                    let ch = inner[i..].chars().next().unwrap();
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    let item = unquote_yaml_scalar(&cur);
+    if !item.is_empty() {
+        out.push(item);
+    }
+    out
+}
+
+fn has_unquoted_colon_space(plain: &str) -> bool {
+    let bytes = plain.as_bytes();
+    if bytes.ends_with(b":") {
+        return true;
+    }
+    bytes.windows(2).any(|w| w[0] == b':' && matches!(w[1], b' ' | b'\t'))
+}
+
+/// Validates YAML frontmatter (E006) and extracts `globs:` / `paths:` / `applyTo:`
+/// patterns (for W108).
+fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let lines: Vec<&str> = text
+        .split_inclusive('\n')
+        .map(|l| l.strip_suffix('\n').unwrap_or(l).strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let Some(first) = lines.first() else {
+        return FrontmatterData::default();
+    };
+    if first.trim_end() != "---" {
+        return FrontmatterData::default();
+    }
+
+    let close_idx = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, l)| matches!(l.trim_end(), "---" | "..."))
+        .map(|(i, _)| i);
+
+    let Some(close_idx) = close_idx else {
+        return FrontmatterData {
+            errors: vec![Diagnostic::new(
+                Code::E006,
+                path,
+                Pos::new(1, 1),
+                "unclosed YAML frontmatter block (missing closing `---`)",
+            )
+            .with_hint("add a closing `---` line at the end of the frontmatter block")],
+            globs: Vec::new(),
+        };
+    };
+
+    let mut errors = Vec::new();
+    let mut globs = Vec::new();
+    let mut seen_keys: BTreeMap<String, u32> = BTreeMap::new();
+    let mut key_has_value: BTreeMap<String, bool> = BTreeMap::new();
+    let mut current_key: Option<(String, u32)> = None;
+    let mut current_key_inline_empty = false;
+    let mut in_block_scalar = false;
+    let mut in_quoted_multiline: Option<(char, u32)> = None;
+    let mut flow_depth = 0usize;
+    let mut flow_open_line = 0u32;
+    let mut flow_open_col = 1u32;
+    let mut flow_accum = String::new();
+    let mut has_parse_error = false;
+
+    for (idx, &raw_line) in lines[1..close_idx].iter().enumerate() {
+        let line_no = (idx + 2) as u32;
+        if raw_line.starts_with('\t') {
+            errors.push(
+                Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(line_no, 1),
+                    "invalid YAML frontmatter: tabs are not allowed for indentation",
+                )
+                .with_hint("replace leading tabs with spaces"),
+            );
+            has_parse_error = true;
+            continue;
+        }
+        let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = raw_line[indent..].trim_end();
+
+        if in_block_scalar {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if indent > 0 {
+                if let Some((ref k, _)) = current_key {
+                    key_has_value.insert(k.clone(), true);
+                }
+                continue;
+            }
+            in_block_scalar = false;
+        }
+
+        if let Some((q, _open_line)) = in_quoted_multiline {
+            // Look for matching closing quote on this continuation line.
+            let fake = format!("{q}{trimmed}");
+            if let Some((_, trailing)) = scan_quoted_scalar(&fake, q) {
+                in_quoted_multiline = None;
+                let rest = strip_yaml_inline_comment(trailing).trim();
+                if !rest.is_empty() {
+                    errors.push(Diagnostic::new(
+                        Code::E006,
+                        path,
+                        Pos::new(line_no, indent as u32 + 1),
+                        "malformed YAML frontmatter: unexpected content after closing quote",
+                    ));
+                    has_parse_error = true;
+                }
+                if let Some((ref k, _)) = current_key {
+                    key_has_value.insert(k.clone(), true);
+                }
+            }
+            continue;
+        }
+
+        if flow_depth > 0 {
+            let clean = strip_yaml_inline_comment(trimmed);
+            match update_flow_depth(clean, flow_depth) {
+                Ok(next) => {
+                    flow_depth = next;
+                    if let Some((ref k, _)) = current_key {
+                        if is_glob_frontmatter_key(k) {
+                            flow_accum.push(' ');
+                            flow_accum.push_str(clean);
+                            if flow_depth == 0 {
+                                for pat in split_glob_items(&flow_accum) {
+                                    globs.push(FrontmatterGlob {
+                                        key: k.clone(),
+                                        pattern: pat,
+                                        line: flow_open_line,
+                                        col: flow_open_col,
+                                    });
+                                }
+                                flow_accum.clear();
+                            }
+                        }
+                        if !clean.trim_matches(['[', ']', '{', '}', ',', ' ']).is_empty() {
+                            key_has_value.insert(k.clone(), true);
+                        }
+                    }
+                }
+                Err(()) => {
+                    errors.push(Diagnostic::new(
+                        Code::E006,
+                        path,
+                        Pos::new(line_no, indent as u32 + 1),
+                        "malformed YAML frontmatter: unmatched closing bracket or brace",
+                    ));
+                    flow_depth = 0;
+                    flow_accum.clear();
+                    has_parse_error = true;
+                }
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if indent == 0 {
+            // YAML allows indent-0 block sequence items immediately under an empty-value key.
+            if trimmed == "-" || trimmed.starts_with("- ") {
+                if let Some((ref k, _)) = current_key {
+                    if current_key_inline_empty {
+                        let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                        let item = strip_yaml_inline_comment(item_raw).trim();
+                        if !item.is_empty() {
+                            if let Some(q) = item.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                                if scan_quoted_scalar(item, q).is_none() {
+                                    errors.push(Diagnostic::new(
+                                        Code::E006,
+                                        path,
+                                        Pos::new(line_no, 1),
+                                        "malformed YAML frontmatter: unclosed quoted string",
+                                    ));
+                                    has_parse_error = true;
+                                    continue;
+                                }
+                            }
+                            key_has_value.insert(k.clone(), true);
+                            if is_glob_frontmatter_key(k) {
+                                let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
+                                for pat in split_glob_items(item) {
+                                    globs.push(FrontmatterGlob {
+                                        key: k.clone(),
+                                        pattern: pat,
+                                        line: line_no,
+                                        col: item_col,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                errors.push(Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(line_no, 1),
+                    "invalid YAML frontmatter: expected a `key: value` mapping entry, found sequence item",
+                ));
+                has_parse_error = true;
+                continue;
+            }
+
+            let Some((key, after_colon, val_off)) = parse_yaml_top_key(trimmed) else {
+                errors.push(Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(line_no, 1),
+                    format!("malformed YAML frontmatter line: `{}`", clip(trimmed, 80)),
+                ));
+                has_parse_error = true;
+                continue;
+            };
+
+            if let Some(&first_line) = seen_keys.get(&key) {
+                errors.push(
+                    Diagnostic::new(
+                        Code::E006,
+                        path,
+                        Pos::new(line_no, 1),
+                        format!("duplicate frontmatter key `{key}` (first defined at line {first_line})"),
+                    )
+                    .with_hint(format!("remove or merge the duplicate `{key}` key")),
+                );
+            } else {
+                seen_keys.insert(key.clone(), line_no);
+            }
+
+            let after_trimmed_start = after_colon.trim_start();
+            let val_col = col_at(raw_line, val_off + (after_colon.len() - after_trimmed_start.len()));
+            let val = strip_yaml_inline_comment(after_trimmed_start).trim();
+
+            current_key = Some((key.clone(), line_no));
+            if val.is_empty() {
+                current_key_inline_empty = true;
+                key_has_value.entry(key).or_insert(false);
+            } else if is_block_scalar_header(val) {
+                current_key_inline_empty = false;
+                in_block_scalar = true;
+                key_has_value.entry(key).or_insert(false);
+            } else {
+                current_key_inline_empty = false;
+                if let Some(q) = val.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    match scan_quoted_scalar(val, q) {
+                        Some((inner, trailing)) => {
+                            let rest = strip_yaml_inline_comment(trailing).trim();
+                            if !rest.is_empty() {
+                                errors.push(Diagnostic::new(
+                                    Code::E006,
+                                    path,
+                                    Pos::new(line_no, val_col),
+                                    "malformed YAML frontmatter: unexpected content after closing quote",
+                                ));
+                                has_parse_error = true;
+                            } else {
+                                if !inner.trim().is_empty() {
+                                    key_has_value.insert(key.clone(), true);
+                                } else {
+                                    key_has_value.entry(key.clone()).or_insert(false);
+                                }
+                                if is_glob_frontmatter_key(&key) {
+                                    for pat in split_glob_items(val) {
+                                        globs.push(FrontmatterGlob {
+                                            key: key.clone(),
+                                            pattern: pat,
+                                            line: line_no,
+                                            col: val_col,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        None => {
+                            in_quoted_multiline = Some((q, line_no));
+                            key_has_value.entry(key).or_insert(false);
+                        }
+                    }
+                } else if val.starts_with(['[', '{']) {
+                    match update_flow_depth(val, 0) {
+                        Ok(0) => {
+                            let non_empty = !matches!(val, "[]" | "{}");
+                            if non_empty {
+                                key_has_value.insert(key.clone(), true);
+                            } else {
+                                key_has_value.entry(key.clone()).or_insert(false);
+                            }
+                            if is_glob_frontmatter_key(&key) {
+                                for pat in split_glob_items(val) {
+                                    globs.push(FrontmatterGlob {
+                                        key: key.clone(),
+                                        pattern: pat,
+                                        line: line_no,
+                                        col: val_col,
+                                    });
+                                }
+                            }
+                        }
+                        Ok(depth) => {
+                            flow_depth = depth;
+                            flow_open_line = line_no;
+                            flow_open_col = val_col;
+                            if is_glob_frontmatter_key(&key) {
+                                flow_accum = val.to_owned();
+                            }
+                            key_has_value.entry(key).or_insert(false);
+                        }
+                        Err(()) => {
+                            errors.push(Diagnostic::new(
+                                Code::E006,
+                                path,
+                                Pos::new(line_no, val_col),
+                                "malformed YAML frontmatter: unmatched closing bracket or brace",
+                            ));
+                            has_parse_error = true;
+                        }
+                    }
+                } else {
+                    if has_unquoted_colon_space(val) {
+                        errors.push(
+                            Diagnostic::new(
+                                Code::E006,
+                                path,
+                                Pos::new(line_no, val_col),
+                                format!("malformed YAML frontmatter: unquoted `:` in `{key}` value"),
+                            )
+                            .with_hint(format!("wrap the `{key}` value in double quotes")),
+                        );
+                        has_parse_error = true;
+                        continue;
+                    }
+                    let is_null = matches!(val, "null" | "Null" | "NULL" | "~");
+                    if !is_null {
+                        key_has_value.insert(key.clone(), true);
+                    } else {
+                        key_has_value.entry(key.clone()).or_insert(false);
+                    }
+                    if is_glob_frontmatter_key(&key) && !is_null {
+                        for pat in split_glob_items(val) {
+                            globs.push(FrontmatterGlob {
+                                key: key.clone(),
+                                pattern: pat,
+                                line: line_no,
+                                col: val_col,
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            // Indented line (`indent > 0`): list item, nested mapping, or continuation.
+            let Some((ref k, _)) = current_key else {
+                errors.push(Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(line_no, indent as u32 + 1),
+                    "invalid YAML frontmatter: unexpected indentation before any key",
+                ));
+                has_parse_error = true;
+                continue;
+            };
+            if trimmed == "-" || trimmed.starts_with("- ") {
+                let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
+                let item = strip_yaml_inline_comment(item_raw).trim();
+                if !item.is_empty() {
+                    if let Some(q) = item.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                        if scan_quoted_scalar(item, q).is_none() {
+                            errors.push(Diagnostic::new(
+                                Code::E006,
+                                path,
+                                Pos::new(line_no, indent as u32 + 1),
+                                "malformed YAML frontmatter: unclosed quoted string",
+                            ));
+                            has_parse_error = true;
+                            continue;
+                        }
+                    }
+                    key_has_value.insert(k.clone(), true);
+                    if is_glob_frontmatter_key(k) {
+                        let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
+                        for pat in split_glob_items(item) {
+                            globs.push(FrontmatterGlob {
+                                key: k.clone(),
+                                pattern: pat,
+                                line: line_no,
+                                col: item_col,
+                            });
+                        }
+                    }
+                }
+            } else {
+                // Nested key-value or folded continuation line.
+                if let Some((_, after_colon, val_off)) = parse_yaml_top_key(trimmed) {
+                    let sub_val = strip_yaml_inline_comment(after_colon.trim_start()).trim();
+                    if let Some(q) = sub_val.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                        if scan_quoted_scalar(sub_val, q).is_none() {
+                            let col = col_at(raw_line, indent + val_off);
+                            errors.push(Diagnostic::new(
+                                Code::E006,
+                                path,
+                                Pos::new(line_no, col),
+                                "malformed YAML frontmatter: unclosed quoted string",
+                            ));
+                            has_parse_error = true;
+                            continue;
+                        }
+                    }
+                }
+                key_has_value.insert(k.clone(), true);
+            }
+        }
+    }
+
+    if let Some((_, open_line)) = in_quoted_multiline {
+        errors.push(Diagnostic::new(
+            Code::E006,
+            path,
+            Pos::new(open_line, 1),
+            "malformed YAML frontmatter: unclosed quoted string",
+        ));
+        has_parse_error = true;
+    }
+    if flow_depth > 0 {
+        errors.push(Diagnostic::new(
+            Code::E006,
+            path,
+            Pos::new(flow_open_line, flow_open_col),
+            "malformed YAML frontmatter: unclosed flow collection",
+        ));
+        has_parse_error = true;
+    }
+
+    // `SKILL.md` with frontmatter must declare non-empty `name` and `description`.
+    if is_skill_md_path(path) && !has_parse_error {
+        if !key_has_value.get("name").copied().unwrap_or(false) {
+            errors.push(
+                Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(1, 1),
+                    "SKILL.md frontmatter is missing required `name` field",
+                )
+                .with_hint("add a non-empty `name:` field to the YAML frontmatter"),
+            );
+        }
+        if !key_has_value.get("description").copied().unwrap_or(false) {
+            errors.push(
+                Diagnostic::new(
+                    Code::E006,
+                    path,
+                    Pos::new(1, 1),
+                    "SKILL.md frontmatter is missing required `description` field",
+                )
+                .with_hint("add a non-empty `description:` field to the YAML frontmatter"),
+            );
+        }
+    }
+
+    FrontmatterData { errors, globs }
+}
+
+/// Expands up to `MAX_GLOB_EXPANSIONS` top-level `{a,b}` brace alternatives.
+const MAX_GLOB_EXPANSIONS: usize = 32;
+
+fn expand_glob_braces(pattern: &str) -> Vec<String> {
+    let mut results = vec![pattern.to_owned()];
+    let mut idx = 0;
+    while idx < results.len() && results.len() < MAX_GLOB_EXPANSIONS {
+        let cur = results[idx].clone();
+        let Some((open, close)) = find_brace_group(&cur) else {
+            idx += 1;
+            continue;
+        };
+        let prefix = &cur[..open];
+        let inner = &cur[open + 1..close];
+        let suffix = &cur[close + 1..];
+        let mut alts = Vec::new();
+        let mut start = 0usize;
+        let mut depth = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    alts.push(&inner[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        alts.push(&inner[start..]);
+        if alts.len() <= 1 {
+            idx += 1;
+            continue;
+        }
+        results.remove(idx);
+        for alt in alts {
+            if results.len() >= MAX_GLOB_EXPANSIONS {
+                break;
+            }
+            results.push(format!("{prefix}{alt}{suffix}"));
+        }
+    }
+    results
+}
+
+fn find_brace_group(s: &str) -> Option<(usize, usize)> {
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut has_comma = false;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    open = Some(i);
+                    has_comma = false;
+                }
+                depth += 1;
+            }
+            ',' if depth == 1 => has_comma = true,
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Some(o) = open {
+                        if has_comma {
+                            return Some((o, i));
+                        }
+                    }
+                    open = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Matches one path segment against a single-segment glob (`*`, `?`, `[...]`).
+fn glob_match_segment(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == '?' {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '[' {
+            if let Some((matched, next_pi)) = match_char_class(&p, pi, s[si]) {
+                if matched {
+                    pi = next_pi;
+                    si += 1;
+                    continue;
+                }
+            }
+            if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_si += 1;
+                si = star_si;
+            } else {
+                return false;
+            }
+        } else if pi < p.len() && p[pi] == s[si] {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    if i >= p.len() {
+        return None;
+    }
+    let negated = matches!(p[i], '!' | '^');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let first = i;
+    while i < p.len() {
+        if p[i] == ']' && i > first {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            if p[i] <= ch && ch <= p[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if p[i] == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Segment-level glob matching with `**` (zero or more segments), `*`, `?`, `[...]`.
+fn glob_match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < path_segs.len() {
+        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+        } else if pi < pat_segs.len() && glob_match_segment(pat_segs[pi], path_segs[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_si += 1;
+            si = star_si;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat_segs.len() && pat_segs[pi] == "**" {
+        pi += 1;
+    }
+    pi == pat_segs.len()
+}
+
+/// Precompiled glob variants (brace-expanded) for fast matching against many files.
+struct CompiledGlob {
+    variants: Vec<Vec<String>>,
+    /// Literal path when the normalized pattern has no glob metacharacters.
+    literal: Option<String>,
+}
+
+impl CompiledGlob {
+    fn new(raw: &str, bare_matches_anywhere: bool) -> CompiledGlob {
+        let mut pat = raw.trim().trim_start_matches("./").trim_start_matches('/').to_owned();
+        if pat.ends_with('/') {
+            pat.push_str("**");
+        }
+        let is_literal = !pat.contains(['*', '?', '[', '{']);
+        let literal = is_literal.then(|| pat.clone());
+        let mut expanded = expand_glob_braces(&pat);
+        if bare_matches_anywhere && !pat.contains('/') {
+            let extra: Vec<String> = expanded.iter().map(|e| format!("**/{e}")).collect();
+            expanded.extend(extra);
+        }
+        let variants = expanded
+            .into_iter()
+            .map(|e| e.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .collect();
+        CompiledGlob { variants, literal }
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        self.variants.iter().any(|v| {
+            let pat_segs: Vec<&str> = v.iter().map(String::as_str).collect();
+            glob_match_segments(&pat_segs, &path_segs)
+        })
+    }
+}
+
+/// Extracts a concrete static directory prefix before the first wildcard, if any
+/// (e.g. `src/legacy/**` -> `Some("src/legacy")`, `**/*.ts` -> `None`).
+fn explicit_dir_prefix(raw: &str) -> Option<String> {
+    let pat = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    let mut parts = Vec::new();
+    for seg in pat.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg.contains(['*', '?', '[', '{']) {
+            break;
+        }
+        parts.push(seg);
+    }
+    // Require at least one `/` after the static prefix (or a trailing `/`) so
+    // bare filenames like `Cargo.toml` aren't misread as directory prefixes,
+    // while `src/legacy/**` -> `src/legacy` and `legacy/**` -> `legacy`.
+    if parts.is_empty() {
+        return None;
+    }
+    let prefix = parts.join("/");
+    if pat.len() > prefix.len() && pat.as_bytes()[prefix.len()] == b'/' {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
+fn targets_skipped_dir(raw: &str) -> bool {
+    let pat = raw.trim().trim_start_matches("./").trim_start_matches('/');
+    pat.split('/').next().is_some_and(|first| REPO_INDEX_SKIP_DIRS.contains(&first))
+}
+
+fn format_glob_list(patterns: &[&str]) -> String {
+    if patterns.len() == 1 {
+        format!("pattern `{}`", patterns[0])
+    } else {
+        let joined: Vec<String> = patterns.iter().take(3).map(|p| format!("`{p}`")).collect();
+        let suffix = if patterns.len() > 3 { ", ..." } else { "" };
+        format!("patterns ({}{suffix})", joined.join(", "))
+    }
+}
+
+/// W108: dead frontmatter `globs:`/`paths:`/`applyTo:` or ` ```rule ` block
+/// `scope.paths` matching zero files in the repository.
+fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diagnostic> {
+    let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
+        return Vec::new();
+    };
+    if is_specimen(rel) || !describes_repo(rel) {
+        return Vec::new();
+    }
+
+    // Group non-negated frontmatter globs by key preserving order of appearance.
+    let mut fm_groups: Vec<(&str, Vec<&FrontmatterGlob>)> = Vec::new();
+    for g in &file.frontmatter.globs {
+        let trimmed = g.pattern.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some((_, list)) = fm_groups.iter_mut().find(|(k, _)| *k == g.key) {
+            list.push(g);
+        } else {
+            fm_groups.push((g.key.as_str(), vec![g]));
+        }
+    }
+
+    let scoped_rules: Vec<&BlockRule> = file
+        .compiled
+        .rules
+        .iter()
+        .filter(|r| !r.rule.scope.paths.is_empty())
+        .collect();
+
+    if fm_groups.is_empty() && scoped_rules.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    let index = cached.repo_files(root);
+    let facts = cached.inner;
+
+    // 1. Frontmatter `globs:`, `paths:`, `applyTo:`.
+    for (key, list) in fm_groups {
+        let patterns: Vec<&str> = list.iter().map(|g| g.pattern.trim()).collect();
+        if patterns.iter().any(|p| targets_skipped_dir(p)) {
+            continue;
+        }
+        let compiled: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, true)).collect();
+        let first = list[0];
+
+        let matched = match &index {
+            Some(idx) => {
+                idx.files.iter().any(|f| compiled.iter().any(|c| c.matches(f)))
+                    || compiled
+                        .iter()
+                        .filter_map(|c| c.literal.as_deref())
+                        .any(|lit| facts.path_exists(root, lit))
+            }
+            None => {
+                // Repo too large to enumerate: only flag when every glob names
+                // a concrete directory prefix that does not exist on disk.
+                let all_missing_dir = patterns
+                    .iter()
+                    .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
+                !all_missing_dir
+            }
+        };
+
+        if !matched {
+            let has_source = index.as_ref().is_none_or(|i| i.has_source_files);
+            let explicit_missing = patterns
+                .iter()
+                .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
+            if has_source || explicit_missing {
+                let verb = if patterns.len() == 1 { "matches" } else { "match" };
+                out.push(
+                    Diagnostic::new(
+                        Code::W108,
+                        &file.file.path,
+                        Pos::new(first.line, first.col),
+                        format!(
+                            "frontmatter `{key}` {} {verb} 0 files in this repository",
+                            format_glob_list(&patterns)
+                        ),
+                    )
+                    .with_hint("update the glob pattern to match existing files, or remove the dead rule"),
+                );
+            }
+        }
+    }
+
+    // 2. ` ```rule ` block `scope.paths` (`in:` / `after:` / `scope: { paths: [...] }`).
+    for rule in scoped_rules {
+        let patterns: Vec<&str> = rule
+            .rule
+            .scope
+            .paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.trim().is_empty() && !p.trim().starts_with('!'))
+            .collect();
+        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p)) {
+            continue;
+        }
+        let Some(idx) = &index else {
+            // Giant repo: only flag when every pattern names a non-existent dir prefix.
+            let all_missing_dir = patterns
+                .iter()
+                .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
+            if all_missing_dir {
+                let pos = rule_scope_pos(&file.file, rule);
+                let id = rule.rule.id.as_str();
+                let verb = if patterns.len() == 1 { "matches" } else { "match" };
+                out.push(
+                    Diagnostic::new(
+                        Code::W108,
+                        &file.file.path,
+                        pos,
+                        format!(
+                            "rule `{id}` scope {} {verb} 0 files in this repository",
+                            format_glob_list(&patterns)
+                        ),
+                    )
+                    .with_hint("update `in:` / `after:` / `scope.paths` to match existing files, or remove the stale rule")
+                    .with_rule(id),
+                );
+            }
+            continue;
+        };
+        if !idx.has_source_files {
+            continue;
+        }
+        let includes: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, false)).collect();
+        let excludes: Vec<CompiledGlob> = rule
+            .rule
+            .scope
+            .exclude
+            .iter()
+            .map(|p| CompiledGlob::new(p, false))
+            .collect();
+        let matched = idx.files.iter().any(|f| {
+            includes.iter().any(|inc| inc.matches(f)) && !excludes.iter().any(|exc| exc.matches(f))
+        });
+        if !matched {
+            let pos = rule_scope_pos(&file.file, rule);
+            let id = rule.rule.id.as_str();
+            let verb = if patterns.len() == 1 { "matches" } else { "match" };
+            out.push(
+                Diagnostic::new(
+                    Code::W108,
+                    &file.file.path,
+                    pos,
+                    format!(
+                        "rule `{id}` scope {} {verb} 0 files in this repository",
+                        format_glob_list(&patterns)
+                    ),
+                )
+                .with_hint("update `in:` / `after:` / `scope.paths` to match existing files, or remove the stale rule")
+                .with_rule(id),
+            );
+        }
+    }
+
+    out
+}
+
+fn rule_scope_pos(file: &SkillFile, rule: &BlockRule) -> Pos {
+    let line = rule_line(rule);
+    if let Some(block) = file.blocks.iter().find(|b| b.open_line == line) {
+        if let Some(entry) = block.first("in").or_else(|| block.first("after")) {
+            return entry.value_pos;
+        }
+    }
+    block_pos(file, rule)
+}
+
+// ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
 
@@ -3870,6 +5755,7 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::E003 => "widen the rule or remove the example",
         Code::E004 => "narrow the rule or move the example to `bad:`",
         Code::E005 => "narrow one of the two rules, or drop the example if it should be denied",
+        Code::E006 => "fix the YAML frontmatter syntax or add the missing required field",
         Code::W101 => "add one `ok:` and one `bad:` line; a rule without both cannot be promoted",
         Code::W102 => "add a ```rule block to this section, or mark it `<!-- ratchet: advice -->`",
         Code::W103 => "fix the name, or remove the reference",
@@ -3877,6 +5763,7 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::W105 => "fix the path or remove the broken link/include",
         Code::W106 => "reconcile the conflicting guidance so every file agrees",
         Code::W107 => "keep this instruction in one file and reference it from the other to save context tokens",
+        Code::W108 => "update the glob pattern to match existing files, or remove the dead rule",
     }
 }
 
@@ -4339,9 +6226,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             }
         }
         let recheck = lint(&check_input, &DiskFacts, false);
-        let has_errors = recheck.diagnostics.iter().any(|d| {
-            matches!(d.code, Code::E001 | Code::E002 | Code::E003 | Code::E004 | Code::E005)
-        });
+        let has_errors = recheck.diagnostics.iter().any(|d| d.severity() == Severity::Error);
         if has_errors {
             continue;
         }
@@ -4373,6 +6258,8 @@ mod tests {
         /// Directory -> targets; `None` is a Makefile that cannot be trusted.
         makefiles: BTreeMap<String, Option<BTreeSet<String>>>,
         ignored: BTreeSet<String>,
+        /// Repo-relative file contents (for W103 symbol & `.env.example` checks).
+        contents: BTreeMap<String, String>,
     }
 
     fn set(items: &[&str]) -> BTreeSet<String> {
@@ -4413,6 +6300,25 @@ mod tests {
                 .collect();
             names.into_iter().collect()
         }
+        fn repo_files(&self, _root: &Path) -> Option<Vec<String>> {
+            Some(self.files.iter().cloned().collect())
+        }
+        fn read_source_file(&self, _root: &Path, rel: &str) -> Option<String> {
+            self.contents.get(rel).cloned()
+        }
+        fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
+            let mut primary: Option<String> = None;
+            let mut vars = BTreeSet::new();
+            for name in ENV_EXAMPLE_FILES {
+                if let Some(text) = self.contents.get(name) {
+                    if primary.is_none() {
+                        primary = Some(name.to_owned());
+                    }
+                    parse_env_example(text, &mut vars);
+                }
+            }
+            primary.map(|name| (name, vars))
+        }
     }
 
     /// The repository most tests look at.
@@ -4437,6 +6343,7 @@ mod tests {
             bins: set(&["eslint"]),
             makefiles: BTreeMap::from([(String::new(), Some(set(&["build", "test"])))]),
             ignored: set(&["scripts/secret.sh"]),
+            contents: BTreeMap::new(),
         }
     }
 
@@ -6053,5 +7960,77 @@ after: src/**
         let only_enf = one_file("# Rules\n\nNever commit with --no-verify.\n");
         assert_eq!(only_enf.summary.prose_claims, 0);
         assert!(!render_text(&only_enf).contains("Claim split:"));
+    }
+
+    // ----- E006 & W108 ----------------------------------------------------
+
+    #[test]
+    fn e006_frontmatter_validation_unit() {
+        // Unclosed frontmatter.
+        let r = run_lint(&input(vec![in_repo(".cursor/rules/a.mdc", "---\ndescription: hi\n# body\n")]));
+        assert_eq!(at(&r, &[Code::E006]), ["1:1 E006"]);
+
+        // Duplicate top-level key.
+        let r = run_lint(&input(vec![in_repo(".cursor/rules/a.mdc", "---\nglobs: src/**\nglobs: docs/**\n---\n# body\n")]));
+        assert_eq!(at(&r, &[Code::E006]), ["3:1 E006"]);
+
+        // SKILL.md with frontmatter missing name/description vs bare SKILL.md without frontmatter.
+        let missing = run_lint(&input(vec![in_repo(".claude/skills/x/SKILL.md", "---\nname: x\n---\n# x\n")]));
+        assert_eq!(at(&missing, &[Code::E006]), ["1:1 E006"]);
+        let bare = run_lint(&input(vec![in_repo(".claude/skills/x/SKILL.md", "# x\n\nPlain skill.\n")]));
+        assert_eq!(at(&bare, &[Code::E006]), none());
+    }
+
+    #[test]
+    fn w108_glob_matching_and_dead_globs_unit() {
+        let g = CompiledGlob::new("src/**/*.{ts,tsx}", true);
+        assert!(g.matches("src/core/devalue.ts"));
+        assert!(g.matches("src/app.tsx"));
+        assert!(!g.matches("docs/guide.md"));
+
+        let bare = CompiledGlob::new("*.ts", true);
+        assert!(bare.matches("src/core/devalue.ts"));
+        assert!(!bare.matches("docs/guide.md"));
+
+        // Dead frontmatter glob in populated repo.
+        let dead = run_lint(&input(vec![in_repo(".cursor/rules/dead.mdc", "---\nglobs: src/legacy/**\n---\n# Dead\n")]));
+        assert_eq!(at(&dead, &[Code::W108]), ["2:8 W108"]);
+
+        // Valid frontmatter glob in populated repo.
+        let live = run_lint(&input(vec![in_repo(".cursor/rules/live.mdc", "---\nglobs: src/**/*.ts\n---\n# Live\n")]));
+        assert_eq!(at(&live, &[Code::W108]), none());
+
+        // Dead rule block scope in populated repo.
+        let dead_rule = one_file("## legacy\n\n```rule\nwhen: commit\npattern: foo\nin: legacy/**\nok: bar\nbad: foo\n```\n");
+        assert_eq!(at(&dead_rule, &[Code::W108]), ["6:5 W108"]);
+    }
+
+    #[test]
+    fn w103_stale_symbols_and_env_vars_unit() {
+        let mut facts = repo();
+        facts.contents.insert(
+            "src/core/devalue.ts".to_owned(),
+            "export function parseValue() { return 1; }\n".to_owned(),
+        );
+        facts.contents.insert(
+            ".env.example".to_owned(),
+            "STRIPE_SECRET_KEY=sk_test\nDATABASE_URL=pg\n".to_owned(),
+        );
+
+        // Stale symbol vs valid symbol.
+        let msgs = stale("CLAUDE.md", "Call `missingHelper()` and `parseValue()` in `src/core/devalue.ts`.", &facts);
+        assert_eq!(msgs, ["symbol `missingHelper` not found in `src/core/devalue.ts`"]);
+
+        // Prohibition guard on stale symbol.
+        let msgs = stale("CLAUDE.md", "Never call `missingHelper()` in `src/core/devalue.ts`.", &facts);
+        assert_eq!(msgs, none());
+
+        // Stale env var vs valid & standard env vars.
+        let msgs = stale(
+            "CLAUDE.md",
+            "Set `STRIPE_WEBHOOK_KEY`, `STRIPE_SECRET_KEY`, and `NODE_ENV` in `.env`.",
+            &facts,
+        );
+        assert_eq!(msgs, ["env var `STRIPE_WEBHOOK_KEY` is not declared in `.env.example`"]);
     }
 }

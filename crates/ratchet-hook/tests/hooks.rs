@@ -596,7 +596,7 @@ fn invalid_checks_yaml_is_a_labelled_config_state_not_a_breaker_trip() {
     let line = system_message(&bash(&dir, "d6", "yarn add zod"));
     assert_eq!(
         line,
-        "ratchet: 1 check is invalid and not evaluated (no-yarn: unknown key `bogus_key` in `check` (allowed: id, kind, from, level, max_level, message, fix, reason, tests, match, suggest, scope)). Run ratchet doctor."
+        "ratchet: 1 check is invalid and not evaluated (no-yarn: unknown key `bogus_key` in `check` (allowed: id, kind, from, level, max_level, message, fix, reason, tests, on_opaque, fail_closed, match, suggest, scope)). Run ratchet doctor."
     );
     assert_eq!(bash(&dir, "d6", "yarn add zod"), HookOutput::silent(), "said once per session");
     assert!(!state::breaker_tripped(&state_of(&dir), "d6"));
@@ -2704,4 +2704,698 @@ fn repeat_deny_escalates_and_self_correction_is_counted_once() {
     let s4 = state::load_session(&state_of(&dir), "s1").unwrap();
     assert_eq!(s4.self_corrected, 2);
     assert_eq!(s4.repeat_blocks, 3);
+}
+
+// ---------------------------------------------------------------------------
+// Gaps 1, 2, 5, 6: Shell writes, on_opaque & fail_closed, read/tool rules
+// across all 9 harnesses, pre-write content scan, and Stop ArtifactCheck::Command
+// ---------------------------------------------------------------------------
+
+fn custom_repo(name: &str, checks_yaml: &str) -> PathBuf {
+    state_root();
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(&dir, ".ratchet/checks.yaml", checks_yaml);
+    write(&dir, "AGENTS.md", AGENTS);
+    write(&dir, "src/a.ts", "export const a = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+fn ask_reason(out: &HookOutput) -> String {
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("not json ({e}): {out:?}"));
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask", "{v}");
+    v["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn gap1_shell_writes_respect_rules_ask_waivers_and_self_approval_guard() {
+    let dir = repo("gap1-shell-writes", &ENFORCE);
+
+    // Output redirections and file-mutating commands targeting .env are blocked by `no-env-writes`.
+    for cmd in [
+        "echo SECRET=1 > .env",
+        "echo SECRET=1 >> services/api/.env.local",
+        "printf x | tee .env",
+        "sed -i 's/a/b/' .env",
+        "cp tmp.txt .env",
+        "rm .env",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", cmd));
+        assert!(reason.contains("no-env-writes"), "cmd `{cmd}`: {reason}");
+    }
+
+    // Safe shell writes outside the blocked glob pass cleanly.
+    assert_eq!(bash(&dir, "s1", "echo ok > src/ok.txt"), HookOutput::silent());
+    assert_eq!(bash(&dir, "s1", "echo ok > /dev/null"), HookOutput::silent());
+
+    // Compound command hitting both a command rule and a write rule reports both.
+    let both = deny_reason(&bash(&dir, "s1", "npm install && echo x > .env"));
+    assert!(both.contains("pnpm-only"), "{both}");
+    assert!(both.contains("no-env-writes"), "{both}");
+
+    // One-shot `ratchet approve --write .env` approves shell write once.
+    let now = state::now_secs();
+    state::add_waiver(
+        &state_of(&dir),
+        ratchet_core::types::Waiver {
+            rule_id: None,
+            subject: ".env".into(),
+            tool_kind: "write".into(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 1,
+        },
+    )
+    .unwrap();
+    let mut approved_call = common(&dir, "s1", "PreToolUse");
+    approved_call["tool_name"] = json!("Bash");
+    approved_call["tool_input"] = json!({ "command": "echo SECRET=1 > .env" });
+    approved_call["tool_use_id"] = json!("tu-shell-write-1");
+    let ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&approved_call).unwrap(), None);
+    let msg = system_message(&ok);
+    assert!(msg.contains("allowed once via approval (no-env-writes)"), "{msg}");
+
+    // Same `tool_use_id` sibling handler shares approval; a new `tool_use_id` is denied again.
+    let sibling = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&approved_call).unwrap(), None);
+    assert_eq!(sibling.exit_code, 0);
+    assert!(!sibling.stdout.contains("\"deny\""), "{sibling:?}");
+
+    approved_call["tool_use_id"] = json!("tu-shell-write-2");
+    let again = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&approved_call).unwrap(), None);
+    assert!(deny_reason(&again).contains("no-env-writes"));
+
+    // Agent cannot self-approve via Bash.
+    let self_approve = deny_reason(&bash(&dir, "s1", "ratchet approve --write .env"));
+    assert!(self_approve.contains("Only the human can approve"), "{self_approve}");
+
+    // `level: ask` write rule triggers native `ask` on Claude and deny-fallback on binary harness.
+    let ask_yaml = r#"ratchet: 1
+checks:
+  - id: ask-env
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: ask
+    match: { write: ["**/.env*", ".env*"] }
+    message: "Confirm write to {{file}}."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+"#;
+    let ask_dir = custom_repo("gap1-ask", ask_yaml);
+    let asked = ask_reason(&bash(&ask_dir, "s-ask", "echo X=1 > .env"));
+    assert!(asked.contains("ask-env"), "{asked}");
+
+    let codex_payload = json!({
+        "session_id": "s-ask-codex",
+        "cwd": ask_dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo X=1 > .env" }
+    });
+    let codex_out = ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&codex_payload).unwrap(),
+        &ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() },
+    );
+    let cv: Value = serde_json::from_str(&codex_out.stdout).unwrap();
+    assert_eq!(cv["hookSpecificOutput"]["permissionDecision"], "deny", "{cv}");
+    assert!(
+        cv["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("ratchet approve"),
+        "{cv}"
+    );
+}
+
+#[test]
+fn gap2_on_opaque_policies_waivers_and_no_self_approval_bypass() {
+    let opaque_cmd = "eval \"$DYNAMIC_CMD\"";
+
+    // Default (`on_opaque: allow`): allows opaque command and logs a deferral.
+    let allow_dir = repo("gap2-opaque-allow", &ENFORCE);
+    assert_eq!(bash(&allow_dir, "s1", opaque_cmd), HookOutput::silent());
+    let events = state::read_events(&state_of(&allow_dir)).unwrap();
+    assert!(
+        events.iter().any(|e| e.kind == EventKind::Deferral && e.detail.contains("opaque command")),
+        "{events:?}"
+    );
+
+    // Even under `on_opaque: allow`, opaque self-approval attempts MUST be blocked.
+    for bypass in [
+        "eval \"ratchet approve\"",
+        "ratchet approve \"unterminated",
+        "$(echo ratchet) approve",
+    ] {
+        let reason = deny_reason(&bash(&allow_dir, "s1", bypass));
+        assert!(reason.contains("Only the human can approve"), "bypass `{bypass}`: {reason}");
+    }
+
+    // `on_opaque: ask`: prompts on Claude, falls back to deny + `ratchet approve` on Codex.
+    let ask_yaml = r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    on_opaque: ask
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let ask_dir = custom_repo("gap2-opaque-ask", ask_yaml);
+    let reason = ask_reason(&bash(&ask_dir, "s1", opaque_cmd));
+    assert!(reason.contains("opaque command"), "{reason}");
+
+    // `on_opaque: deny`: denies opaque command; `ratchet approve` approves once.
+    let deny_yaml = ask_yaml.replace("on_opaque: ask", "on_opaque: deny");
+    let deny_dir = custom_repo("gap2-opaque-deny", &deny_yaml);
+    let denied = deny_reason(&bash(&deny_dir, "s1", opaque_cmd));
+    assert!(denied.contains("blocked opaque command"), "{denied}");
+
+    // `last_blocked_pre_tool_use` + `add_waiver` (simulating `ratchet approve` no-args).
+    let (rule_id, detail) = state::last_blocked_pre_tool_use(&state_of(&deny_dir)).unwrap().unwrap();
+    assert_eq!(rule_id.as_deref(), Some("opaque-command"));
+    let now = state::now_secs();
+    state::add_waiver(
+        &state_of(&deny_dir),
+        ratchet_core::types::Waiver {
+            rule_id,
+            subject: detail,
+            tool_kind: String::new(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 1,
+        },
+    )
+    .unwrap();
+    let approved = bash(&deny_dir, "s1", opaque_cmd);
+    assert!(system_message(&approved).contains("allowed once via approval (opaque-command)"));
+    // Second call is denied again (one-shot).
+    assert!(deny_reason(&bash(&deny_dir, "s1", opaque_cmd)).contains("blocked opaque command"));
+
+    // Explicit command waiver (`ratchet approve 'eval "$DYNAMIC_CMD"'`, without `opaque:` prefix) also works.
+    state::add_waiver(
+        &state_of(&deny_dir),
+        ratchet_core::types::Waiver {
+            rule_id: None,
+            subject: opaque_cmd.into(),
+            tool_kind: "bash".into(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 1,
+        },
+    )
+    .unwrap();
+    assert!(system_message(&bash(&deny_dir, "s1", opaque_cmd)).contains("allowed once via approval"));
+}
+
+#[test]
+fn gap2_fail_closed_denies_on_corrupt_payload_and_watchdog_timeout_while_default_stays_open() {
+    let fc_yaml = r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    fail_closed: true
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let fc_dir = custom_repo("gap2-fail-closed", fc_yaml);
+    let open_dir = repo("gap2-fail-open", &ENFORCE);
+
+    // Shadow rule with `fail_closed: true` must stay fail-open (`has_fail_closed() == false`).
+    let shadow_fc_yaml = fc_yaml.replace("level: enforce", "level: shadow");
+    let shadow_dir = custom_repo("gap2-shadow-fc", &shadow_fc_yaml);
+
+    // Corrupt JSON payload containing `"cwd"` fails CLOSED when `fail_closed: true`
+    // and fails OPEN when `fail_closed: false` or shadow-only.
+    let corrupt_fc = format!(r#"{{"cwd":"{}", "broken": "#, fc_dir.display());
+    let pre_fc = ratchet_hook::handle(HookEventName::PreToolUse, corrupt_fc.as_bytes(), None);
+    let reason = deny_reason(&pre_fc);
+    assert!(reason.contains("fail-closed"), "{reason}");
+
+    let stop_fc = ratchet_hook::handle(HookEventName::Stop, corrupt_fc.as_bytes(), None);
+    assert_eq!(stop_fc.exit_code, 2, "{stop_fc:?}");
+    assert!(stop_fc.stderr.contains("fail-closed"), "{}", stop_fc.stderr);
+
+    // Non-Claude harnesses also fail closed in their own contract (Copilot exits 0 + JSON deny).
+    let copilot_fc = ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        corrupt_fc.as_bytes(),
+        &ratchet_hook::Options { harness: ratchet_hook::Harness::Copilot, ..Default::default() },
+    );
+    assert_eq!(copilot_fc.exit_code, 0, "{copilot_fc:?}");
+    let cpv: Value = serde_json::from_str(&copilot_fc.stdout).unwrap();
+    assert_eq!(cpv["permissionDecision"], "deny", "{cpv}");
+
+    let corrupt_open = format!(r#"{{"cwd":"{}", "broken": "#, open_dir.display());
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, corrupt_open.as_bytes(), None), HookOutput::silent());
+    assert_eq!(ratchet_hook::handle(HookEventName::Stop, corrupt_open.as_bytes(), None), HookOutput::silent());
+
+    let corrupt_shadow = format!(r#"{{"cwd":"{}", "broken": "#, shadow_dir.display());
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PreToolUse, corrupt_shadow.as_bytes(), None),
+        HookOutput::silent()
+    );
+
+    // Real subprocess watchdog timeout with `fail_closed: true` denies `PreToolUse` (exit 0 + deny JSON)
+    // and blocks `Stop` (exit 2 + stderr).
+    let fc_state = scratch("gap2-fc-watchdog-state");
+    let mut child = Command::new(entry_binary())
+        .arg("PreToolUse")
+        .current_dir(&fc_dir)
+        .env("RATCHET_STATE_DIR", &fc_state)
+        .env_remove("RATCHET")
+        .env_remove("RATCHET_DEADLINE_SCALE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let pipe = child.stdin.take().unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(pipe);
+    assert!(started.elapsed() < Duration::from_secs(5), "watchdog did not fire");
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("expected deny JSON ({e}): {stdout:?}"));
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny", "{v}");
+    assert!(
+        v["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("fail-closed: internal deadline exceeded"),
+        "{v}"
+    );
+}
+
+#[test]
+fn gap5_read_and_tool_rules_work_across_all_nine_harnesses() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-read-secrets
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { read: ["**/.env*", ".env*"] }
+    message: "Do not read {{file}}."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+
+  - id: no-prod-mcp
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    match: { tool: ["mcp__prod__*"], pattern: "DROP TABLE|delete" }
+    message: "Prod tool {{tool}} blocked."
+    tests: { match: ["mcp__prod__sql"], no_match: ["mcp__dev__sql"] }
+
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let dir = custom_repo("gap5-all-harnesses", yaml);
+    let env_abs = dir.join(".env").to_string_lossy().into_owned();
+    let safe_abs = dir.join("src/a.ts").to_string_lossy().into_owned();
+
+    // 1. Claude Code: Read deny, Read pass, Read `--pattern` filter, Tool deny, Tool clean args pass,
+    // and `--pattern @tool` skips Bash so wildcard handler does not double-fire.
+    let mut claude_read = common(&dir, "s-claude", "PreToolUse");
+    claude_read["tool_name"] = json!("Read");
+    claude_read["tool_input"] = json!({ "file_path": env_abs });
+    let r = deny_reason(&ratchet_hook::handle(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&claude_read).unwrap(),
+        None,
+    ));
+    assert!(r.contains("blocked read of `.env`") && r.contains("no-read-secrets"), "{r}");
+
+    // Filtered Read handler only fires for its matching first glob (`**/.env*`).
+    let r_match = ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&claude_read).unwrap(),
+        &ratchet_hook::Options { pattern: Some("**/.env*".into()), ..Default::default() },
+    );
+    assert!(deny_reason(&r_match).contains("no-read-secrets"));
+    let r_other = ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&claude_read).unwrap(),
+        &ratchet_hook::Options { pattern: Some(".env*".into()), ..Default::default() },
+    );
+    assert_eq!(r_other, HookOutput::silent());
+
+    claude_read["tool_input"] = json!({ "file_path": safe_abs });
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&claude_read).unwrap(), None),
+        HookOutput::silent()
+    );
+
+    let mut claude_tool = common(&dir, "s-claude", "PreToolUse");
+    claude_tool["tool_name"] = json!("mcp__prod__sql");
+    claude_tool["tool_input"] = json!({ "query": "DROP TABLE users" });
+    let t_deny = deny_reason(&ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&claude_tool).unwrap(),
+        &ratchet_hook::Options { pattern: Some("@tool".into()), ..Default::default() },
+    ));
+    assert!(t_deny.contains("blocked tool `mcp__prod__sql`") && t_deny.contains("no-prod-mcp"), "{t_deny}");
+
+    claude_tool["tool_input"] = json!({ "query": "SELECT 1" });
+    assert_eq!(
+        ratchet_hook::handle_with(
+            HookEventName::PreToolUse,
+            &serde_json::to_vec(&claude_tool).unwrap(),
+            &ratchet_hook::Options { pattern: Some("@tool".into()), ..Default::default() },
+        ),
+        HookOutput::silent()
+    );
+
+    // `--pattern @tool` ignores Bash so dedicated Bash handler owns Bash alone.
+    let mut claude_bash = common(&dir, "s-claude", "PreToolUse");
+    claude_bash["tool_name"] = json!("Bash");
+    claude_bash["tool_input"] = json!({ "command": "npm i" });
+    assert_eq!(
+        ratchet_hook::handle_with(
+            HookEventName::PreToolUse,
+            &serde_json::to_vec(&claude_bash).unwrap(),
+            &ratchet_hook::Options { pattern: Some("@tool".into()), ..Default::default() },
+        ),
+        HookOutput::silent()
+    );
+
+    // 2. Antigravity
+    let agy_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Antigravity, ..Default::default() };
+    let agy_read = json!({
+        "conversationId": "s-agy",
+        "cwd": dir,
+        "toolCall": { "id": "1", "name": "read_file", "args": { "Path": env_abs } }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&agy_read).unwrap(), &agy_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+    let agy_tool = json!({
+        "conversationId": "s-agy",
+        "cwd": dir,
+        "toolCall": { "id": "2", "name": "mcp__prod__sql", "args": { "query": "delete from t" } }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&agy_tool).unwrap(), &agy_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+
+    // 3. Cursor
+    let cur_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Cursor, ..Default::default() };
+    let cur_read = json!({
+        "conversation_id": "s-cur",
+        "cwd": dir,
+        "tool_name": "Read",
+        "tool_input": { "file_path": env_abs }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&cur_read).unwrap(), &cur_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["permission"], "deny", "{v}");
+    let cur_tool = json!({
+        "conversation_id": "s-cur",
+        "cwd": dir,
+        "tool_name": "mcp__prod__sql",
+        "tool_input": { "query": "DROP TABLE x" }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&cur_tool).unwrap(), &cur_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["permission"], "deny", "{v}");
+
+    // 4. Codex
+    let codex_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() };
+    let codex_read = json!({
+        "session_id": "s-codex",
+        "cwd": dir,
+        "tool_name": "read_file",
+        "tool_input": { "file_path": env_abs }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&codex_read).unwrap(), &codex_opts);
+    assert!(deny_reason(&out).contains("no-read-secrets"));
+    let codex_tool = json!({
+        "session_id": "s-codex",
+        "cwd": dir,
+        "tool_name": "mcp__prod__sql",
+        "tool_input": { "query": "delete all" }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&codex_tool).unwrap(), &codex_opts);
+    assert!(deny_reason(&out).contains("no-prod-mcp"));
+
+    // 5. Gemini
+    let gem_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Gemini, ..Default::default() };
+    let gem_read = json!({
+        "session_id": "s-gem",
+        "cwd": dir,
+        "tool_name": "read_file",
+        "tool_input": { "file_path": env_abs }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&gem_read).unwrap(), &gem_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+    let gem_tool = json!({
+        "session_id": "s-gem",
+        "cwd": dir,
+        "tool_name": "mcp__prod__sql",
+        "tool_input": { "query": "DROP TABLE y" }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&gem_tool).unwrap(), &gem_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+
+    // 6. Amp
+    let amp_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Amp, ..Default::default() };
+    let amp_read = json!({
+        "thread": { "id": "s-amp" },
+        "cwd": dir,
+        "tool": "read_file",
+        "input": { "path": env_abs }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&amp_read).unwrap(), &amp_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["action"], "reject-and-continue", "{v}");
+    let amp_tool = json!({
+        "thread": { "id": "s-amp" },
+        "cwd": dir,
+        "tool": "mcp__prod__sql",
+        "input": { "query": "delete row" }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&amp_tool).unwrap(), &amp_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["action"], "reject-and-continue", "{v}");
+
+    // 7. Copilot
+    let cop_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Copilot, ..Default::default() };
+    let cop_read = json!({
+        "sessionId": "s-cop",
+        "cwd": dir,
+        "toolName": "view",
+        "toolArgs": serde_json::to_string(&json!({ "path": env_abs })).unwrap()
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&cop_read).unwrap(), &cop_opts);
+    assert_eq!(out.exit_code, 0);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["permissionDecision"], "deny", "{v}");
+    let cop_tool = json!({
+        "sessionId": "s-cop",
+        "cwd": dir,
+        "toolName": "mcp__prod__sql",
+        "toolArgs": serde_json::to_string(&json!({ "query": "DROP TABLE z" })).unwrap()
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&cop_tool).unwrap(), &cop_opts);
+    assert_eq!(out.exit_code, 0);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["permissionDecision"], "deny", "{v}");
+
+    // 8. OpenCode
+    let oc_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::OpenCode, ..Default::default() };
+    let oc_read = json!({
+        "sessionID": "s-oc",
+        "cwd": dir,
+        "tool": "read",
+        "args": { "filePath": env_abs }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&oc_read).unwrap(), &oc_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+    let oc_tool = json!({
+        "sessionID": "s-oc",
+        "cwd": dir,
+        "tool": "mcp__prod__sql",
+        "args": { "query": "delete rows" }
+    });
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &serde_json::to_vec(&oc_tool).unwrap(), &oc_opts);
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "deny", "{v}");
+
+    // 9. Windsurf
+    let ws_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Windsurf, ..Default::default() };
+    let ws_read = json!({
+        "agent_action_name": "pre_read_code",
+        "trajectory_id": "s-ws",
+        "tool_info": { "file_path": env_abs, "cwd": dir }
+    });
+    let out = ratchet_hook::handle_event("pre_read_code", &serde_json::to_vec(&ws_read).unwrap(), &ws_opts);
+    assert_eq!(out.exit_code, 2, "{out:?}");
+    assert!(out.stderr.contains("no-read-secrets"), "{}", out.stderr);
+    let ws_tool = json!({
+        "agent_action_name": "pre_mcp_tool_use",
+        "trajectory_id": "s-ws",
+        "tool_info": {
+            "cwd": dir,
+            "mcp_tool_name": "mcp__prod__sql",
+            "mcp_tool_arguments": { "query": "DROP TABLE w" }
+        }
+    });
+    let out = ratchet_hook::handle_event("pre_mcp_tool_use", &serde_json::to_vec(&ws_tool).unwrap(), &ws_opts);
+    assert_eq!(out.exit_code, 2, "{out:?}");
+    assert!(out.stderr.contains("no-prod-mcp"), "{}", out.stderr);
+}
+
+#[test]
+fn gap6_pre_write_content_scan_and_stop_command_check() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-hardcoded-secret
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { write: ["src/**/*.ts"], content_pattern: "API_KEY\\s*=\\s*['\"]sk-" }
+    message: "Do not hardcode API keys in {{file}}."
+    tests: { match: ["src/a.ts"], no_match: ["README.md"] }
+
+  - id: custom-lint
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    level: enforce
+    scope: { paths: ["src/**/*.ts"] }
+    check: { command: { run: "test ! -f src/bad.marker || (echo 'found bad marker in src' >&2; exit 1)", timeout_secs: 5 } }
+    message: "Custom lint check failed."
+"#;
+    let dir = custom_repo("gap6-content-and-cmd", yaml);
+    let ts_abs = dir.join("src/a.ts").to_string_lossy().into_owned();
+
+    // Write with matching content is denied.
+    let mut write_bad = common(&dir, "s1", "PreToolUse");
+    write_bad["tool_name"] = json!("Write");
+    write_bad["tool_input"] = json!({ "file_path": ts_abs, "content": "const API_KEY = 'sk-live-123';\n" });
+    let r = deny_reason(&ratchet_hook::handle(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&write_bad).unwrap(),
+        None,
+    ));
+    assert!(r.contains("no-hardcoded-secret"), "{r}");
+
+    // Edit (`new_string`) with matching content is denied.
+    let mut edit_bad = common(&dir, "s1", "PreToolUse");
+    edit_bad["tool_name"] = json!("Edit");
+    edit_bad["tool_input"] = json!({
+        "file_path": ts_abs,
+        "old_string": "export const a = 1;",
+        "new_string": "const API_KEY = \"sk-secret\";"
+    });
+    assert!(deny_reason(&ratchet_hook::handle(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&edit_bad).unwrap(),
+        None,
+    ))
+    .contains("no-hardcoded-secret"));
+
+    // Clean content on matching path passes.
+    write_bad["tool_input"] = json!({ "file_path": ts_abs, "content": "export const a = 2;\n" });
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&write_bad).unwrap(), None),
+        HookOutput::silent()
+    );
+
+    // One-shot `ratchet approve` (no-args from `events.jsonl`) approves content_pattern block cleanly.
+    let (rule_id, detail) = state::last_blocked_pre_tool_use(&state_of(&dir)).unwrap().unwrap();
+    assert_eq!(rule_id.as_deref(), Some("no-hardcoded-secret"));
+    assert_eq!(detail, "src/a.ts", "PreToolUse event detail must be plain path without :line");
+    let now = state::now_secs();
+    state::add_waiver(
+        &state_of(&dir),
+        ratchet_core::types::Waiver {
+            rule_id,
+            subject: detail,
+            tool_kind: String::new(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 1,
+        },
+    )
+    .unwrap();
+    let ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&edit_bad).unwrap(), None);
+    assert!(system_message(&ok).contains("allowed once via approval (no-hardcoded-secret)"));
+
+    // Stop `ArtifactCheck::Command`:
+    // 1. In-scope change + passing command -> allows.
+    start(&dir, "s-stop");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    assert_eq!(stop(&dir, "s-stop"), HookOutput::silent());
+
+    // 2. Failing command -> blocks (exit 2) with concise stderr snippet.
+    write(&dir, "src/bad.marker", "boom\n");
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    let stop_out = stop(&dir, "s-stop");
+    let blocked = block_message(&stop_out);
+    assert!(blocked.contains("custom-lint"), "{blocked}");
+    assert!(blocked.contains("found bad marker in src"), "{blocked}");
+
+    // 3. Large output (> 4 KiB) is bounded and never deadlocks.
+    let big_yaml = r#"ratchet: 1
+checks:
+  - id: big-out
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    level: enforce
+    check: { command: { run: "i=0; while [ $i -lt 500 ]; do echo '0123456789abcdef0123456789abcdef'; i=$((i+1)); done; exit 1", timeout_secs: 5 } }
+    message: "Big output command failed."
+"#;
+    let big_dir = custom_repo("gap6-big-out", big_yaml);
+    start(&big_dir, "s-big");
+    write(&big_dir, "src/a.ts", "export const a = 4;\n");
+    let big_out = stop(&big_dir, "s-big");
+    let big_msg = block_message(&big_out);
+    assert!(big_msg.contains("big-out") && big_msg.len() <= STOP_MAX_BYTES, "{big_msg}");
+
+    // 4. Command timeout: fail-open by default, fail-closed when `fail_closed: true`.
+    let slow_open_yaml = r#"ratchet: 1
+checks:
+  - id: slow-check
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    level: enforce
+    check: { command: { run: "sleep 5", timeout_secs: 1 } }
+    message: "Slow check failed."
+"#;
+    let slow_open_dir = custom_repo("gap6-slow-open", slow_open_yaml);
+    start(&slow_open_dir, "s-slow");
+    write(&slow_open_dir, "src/a.ts", "export const a = 5;\n");
+    let t0 = Instant::now();
+    let res_open = stop(&slow_open_dir, "s-slow");
+    assert!(t0.elapsed() < Duration::from_secs(4), "timeout took too long: {:?}", t0.elapsed());
+    assert_eq!(res_open.exit_code, 0, "fail-open timeout must allow: {res_open:?}");
+    let evs = state::read_events(&state_of(&slow_open_dir)).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == EventKind::Deferral && e.detail.contains("timed out")),
+        "{evs:?}"
+    );
+
+    let slow_fc_yaml = slow_open_yaml.replace("level: enforce", "level: enforce\n    fail_closed: true");
+    let slow_fc_dir = custom_repo("gap6-slow-fc", &slow_fc_yaml);
+    start(&slow_fc_dir, "s-slow-fc");
+    write(&slow_fc_dir, "src/a.ts", "export const a = 6;\n");
+    let t1 = Instant::now();
+    let res_fc = stop(&slow_fc_dir, "s-slow-fc");
+    assert!(t1.elapsed() < Duration::from_secs(4), "timeout took too long: {:?}", t1.elapsed());
+    let fc_msg = block_message(&res_fc);
+    assert!(fc_msg.contains("fail-closed: timed out"), "{fc_msg}");
 }

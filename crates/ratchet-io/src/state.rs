@@ -249,7 +249,7 @@ pub fn has_pending_deny(state_dir: &Path, session_id: &str) -> bool {
 
 /// Removes the pending-deny marker once no tool kinds have pending denies.
 pub fn clear_pending_deny_if_empty(state_dir: &Path, session_id: &str, session: &SessionState) {
-    if !session.has_pending_correction("bash") && !session.has_pending_correction("write") {
+    if !session.has_pending_correction("") {
         let _ = fs::remove_file(session_file(state_dir, session_id, "pending"));
     }
 }
@@ -653,6 +653,16 @@ pub fn clear_waivers(state_dir: &Path) -> Result<usize> {
     })
 }
 
+fn waiver_matches_subject(w: &Waiver, rule_id: &str, subject: &str, tool_kind: &str, now: u64) -> bool {
+    if w.matches(rule_id, subject, tool_kind, now) {
+        return true;
+    }
+    if let Some(stripped) = subject.strip_prefix("opaque:").or_else(|| subject.strip_prefix("tool:")) {
+        return w.matches(rule_id, stripped, tool_kind, now);
+    }
+    false
+}
+
 /// Atomically (under an exclusive OS file lock) checks and consumes waivers for
 /// every `(rule_id, subject, tool_kind)` finding in `needed`.
 ///
@@ -702,14 +712,14 @@ pub fn consume_waiver_batch(
         for &(rule_id, subject, tool_kind) in needed {
             let norm = normalize_deny_subject(subject);
             // Already covered by a waiver we are consuming for this exact subject in this call?
-            let already_charged = charged
-                .iter()
-                .any(|(idx, s)| *s == norm && overrides.waivers[*idx].matches(rule_id, subject, tool_kind, now));
+            let already_charged = charged.iter().any(|(idx, s)| {
+                *s == norm && waiver_matches_subject(&overrides.waivers[*idx], rule_id, subject, tool_kind, now)
+            });
             if already_charged {
                 continue;
             }
             let pos = overrides.waivers.iter().enumerate().position(|(idx, w)| {
-                sim_remaining[idx] > 0 && w.matches(rule_id, subject, tool_kind, now)
+                sim_remaining[idx] > 0 && waiver_matches_subject(w, rule_id, subject, tool_kind, now)
             });
             let Some(idx) = pos else {
                 return Ok(false);
@@ -742,6 +752,27 @@ pub fn consume_waiver_batch(
 /// same `(session_id, detail)` at the same time (within 1s), returns `rule_id: None`
 /// so `ratchet approve` waives all rules blocking that exact subject once.
 pub fn last_blocked_pre_tool_use(state_dir: &Path) -> Result<Option<(Option<String>, String)>> {
+    Ok(last_blocked_call(state_dir)?.map(|last| (last.rule_id, last.detail)))
+}
+
+/// The most recently blocked tool call, as `ratchet approve` needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastBlocked {
+    /// The rule that blocked it, or `None` when several did.
+    pub rule_id: Option<String>,
+    /// What was blocked: the command text or the repo-relative path.
+    pub detail: String,
+    /// Every rule that blocked it, sorted.
+    pub rules: Vec<String>,
+    /// The rule of the most recent event alone. Another call blocked for the
+    /// same subject within the same second (a write, then a read of one
+    /// file) adds its rules to `rules`; this one says which call came last.
+    pub last_rule: Option<String>,
+}
+
+/// The most recent `PreToolUse` violation or ask, with every rule that
+/// blocked the same subject in the same call.
+pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
     let events = read_events(state_dir)?;
     let Some(last) = events.iter().rev().find(|e| {
         e.surface == "PreToolUse"
@@ -764,7 +795,12 @@ pub fn last_blocked_pre_tool_use(state_dir: &Path) -> Result<Option<(Option<Stri
         .filter_map(|e| e.rule_id.as_deref())
         .collect();
     let rule_id = if distinct_rules.len() > 1 { None } else { last.rule_id.clone() };
-    Ok(Some((rule_id, last.detail.clone())))
+    Ok(Some(LastBlocked {
+        rule_id,
+        detail: last.detail.clone(),
+        rules: distinct_rules.into_iter().map(str::to_owned).collect(),
+        last_rule: last.rule_id.clone(),
+    }))
 }
 
 /// Removes the whole state directory (`ratchet uninstall`).
@@ -1048,5 +1084,43 @@ mod tests {
             capped.deny_count("pnpm-only", &format!("npm install pkg-{}", MAX_RECENT_DENIES + 9)),
             1
         );
+    }
+
+    #[test]
+    fn waiver_batch_matches_opaque_and_tool_prefixes_and_clears_read_pending() {
+        let dir = temp_dir("state-opaque-waiver").join("state");
+        let now = now_secs();
+        add_waiver(
+            &dir,
+            Waiver {
+                rule_id: None,
+                subject: "eval \"$CMD\"".into(),
+                tool_kind: "bash".into(),
+                created_at: now,
+                expires_at: now + 120,
+                remaining: 1,
+            },
+        )
+        .unwrap();
+        assert!(consume_waiver_batch(
+            &dir,
+            &[("opaque-command", "opaque:eval \"$CMD\"", "bash")],
+            Some("tu-opaque-1"),
+            now
+        ));
+        assert!(!consume_waiver_batch(
+            &dir,
+            &[("opaque-command", "opaque:eval \"$CMD\"", "bash")],
+            Some("tu-opaque-2"),
+            now
+        ));
+
+        // Read pending deny clears only when a read call succeeds.
+        assert_eq!(record_session_deny(&dir, "s-read", "no-read-env", ".env", "read").unwrap(), 1);
+        assert!(has_pending_deny(&dir, "s-read"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s-read", "bash").unwrap(), 0);
+        assert!(has_pending_deny(&dir, "s-read"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s-read", "read").unwrap(), 1);
+        assert!(!has_pending_deny(&dir, "s-read"));
     }
 }

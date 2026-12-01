@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -38,7 +38,7 @@ sha2 = "0.10"
 
 # Small and fast. `panic` stays "unwind": the hook entry relies on catch_unwind.
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
@@ -49,6 +49,15 @@ debug = false
 opt-level = 3
 
 [profile.release.package.ratchet-shell]
+opt-level = 3
+
+[profile.release.package.ratchet-hook]
+opt-level = "s"
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.memchr]
 opt-level = 3
 
 [profile.dev]

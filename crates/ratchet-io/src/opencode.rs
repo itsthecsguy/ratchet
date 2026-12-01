@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
 use crate::{paths, state};
@@ -103,8 +103,7 @@ pub fn render_plugin(plan: &Plan, binary: &str, stamp: &str) -> Option<(String, 
         })
     };
 
-    let has_pre_tool =
-        has(HookEventName::PreToolUse, &["Bash"]) || has(HookEventName::PreToolUse, &WRITE_TOOLS);
+    let has_pre_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse);
     let has_post_tool = has(HookEventName::PostToolUse, &["Bash"]);
 
     let count = usize::from(has_pre_tool) + usize::from(has_post_tool);

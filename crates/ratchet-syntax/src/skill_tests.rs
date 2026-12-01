@@ -402,11 +402,11 @@ fn unknown_and_repeated_keys() {
     assert_eq!((d.line, d.col), (5, 1));
     assert_eq!(
         d.message,
-        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, deny, pattern, use)"
+        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, deny, pattern, use)"
     );
     assert_eq!(d.hint.as_deref(), Some("did you mean `deny`?"));
 
-    let c = compile(&block("when: write\ndeny: a\npattern: x\nmessage: m"));
+    let c = compile(&block("when: write\ndeny: a\nrequire: x\nmessage: m"));
     let got: Vec<_> = c
         .diagnostics
         .iter()
@@ -415,16 +415,16 @@ fn unknown_and_repeated_keys() {
     assert_eq!(
         got,
         [
-            ("unknown key `pattern` in a `when: write` rule".to_owned(), Some("`pattern` belongs to another `when:`".to_owned())),
+            ("unknown key `require` in a `when: write` rule".to_owned(), Some("`require` belongs to another `when:`".to_owned())),
             ("unknown key `message` in a `when: write` rule".to_owned(), Some("did you mean `say`?".to_owned()))
         ]
     );
 
     assert_eq!(errors(&block("when: run\nwhen: write\ndeny: npm")), [(5, 1, "key `when` may appear only once".into())]);
-    assert_eq!(errors(&block("deny: npm")), [(3, 1, "a rule block needs `when:` (run, write, commit or finish)".into())]);
+    assert_eq!(errors(&block("deny: npm")), [(3, 1, "a rule block needs `when:` (run, write, read, tool, commit or finish)".into())]);
     assert_eq!(
         errors(&block("when: stop\ndeny: npm")),
-        [(4, 7, "unknown `when` value `stop` (valid: run, write, commit, diff, finish)".into())]
+        [(4, 7, "unknown `when` value `stop` (valid: run, write, read, tool, commit, diff, finish)".into())]
     );
     // With no usable `when`, a key of any shape is accepted, so only the cause is reported.
     assert_eq!(errors(&block("when: later\nrequire: x\nzzz: 1")).len(), 2);
@@ -455,7 +455,7 @@ fn write_commit_and_finish_rules() {
         assert_eq!(r.rule.tests, Fixtures::Snippets { invalid: strings(&["console.log(, x"]), valid: strings(&["log('x')"]) });
     }
     assert_eq!(rule(&block("when: commit\npattern: x")).rule.scope, Scope::default());
-    assert_eq!(errors(&block("when: commit\nin: src/**")), [(3, 1, "a `when: commit` rule needs `pattern:`".into())]);
+    assert_eq!(errors(&block("when: commit\nin: src/**")), [(3, 1, "a `when: commit` rule needs `pattern:` or `command:`".into())]);
 
     let r = rule(&block("when: finish\nrequire: pnpm test\nrequire: npm test, really\nscoped: yes\nok:  edit src/a.js -> run pnpm test -> stop\nbad: run pnpm test -> edit src/a.js\nbad: edit a -> fail pnpm test"));
     assert_eq!(
@@ -469,7 +469,7 @@ fn write_commit_and_finish_rules() {
         [(3, Expect::Pass), (3, Expect::Fail), (3, Expect::Fail)]
     );
     assert_eq!(traces[2].trace[1], TraceStep::Run { command: "pnpm test".into(), exit: 1 });
-    assert_eq!(errors(&block("when: finish\nafter: src/**")), [(3, 1, "a `when: finish` rule needs `require:`".into())]);
+    assert_eq!(errors(&block("when: finish\nafter: src/**")), [(3, 1, "a `when: finish` rule needs `require:` or `command:`".into())]);
     assert_eq!(
         errors(&block("when: finish\nrequire: t\nscoped: maybe")),
         [(6, 9, "`scoped` must be `yes` or `no`, found `maybe`".into())]
@@ -1043,4 +1043,137 @@ fn long_inputs_stay_linear() {
     let file = parse_skill_file("big.md", &text);
     assert_eq!(file.blocks.len(), 20_000);
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+#[test]
+fn gaps_2_5_6_inline_rule_blocks_parse_and_round_trip() {
+    use ratchet_core::types::{CommandCheck, OpaquePolicy};
+
+    let md = r#"# Rules
+
+## strict-npm
+Never use npm.
+
+```rule
+when: run
+level: enforce
+on_opaque: ask
+fail_closed: true
+deny: npm *
+ok: pnpm i
+bad: npm i
+```
+
+## no-secret-reads
+Never read secrets.
+
+```rule
+when: read
+level: enforce
+deny: .env, secrets/**
+except: **/.env.example
+ok: src/main.rs
+bad: .env
+```
+
+## no-prod-mcp
+Never run prod MCP mutations.
+
+```rule
+when: tool
+level: ask
+deny: mcp__prod__*
+pattern: DROP\s+TABLE
+ok: mcp__dev__sql
+bad: mcp__prod__sql
+```
+
+## no-aws-keys
+No hardcoded AWS keys.
+
+```rule
+when: write
+level: enforce
+deny: src/**
+pattern: AKIA[0-9A-Z]{16}
+ok: docs/readme.md
+bad: src/config.ts
+```
+
+## oxlint-check
+Oxlint must pass.
+
+```rule
+when: commit
+level: enforce
+command: oxlint --deny-warnings
+timeout: 30
+in: src/**/*.ts
+```
+
+## finish-clippy
+Clippy must pass on finish.
+
+```rule
+when: finish
+level: enforce
+command: cargo clippy -- -D warnings
+timeout: 60
+after: crates/**/*.rs
+```
+"#;
+    let compiled = compile(md);
+    assert!(compiled.diagnostics.is_empty(), "{:?}", compiled.diagnostics);
+    assert_eq!(compiled.rules.len(), 6);
+
+    let r0 = &compiled.rules[0].rule;
+    assert_eq!(r0.on_opaque, OpaquePolicy::Ask);
+    assert!(r0.fail_closed);
+
+    let r1 = &compiled.rules[1];
+    assert_eq!(r1.when, Some(When::Read));
+    assert_eq!(r1.rule.action().unwrap().matcher.read, [".env", "secrets/**"]);
+    assert_eq!(r1.rule.scope.exclude, ["**/.env.example"]);
+
+    let r2 = &compiled.rules[2];
+    assert_eq!(r2.when, Some(When::Tool));
+    assert_eq!(r2.rule.action().unwrap().matcher.tool, ["mcp__prod__*"]);
+    assert_eq!(r2.rule.action().unwrap().matcher.pattern.as_deref(), Some(r"DROP\s+TABLE"));
+
+    let r3 = &compiled.rules[3];
+    assert_eq!(r3.when, Some(When::Write));
+    assert_eq!(r3.rule.action().unwrap().matcher.content_pattern.as_deref(), Some("AKIA[0-9A-Z]{16}"));
+
+    let r4 = &compiled.rules[4].rule;
+    assert!(r4.is_supported());
+    assert_eq!(
+        r4.artifact(),
+        Some(&ArtifactCheck::Command(CommandCheck {
+            command: "oxlint --deny-warnings".into(),
+            timeout_secs: Some(30),
+        }))
+    );
+
+    let r5 = &compiled.rules[5].rule;
+    assert!(r5.is_supported());
+    assert_eq!(r5.scope.paths, ["crates/**/*.rs"]);
+    assert_eq!(
+        r5.artifact(),
+        Some(&ArtifactCheck::Command(CommandCheck {
+            command: "cargo clippy -- -D warnings".into(),
+            timeout_secs: Some(60),
+        }))
+    );
+
+    // Every new rule renders back to shorthand and compiles identically.
+    for br in &compiled.rules {
+        let rendered = render_rule_block(&br.rule, Some(&br.rule.id));
+        let doc = format!("## {}\n{}\n\n{rendered}", br.rule.id, br.rule.from.quote);
+        let re = compile(&doc);
+        assert!(re.diagnostics.is_empty(), "{}:\n{rendered}\n{:?}", br.rule.id, re.diagnostics);
+        assert_eq!(re.rules[0].rule.spec, br.rule.spec);
+        assert_eq!(re.rules[0].rule.on_opaque, br.rule.on_opaque);
+        assert_eq!(re.rules[0].rule.fail_closed, br.rule.fail_closed);
+        assert_eq!(re.rules[0].rule.scope, br.rule.scope);
+    }
 }

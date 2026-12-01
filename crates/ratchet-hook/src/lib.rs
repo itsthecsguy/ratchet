@@ -30,17 +30,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    parse_post_tool_use_fast, Decision, Event, EventKind, Finding, HookEvent, HookEventName,
-    HookOutput, HookToolInput, Kind, Level, Plan, PostToolUseFailureInput, PostToolUseInput,
-    PreToolUseInput, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand,
-    StopInput, StopOutcome, StopRecord, ToolCall, DENY_MAX_BYTES, MAX_CHANGED_FILES_AT_STOP,
-    STOP_MAX_BYTES,
+    parse_post_tool_use_fast, ArtifactCheck, ChangeSet, Decision, Event, EventKind, Finding,
+    HookEvent, HookEventName, HookOutput, HookToolInput, Kind, Level, OpaquePolicy, Plan,
+    PostToolUseFailureInput, PostToolUseInput, PreToolUseInput, SessionEntry, SessionRecord,
+    SessionStartInput, SessionState, SimpleCommand, StopInput, StopOutcome, StopRecord, ToolCall,
+    DENY_MAX_BYTES, MAX_CHANGED_FILES_AT_STOP, STOP_MAX_BYTES,
 };
 use ratchet_core::{action, artifact, freshness, render};
 use ratchet_io::harness::HarnessId;
@@ -185,21 +187,164 @@ impl Options {
 static WATCHDOG_TARGET: Mutex<Option<FailTarget>> = Mutex::new(None);
 /// Ensures the watchdog OS thread is spawned at most once per process.
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
+/// True once a loaded plan opts into `fail_closed: true` on any active non-shadow rule.
+static WATCHDOG_FAIL_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Active `(event, harness)` for formatting watchdog fail-closed output.
+static WATCHDOG_CONTEXT: Mutex<(HookEventName, Harness)> =
+    Mutex::new((HookEventName::PreToolUse, Harness::Claude));
 
-fn arm_watchdog_if_needed(enable: bool, event: HookEventName, started: Instant) {
+fn translate_harness_output(harness: Harness, event: HookEventName, claude: &HookOutput) -> HookOutput {
+    match harness {
+        Harness::Claude => claude.clone(),
+        Harness::Antigravity => antigravity::translate_output(event, claude),
+        Harness::Codex => codex::translate_output(event, claude),
+        Harness::Cursor => cursor::translate_output(event, claude),
+        Harness::Gemini => gemini::translate_output(event, claude),
+        Harness::Amp => amp::translate_output(event, claude),
+        Harness::Copilot => copilot::translate_output(event, claude),
+        Harness::OpenCode => opencode::translate_output(event, claude),
+        Harness::Windsurf => windsurf::translate_output(event, claude),
+    }
+}
+
+/// Builds a fail-closed deny (`PreToolUse`) or stop block (`Stop`) output in
+/// `harness`'s output contract. Non-blocking events stay silent.
+pub(crate) fn fail_closed_output(event: HookEventName, harness: Harness, reason: &str) -> HookOutput {
+    let clean = render::sanitize(reason);
+    let claude = match event {
+        HookEventName::PreToolUse => {
+            let msg = format!(
+                "ratchet: blocked (fail-closed: {clean})\n  why    A rule opts into `fail_closed: true` and hook evaluation failed. Fix the error or run `ratchet doctor`."
+            );
+            HookOutput::deny(clip(&msg, DENY_MAX_BYTES))
+        }
+        HookEventName::Stop => {
+            let msg = format!(
+                "ratchet: stop blocked (fail-closed: {clean})\nA rule opts into `fail_closed: true` and stop evaluation failed. Fix the error or run `ratchet doctor`."
+            );
+            HookOutput::stop_block(clip(&msg, STOP_MAX_BYTES))
+        }
+        HookEventName::SessionStart | HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
+            return HookOutput::silent();
+        }
+    };
+    translate_harness_output(harness, event, &claude)
+}
+
+/// Best-effort check whether the repository at `hint_cwd` (or `current_dir`)
+/// has an active non-shadow rule with `fail_closed: true`. Returns `false`
+/// when there is no repo, no Ratchet config, or Ratchet is disabled.
+pub(crate) fn repo_has_fail_closed(hint_cwd: Option<&Path>) -> bool {
+    let cwd = match hint_cwd {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => match std::env::current_dir() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+    };
+    let Some(root) = paths::repo_root(&cwd) else { return false };
+    let state_dir = paths::state_dir(&root);
+    if state::disabled(&state_dir) {
+        return false;
+    }
+    let cached = match plan::read_cache(&root, &state_dir).or_else(|| plan::build_cache(&root).ok()) {
+        Some(c) => c,
+        None => return false,
+    };
+    let plan::CachedPlan::Ready { plan, .. } = cached.result else {
+        return false;
+    };
+    let overrides = state::load_overrides(&state_dir);
+    let mut plan = plan.with_overrides(&overrides.wrong);
+    if let Some(level) = overrides.force_level {
+        plan = plan.with_forced_level(level);
+    }
+    plan.has_fail_closed()
+}
+
+/// Copies write-content fields (`content`, `new_string`, `new_source`, `edits`)
+/// from a harness's `tool_input` JSON into a Claude-shaped `tool_input` object
+/// so `when: write` `content_pattern` rules work across all harnesses.
+pub(crate) fn copy_write_content(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    let Some(dst_obj) = dst.as_object_mut() else { return };
+    for (src_key, dst_key) in [
+        ("content", "content"),
+        ("Content", "content"),
+        ("CodeContent", "content"),
+        ("code", "content"),
+        ("new_string", "new_string"),
+        ("newString", "new_string"),
+        ("new_str", "new_string"),
+        ("newText", "new_string"),
+        ("ReplacementContent", "new_string"),
+        ("Replacement", "new_string"),
+        ("new_source", "new_source"),
+    ] {
+        if !dst_obj.contains_key(dst_key) {
+            if let Some(s) = src.get(src_key).and_then(serde_json::Value::as_str) {
+                if !s.is_empty() {
+                    dst_obj.insert(dst_key.to_owned(), serde_json::Value::String(s.to_owned()));
+                }
+            }
+        }
+    }
+    if !dst_obj.contains_key("edits") {
+        if let Some(edits @ serde_json::Value::Array(_)) = src.get("edits") {
+            dst_obj.insert("edits".to_owned(), edits.clone());
+        }
+    }
+}
+
+/// Returns `Some(fail_closed_output)` if `stdin` failed to parse as JSON and
+/// the repo opts into `fail_closed: true`; returns `None` otherwise (fail open).
+pub(crate) fn fail_closed_on_corrupt(
+    event: HookEventName,
+    harness: Harness,
+    stdin: &[u8],
+    reason: &str,
+) -> Option<HookOutput> {
+    if repo_has_fail_closed(peek_cwd(stdin).as_deref()) {
+        Some(fail_closed_output(event, harness, reason))
+    } else {
+        None
+    }
+}
+
+fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness: Harness, started: Instant) {
+    if let Ok(mut ctx) = WATCHDOG_CONTEXT.try_lock() {
+        *ctx = (event, harness);
+    }
     if !enable || WATCHDOG_ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
     let remaining = effective_deadline(event).saturating_sub(started.elapsed());
-    watchdog::arm(
+    watchdog::arm_with_exit(
         remaining,
-        Box::new(|| {
+        Box::new(move || {
             // `try_lock`: never wait on a main thread that is stuck.
             if let Ok(guard) = WATCHDOG_TARGET.try_lock() {
                 if let Some(target) = guard.as_ref() {
                     target.record("internal deadline exceeded");
                 }
             }
+            let fc = WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst)
+                || catch_unwind(AssertUnwindSafe(|| repo_has_fail_closed(None))).unwrap_or(false);
+            if !fc {
+                return 0;
+            }
+            let (ev, h) = WATCHDOG_CONTEXT.try_lock().map(|g| *g).unwrap_or((event, harness));
+            let out = fail_closed_output(ev, h, "internal deadline exceeded");
+            if !out.stdout.is_empty() {
+                let mut w = std::io::stdout();
+                let _ = w.write_all(out.stdout.as_bytes());
+                let _ = w.flush();
+            }
+            if !out.stderr.is_empty() {
+                let mut w = std::io::stderr();
+                let _ = w.write_all(out.stderr.as_bytes());
+                let _ = w.flush();
+            }
+            if out.exit_code == 2 { 2 } else { 0 }
         }),
     );
 }
@@ -212,7 +357,8 @@ fn arm_watchdog_if_needed(enable: bool, event: HookEventName, started: Instant) 
 /// (`SessionStart`, `Stop`) and lazily on cache miss or git spawn for hot
 /// paths (`PreToolUse`, `PostToolUse`); read stdin (capped); run `handle`
 /// inside `catch_unwind` with the panic hook silenced; on error or panic
-/// record a fail-open and exit 0 silently; otherwise write `HookOutput` and
+/// record a fail-open and exit 0 silently (or fail closed when an active
+/// rule sets `fail_closed: true`); otherwise write `HookOutput` and
 /// exit with its code.
 pub fn main_entry(event: &str, args: &[String]) -> ! {
     if std::env::var_os("RATCHET").is_some_and(|v| v == "0") {
@@ -220,7 +366,18 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
     }
     // A panic must not print: stderr is part of the contract.
     std::panic::set_hook(Box::new(|_| {}));
-    let output = catch_unwind(AssertUnwindSafe(|| run_entry(event, args))).unwrap_or_default();
+    let output = catch_unwind(AssertUnwindSafe(|| run_entry(event, args))).unwrap_or_else(|_| {
+        catch_unwind(AssertUnwindSafe(|| {
+            let options = Options::parse(args);
+            if let Some(ev) = parse_harness_event(options.harness, event) {
+                if repo_has_fail_closed(None) {
+                    return fail_closed_output(ev, options.harness, "panic in hook runtime");
+                }
+            }
+            HookOutput::silent()
+        }))
+        .unwrap_or_default()
+    });
     watchdog::disarm();
     let code = if output.exit_code == 2 { 2 } else { 0 };
     if !output.stdout.is_empty() {
@@ -269,7 +426,7 @@ fn run_entry(event: &str, args: &[String]) -> HookOutput {
 
     if options.harness == Harness::Antigravity && antigravity::is_post_invocation(event) {
         if !stdin_is_regular_file() {
-            arm_watchdog_if_needed(true, HookEventName::PreToolUse, started);
+            arm_watchdog_if_needed(true, HookEventName::PreToolUse, options.harness, started);
         }
         let mut stdin = Vec::new();
         let read = std::io::stdin().lock().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut stdin);
@@ -285,12 +442,15 @@ fn run_entry(event: &str, args: &[String]) -> HookOutput {
     // (`SessionStart`, `Stop`). On regular-file stdin, defer spawning the
     // watchdog thread on warm PreToolUse/PostToolUse until cache miss or git.
     if matches!(event, HookEventName::SessionStart | HookEventName::Stop) || !stdin_is_regular_file() {
-        arm_watchdog_if_needed(true, event, started);
+        arm_watchdog_if_needed(true, event, options.harness, started);
     }
 
     let mut stdin = Vec::new();
     let read = std::io::stdin().lock().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut stdin);
     if read.is_err() || stdin.len() > MAX_STDIN_BYTES {
+        if repo_has_fail_closed(None) {
+            return fail_closed_output(event, options.harness, "unreadable or oversized hook payload");
+        }
         return HookOutput::silent();
     }
     let mut output = handle_with_entry(event, &stdin, &options, true, started);
@@ -359,7 +519,10 @@ pub(crate) fn handle_claude_entry(
     started: Instant,
 ) -> HookOutput {
     let mut target: Option<FailTarget> = None;
-    let result = catch_unwind(AssertUnwindSafe(|| dispatch(event, stdin, options, arm_watchdog, started, &mut target)));
+    let mut fail_closed = false;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        dispatch(event, stdin, options, arm_watchdog, started, &mut target, &mut fail_closed)
+    }));
     let reason = match result {
         // An async handler's output would reach the model: print nothing.
         Ok(Ok(_)) if options.quiet => return HookOutput::silent(),
@@ -377,6 +540,13 @@ pub(crate) fn handle_claude_entry(
     if let Some(target) = &target {
         // Recording must not turn into a failure of its own.
         let _ = catch_unwind(AssertUnwindSafe(|| target.record(&reason)));
+    }
+    let should_fail_closed = !options.quiet
+        && (fail_closed
+            || catch_unwind(AssertUnwindSafe(|| repo_has_fail_closed(peek_cwd(stdin).as_deref())))
+                .unwrap_or(false));
+    if should_fail_closed {
+        return fail_closed_output(event, Harness::Claude, &reason);
     }
     HookOutput::silent()
 }
@@ -428,6 +598,7 @@ fn load_session_plan_deferred(
     root: &Path,
     state_dir: &Path,
     event: HookEventName,
+    harness: Harness,
     arm_watchdog: bool,
     started: Instant,
     preloaded: Option<plan::PlanCache>,
@@ -435,7 +606,7 @@ fn load_session_plan_deferred(
     let cached = match preloaded.or_else(|| plan::read_cache(root, state_dir)) {
         Some(cache) => cache,
         None => {
-            arm_watchdog_if_needed(arm_watchdog, event, started);
+            arm_watchdog_if_needed(arm_watchdog, event, harness, started);
             let cache = plan::build_cache(root)?;
             if state_dir.is_dir() {
                 let _ = plan::write_cache(state_dir, &cache);
@@ -541,6 +712,7 @@ fn dispatch(
     arm_watchdog: bool,
     started: Instant,
     target: &mut Option<FailTarget>,
+    fail_closed: &mut bool,
 ) -> anyhow::Result<HookOutput> {
     // For `PostToolUse`, consult the warm `plan.cache.json` before parsing so
     // non-test Bash commands skip multi-megabyte `tool_response` payloads
@@ -568,8 +740,16 @@ fn dispatch(
         };
         HookEvent::PostToolUse(input)
     } else {
-        // A payload that does not parse is an unknown shape: allow.
-        let Ok(parsed) = HookEvent::parse(event, stdin) else { return Ok(HookOutput::silent()) };
+        // A payload that does not parse fails open by default, or fails closed
+        // when the repo has an active non-shadow rule with `fail_closed: true`.
+        let Ok(parsed) = HookEvent::parse(event, stdin) else {
+            if !options.quiet {
+                if let Some(out) = fail_closed_on_corrupt(event, Harness::Claude, stdin, "corrupt hook payload") {
+                    return Ok(out);
+                }
+            }
+            return Ok(HookOutput::silent());
+        };
         parsed
     };
     let cwd_str = parsed.cwd();
@@ -623,6 +803,7 @@ fn dispatch(
         &root,
         &state_dir,
         event,
+        options.harness,
         arm_watchdog,
         started,
         preloaded_cache,
@@ -652,6 +833,26 @@ fn dispatch(
             plan
         }
     };
+
+    *fail_closed = plan.has_fail_closed();
+    if arm_watchdog {
+        WATCHDOG_FAIL_CLOSED.store(*fail_closed, Ordering::SeqCst);
+        if event == HookEventName::Stop {
+            let cmd_budget_secs: u32 = plan
+                .rules_of(Kind::Artifact)
+                .filter_map(|r| match r.artifact() {
+                    Some(ArtifactCheck::Command(c)) => {
+                        Some(c.timeout_secs.unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS).clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS))
+                    }
+                    _ => None,
+                })
+                .fold(0u32, u32::saturating_add);
+            if cmd_budget_secs > 0 {
+                let total = Duration::from_secs(u64::from(cmd_budget_secs.min(30)) + 2);
+                watchdog::extend_to(started + total);
+            }
+        }
+    }
 
     let mut stale_line = None;
     if let Some(installed) = options.stamp.as_deref().filter(|s| !s.is_empty()) {
@@ -688,6 +889,7 @@ fn dispatch(
         stale_line,
         arm_watchdog,
         started,
+        raw_stdin: stdin,
     };
     match &parsed {
         HookEvent::SessionStart(input) => session_start(&ctx, input),
@@ -722,6 +924,7 @@ pub struct Ctx<'a> {
     pub stale_line: Option<String>,
     arm_watchdog: bool,
     started: Instant,
+    raw_stdin: &'a [u8],
 }
 
 /// Cuts `s` to at most `max` bytes on a character boundary (the renderers
@@ -759,11 +962,12 @@ fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding:
         Level::Warn => EventKind::Warn,
         Level::Shadow => EventKind::ShadowHit,
     };
-    let detail = match (&finding.path, finding.line, &finding.observed) {
-        (Some(path), Some(line), _) => format!("{path}:{line}"),
-        (Some(path), None, _) => path.clone(),
-        (None, _, Some(observed)) => observed.clone(),
-        (None, _, None) => String::new(),
+    let detail = match (surface, &finding.path, finding.line, &finding.observed) {
+        (HookEventName::PreToolUse, Some(path), _, _) => path.clone(),
+        (_, Some(path), Some(line), _) => format!("{path}:{line}"),
+        (_, Some(path), None, _) => path.clone(),
+        (_, None, _, Some(observed)) => observed.clone(),
+        (_, None, _, None) => String::new(),
     };
     log_event(ctx, kind, session_id, surface, Some(&finding.rule_id), detail);
 }
@@ -834,7 +1038,7 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
     if state::load_session(ctx.state_dir, session_id)?.record.is_some() {
         return Ok(user_output(ctx, session_id, Vec::new()));
     }
-    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::SessionStart, ctx.started);
+    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::SessionStart, ctx.harness, ctx.started);
     // The clock is read before git runs: a file saved while this handler
     // works belongs to the session.
     let (started_at, started_at_ms) = (state::now_secs(), state::now_millis());
@@ -858,7 +1062,12 @@ fn escalate_deny_reason(
     attempt: u32,
     base_reason: &str,
 ) -> String {
-    let noun = if tool_kind == "write" { "write" } else { "command" };
+    let noun = match tool_kind {
+        "write" => "write",
+        "read" => "read",
+        "tool" => "tool call",
+        _ => "command",
+    };
     let header = format!(
         "Blocked again (attempt #{attempt}) by {}. Do not retry this {noun}.",
         finding.rule_id
@@ -945,9 +1154,9 @@ impl HumanOnly {
 /// has no global flag that takes a value).
 ///
 /// `ratchet off --help` only prints usage and is let through, but only when
-/// nothing else follows the subcommand, and never for `approve`: its command
-/// words are taken verbatim (a trailing variadic argument), so in
-/// `ratchet approve psql -h db` the `-h` belongs to the approved command.
+/// nothing else follows the subcommand, and never for `approve`: the words
+/// after it are the command being approved (a trailing variadic argument),
+/// so in `ratchet approve psql -h db` the `-h` belongs to that command.
 fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, HumanOnly)> {
     // `RATCHET_BIN` set anywhere on the line (`export`, `declare -x`,
     // `env`, or a leading assignment) reaches a `ratchet` command on it.
@@ -988,21 +1197,133 @@ fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, Hu
     })
 }
 
-/// Lexes a Bash command or relativises a write path, evaluates action
-/// rules, records violations / warns / shadow hits in `events.jsonl`, and
-/// returns the deny, the ask prompt, the warn `systemMessage` (once per
-/// session per rule, plus the pending label), or silence. Unknown tools and
-/// shapes are allowed. No children, no writes on a pass.
+/// Conservative zero-alloc guard for opaque shell lines (e.g. `eval "ratchet approve"`,
+/// `$(echo ratchet) approve`, `R=ratchet; $R off`, or `ratchet approve "unterminated`)
+/// so a line the lexer could not follow can never slip a human-only command
+/// past the guard via `on_opaque` or waivers: the word `ratchet` followed,
+/// anywhere later, by one of the human-only subcommands.
+fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> {
+    let mut saw_ratchet = false;
+    for token in command.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+        if token.is_empty() {
+            continue;
+        }
+        if !saw_ratchet {
+            if token == "ratchet" {
+                saw_ratchet = true;
+            }
+        } else {
+            match token {
+                "approve" => return Some(HumanOnly::Approve),
+                "wrong" | "off" | "demote" | "uninstall" => return Some(HumanOnly::Lower),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Zero-alloc borrow of the raw `tool_input` JSON slice directly from `raw_stdin`.
+/// Called ONLY when `plan.has_tool_rules()` is true.
+#[derive(Deserialize)]
+struct RawToolInputOnly<'a> {
+    #[serde(borrow, default)]
+    tool_input: Option<&'a serde_json::value::RawValue>,
+}
+
+fn extract_raw_tool_input(raw_stdin: &[u8]) -> Option<&str> {
+    if raw_stdin.is_empty() {
+        return None;
+    }
+    serde_json::from_slice::<RawToolInputOnly<'_>>(raw_stdin)
+        .ok()
+        .and_then(|p| p.tool_input.map(serde_json::value::RawValue::get))
+}
+
+/// Lazy extractor for write/edit payload content. Called ONLY when
+/// `plan.has_write_content_rules()` is true (zero-alloc when false).
+#[derive(Default, Deserialize)]
+struct WriteContentPayload {
+    #[serde(default)]
+    tool_input: WriteContentInput,
+}
+
+#[derive(Default, Deserialize)]
+struct WriteContentInput {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    new_string: Option<String>,
+    #[serde(default)]
+    new_source: Option<String>,
+    #[serde(default)]
+    edits: Vec<WriteEditItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct WriteEditItem {
+    #[serde(default)]
+    new_string: Option<String>,
+}
+
+fn extract_write_content(raw_stdin: &[u8]) -> Option<String> {
+    if raw_stdin.is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_slice::<WriteContentPayload>(raw_stdin).ok()?;
+    let inp = parsed.tool_input;
+    if let Some(c) = inp.content {
+        return Some(c);
+    }
+    if let Some(s) = inp.new_string {
+        return Some(s);
+    }
+    if let Some(s) = inp.new_source {
+        return Some(s);
+    }
+    if !inp.edits.is_empty() {
+        let joined: Vec<String> = inp.edits.into_iter().filter_map(|e| e.new_string).collect();
+        if !joined.is_empty() {
+            return Some(joined.join("\n"));
+        }
+    }
+    None
+}
+
+/// Lexes a Bash command or relativises a write/read path, or evaluates tool rules,
+/// records violations / warns / shadow hits in `events.jsonl`, and returns the
+/// deny, the ask prompt, the warn `systemMessage` (once per session per rule,
+/// plus the pending label), or silence. Unknown tools and shapes are allowed.
+/// No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
+    // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only
+    // evaluates `ToolCall::Tool` so Bash/Write/Read handlers never double-fire.
+    if ctx.pattern == Some("@tool") && !matches!(tool_call, ToolCall::Tool { .. }) {
+        return Ok(HookOutput::silent());
+    }
     let tool_kind = match &tool_call {
         ToolCall::Bash { .. } => "bash",
         ToolCall::Write { .. } => "write",
+        ToolCall::Read { .. } => {
+            if !ctx.plan.has_read_rules() {
+                return Ok(HookOutput::silent());
+            }
+            "read"
+        }
+        ToolCall::Tool { .. } => {
+            if !ctx.plan.has_tool_rules() {
+                return Ok(HookOutput::silent());
+            }
+            "tool"
+        }
         // An unknown tool or shape is allowed. It is not recorded as a
         // fail-open: a coalesced handler sees every call of a tool, and
         // counting those would trip the breaker on a healthy session.
-        ToolCall::Other { .. } => return Ok(HookOutput::silent()),
+        ToolCall::Other { .. } => {
+            return Ok(HookOutput::silent());
+        }
     };
     // Every repo-relative path a write call names: as typed, and as resolved
     // through symlinks. Empty for other tools.
@@ -1017,6 +1338,13 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
                     return Ok(HookOutput::deny(clip(&reason, DENY_MAX_BYTES)));
                 }
+                if lexed.is_opaque() {
+                    if let Some(kind) = looks_like_opaque_self_tamper(&command) {
+                        let text = render::sanitize(&command);
+                        let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
+                        return Ok(HookOutput::deny(clip(&reason, DENY_MAX_BYTES)));
+                    }
+                }
             }
             // A handler started for `Bash(<program> *)` answers for that
             // program's commands only; the handlers of the other programs
@@ -1026,26 +1354,63 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                 Some(program) => lexed.commands.iter().filter(|c| c.program == program).cloned().collect(),
                 None => lexed.commands.clone(),
             };
-            let findings = action::evaluate_command(ctx.plan, &commands);
-            // Part of the line could not be followed (dynamic program,
-            // unterminated quote, over a cap). The call proceeds; the gap is
-            // recorded so `status` can show it. Not a fail-open: it must not
-            // trip the breaker.
-            // Only when some rule reads commands: the human-only guard also
-            // runs in plans that have none, and there nothing was missed.
-            if lexed.is_opaque()
-                && !findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask))
-                && ctx.plan.rules_of(Kind::Action).any(|r| r.action().is_some_and(|a| !a.matcher.is_path_write()))
-            {
+            let mut findings = action::evaluate_command(ctx.plan, &commands);
+            // Gap 1: evaluate shell-based file writes (`> .env`, `tee`, `sed -i`, `cp`, `mv`, `rm`, etc.)
+            // against unconditional `when: write` rules, as typed and as
+            // resolved through symlinks (`echo x > alias` where `alias -> .env`).
+            let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
+            let write_findings = action::evaluate_command_writes(ctx.plan, &commands, |raw| {
+                paths::repo_relative_targets(ctx.root, cwd, raw)
+            });
+            if !write_findings.is_empty() {
+                findings.extend(write_findings);
+                ratchet_core::types::sort_findings(&mut findings);
+            }
+            // Shell reads (`cat .env`, `grep KEY .env`, `source .env`,
+            // `cmd < .env`) against `when: read` rules. Only when the plan
+            // has one.
+            if ctx.plan.has_read_rules() {
+                let links = paths::LinkChecks::default();
+                let read_findings =
+                    action::evaluate_command_reads(ctx.plan, &commands, |raw| links.targets(ctx.root, cwd, raw));
+                if !read_findings.is_empty() {
+                    findings.extend(read_findings);
+                    ratchet_core::types::sort_findings(&mut findings);
+                }
+            }
+            // Gap 2: opt-in `on_opaque` policy (`allow` | `ask` | `deny`).
+            if lexed.is_opaque() && ctx.pattern.is_none() {
                 let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
-                log_event(
-                    ctx,
-                    EventKind::Deferral,
-                    session_id,
-                    HookEventName::PreToolUse,
-                    None,
-                    format!("opaque command ({})", reasons.join(", ")),
-                );
+                let reasons_str = reasons.join(", ");
+                match ctx.plan.effective_opaque_policy() {
+                    OpaquePolicy::Allow => {
+                        // Only when some rule reads commands: the human-only
+                        // guard also runs in plans that have none, and there
+                        // nothing was missed.
+                        let reads_commands = ctx
+                            .plan
+                            .rules_of(Kind::Action)
+                            .any(|r| r.action().is_some_and(|a| !a.matcher.is_tool_match()));
+                        if reads_commands && !findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask)) {
+                            log_event(
+                                ctx,
+                                EventKind::Deferral,
+                                session_id,
+                                HookEventName::PreToolUse,
+                                None,
+                                format!("opaque command ({reasons_str})"),
+                            );
+                        }
+                    }
+                    OpaquePolicy::Ask => {
+                        findings.push(action::opaque_finding(Level::Ask, &command, &reasons_str));
+                        ratchet_core::types::sort_findings(&mut findings);
+                    }
+                    OpaquePolicy::Deny => {
+                        findings.push(action::opaque_finding(Level::Enforce, &command, &reasons_str));
+                        ratchet_core::types::sort_findings(&mut findings);
+                    }
+                }
             }
             (findings, commands)
         }
@@ -1054,9 +1419,14 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             let mut findings = Vec::new();
             let mut seen_rules = BTreeSet::new();
             write_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            // Gap 6: pre-write content scan ONLY when the plan has `content_pattern` rules.
+            let content = if ctx.plan.has_write_content_rules() { extract_write_content(ctx.raw_stdin) } else { None };
             for rel in &write_targets {
                 let rel = rel.as_str();
                 let mut target_findings = action::evaluate_write(ctx.plan, &tool, rel);
+                if let Some(content) = &content {
+                    target_findings.extend(action::evaluate_write_content(ctx.plan, &tool, rel, content));
+                }
                 // One handler per glob: the first matching glob of a
                 // rule owns its finding.
                 if let Some(glob) = ctx.pattern {
@@ -1070,6 +1440,33 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     }
                 }
             }
+            ratchet_core::types::sort_findings(&mut findings);
+            (findings, Vec::new())
+        }
+        ToolCall::Read { tool, file_path } => {
+            let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
+            // A read through a symlink names the link: judge the file it
+            // resolves to as well.
+            let mut findings = Vec::new();
+            let mut seen_rules = BTreeSet::new();
+            for rel in paths::repo_relative_targets(ctx.root, cwd, &file_path) {
+                let mut target_findings = action::evaluate_read(ctx.plan, &tool, &rel);
+                if let Some(glob) = ctx.pattern {
+                    target_findings.retain(|f| {
+                        ctx.plan.rule(&f.rule_id).and_then(|r| action::first_read_glob(r, &rel)) == Some(glob)
+                    });
+                }
+                for f in target_findings {
+                    if seen_rules.insert(f.rule_id.clone()) {
+                        findings.push(f);
+                    }
+                }
+            }
+            (findings, Vec::new())
+        }
+        ToolCall::Tool { tool } => {
+            let raw_args = extract_raw_tool_input(ctx.raw_stdin).unwrap_or("{}");
+            let findings = action::evaluate_tool(ctx.plan, &tool, raw_args);
             (findings, Vec::new())
         }
         ToolCall::Other { .. } => unreachable!(),
@@ -1091,8 +1488,8 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         let needed: Vec<(&str, &str, &str)> = gated
             .iter()
             .map(|f| {
-                let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or("");
-                (f.rule_id.as_str(), subject, tool_kind)
+                let (subject, kind) = action::approval_key(ctx.plan, f, tool_kind);
+                (f.rule_id.as_str(), subject, kind)
             })
             .collect();
         let now = state::now_secs();
@@ -1318,7 +1715,7 @@ fn record_evidence(
     };
 
     // About to spawn git: arm the deferred watchdog now.
-    arm_watchdog_if_needed(ctx.arm_watchdog, event, ctx.started);
+    arm_watchdog_if_needed(ctx.arm_watchdog, event, ctx.harness, ctx.started);
 
     let needs_streams = !failure
         && (primary_run.masked
@@ -1422,6 +1819,218 @@ fn defer_once(
     }
 }
 
+/// Default timeout (seconds) for `ArtifactCheck::Command` at `Stop`.
+const DEFAULT_CMD_CHECK_TIMEOUT_SECS: u32 = 10;
+/// Hard upper timeout cap (seconds) for `ArtifactCheck::Command` at `Stop`.
+const MAX_CMD_CHECK_TIMEOUT_SECS: u32 = 10;
+/// Maximum bytes captured per stream (`stdout` / `stderr`) for command checks.
+const MAX_CMD_CAPTURE_BYTES: usize = 4096;
+/// Maximum bytes of diagnostic output snippet attached to a Stop finding.
+const MAX_CMD_SNIPPET_BYTES: usize = 200;
+
+enum CmdCheckOutcome {
+    Passed,
+    Failed { code: Option<i32>, snippet: String },
+    TimedOut(u32),
+    SpawnError(String),
+}
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(mut reader: R) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_CMD_CAPTURE_BYTES {
+                        let take = (MAX_CMD_CAPTURE_BYTES - captured.len()).min(n);
+                        captured.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        let _ = tx.send(captured);
+    });
+    rx
+}
+
+fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
+    let pick = |raw: &[u8]| -> Option<String> {
+        let s = String::from_utf8_lossy(raw);
+        let clean = render::sanitize(s.trim());
+        (!clean.is_empty()).then(|| render::truncate_bytes(&clean, MAX_CMD_SNIPPET_BYTES))
+    };
+    pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
+}
+
+fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdCheckOutcome {
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    let mut child = match cmd
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return CmdCheckOutcome::SpawnError(e.to_string()),
+    };
+    let out_rx = child.stdout.take().map(spawn_bounded_reader);
+    let err_rx = child.stderr.take().map(spawn_bounded_reader);
+    let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CmdCheckOutcome::TimedOut(timeout_secs);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return CmdCheckOutcome::SpawnError(e.to_string());
+            }
+        }
+    };
+    if status.success() {
+        return CmdCheckOutcome::Passed;
+    }
+    let drain_wait = Duration::from_millis(50);
+    let stdout = out_rx.and_then(|rx| rx.recv_timeout(drain_wait).ok()).unwrap_or_default();
+    let stderr = err_rx.and_then(|rx| rx.recv_timeout(drain_wait).ok()).unwrap_or_default();
+    CmdCheckOutcome::Failed { code: status.code(), snippet: format_cmd_snippet(&stdout, &stderr) }
+}
+
+fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, changes: &ChangeSet) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let plan_fail_closed = ctx.plan.has_fail_closed();
+    for rule in ctx.plan.rules_of(Kind::Artifact) {
+        let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
+        // Respect rule scope when configured.
+        if !rule.scope.paths.is_empty()
+            && !changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+        {
+            continue;
+        }
+        if rule.scope.paths.is_empty()
+            && !rule.scope.exclude.is_empty()
+            && !changes.files.is_empty()
+            && !changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+        {
+            continue;
+        }
+        let timeout_secs = check
+            .timeout_secs
+            .unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS)
+            .clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
+        let outcome = run_bounded_command(ctx.root, &check.command, timeout_secs);
+        let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+        vars.insert("command", check.command.clone());
+        match outcome {
+            CmdCheckOutcome::Passed => {}
+            CmdCheckOutcome::Failed { code, snippet } => {
+                if let Some(c) = code {
+                    vars.insert("exit_code", c.to_string());
+                }
+                if !snippet.is_empty() {
+                    vars.insert("output", snippet.clone());
+                }
+                let mut msg = render::render_template(&rule.message, &vars);
+                if !snippet.is_empty() && !msg.contains(&snippet) {
+                    if msg.ends_with('.') || msg.ends_with('!') || msg.ends_with('?') {
+                        msg.push(' ');
+                    } else {
+                        msg.push_str(": ");
+                    }
+                    msg.push_str(&snippet);
+                } else if snippet.is_empty() {
+                    if let Some(c) = code {
+                        let tag = format!("(exit {c})");
+                        if !msg.contains(&tag) {
+                            msg.push(' ');
+                            msg.push_str(&tag);
+                        }
+                    }
+                }
+                findings.push(Finding {
+                    rule_id: rule.id.clone(),
+                    kind: Kind::Artifact,
+                    level: rule.level,
+                    message: msg,
+                    fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
+                    source: rule.from.source.clone(),
+                    source_line: rule.from.line,
+                    quote: rule.from.quote.clone(),
+                    path: None,
+                    line: None,
+                    observed: Some(check.command.clone()),
+                    heuristic: false,
+                });
+            }
+            CmdCheckOutcome::TimedOut(secs) => {
+                let detail = format!("command check `{}` timed out after {secs}s", check.command);
+                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
+                    let base = render::render_template(&rule.message, &vars);
+                    findings.push(Finding {
+                        rule_id: rule.id.clone(),
+                        kind: Kind::Artifact,
+                        level: rule.level.max(Level::Enforce),
+                        message: format!("{base} (fail-closed: timed out after {secs}s)"),
+                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
+                        source: rule.from.source.clone(),
+                        source_line: rule.from.line,
+                        quote: rule.from.quote.clone(),
+                        path: None,
+                        line: None,
+                        observed: Some(check.command.clone()),
+                        heuristic: false,
+                    });
+                } else {
+                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
+                }
+            }
+            CmdCheckOutcome::SpawnError(err) => {
+                let detail = format!("command check `{}` failed to start: {err}", check.command);
+                if (rule.fail_closed || plan_fail_closed) && rule.level > Level::Shadow {
+                    let base = render::render_template(&rule.message, &vars);
+                    findings.push(Finding {
+                        rule_id: rule.id.clone(),
+                        kind: Kind::Artifact,
+                        level: rule.level.max(Level::Enforce),
+                        message: format!("{base} (fail-closed: failed to run command: {err})"),
+                        fix: rule.fix.as_deref().map(|f| render::render_template(f, &vars)),
+                        source: rule.from.source.clone(),
+                        source_line: rule.from.line,
+                        quote: rule.from.quote.clone(),
+                        path: None,
+                        line: None,
+                        observed: Some(check.command.clone()),
+                        heuristic: false,
+                    });
+                } else {
+                    log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
+                }
+            }
+        }
+    }
+    findings
+}
+
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
 /// last Stop's and nothing blocked, evaluates artifact and freshness rules,
@@ -1430,7 +2039,7 @@ fn defer_once(
 /// user lines (`systemMessage`), or silence. More than
 /// `MAX_CHANGED_FILES_AT_STOP` changed files: deferred with one line.
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
-    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::Stop, ctx.started);
+    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::Stop, ctx.harness, ctx.started);
     let session_id = &input.session_id;
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
@@ -1492,6 +2101,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     }
 
     let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
+    findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
     ratchet_core::types::sort_findings(&mut findings);
 

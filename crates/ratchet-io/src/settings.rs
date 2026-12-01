@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HandlerSpec, HookEventName, Kind, Level, Plan};
+use ratchet_core::types::{ArtifactCheck, HandlerSpec, HookEventName, Kind, Level, Plan};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -102,12 +102,15 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
             is_async: level == Level::Shadow,
             timeout_secs: 2,
         });
+        let has_cmd_check = plan
+            .rules_of(Kind::Artifact)
+            .any(|r| matches!(r.artifact(), Some(ArtifactCheck::Command(_))));
         handlers.push(HandlerSpec {
             event: HookEventName::Stop,
             matcher: None,
             if_filter: None,
             is_async: level == Level::Shadow,
-            timeout_secs: 10,
+            timeout_secs: if has_cmd_check { 15 } else { 10 },
         });
     }
     // A replaced personal rule is told once per session. A plan whose
@@ -133,9 +136,10 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
 ///
 /// Covers the canonical `handlers_for(plan)` (events, matchers, `if` filters,
 /// `is_async`, timeouts) plus whether any supported rule is at `Level::Warn`
-/// (which toggles Antigravity's `PostInvocation` hook). Prose-only edits leave
-/// this stamp unchanged, while any handler change, new pattern, or
-/// `shadow -> warn/enforce` flip updates it.
+/// (which toggles Antigravity's `PostInvocation` hook) and whether any rule
+/// opts into `fail_closed` (which toggles Cursor's `failClosed` hook option).
+/// Prose-only edits leave this stamp unchanged, while any handler change, new
+/// pattern, or `shadow -> warn/enforce` flip updates it.
 pub fn hook_stamp(plan: &Plan) -> String {
     let handlers = handlers_for(plan);
     let has_warn = plan.rules.iter().any(|r| r.is_supported() && matches!(r.level, Level::Warn | Level::Ask));
@@ -157,6 +161,9 @@ pub fn hook_stamp(plan: &Plan) -> String {
     }
     hasher.update(b"warn:");
     hasher.update([u8::from(has_warn)]);
+    if plan.has_fail_closed() {
+        hasher.update(b"fail_closed:1");
+    }
     let digest = hasher.finalize();
     paths::hex(&digest[..8])
 }
@@ -178,8 +185,13 @@ fn handler_stamp(handler: &Value) -> Option<String> {
 }
 
 /// The `--pattern` value of a filtered handler: the program of
-/// `Bash(<program> *)`, the glob of `Edit(<glob>)`.
+/// `Bash(<program> *)`, the glob of `Edit(<glob>)` / `Read(<glob>)`, or
+/// `"@tool"` for a wildcard `PreToolUse` handler (`matcher: None`, `if_filter: None`)
+/// so it evaluates only `when: tool` rules without duplicating Bash/Write/Read handlers.
 fn handler_pattern(spec: &HandlerSpec) -> Option<String> {
+    if spec.event == HookEventName::PreToolUse && spec.matcher.is_none() && spec.if_filter.is_none() {
+        return Some("@tool".to_owned());
+    }
     let filter = spec.if_filter.as_deref()?;
     let inner = filter.split_once('(')?.1.strip_suffix(')')?;
     if spec.matcher.as_deref() == Some("Bash") {

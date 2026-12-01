@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
     about = "Typecheck your skills.",
     after_help = "Typical workflow:\n  \
         1. ratchet setup [--level ask|warn|shadow]              One-command onboarding (enforces by default; downgrade anytime)\n  \
-        2. ratchet try <cmd>                                    Dry-run a command or --write <path> against loaded rules\n  \
+        2. ratchet try <cmd>                                    Dry-run a command, --write, --read, or --tool against loaded rules\n  \
         3. ratchet lint [--fix --rules]                         Static-check skills and insert enforced rule blocks\n  \
         4. ratchet status                                       Review prevented mistakes, shadow hits, and hook sync\n  \
         5. ratchet demote <id> --to warn|shadow --reason \"...\"  Lower a rule (or `ratchet wrong <id>` to mute locally)\n  \
@@ -189,11 +189,23 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
     },
-    /// Instantly dry-run a shell command or file write against the repo's loaded rules.
+    /// Instantly dry-run a shell command, file write/read, or tool call against loaded rules.
     Try {
         /// Test a file write path instead of a shell command.
-        #[arg(long, value_name = "PATH", conflicts_with = "command")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "read", "tool"])]
         write: Option<String>,
+        /// Content to scan against `when: write` rules with `pattern:` (requires --write).
+        #[arg(long, value_name = "TEXT", requires = "write", conflicts_with_all = ["command", "read", "tool"])]
+        content: Option<String>,
+        /// Test a file read path (`when: read` rules).
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "write", "tool"])]
+        read: Option<String>,
+        /// Test an MCP or generic tool call (`when: tool` rules).
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["command", "write", "read"])]
+        tool: Option<String>,
+        /// JSON arguments for `--tool` (default: `{}`).
+        #[arg(long, value_name = "JSON", requires = "tool", conflicts_with_all = ["command", "write", "read"])]
+        args: Option<String>,
         /// Print the dry-run result as JSON.
         #[arg(long)]
         json: bool,
@@ -635,19 +647,37 @@ mod tests {
         assert!(parse(&["propose", "--prompt", "--stdin"]).is_err());
         assert!(parse(&["propose", "--prompt", "--file", "rules.md"]).is_err());
         match parse(&["try", "--json", "git", "commit", "--no-verify"]).unwrap().command {
-            Command::Try { write, json, command } => {
-                assert!(write.is_none() && json);
+            Command::Try { write, content, read, tool, args, json, command } => {
+                assert!(write.is_none() && content.is_none() && read.is_none() && tool.is_none() && args.is_none() && json);
                 assert_eq!(command, ["git", "commit", "--no-verify"]);
             }
             _ => panic!("not try"),
         }
-        match parse(&["try", "--write", ".env", "--json"]).unwrap().command {
-            Command::Try { write, json, command } => {
+        match parse(&["try", "--write", ".env", "--content", "SECRET=1", "--json"]).unwrap().command {
+            Command::Try { write, content, read, tool, args, json, command } => {
                 assert_eq!(write.as_deref(), Some(".env"));
-                assert!(json && command.is_empty());
+                assert_eq!(content.as_deref(), Some("SECRET=1"));
+                assert!(read.is_none() && tool.is_none() && args.is_none() && json && command.is_empty());
+            }
+            _ => panic!("not try"),
+        }
+        match parse(&["try", "--read", ".env", "--json"]).unwrap().command {
+            Command::Try { write, read, tool, json, command, .. } => {
+                assert!(write.is_none() && tool.is_none() && json && command.is_empty());
+                assert_eq!(read.as_deref(), Some(".env"));
+            }
+            _ => panic!("not try"),
+        }
+        match parse(&["try", "--tool", "mcp__prod__sql", "--args", "{\"sql\":\"DROP TABLE\"}"]).unwrap().command {
+            Command::Try { tool, args, .. } => {
+                assert_eq!(tool.as_deref(), Some("mcp__prod__sql"));
+                assert_eq!(args.as_deref(), Some("{\"sql\":\"DROP TABLE\"}"));
             }
             _ => panic!("not try"),
         }
         assert!(parse(&["try", "--write", ".env", "npm", "install"]).is_err());
+        assert!(parse(&["try", "--read", ".env", "--write", ".env"]).is_err());
+        assert!(parse(&["try", "--content", "abc", "npm", "install"]).is_err());
+        assert!(parse(&["try", "--args", "{}", "npm", "install"]).is_err());
     }
 }

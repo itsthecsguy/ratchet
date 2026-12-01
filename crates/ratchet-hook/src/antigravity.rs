@@ -39,13 +39,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use ratchet_core::testoutput;
-use ratchet_core::types::{HookEventName, HookOutput};
-use ratchet_io::antigravity::{FILE_TOOLS, SHELL_TOOL};
+use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS};
+use ratchet_io::antigravity::{FILE_TOOLS, READ_FILE_TOOLS, SHELL_TOOL};
 use ratchet_io::paths;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{handle_claude_entry, Harness, Options};
+use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
 
 pub use ratchet_io::antigravity::HARNESS_ARG;
 
@@ -142,6 +142,12 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
+    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
+        if let Some(out) = fail_closed_on_corrupt(event, Harness::Antigravity, stdin, "corrupt hook payload") {
+            return out;
+        }
+        return HookOutput::silent();
+    }
     let translated = catch_unwind(AssertUnwindSafe(|| translate_input_with_meta(event, stdin))).ok().flatten();
     let Some((inner_event, payload, cwd, session_id)) = translated else { return HookOutput::silent() };
     // One sync handler per event serves every rule: no `--pattern`, and
@@ -265,13 +271,27 @@ fn translate_input_with_meta(
     let call = object.get("toolCall");
     let name = call.and_then(|c| text(c, "name")).unwrap_or_default();
     let args = call.and_then(|c| c.get("args")).cloned().unwrap_or(Value::Null);
-    let tool_input = |name: &str| -> Option<(&'static str, Value)> {
+    let tool_input = |name: &str| -> Option<(String, Value)> {
         if name == SHELL_TOOL {
-            return Some(("Bash", json!({ "command": text(&args, "CommandLine")? })));
+            return Some(("Bash".to_owned(), json!({ "command": text(&args, "CommandLine")? })));
         }
         if FILE_TOOLS.contains(&name) {
-            let path = ["Path", "TargetFile", "AbsolutePath"].iter().find_map(|key| text(&args, key))?;
-            return Some(("Write", json!({ "file_path": path })));
+            let path = ["Path", "TargetFile", "AbsolutePath", "file_path", "path"]
+                .iter()
+                .find_map(|key| text(&args, key))?;
+            let mut input = json!({ "file_path": path });
+            copy_write_content(&mut input, &args);
+            return Some(("Write".to_owned(), input));
+        }
+        if READ_FILE_TOOLS.contains(&name) || READ_TOOLS.contains(&name) {
+            let path = ["Path", "AbsolutePath", "TargetFile", "file_path", "path"]
+                .iter()
+                .find_map(|key| text(&args, key))?;
+            return Some(("Read".to_owned(), json!({ "file_path": path })));
+        }
+        if !name.is_empty() {
+            let input = if args.is_object() { args.clone() } else { json!({}) };
+            return Some((name.to_owned(), input));
         }
         None
     };

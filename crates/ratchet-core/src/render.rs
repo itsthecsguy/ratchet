@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, STOP_MAX_BYTES};
+use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, STOP_MAX_BYTES};
 
 /// Longest rule id shown in a message (the parser rejects longer ids).
 const MAX_ID_BYTES: usize = 64;
@@ -227,12 +227,75 @@ pub fn render_ask_fallback_all(findings: &[&Finding]) -> String {
     render_ask_with(first, &also, true)
 }
 
+fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, String) {
+    let obs = finding.observed.as_deref();
+    if finding.rule_id == "opaque-command" || obs.is_some_and(|o| o.starts_with("opaque:")) {
+        let subject = obs
+            .map(|o| o.strip_prefix("opaque:").unwrap_or(o))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("this command");
+        let prefix = if ask {
+            "ratchet: approval required for opaque command `"
+        } else {
+            "ratchet: blocked opaque command `"
+        };
+        return (prefix, code(subject));
+    }
+    if let Some(tool) = obs.and_then(|o| o.strip_prefix("tool:").or_else(|| o.strip_prefix("tool "))) {
+        let prefix = if ask {
+            "ratchet: approval required for tool `"
+        } else {
+            "ratchet: blocked tool `"
+        };
+        return (prefix, code(tool));
+    }
+    let is_read = obs.is_some_and(|o| {
+        o.starts_with("read:")
+            || (finding.path.is_some()
+                && READ_TOOLS.iter().any(|t| o.strip_prefix(t).is_some_and(|r| r.starts_with(' '))))
+    });
+    if is_read {
+        let subject = finding
+            .path
+            .as_deref()
+            .or_else(|| obs.and_then(|o| o.strip_prefix("read:")))
+            .unwrap_or("this file");
+        let prefix = if ask {
+            "ratchet: approval required to read `"
+        } else {
+            "ratchet: blocked read of `"
+        };
+        return (prefix, code(subject));
+    }
+    match (obs, finding.path.as_deref()) {
+        (Some(o), _) => (
+            if ask { "ratchet: approval required for `" } else { "ratchet: blocked `" },
+            code(o),
+        ),
+        (None, Some(p)) => (
+            if ask { "ratchet: approval required to write `" } else { "ratchet: blocked write to `" },
+            code(p),
+        ),
+        (None, None) => (
+            if ask { "ratchet: approval required for `" } else { "ratchet: blocked `" },
+            String::from("this call"),
+        ),
+    }
+}
+
 fn format_also(rest: &[&Finding]) -> String {
     let mut also = String::new();
     let mut listed = 0;
     for f in rest {
         let what = match (&f.observed, &f.path) {
-            (Some(o), _) => code(o),
+            (Some(o), _) => {
+                let clean = o
+                    .strip_prefix("opaque:")
+                    .or_else(|| o.strip_prefix("tool:"))
+                    .or_else(|| o.strip_prefix("read:"))
+                    .unwrap_or(o);
+                code(clean)
+            }
             (None, Some(p)) => code(p),
             (None, None) => String::from("this call"),
         };
@@ -260,11 +323,7 @@ fn format_also(rest: &[&Finding]) -> String {
 fn render_ask_with(finding: &Finding, also: &str, include_approve_hint: bool) -> String {
     let id = rule_id(&finding.rule_id);
     let reference = source_ref(&finding.source, finding.source_line);
-    let (prefix, observed) = match (&finding.observed, &finding.path) {
-        (Some(o), _) => ("ratchet: approval required for `", code(o)),
-        (None, Some(p)) => ("ratchet: approval required to write `", code(p)),
-        (None, None) => ("ratchet: approval required for `", String::from("this call")),
-    };
+    let (prefix, observed) = action_prefix_and_subject(finding, true);
     let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
         Some(fix) => ("fix   ", fix),
         None => ("why   ", sanitize(&finding.message)),
@@ -315,11 +374,7 @@ fn render_ask_with(finding: &Finding, also: &str, include_approve_hint: bool) ->
 fn render_deny_with(finding: &Finding, also: &str) -> String {
     let id = rule_id(&finding.rule_id);
     let reference = source_ref(&finding.source, finding.source_line);
-    let (prefix, observed) = match (&finding.observed, &finding.path) {
-        (Some(o), _) => ("ratchet: blocked `", code(o)),
-        (None, Some(p)) => ("ratchet: blocked write to `", code(p)),
-        (None, None) => ("ratchet: blocked `", String::from("this call")),
-    };
+    let (prefix, observed) = action_prefix_and_subject(finding, false);
     let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
         Some(fix) => ("fix   ", fix),
         None => ("why   ", sanitize(&finding.message)),
@@ -802,5 +857,29 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
             "ratchet: 2 issues still open (no-module-mocking, tests-fresh). Not blocking again; CI will check them."
         );
         assert!(render_still_open_line(&[f]).starts_with("ratchet: 1 issue still open (no-module-mocking)."));
+    }
+
+    #[test]
+    fn render_deny_and_ask_prefixes_for_read_tool_and_opaque() {
+        let mut read_f = finding("no-secret-reads", "Do not read .env.");
+        read_f.kind = Kind::Action;
+        read_f.path = Some(".env".into());
+        read_f.observed = Some("Read .env".into());
+        assert!(render_deny(&read_f).starts_with("ratchet: blocked read of `.env`\n"));
+        assert!(render_ask(&read_f).starts_with("ratchet: approval required to read `.env`\n"));
+
+        let mut tool_f = finding("no-prod-mcp", "Do not invoke prod MCP tools.");
+        tool_f.kind = Kind::Action;
+        tool_f.observed = Some("tool:mcp__prod__drop_db".into());
+        assert!(render_deny(&tool_f).starts_with("ratchet: blocked tool `mcp__prod__drop_db`\n"));
+        assert!(render_ask(&tool_f).starts_with("ratchet: approval required for tool `mcp__prod__drop_db`\n"));
+
+        let opaque_f = crate::action::opaque_finding(Level::Enforce, "$CMD install", "DynamicProgram");
+        assert!(render_deny(&opaque_f).starts_with("ratchet: blocked opaque command `$CMD install`\n"));
+        assert!(render_ask(&opaque_f).starts_with("ratchet: approval required for opaque command `$CMD install`\n"));
+
+        // format_also strips internal prefixes cleanly.
+        let both = render_deny_all(&[&read_f, &tool_f]);
+        assert!(both.contains("also   `mcp__prod__drop_db` (no-prod-mcp)"), "{both}");
     }
 }

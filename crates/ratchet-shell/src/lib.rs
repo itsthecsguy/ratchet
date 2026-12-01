@@ -29,6 +29,8 @@ pub const MAX_COMMANDS: usize = 4096;
 pub const MAX_UNWRAP: usize = 16;
 /// Nested scripts are re-tokenized; the total is bounded by this many bytes.
 const NESTED_BUDGET_BYTES: usize = 4 * MAX_COMMAND_BYTES;
+/// At most this many write targets are recorded per simple command.
+const MAX_WRITE_TARGETS: usize = 64;
 
 /// Why (part of) a command line could not be followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -243,8 +245,14 @@ enum Tok {
     Op(Operator),
     LParen,
     RParen,
-    /// A redirection target (kept only for its substitutions).
+    /// A non-output redirection target (kept only for its substitutions).
     Redirect(Word),
+    /// An input redirection source (`< file`).
+    InputRedirect(Word),
+    /// A read-write redirection (`<> file`): both of the above.
+    ReadWriteRedirect(Word),
+    /// An output redirection target (`>`, `>>`, `>|`, `&>`, `&>>`, `1>`, `2>`).
+    OutputRedirect(Word),
     HereString(Word),
     /// Index into the here-document bodies.
     Heredoc(usize),
@@ -265,6 +273,12 @@ struct WordBuf {
 #[derive(Clone, Copy)]
 enum Redir {
     Plain,
+    /// `< file`: the command reads the file on its standard input.
+    Input,
+    /// `<> file`: opened for reading and writing.
+    ReadWrite,
+    Output,
+    OutputDup,
     HereString,
     Heredoc { strip_tabs: bool },
 }
@@ -426,6 +440,18 @@ impl<'a> Tokenizer<'a> {
         let tok = match self.redir.take() {
             None => Tok::Word(word),
             Some(Redir::Plain) => Tok::Redirect(word),
+            Some(Redir::Input) => Tok::InputRedirect(word),
+            Some(Redir::ReadWrite) => Tok::ReadWriteRedirect(word),
+            Some(Redir::Output) => Tok::OutputRedirect(word),
+            Some(Redir::OutputDup) => {
+                let is_fd = word.text == "-"
+                    || (!word.text.is_empty() && word.text.bytes().all(|b| b.is_ascii_digit()));
+                if is_fd {
+                    Tok::Redirect(word)
+                } else {
+                    Tok::OutputRedirect(word)
+                }
+            }
             Some(Redir::HereString) => Tok::HereString(word),
             Some(Redir::Heredoc { strip_tabs }) => {
                 let idx = self.heredocs.len();
@@ -701,8 +727,12 @@ impl<'a> Tokenizer<'a> {
             (b'<', Some(b'<'), Some(b'<')) => (Redir::HereString, 3),
             (b'<', Some(b'<'), Some(b'-')) => (Redir::Heredoc { strip_tabs: true }, 3),
             (b'<', Some(b'<'), _) => (Redir::Heredoc { strip_tabs: false }, 2),
-            (b'<', Some(b'&' | b'>'), _) => (Redir::Plain, 2),
-            (b'>', Some(b'>' | b'&' | b'|'), _) => (Redir::Plain, 2),
+            (b'<', Some(b'&'), _) => (Redir::Plain, 2),
+            (b'<', Some(b'>'), _) => (Redir::ReadWrite, 2),
+            (b'>', Some(b'>' | b'|'), _) => (Redir::Output, 2),
+            (b'>', Some(b'&'), _) => (Redir::OutputDup, 2),
+            (b'>', _, _) => (Redir::Output, 1),
+            (b'<', _, _) => (Redir::Input, 1),
             _ => (Redir::Plain, 1),
         };
         self.redir = Some(kind);
@@ -749,7 +779,7 @@ impl<'a> Tokenizer<'a> {
                     Some(b'>') => {
                         self.flush();
                         self.i += if self.b.get(self.i + 2) == Some(&b'>') { 3 } else { 2 };
-                        self.redir = Some(Redir::Plain);
+                        self.redir = Some(Redir::Output);
                     }
                     Some(b'&') => self.op(Operator::And, 2),
                     _ => self.op(Operator::Background, 1),
@@ -1006,6 +1036,10 @@ struct Cur {
     env: Vec<(String, String)>,
     words: Vec<Word>,
     subs: Vec<String>,
+    /// Output redirection target paths attached to this simple command.
+    write_targets: Vec<String>,
+    /// Input redirection source paths (`< file`) attached to it.
+    input_files: Vec<String>,
     /// Here-document body or here-string text.
     stdin_script: Option<String>,
 }
@@ -1027,6 +1061,9 @@ struct Frame {
     cur: Cur,
     /// Dropping the words of `for x in ...` / `case x in` / `function f`.
     swallow: bool,
+    /// The last token closed a group or a loop (`)`, `}`, `done`, `fi`,
+    /// `esac`), so a redirect right here belongs to that group.
+    after_group: bool,
     start: usize,
     force_masked: bool,
     /// The whole script may not run (its launcher was conditional).
@@ -1066,6 +1103,7 @@ impl Frame {
             ctxs: vec![root],
             cur: Cur::default(),
             swallow: false,
+            after_group: false,
             start,
             force_masked,
             conditional,
@@ -1083,6 +1121,60 @@ impl Frame {
         }
         let last = self.ctxs.len() - 1;
         &mut self.ctxs[last]
+    }
+
+    /// True inside `[[ ... ]]`, where `<` and `>` compare strings.
+    fn in_double_bracket_test(&self) -> bool {
+        self.cur.words.first().is_some_and(|w| w.text == "[[") && !self.cur.words.iter().any(|w| w.text == "]]")
+    }
+
+    /// True when a redirect here belongs to the group or loop that just
+    /// closed (`done < file`, `(cmd) > out`), and so to the commands
+    /// already emitted. It is then recorded on the last of them without
+    /// starting a new pipeline member: such a redirect must not change how
+    /// the commands before it are classified (piped, status masked). After
+    /// an operator, or at the start, a redirect opens a command of its own.
+    fn redirect_belongs_to_closed_group(&self, out: &[SimpleCommand]) -> bool {
+        !self.cur.started && self.after_group && !out.is_empty()
+    }
+
+    /// Records `< file` on the command that reads it.
+    fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String) {
+        if is_ignored_input_file(&source) || self.in_double_bracket_test() {
+            return;
+        }
+        let room_on_last = out.last().is_some_and(|last| last.input_files.len() < MAX_WRITE_TARGETS);
+        let files = if self.redirect_belongs_to_closed_group(out) && room_on_last {
+            match out.last_mut() {
+                Some(last) => &mut last.input_files,
+                None => return,
+            }
+        } else {
+            self.begin(out);
+            &mut self.cur.input_files
+        };
+        if files.len() < MAX_WRITE_TARGETS && !files.contains(&source) {
+            files.push(source);
+        }
+    }
+
+    /// Records `> file` on the command that writes it. On its own
+    /// (`> file` truncates the file) it is a command.
+    fn note_write_target(&mut self, out: &mut [SimpleCommand], target: String) {
+        if is_ignored_write_target(&target) || self.in_double_bracket_test() {
+            return;
+        }
+        // (When the last command has no room left for another target, the
+        // redirect opens a command of its own instead of being dropped.)
+        let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < MAX_WRITE_TARGETS);
+        if self.redirect_belongs_to_closed_group(out) && room_on_last {
+            if let Some(last) = out.last_mut() {
+                push_write_target(&mut last.write_targets, target);
+            }
+        } else {
+            self.begin(out);
+            push_write_target(&mut self.cur.write_targets, target);
+        }
     }
 
     fn begin(&mut self, out: &mut [SimpleCommand]) {
@@ -1172,21 +1264,46 @@ impl Frame {
                 Tok::Taken => {}
                 Tok::Op(op) => {
                     self.swallow = false;
+                    self.after_group = false;
                     self.top().operator(op, out);
                 }
                 Tok::LParen => {
                     self.swallow = false;
+                    self.after_group = false;
                     self.open_group(Group::Paren, out);
                 }
                 Tok::RParen => {
                     self.swallow = false;
                     self.close_group(Group::Paren, out, opaque);
+                    self.after_group = true;
                 }
                 Tok::Redirect(w) => {
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
                     }
+                }
+                Tok::InputRedirect(w) => {
+                    if !w.subs.is_empty() {
+                        self.begin(out);
+                        self.cur.subs.extend(w.subs);
+                    }
+                    self.note_input_file(out, w.text);
+                }
+                Tok::OutputRedirect(w) => {
+                    if !w.subs.is_empty() {
+                        self.begin(out);
+                        self.cur.subs.extend(w.subs);
+                    }
+                    self.note_write_target(out, w.text);
+                }
+                Tok::ReadWriteRedirect(w) => {
+                    if !w.subs.is_empty() {
+                        self.begin(out);
+                        self.cur.subs.extend(w.subs);
+                    }
+                    self.note_input_file(out, w.text.clone());
+                    self.note_write_target(out, w.text);
                 }
                 Tok::HereString(w) => {
                     self.begin(out);
@@ -1203,6 +1320,7 @@ impl Frame {
     }
 
     fn word(&mut self, mut w: Word, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
+        self.after_group = !self.swallow && !self.cur.started && w.plain() && matches!(w.text.as_str(), "fi" | "done" | "esac" | "}");
         if self.swallow {
             if w.plain() && w.text == "{" {
                 self.swallow = false;
@@ -1300,6 +1418,22 @@ impl Frame {
                 }
             }
         }
+        if words.is_empty() && (!cur.write_targets.is_empty() || !cur.input_files.is_empty()) {
+            out.push(SimpleCommand {
+                program: String::new(),
+                program_raw: String::new(),
+                args: Vec::new(),
+                env: merge_env(&base_env, std::mem::take(&mut cur.env)),
+                text: String::new(),
+                depth,
+                piped: false,
+                status_masked: false,
+                operator_after: None,
+                conditional,
+                write_targets: std::mem::take(&mut cur.write_targets),
+                input_files: std::mem::take(&mut cur.input_files),
+            });
+        }
         let mut queue: VecDeque<(WrappedRange, bool)> = VecDeque::new();
         queue.push_back(((0, words.len(), merge_env(&base_env, std::mem::take(&mut cur.env))), conditional));
         let mut emitted = 0;
@@ -1339,6 +1473,13 @@ impl Frame {
                 text.push_str(arg);
             }
             let cmd_env = env.clone();
+            let mut write_targets = if emitted == 1 {
+                std::mem::take(&mut cur.write_targets)
+            } else {
+                Vec::new()
+            };
+            extract_command_write_targets(&program, &args, &mut write_targets);
+            let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
             out.push(SimpleCommand {
                 program: program.clone(),
                 program_raw: w0.text.clone(),
@@ -1350,6 +1491,8 @@ impl Frame {
                 status_masked: false,
                 operator_after: None,
                 conditional,
+                write_targets,
+                input_files,
             });
             let rest = &words[a + 1..b];
             // These run their command zero or many times, or forever.
@@ -1440,6 +1583,257 @@ impl Frame {
             top.flush_or(out);
         }
         top.last = (first, out.len());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Write-target extraction
+// ---------------------------------------------------------------------------
+
+fn is_ignored_write_target(target: &str) -> bool {
+    target.is_empty()
+        || target == "-"
+        || target.starts_with('&')
+        || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty")
+}
+
+fn is_ignored_input_file(source: &str) -> bool {
+    source.is_empty() || source == "-" || source.starts_with('&') || matches!(source, "/dev/null" | "/dev/stdin" | "/dev/tty")
+}
+
+fn push_write_target(out: &mut Vec<String>, target: String) {
+    if out.len() < MAX_WRITE_TARGETS && !is_ignored_write_target(&target) && !out.iter().any(|x| x == &target) {
+        out.push(target);
+    }
+}
+
+fn extract_positional_targets(
+    args: &[String],
+    val_short: &str,
+    val_long: &[&str],
+    out: &mut Vec<String>,
+) {
+    let mut after_dd = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_dd {
+            if arg == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += if !arg.contains('=') && val_long.contains(&arg) { 2 } else { 1 };
+                continue;
+            }
+            if arg.len() > 1 && arg.starts_with('-') {
+                let cluster = &arg[1..];
+                let takes = cluster.chars().position(|c| val_short.contains(c));
+                let last = cluster.chars().count().saturating_sub(1);
+                i += if takes == Some(last) { 2 } else { 1 };
+                continue;
+            }
+        }
+        push_write_target(out, arg.to_owned());
+        i += 1;
+    }
+}
+
+fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+    match program {
+        "tee" => extract_positional_targets(args, "", &[], out),
+        "rm" | "unlink" => extract_positional_targets(args, "", &[], out),
+        "touch" => extract_positional_targets(args, "drt", &["--date", "--reference"], out),
+        "truncate" => extract_positional_targets(args, "sr", &["--size", "--reference"], out),
+        "dd" => {
+            for arg in args {
+                if let Some(path) = arg.strip_prefix("of=") {
+                    push_write_target(out, path.to_owned());
+                }
+            }
+        }
+        "cp" | "mv" => {
+            let mut after_dd = false;
+            let mut target_dir: Option<&str> = None;
+            let mut positionals: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if !after_dd {
+                    if arg == "--" {
+                        after_dd = true;
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                        target_dir = Some(dir);
+                        i += 1;
+                        continue;
+                    }
+                    if arg == "--target-directory" || arg == "-t" {
+                        if let Some(dir) = args.get(i + 1) {
+                            target_dir = Some(dir.as_str());
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if arg.starts_with("--") {
+                        i += if !arg.contains('=') && arg == "--suffix" { 2 } else { 1 };
+                        continue;
+                    }
+                    if arg.len() > 1 && arg.starts_with('-') {
+                        let cluster = &arg[1..];
+                        if let Some(pos) = cluster.find('t') {
+                            let rest = &cluster[pos + 1..];
+                            if rest.is_empty() {
+                                if let Some(dir) = args.get(i + 1) {
+                                    target_dir = Some(dir.as_str());
+                                }
+                                i += 2;
+                            } else {
+                                target_dir = Some(rest);
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        let takes_s = cluster.chars().position(|c| c == 'S');
+                        let last = cluster.chars().count().saturating_sub(1);
+                        i += if takes_s == Some(last) { 2 } else { 1 };
+                        continue;
+                    }
+                }
+                positionals.push(arg);
+                i += 1;
+            }
+            if let Some(dir) = target_dir {
+                if positionals.is_empty() {
+                    push_write_target(out, dir.to_owned());
+                } else {
+                    let prefix = dir.trim_end_matches('/');
+                    for src in positionals {
+                        if program == "mv" {
+                            push_write_target(out, src.to_owned());
+                        }
+                        let name = basename(src);
+                        if !name.is_empty() {
+                            let dest = if prefix.is_empty() || prefix == "." {
+                                name.to_owned()
+                            } else {
+                                format!("{prefix}/{name}")
+                            };
+                            push_write_target(out, dest);
+                        }
+                    }
+                }
+            } else if let Some((&dest, sources)) = positionals.split_last() {
+                if !sources.is_empty() {
+                    if program == "mv" {
+                        for &src in sources {
+                            push_write_target(out, src.to_owned());
+                        }
+                    }
+                    if dest.ends_with('/') || sources.len() > 1 {
+                        let prefix = dest.trim_end_matches('/');
+                        for &src in sources {
+                            let name = basename(src);
+                            if !name.is_empty() {
+                                let target = if prefix.is_empty() || prefix == "." {
+                                    name.to_owned()
+                                } else {
+                                    format!("{prefix}/{name}")
+                                };
+                                push_write_target(out, target);
+                            }
+                        }
+                    }
+                    push_write_target(out, dest.to_owned());
+                }
+            }
+        }
+        "sed" => {
+            let mut in_place = false;
+            let mut has_explicit_script = false;
+            let mut after_dd = false;
+            let mut positionals: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                let arg = args[i].as_str();
+                if !after_dd {
+                    if arg == "--" {
+                        after_dd = true;
+                        i += 1;
+                        continue;
+                    }
+                    if arg == "--in-place" || arg.starts_with("--in-place=") {
+                        in_place = true;
+                        i += 1;
+                        continue;
+                    }
+                    if arg == "--expression" || arg == "--file" {
+                        has_explicit_script = true;
+                        i += 2;
+                        continue;
+                    }
+                    if arg.starts_with("--expression=") || arg.starts_with("--file=") {
+                        has_explicit_script = true;
+                        i += 1;
+                        continue;
+                    }
+                    if arg.starts_with("--") {
+                        i += 1;
+                        continue;
+                    }
+                    if arg == "-i" {
+                        in_place = true;
+                        // BSD/macOS `sed -i '' 's/a/b/' file`: skip the empty backup suffix.
+                        if args.get(i + 1).is_some_and(String::is_empty) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if arg.len() > 1 && arg.starts_with('-') {
+                        let cluster = &arg[1..];
+                        let mut skip_next = false;
+                        let chars_count = cluster.chars().count();
+                        for (idx, c) in cluster.chars().enumerate() {
+                            match c {
+                                'i' => {
+                                    in_place = true;
+                                    // Anything following `i` in the same word is the backup suffix.
+                                    break;
+                                }
+                                'e' | 'f' => {
+                                    has_explicit_script = true;
+                                    if idx + 1 == chars_count {
+                                        skip_next = true;
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                        i += if skip_next { 2 } else { 1 };
+                        continue;
+                    }
+                }
+                positionals.push(arg);
+                i += 1;
+            }
+            if in_place {
+                let files = if has_explicit_script {
+                    &positionals[..]
+                } else {
+                    positionals.get(1..).unwrap_or(&[])
+                };
+                for f in files {
+                    push_write_target(out, (*f).to_owned());
+                }
+            }
+        }
+        _ => {}
     }
 }
 

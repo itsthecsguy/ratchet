@@ -993,4 +993,89 @@ checks:
             assert!(!root.join(a.hooks_rel_path()).exists(), "{id}: file should be deleted after remove");
         }
     }
+
+    #[test]
+    fn all_nine_adapters_register_read_tool_fail_closed_and_command_check_hooks() {
+        let read_yaml = r#"ratchet: 1
+checks:
+  - id: no-read-secrets
+    kind: action
+    from: { source: AGENTS.md, quote: "Never read .env files." }
+    level: enforce
+    match: { read: ["**/.env*"] }
+    message: "Do not read {{file}}."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+"#;
+        let read_plan = plan_from_bytes(read_yaml.as_bytes(), &|_| None).unwrap().plan;
+        for &a in all() {
+            let id = a.id();
+            let root = temp_dir(&format!("harness-read-{}", id.as_str()));
+            let state = temp_dir(&format!("harness-read-state-{}", id.as_str()));
+            let rep = a.sync_in(&root, &read_plan, Path::new("/abs/bin/ratchet"), &state).unwrap();
+            assert!(rep.handlers >= 1, "{id}: expected read hook handler");
+            let text = std::fs::read_to_string(root.join(a.hooks_rel_path())).unwrap();
+            match id {
+                // Not filtered by glob: a read through a symlink names the
+                // link, so the hook has to see every read.
+                HarnessId::Claude => {
+                    assert!(text.contains("\"matcher\": \"Read\"") && !text.contains("Read(**/.env*)") && !text.contains("\"if\""), "{text}")
+                }
+                HarnessId::Antigravity => assert!(text.contains("read_file|view_file"), "{text}"),
+                HarnessId::Codex => assert!(text.contains("Read|read_file|view_file"), "{text}"),
+                HarnessId::Cursor => assert!(text.contains("Read|read_file|view_file"), "{text}"),
+                HarnessId::Gemini => assert!(text.contains("read_file|read_many_files"), "{text}"),
+                HarnessId::Amp => assert!(text.contains("tool.call"), "{text}"),
+                HarnessId::Copilot => assert!(text.contains("preToolUse"), "{text}"),
+                HarnessId::OpenCode => assert!(text.contains("tool.execute.before"), "{text}"),
+                HarnessId::Windsurf => assert!(text.contains("pre_read_code"), "{text}"),
+            }
+        }
+
+        let tool_yaml = r#"ratchet: 1
+checks:
+  - id: no-mcp-prod
+    kind: action
+    from: { source: AGENTS.md, quote: "Never invoke prod MCP." }
+    level: enforce
+    fail_closed: true
+    match: { tool: ["mcp__prod__*"], pattern: "delete" }
+    message: "Prod tool blocked."
+    tests: { match: ["mcp__prod__drop"], no_match: ["mcp__dev__get"] }
+  - id: lint-cmd
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Lint must pass." }
+    level: enforce
+    check: { command: "true" }
+    message: "Lint failed."
+"#;
+        let tool_plan = plan_from_bytes(tool_yaml.as_bytes(), &|_| None).unwrap().plan;
+        assert!(tool_plan.has_tool_rules());
+        assert!(tool_plan.has_fail_closed());
+
+        for &a in all() {
+            let id = a.id();
+            let root = temp_dir(&format!("harness-tool-{}", id.as_str()));
+            let state = temp_dir(&format!("harness-tool-state-{}", id.as_str()));
+            let rep = a.sync_in(&root, &tool_plan, Path::new("/abs/bin/ratchet"), &state).unwrap();
+            assert!(rep.handlers >= 1, "{id}: expected tool hook handler");
+            let text = std::fs::read_to_string(root.join(a.hooks_rel_path())).unwrap();
+            match id {
+                HarnessId::Claude => {
+                    assert!(text.contains("\"@tool\""), "Claude wildcard tool handler should tag --pattern @tool:\n{text}");
+                    assert!(text.contains("\"timeout\": 15"), "Stop timeout should bump to 15s for command checks:\n{text}");
+                }
+                HarnessId::Antigravity => assert!(text.contains("\"matcher\": \".*\""), "{text}"),
+                HarnessId::Codex => assert!(text.contains("\"PreToolUse\"") && !text.contains("\"matcher\":"), "{text}"),
+                HarnessId::Cursor => {
+                    assert!(text.contains("\"preToolUse\""), "{text}");
+                    assert!(text.contains("\"failClosed\": true"), "Cursor failClosed should reflect plan:\n{text}");
+                }
+                HarnessId::Gemini => assert!(text.contains("\"matcher\": \"*\"") && text.contains("ratchet-before-tool"), "{text}"),
+                HarnessId::Amp => assert!(text.contains("tool.call"), "{text}"),
+                HarnessId::Copilot => assert!(text.contains("preToolUse"), "{text}"),
+                HarnessId::OpenCode => assert!(text.contains("tool.execute.before"), "{text}"),
+                HarnessId::Windsurf => assert!(text.contains("pre_mcp_tool_use"), "{text}"),
+            }
+        }
+    }
 }

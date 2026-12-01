@@ -95,6 +95,39 @@ impl Level {
     }
 }
 
+/// What happens when a Bash command line cannot be fully parsed (opaque).
+/// Ordered: `Allow < Ask < Deny`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpaquePolicy {
+    /// Allow the command and record a deferral (default).
+    #[default]
+    Allow,
+    /// Prompt the user for one-shot confirmation.
+    Ask,
+    /// Deny the opaque command.
+    Deny,
+}
+
+impl OpaquePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpaquePolicy::Allow => "allow",
+            OpaquePolicy::Ask => "ask",
+            OpaquePolicy::Deny => "deny",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<OpaquePolicy> {
+        match s {
+            "allow" => Some(OpaquePolicy::Allow),
+            "ask" => Some(OpaquePolicy::Ask),
+            "deny" => Some(OpaquePolicy::Deny),
+            _ => None,
+        }
+    }
+}
+
 /// Rule kind (`kind:` in checks.yaml).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -177,11 +210,25 @@ pub struct ActionMatch {
     pub pattern: Option<String>,
     #[serde(default)]
     pub write: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_pattern: Option<String>,
 }
 
 impl ActionMatch {
     pub fn is_path_write(&self) -> bool {
         !self.write.is_empty()
+    }
+
+    pub fn is_path_read(&self) -> bool {
+        !self.read.is_empty()
+    }
+
+    pub fn is_tool_match(&self) -> bool {
+        !self.tool.is_empty()
     }
 }
 
@@ -226,15 +273,23 @@ pub struct DiffCheck {
     pub existed_at: Option<ExistedAt>,
 }
 
+/// `check: { command: ... }`: an external command executed at finish / CI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandCheck {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
+}
+
 /// `check:` of an artifact rule. Exactly one check type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ArtifactCheck {
     Line(LineCheck),
     Diff(DiffCheck),
-    /// A check type this binary does not evaluate (`ast`, `command`). The
+    Command(CommandCheck),
+    /// A check type this binary does not evaluate (`ast`). The
     /// rule is parsed, listed and skipped with a label; never an error.
-    /// TODO(slice): AST rules and command-backed linter checks.
     Unsupported { check_type: String },
 }
 
@@ -363,6 +418,12 @@ pub struct Rule {
     /// "prefer"); validation and `ratchet promote` refuse anything above.
     #[serde(default)]
     pub max_level: Option<Level>,
+    /// Opt-in fail-closed behavior on hook/parser errors (default: false).
+    #[serde(default)]
+    pub fail_closed: bool,
+    /// Opt-in policy when a shell command is opaque (default: `allow`).
+    #[serde(default)]
+    pub on_opaque: OpaquePolicy,
 }
 
 impl Rule {
@@ -451,6 +512,38 @@ impl Plan {
         }
         self
     }
+
+    /// True when any non-shadow supported rule opts into `fail_closed: true`.
+    pub fn has_fail_closed(&self) -> bool {
+        self.rules.iter().any(|r| r.is_supported() && r.level > Level::Shadow && r.fail_closed)
+    }
+
+    /// Strictest `on_opaque` policy across non-shadow supported rules (`Allow < Ask < Deny`).
+    pub fn effective_opaque_policy(&self) -> OpaquePolicy {
+        self.rules
+            .iter()
+            .filter(|r| r.is_supported() && r.level > Level::Shadow)
+            .map(|r| r.on_opaque)
+            .max()
+            .unwrap_or(OpaquePolicy::Allow)
+    }
+
+    /// True when any supported action rule has a `when: write` `content_pattern`.
+    pub fn has_write_content_rules(&self) -> bool {
+        self.rules_of(Kind::Action)
+            .filter_map(Rule::action)
+            .any(|s| s.matcher.is_path_write() && s.matcher.content_pattern.is_some())
+    }
+
+    /// True when any supported action rule targets path reads (`when: read`).
+    pub fn has_read_rules(&self) -> bool {
+        self.rules_of(Kind::Action).filter_map(Rule::action).any(|s| s.matcher.is_path_read())
+    }
+
+    /// True when any supported action rule targets MCP/tool calls (`when: tool`).
+    pub fn has_tool_rules(&self) -> bool {
+        self.rules_of(Kind::Action).filter_map(Rule::action).any(|s| s.matcher.is_tool_match())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +604,15 @@ pub struct SimpleCommand {
     /// `find -exec`.
     #[serde(default)]
     pub conditional: bool,
+    /// Output redirection target paths and known file-mutating command
+    /// destinations extracted by `ratchet-shell`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_targets: Vec<String>,
+    /// Input redirection source paths (`cmd < file`) extracted by
+    /// `ratchet-shell`. Files a command names as arguments are derived from
+    /// `program` and `args` on demand (`action::shell_read_targets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_files: Vec<String>,
 }
 
 /// A tool call reduced to what action rules look at.
@@ -523,12 +625,18 @@ pub enum ToolCall {
     /// by the harness (usually absolute); the hook makes it repo-relative
     /// before matching.
     Write { tool: String, file_path: String },
-    /// Any other tool or an unrecognised payload shape: allowed, fail open.
+    /// `Read`, `View`, `read_file`, `view_file` (`tool_input.file_path` or `path`).
+    Read { tool: String, file_path: String },
+    /// Non-built-in / MCP tool call matched by `when: tool` rules.
+    Tool { tool: String },
+    /// An empty tool name or a built-in tool with an unrecognised payload shape.
     Other { tool: String },
 }
 
 /// Tools treated as writes to a path.
 pub const WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
+/// Tools treated as reads of a path.
+pub const READ_TOOLS: [&str; 4] = ["Read", "View", "read_file", "view_file"];
 
 /// Minimal typed view of `tool_input` on `PreToolUse`, `PostToolUse`, and
 /// `PostToolUseFailure` payloads. Serde skips large fields such as `Write`
@@ -539,6 +647,8 @@ pub struct HookToolInput {
     pub command: Option<String>,
     #[serde(default)]
     pub file_path: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default)]
     pub notebook_path: Option<String>,
     #[serde(default)]
@@ -566,7 +676,12 @@ impl ToolCall {
                 Some(file_path) => ToolCall::Write { tool: t.to_owned(), file_path },
                 None => ToolCall::Other { tool: tool_name.to_owned() },
             },
-            other => ToolCall::Other { tool: other.to_owned() },
+            t if READ_TOOLS.contains(&t) => match field("file_path").or_else(|| field("path")) {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            "" => ToolCall::Other { tool: String::new() },
+            other => ToolCall::Tool { tool: other.to_owned() },
         }
     }
 
@@ -583,7 +698,12 @@ impl ToolCall {
                     None => ToolCall::Other { tool: tool_name.to_owned() },
                 }
             }
-            other => ToolCall::Other { tool: other.to_owned() },
+            t if READ_TOOLS.contains(&t) => match tool_input.file_path.as_ref().or(tool_input.path.as_ref()) {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path: file_path.clone() },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            "" => ToolCall::Other { tool: String::new() },
+            other => ToolCall::Tool { tool: other.to_owned() },
         }
     }
 }
@@ -1807,5 +1927,109 @@ mod tests {
         assert_eq!(s.record.unwrap().base, "b");
         assert!(s.warned.contains("r1") && s.blocked_keys.contains("k") && s.blocked_keys.contains("k2"));
         assert_eq!(s.stops.len(), 1);
+    }
+
+    #[test]
+    fn opaque_policy_fail_closed_and_new_tool_calls() {
+        assert!(OpaquePolicy::Allow < OpaquePolicy::Ask && OpaquePolicy::Ask < OpaquePolicy::Deny);
+        assert_eq!(OpaquePolicy::parse("deny"), Some(OpaquePolicy::Deny));
+        assert_eq!(OpaquePolicy::parse("bogus"), None);
+
+        let base_rule = |id: &str, level: Level, fail_closed: bool, on_opaque: OpaquePolicy, spec: RuleSpec| Rule {
+            id: id.into(),
+            kind: match &spec {
+                RuleSpec::Action(_) => Kind::Action,
+                RuleSpec::Artifact(_) => Kind::Artifact,
+                RuleSpec::Freshness(_) => Kind::Freshness,
+            },
+            level,
+            from: Provenance::default(),
+            scope: Scope::default(),
+            message: "m".into(),
+            fix: None,
+            spec,
+            tests: Fixtures::None,
+            demote_reason: None,
+            max_level: None,
+            fail_closed,
+            on_opaque,
+        };
+
+        // Shadow rules do not activate fail_closed or effective_opaque_policy.
+        let shadow_only = Plan {
+            version: 1,
+            replaces_personal: false,
+            rules: vec![base_rule(
+                "r1",
+                Level::Shadow,
+                true,
+                OpaquePolicy::Deny,
+                RuleSpec::Action(ActionSpec::default()),
+            )],
+            source_hash: String::new(),
+        };
+        assert!(!shadow_only.has_fail_closed());
+        assert_eq!(shadow_only.effective_opaque_policy(), OpaquePolicy::Allow);
+
+        // Strictest non-shadow rule wins; CommandCheck is supported.
+        let active = Plan {
+            version: 1,
+            replaces_personal: false,
+            rules: vec![
+                base_rule(
+                    "r1",
+                    Level::Warn,
+                    false,
+                    OpaquePolicy::Ask,
+                    RuleSpec::Action(ActionSpec {
+                        matcher: ActionMatch {
+                            write: vec!["src/**".into()],
+                            content_pattern: Some("AKIA".into()),
+                            ..ActionMatch::default()
+                        },
+                        suggest: BTreeMap::new(),
+                    }),
+                ),
+                base_rule(
+                    "r2",
+                    Level::Enforce,
+                    true,
+                    OpaquePolicy::Deny,
+                    RuleSpec::Artifact(ArtifactCheck::Command(CommandCheck {
+                        command: "cargo clippy".into(),
+                        timeout_secs: Some(30),
+                    })),
+                ),
+            ],
+            source_hash: String::new(),
+        };
+        assert!(active.has_fail_closed());
+        assert_eq!(active.effective_opaque_policy(), OpaquePolicy::Deny);
+        assert!(active.has_write_content_rules());
+        assert!(active.rules[1].is_supported());
+
+        // ToolCall::Read and ToolCall::Tool classification.
+        let read_input = HookToolInput { file_path: Some("/repo/.env".into()), ..HookToolInput::default() };
+        assert_eq!(
+            ToolCall::from_hook_input("Read", &read_input),
+            ToolCall::Read { tool: "Read".into(), file_path: "/repo/.env".into() }
+        );
+        let path_read = HookToolInput { path: Some("/repo/secrets.txt".into()), ..HookToolInput::default() };
+        assert_eq!(
+            ToolCall::from_hook_input("read_file", &path_read),
+            ToolCall::Read { tool: "read_file".into(), file_path: "/repo/secrets.txt".into() }
+        );
+        assert_eq!(
+            ToolCall::from_hook_input("mcp__prod__drop_db", &HookToolInput::default()),
+            ToolCall::Tool { tool: "mcp__prod__drop_db".into() }
+        );
+        assert_eq!(
+            ToolCall::from_payload("view_file", &serde_json::json!({ "path": ".env" })),
+            ToolCall::Read { tool: "view_file".into(), file_path: ".env".into() }
+        );
+        assert_eq!(
+            ToolCall::from_payload("mcp__prod__query", &serde_json::json!({ "sql": "DROP TABLE" })),
+            ToolCall::Tool { tool: "mcp__prod__query".into() }
+        );
     }
 }

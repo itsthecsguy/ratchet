@@ -123,7 +123,7 @@ fn every_code_through_the_binary() {
             "CLAUDE.md:21:6: error[E005]: `ok` example of `use-npx-for-tsc` is caught by `pnpm-only` (CLAUDE.md:6): npx tsc --noEmit",
             "CLAUDE.md:28:1: warning[W101]: rule `tests-before-done` has no examples",
             "CLAUDE.md:28:1: warning[W104]: rule `tests-before-done` has no scenario",
-            "CLAUDE.md:42:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, deny, pattern, use)",
+            "CLAUDE.md:42:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, deny, pattern, use)",
             "CLAUDE.md:46:1: warning[W102]: unchecked claim: \"Never commit with --no-verify.\"",
             "CLAUDE.md:46:37: warning[W103]: `scripts/release.sh` does not exist",
             "CLAUDE.md:46:86: warning[W103]: `pnpm run lnt`: no script `lnt` in package.json",

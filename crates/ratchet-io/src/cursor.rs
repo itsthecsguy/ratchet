@@ -51,7 +51,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HookEventName, Plan, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -68,6 +68,8 @@ pub const HARNESS_ARG: &str = "cursor";
 
 /// Tool matcher for write tools on `preToolUse` (prevents double-firing on shell commands).
 pub const WRITE_MATCHER: &str = "Write|Edit|StrReplace|Delete|MultiEdit|NotebookEdit";
+/// Tool matcher for read tools on `preToolUse`.
+pub const READ_MATCHER: &str = "Read|read_file|view_file|View";
 /// Tool matcher for shell evidence on `postToolUse` / `postToolUseFailure`.
 pub const SHELL_MATCHER: &str = "Shell";
 
@@ -157,6 +159,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
                 && (tools.is_empty() || h.matcher.as_deref().is_some_and(|m| tools.contains(&m)))
         })
     };
+    let fail_closed = plan.has_fail_closed();
     let item = |event: HookEventName, timeout: u32, matcher: Option<&str>| {
         let mut map = Map::new();
         map.insert("command".into(), json!(command_line(binary, event, stamp)));
@@ -164,10 +167,11 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
             map.insert("matcher".into(), json!(m));
         }
         map.insert("timeout".into(), json!(timeout));
-        map.insert("failClosed".into(), json!(false));
+        map.insert("failClosed".into(), json!(fail_closed));
         Value::Object(map)
     };
 
+    let has_tool = specs.iter().any(|h| h.event == HookEventName::PreToolUse && h.matcher.is_none());
     let mut out = Vec::new();
     if force_session_start || has(HookEventName::SessionStart, &[]) {
         out.push(("sessionStart", item(HookEventName::SessionStart, START_TIMEOUT_SECS, None)));
@@ -175,8 +179,15 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
     if has(HookEventName::PreToolUse, &["Bash"]) {
         out.push(("beforeShellExecution", item(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS, None)));
     }
-    if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
-        out.push(("preToolUse", item(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS, Some(WRITE_MATCHER))));
+    if has_tool {
+        out.push(("preToolUse", item(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS, None)));
+    } else {
+        if has(HookEventName::PreToolUse, &WRITE_TOOLS) {
+            out.push(("preToolUse", item(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS, Some(WRITE_MATCHER))));
+        }
+        if has(HookEventName::PreToolUse, &READ_TOOLS) {
+            out.push(("preToolUse", item(HookEventName::PreToolUse, TOOL_TIMEOUT_SECS, Some(READ_MATCHER))));
+        }
     }
     if has(HookEventName::PostToolUse, &["Bash"]) {
         out.push(("postToolUse", item(HookEventName::PostToolUse, TOOL_TIMEOUT_SECS, Some(SHELL_MATCHER))));

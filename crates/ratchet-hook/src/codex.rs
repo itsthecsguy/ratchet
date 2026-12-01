@@ -18,15 +18,16 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
-use crate::{handle_claude_entry, Harness, Options};
+use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
 
 pub use ratchet_io::codex::HARNESS_ARG;
 
 const SHELL_TOOLS: [&str; 4] = ["Bash", "shell", "shell_command", "exec_command"];
 const EXTRA_WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
+const EXTRA_READ_TOOLS: [&str; 2] = ["read", "view"];
 const APPLY_PATCH_TOOLS: [&str; 2] = ["apply_patch", "ApplyPatch"];
 
 /// Parses a Codex / Ratchet hook event name (`SessionStart`, `PreToolUse`,
@@ -76,6 +77,12 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
+    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
+        if let Some(out) = fail_closed_on_corrupt(event, Harness::Codex, stdin, "corrupt hook payload") {
+            return out;
+        }
+        return HookOutput::silent();
+    }
     let translated = catch_unwind(AssertUnwindSafe(|| translate_inputs(event, stdin)))
         .ok()
         .unwrap_or_default();
@@ -177,30 +184,79 @@ fn extract_apply_patch_targets(tool_input: &Value) -> Vec<String> {
     extract_write_path(tool_input).into_iter().collect()
 }
 
-fn normalize_tools(tool_name: &str, tool_input: &Value) -> Vec<(&'static str, Value)> {
+fn extract_apply_patch_added_content(tool_input: &Value) -> Option<String> {
+    let patch_text = match tool_input {
+        Value::String(s) if !s.is_empty() => Some(s.as_str()),
+        Value::Object(_) => ["command", "patch", "input"]
+            .iter()
+            .find_map(|k| tool_input.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())),
+        _ => None,
+    }?;
+    let added: Vec<&str> = patch_text
+        .lines()
+        .filter_map(|line| {
+            if line.starts_with('+') && !line.starts_with("+++") {
+                Some(&line[1..])
+            } else {
+                None
+            }
+        })
+        .collect();
+    if added.is_empty() {
+        None
+    } else {
+        Some(added.join("\n"))
+    }
+}
+
+fn normalize_tools(tool_name: &str, tool_input: &Value) -> Vec<(String, Value)> {
     if SHELL_TOOLS.contains(&tool_name) {
         let Some(command) = extract_shell_command(tool_input) else { return Vec::new() };
         let mut input = json!({ "command": command });
         if let Some(bg) = tool_input.get("run_in_background").and_then(Value::as_bool) {
             input["run_in_background"] = json!(bg);
         }
-        return vec![("Bash", input)];
+        return vec![("Bash".to_owned(), input)];
     }
     if APPLY_PATCH_TOOLS.contains(&tool_name) {
+        let added = extract_apply_patch_added_content(tool_input);
         return extract_apply_patch_targets(tool_input)
             .into_iter()
-            .map(|file_path| ("Write", json!({ "file_path": file_path })))
+            .map(|file_path| {
+                let mut input = json!({ "file_path": file_path });
+                if let Some(ref c) = added {
+                    input["content"] = json!(c);
+                }
+                ("Write".to_owned(), input)
+            })
             .collect();
     }
     if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
         return extract_write_path(tool_input)
-            .map(|file_path| vec![(canonical, json!({ "file_path": file_path }))])
+            .map(|file_path| {
+                let mut input = json!({ "file_path": file_path });
+                copy_write_content(&mut input, tool_input);
+                vec![(canonical.to_owned(), input)]
+            })
             .unwrap_or_default();
     }
     if EXTRA_WRITE_TOOLS.contains(&tool_name) {
         return extract_write_path(tool_input)
-            .map(|file_path| vec![("Write", json!({ "file_path": file_path }))])
+            .map(|file_path| {
+                let mut input = json!({ "file_path": file_path });
+                copy_write_content(&mut input, tool_input);
+                vec![("Write".to_owned(), input)]
+            })
             .unwrap_or_default();
+    }
+    if READ_TOOLS.contains(&tool_name) || EXTRA_READ_TOOLS.contains(&tool_name) {
+        return extract_write_path(tool_input)
+            .map(|file_path| vec![("Read".to_owned(), json!({ "file_path": file_path }))])
+            .unwrap_or_default();
+    }
+    if !tool_name.is_empty() {
+        let input = if tool_input.is_object() { tool_input.clone() } else { json!({}) };
+        return vec![(tool_name.to_owned(), input)];
     }
     Vec::new()
 }

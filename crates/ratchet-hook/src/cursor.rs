@@ -27,10 +27,10 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
-use crate::{handle_claude_entry, Harness, Options};
+use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
 
 pub use ratchet_io::cursor::HARNESS_ARG;
 
@@ -43,6 +43,7 @@ const EXTRA_WRITE_TOOLS: [&str; 6] = [
     "create_file",
     "replace_in_file",
 ];
+const EXTRA_READ_TOOLS: [&str; 2] = ["read_file_content", "read"];
 
 fn normalize_event_name(event: &str) -> String {
     event
@@ -96,8 +97,13 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    let parsed_json = serde_json::from_slice::<Value>(stdin).ok();
-    let Some(payload_val) = parsed_json else { return HookOutput::silent() };
+    let parsed_json = serde_json::from_slice::<Value>(stdin).ok().filter(Value::is_object);
+    let Some(payload_val) = parsed_json else {
+        if let Some(out) = fail_closed_on_corrupt(event, Harness::Cursor, stdin, "corrupt hook payload") {
+            return out;
+        }
+        return HookOutput::silent();
+    };
     let translated = catch_unwind(AssertUnwindSafe(|| translate_value(event, &payload_val))).ok().flatten();
     let Some((inner_event, payload)) = translated else {
         return match event {
@@ -225,14 +231,23 @@ fn translate_value(event: HookEventName, payload: &Value) -> Option<(HookEventNa
                     out["tool_input"] = json!({ "command": command });
                 } else if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
                     let path = extract_write_path(payload, tool_input)?;
+                    let mut input = json!({ "file_path": path });
+                    copy_write_content(&mut input, tool_input);
                     out["tool_name"] = json!(canonical);
-                    out["tool_input"] = json!({ "file_path": path });
+                    out["tool_input"] = input;
                 } else if EXTRA_WRITE_TOOLS.contains(&tool_name.as_str()) {
                     let path = extract_write_path(payload, tool_input)?;
+                    let mut input = json!({ "file_path": path });
+                    copy_write_content(&mut input, tool_input);
                     out["tool_name"] = json!("Write");
+                    out["tool_input"] = input;
+                } else if READ_TOOLS.contains(&tool_name.as_str()) || EXTRA_READ_TOOLS.contains(&tool_name.as_str()) {
+                    let path = extract_write_path(payload, tool_input)?;
+                    out["tool_name"] = json!("Read");
                     out["tool_input"] = json!({ "file_path": path });
                 } else {
-                    return None;
+                    out["tool_name"] = json!(tool_name);
+                    out["tool_input"] = if tool_input.is_object() { tool_input.clone() } else { json!({}) };
                 }
             } else {
                 let path = non_empty_str(payload, "file_path")?;

@@ -444,6 +444,19 @@ fn lint_does_not_look_for_a_script_after_a_cd() {
 }
 
 #[test]
+fn approve_refuses_list_after_a_quoted_command() {
+    let repo = Repo::new("approve-list");
+    repo.write("AGENTS.md", NO_YARN);
+    repo.commit("init");
+    for args in [&["approve", "yarn add ms", "--list"][..], &["approve", "yarn add ms", "--uses", "2", "--clear"]] {
+        let out = repo.run(args);
+        assert_ne!(out.code, 0, "{args:?}: {}", out.stdout);
+        assert!(out.stderr.contains(args[args.len() - 1]), "{}", out.stderr);
+    }
+    assert!(repo.ok(&["approve", "--list"]).contains("No active"), "the refused call stored nothing");
+}
+
+#[test]
 fn lint_root_checks_a_workspace_file_that_is_in_no_repository() {
     // <base>/ws is not a repository; <base>/ws/app is.
     let repo = Repo::new("lint-root");
