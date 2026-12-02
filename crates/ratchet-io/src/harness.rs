@@ -729,6 +729,15 @@ impl HarnessAdapter for AntigravityAdapter {
     fn created_by_ratchet(&self, root: &Path) -> bool {
         antigravity::created_by_ratchet(root)
     }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(antigravity::HOOKS_FILE)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        antigravity::sync_shared(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        antigravity::has_shared_hooks(root)
+    }
 }
 
 impl HarnessAdapter for CodexAdapter {
@@ -1167,7 +1176,7 @@ checks:
     }
 
     #[test]
-    fn sync_shared_covers_five_repo_committable_harnesses() {
+    fn sync_shared_covers_six_repo_committable_harnesses() {
         let plan = sample_plan();
         let expected_stamp = hook_stamp(&plan);
 
@@ -1176,6 +1185,7 @@ checks:
             let root = temp_dir(&format!("harness-shared-{}", id.as_str()));
             match id {
                 HarnessId::Claude
+                | HarnessId::Antigravity
                 | HarnessId::Codex
                 | HarnessId::Cursor
                 | HarnessId::Gemini
