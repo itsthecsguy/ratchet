@@ -1551,10 +1551,11 @@ pub fn set_level(text: &str, id: &str, level: Level, reason: Option<&str>) -> Re
             lines[k].replace_range(key_col + range.start..key_col + range.end, &quoted(reason));
         }
         (Some(reason), None) => {
+            let eol = if lines[level_line].ends_with("\r\n") { "\r\n" } else { "\n" };
             if !lines[level_line].ends_with('\n') {
-                lines[level_line].push('\n');
+                lines[level_line].push_str(eol);
             }
-            lines.insert(level_line + 1, format!("{}reason: {}\n", " ".repeat(key_col), quoted(reason)));
+            lines.insert(level_line + 1, format!("{}reason: {}{eol}", " ".repeat(key_col), quoted(reason)));
         }
         (None, Some((k, _))) if k != start => {
             lines.remove(k);
@@ -1924,14 +1925,18 @@ checks:
         assert_eq!(parse(&promoted).plan.rule("no-module-mocking").unwrap().level, Level::Enforce);
 
         let demoted = set_level(EXAMPLE, "pnpm-only", Level::Warn, Some("too many \"false\" hits")).unwrap();
-        assert!(demoted.contains("    level: warn\n    reason: \"too many \\\"false\\\" hits\"\n    match: { program: [npm, npx, yarn] }      # basename"));
+        assert!(
+            demoted
+                .replace("\r\n", "\n")
+                .contains("    level: warn\n    reason: \"too many \\\"false\\\" hits\"\n    match: { program: [npm, npx, yarn] }      # basename")
+        );
         let rule = parse(&demoted).plan.rule("pnpm-only").unwrap().clone();
         assert_eq!((rule.level, rule.demote_reason.as_deref()), (Level::Warn, Some("too many \"false\" hits")));
 
         // A second demotion replaces the reason; a promotion removes it.
         let again = set_level(&demoted, "pnpm-only", Level::Shadow, Some("still noisy")).unwrap();
         assert_eq!(again.matches("reason:").count(), 1);
-        assert!(again.contains("    level: shadow\n    reason: \"still noisy\"\n"));
+        assert!(again.replace("\r\n", "\n").contains("    level: shadow\n    reason: \"still noisy\"\n"));
         let back = set_level(&again, "pnpm-only", Level::Enforce, None).unwrap();
         assert_eq!(back, EXAMPLE);
     }
