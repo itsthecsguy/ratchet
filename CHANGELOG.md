@@ -5,7 +5,7 @@ All notable changes to Ratchet are documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Japanese guidance.** `ratchet lint` (W102), `ratchet init` and the `never_run` template now find rules written in Japanese, which the English word lists missed entirely. Sentences end at `。！？`; a sentence with more kana and kanji than English words is read for absolutes (`必ず`, `禁止`, `〜てはいけない`), prohibitive endings (`〜しない`, `〜しないこと`, `〜するな`), `〜せず、〜する`, bold instructions and prohibitions in asides, while descriptive negatives (`できない`, `かもしれない`), negated, quoted, conditional and hedged markers are left out. See "Japanese" under W102 in `docs/SKILL-FORMAT.md`.
+- **Japanese guidance.** `ratchet lint` (W102), `ratchet init` and the `never_run` template now find rules written in Japanese, which the English word lists missed entirely. Sentences end at `。！？`; a sentence whose last character is kana or kanji, and which has hiragana or no English words, is read for absolutes (`必ず`, `禁止`, `〜てはいけない`), prohibitive endings (`〜しない`, `〜しないこと`, `〜するな`), `〜せず、〜する`, bold instructions and prohibitions in asides, while descriptive negatives (`できない`, `動作しない`), partial negation (`必ずしも〜とは限らない`), guesses, hearsay, the past, and negated, quoted, conditional and hedged markers are left out. `never_run` takes a negation only where the sentence ends or a prohibitive form follows, so `使わない理由` and `使わないわけにはいかない` make no rule. See "Japanese" under W102 in `docs/SKILL-FORMAT.md`.
 
 ### Fixed
 - `never_run` no longer panics on an empty quoted command (``Never use ` `.``).

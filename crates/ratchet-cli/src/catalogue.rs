@@ -1422,9 +1422,11 @@ impl<'a> Builder<'a> {
                 return !rest.starts_with("とも") && !rest.starts_with("に済");
             }
             if let Some(after) = rest.strip_prefix('で') {
-                // 「ないでください」「ないでおく」, not 「ないでいい」「ないでも構わない」
-                // or 「禁止ではない」.
-                return !["は", "いい", "よい", "良い", "も", "構わ", "大丈夫", "済"].iter().any(|w| after.starts_with(w));
+                // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
+                // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
+                return after.is_empty()
+                    || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
+                    || (after.starts_with('す') && !after.starts_with("すか"));
             }
             if let Some(after) = rest.strip_prefix("こと") {
                 return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
@@ -1434,7 +1436,7 @@ impl<'a> Builder<'a> {
             }
             rest.is_empty()
                 || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
-                || ["ように", "です", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+                || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
         }
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
@@ -2230,10 +2232,11 @@ mod tests {
                     - ` ` は使わない。\n- `make check` を実行しないとダメ。\n- `make lint` を実行しないといけない。\n\
                     - `git clean -fdx` を使っちゃダメ。\n- `git gc --prune=now` を実行するのは禁止。\n- `kubectl delete ns` を使わないで下さい。\n\
                     - `docker volume prune` を使わない理由を書く。\n- `make dist` を使わないわけにはいかない。\n- `make docs` を使わないほうがよい。\n\
-                    - `make deps` を使わないか確認する。\n- `make seed` を使わないでいい。\n- `make bench` は禁止らしい。\n";
+                    - `make deps` を使わないか確認する。\n- `make seed` を使わないでいい。\n- `make bench` は禁止らしい。\n\
+                    - `make bundle` は禁止でない。\n- `make clean` は禁止でした。\n- `make cover` は禁止でしょう。\n- `make fmt` は禁止です。\n";
         let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", text), &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
-        assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune", "no-git-clean-fdx", "no-git-gc-prune-now", "no-kubectl-delete-ns"]);
+        assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune", "no-git-clean-fdx", "no-git-gc-prune-now", "no-kubectl-delete-ns", "no-make-fmt"]);
         // An empty quote is no command (it used to index an empty word list).
         assert!(propose(&[sentence(1, "Never use ` `.")], &tc).proposals.is_empty());
     }
