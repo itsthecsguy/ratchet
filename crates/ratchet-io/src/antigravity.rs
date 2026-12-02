@@ -357,7 +357,8 @@ mod tests {
         let (entry, count) =
             hooks_entry(&plan(&[&ACTION.replace("LEVEL", "enforce"), WRITE, FRESH]), "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 5);
-        let cmd = |event: &str| format!("'/abs/ratchet' hook {event} --harness antigravity --stamp 0123456789abcdef");
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
+        let cmd = |event: &str| format!("{bin} hook {event} --harness antigravity --stamp 0123456789abcdef");
         assert_eq!(
             entry,
             json!({
@@ -413,7 +414,12 @@ mod tests {
     fn a_path_with_spaces_or_quotes_is_quoted_for_sh() {
         let (entry, _) = hooks_entry(&plan(&[&ACTION.replace("LEVEL", "warn")]), "/home/o'neil/my bin/ratchet", "s").unwrap();
         let command = entry["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(command, "'/home/o'\\''neil/my bin/ratchet' hook PreToolUse --harness antigravity --stamp s");
+        let expected = if cfg!(windows) {
+            "\"/home/o'neil/my bin/ratchet\" hook PreToolUse --harness antigravity --stamp s"
+        } else {
+            "'/home/o'\\''neil/my bin/ratchet' hook PreToolUse --harness antigravity --stamp s"
+        };
+        assert_eq!(command, expected);
         assert_eq!(find_binaries(&json!({ "ratchet": entry })), vec!["/home/o'neil/my bin/ratchet".to_owned()]);
     }
 
@@ -496,9 +502,10 @@ mod tests {
         let (entry, count) = hooks_entry(&p_warn, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 2);
         assert_eq!(events(&entry), ["PreToolUse", "PostInvocation"]);
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
         assert_eq!(
             entry["PostInvocation"],
-            json!([{ "command": "'/abs/ratchet' hook PostInvocation --harness antigravity --stamp 0123456789abcdef", "timeout": 5 }])
+            json!([{ "command": format!("{bin} hook PostInvocation --harness antigravity --stamp 0123456789abcdef"), "timeout": 5 }])
         );
 
         let p_enforce = plan(&[&ACTION.replace("LEVEL", "enforce")]);

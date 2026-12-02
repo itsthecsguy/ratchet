@@ -427,7 +427,8 @@ mod tests {
         let p = plan(&[ACTION, WRITE, FRESH]);
         let (doc, count) = apply_hooks_block(&json!({}), &p, "/abs/ratchet", "0123456789abcdef");
         assert_eq!(count, 5);
-        let cmd = |ev: &str| format!("'/abs/ratchet' hook {ev} --harness codex --stamp 0123456789abcdef");
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
+        let cmd = |ev: &str| format!("{bin} hook {ev} --harness codex --stamp 0123456789abcdef");
         assert_eq!(
             doc,
             json!({
