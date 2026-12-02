@@ -145,15 +145,30 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
 /// match transcripts to a specific target repository `root`.
 fn repo_path_needles(root: &Path) -> Vec<Vec<u8>> {
     let mut needles: Vec<Vec<u8>> = Vec::new();
-    let mut push = |p: &Path| {
-        let s = p.to_string_lossy();
-        let trimmed = s.trim_end_matches(['/', '\\']);
-        if trimmed.len() >= 2 {
-            let bytes = trimmed.as_bytes().to_vec();
+    let mut push_str = |raw: &str| {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.len() < 2 {
+            return;
+        }
+        let mut add = |s: &str| {
+            let bytes = s.as_bytes().to_vec();
             if !needles.contains(&bytes) {
                 needles.push(bytes);
             }
+        };
+        add(trimmed);
+        if trimmed.contains('\\') {
+            // JSONL transcripts escape backslashes (`C:\\repo`) or normalize to `/` (`C:/repo`).
+            add(&trimmed.replace('\\', "\\\\"));
+            add(&trimmed.replace('\\', "/"));
         }
+    };
+    let mut push = |p: &Path| {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            push_str(stripped);
+        }
+        push_str(&s);
     };
     if let Ok(canon) = root.canonicalize() {
         push(&canon);
@@ -1342,22 +1357,22 @@ mod tests {
         let repo_b = temp_dir("transcript-multi-b");
 
         // Codex rollout for repo_a & unrelated repo_b
+        let repo_a_json = serde_json::to_string(&repo_a.to_string_lossy().as_ref()).unwrap();
+        let repo_b_json = serde_json::to_string(&repo_b.to_string_lossy().as_ref()).unwrap();
         write(
             &home,
             ".codex/sessions/2026/11/27/rollout-a.jsonl",
             &format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n\
-                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"npm i\\\"}}\"}}}}\n",
-                repo_a.display()
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{repo_a_json}}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"npm i\\\"}}\"}}}}\n"
             ),
         );
         write(
             &home,
             ".codex/sessions/2026/11/27/rollout-b.jsonl",
             &format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n\
-                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"yarn add x\\\"}}\"}}}}\n",
-                repo_b.display()
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{repo_b_json}}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"yarn add x\\\"}}\"}}}}\n"
             ),
         );
 
@@ -1453,44 +1468,43 @@ mod tests {
         let repo_a_prefix = PathBuf::from(format!("{}-other", repo_a.display()));
         let _ = std::fs::create_dir_all(&repo_a_prefix);
 
+        let repo_a_fwd = repo_a.to_string_lossy().replace('\\', "/");
+        let repo_b_fwd = repo_b.to_string_lossy().replace('\\', "/");
+        let repo_a_prefix_fwd = repo_a_prefix.to_string_lossy().replace('\\', "/");
+
         write(
             &home,
             ".gemini/antigravity/brain/conv-aaaa-1111/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && npm i\\\"\"}}}}]}}\n",
-                repo_a.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_a_fwd} && npm i\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-aaaa-1111/.system_generated/logs/transcript_full.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && npm i\\\"\"}}}}]}}\n",
-                repo_a.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_a_fwd} && npm i\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".t3/userdata/providers/antigravity/hash1/antigravity-acp/brain/conv-bbbb-2222/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{}/a.txt\"}}}}\n",
-                repo_a.display()
+                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{repo_a_fwd}/a.txt\"}}}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-cccc-3333/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && yarn add x\\\"\"}}}}]}}\n",
-                repo_b.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_b_fwd} && yarn add x\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-dddd-4444/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{}/b.txt\"}}}}\n",
-                repo_a_prefix.display()
+                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{repo_a_prefix_fwd}/b.txt\"}}}}\n"
             ),
         );
 

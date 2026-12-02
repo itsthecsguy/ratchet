@@ -373,13 +373,13 @@ mod tests {
         // Local transcript directory with Bash + Write tool calls.
         let sessions = temp_dir("backtest-sessions");
         let lock_abs = root.join("pnpm-lock.yaml");
+        let lock_json = serde_json::to_string(&lock_abs.to_string_lossy().as_ref()).unwrap();
         let jsonl = format!(
             "{{\"type\":\"assistant\",\"sessionId\":\"abc123456789\",\"message\":{{\"content\":[\
             {{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":\"npm install zod\"}}}},\
             {{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":\"pnpm test\"}}}},\
-            {{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"{}\"}}}}\
-            ]}}}}\n",
-            lock_abs.display()
+            {{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{{\"file_path\":{lock_json}}}}}\
+            ]}}}}\n"
         );
         write(&sessions, "s1.jsonl", &jsonl);
 
