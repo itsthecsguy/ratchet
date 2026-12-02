@@ -75,10 +75,11 @@ pub fn is_japanese(text: &str) -> bool {
     text.chars().any(is_japanese_char)
 }
 
-/// Is `sentence` written in Japanese? The predicate decides: Japanese puts
-/// the verb last, so a sentence whose ending (outside code spans and
-/// asides) is kana or kanji is Japanese, if it also has hiragana (the
-/// particles) or no English word. 「この変数は never 型を返す」 and
+/// Is `sentence` written in Japanese? Japanese puts the verb last, so the
+/// ending decides. Both must hold: the last character (ignoring code spans
+/// and parenthesized asides) is kana or kanji, and the sentence either
+/// contains hiragana (the particles and verb endings) or contains no
+/// English words (「`eval` 禁止」). 「この変数は never 型を返す」 and
 /// 「git reset HEAD を禁止」 are Japanese; "Never translate 「設定画面」." and
 /// "Never translate 設定画面." are English.
 pub fn is_japanese_sentence(sentence: &str) -> bool {
