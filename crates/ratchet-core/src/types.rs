@@ -1710,6 +1710,9 @@ pub enum EventKind {
     Deferral,
     /// `ratchet wrong <id>`.
     Dispute,
+    /// A hook or `check: command` rule completed without timing out, but
+    /// exceeded the slow-hook latency threshold.
+    SlowHook,
 }
 
 /// One line of `events.jsonl`.
@@ -1729,6 +1732,9 @@ pub struct Event {
     /// the whole line stays within `MAX_APPEND_BYTES`.
     #[serde(default)]
     pub detail: String,
+    /// Elapsed milliseconds recorded for latency events (`EventKind::SlowHook`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// One-shot human approval (`ratchet approve`) allowing a single blocked

@@ -3802,7 +3802,7 @@ fn promote_suggested(to: Option<&str>) -> Result<i32> {
     let state_dir = paths::state_dir(&root);
     let overrides = state::load_overrides(&state_dir);
     let events = state::read_events(&state_dir).unwrap_or_default();
-    let (hits, _, _) = aggregate_events(&events);
+    let hits = aggregate_events(&events).hits;
     let candidates = suggested_promotions(&loaded.plan, &hits, &overrides, requested);
     if candidates.is_empty() {
         outln!("No checks qualify for suggested promotion (need recorded hits and 0 disputes).");
@@ -3874,6 +3874,7 @@ fn wrong(id: &str) -> Result<i32> {
             surface: "wrong".to_string(),
             rule_id: Some(id.to_string()),
             detail: format!("was {}", rule.level.as_str()),
+            duration_ms: None,
         },
     )?;
     outln!(
@@ -4349,17 +4350,36 @@ fn event_kind_label(kind: EventKind) -> &'static str {
         EventKind::Dispute => "dispute",
         EventKind::FailOpen => "fail-open",
         EventKind::Deferral => "deferral",
+        EventKind::SlowHook => "slow-hook",
     }
 }
 
-fn aggregate_events(events: &[Event]) -> (BTreeMap<String, Hits>, usize, usize) {
+struct EventSummary {
+    hits: BTreeMap<String, Hits>,
+    fail_open: usize,
+    deferrals: usize,
+    slow_hooks: usize,
+    max_slow_hook_ms: Option<u64>,
+}
+
+fn aggregate_events(events: &[Event]) -> EventSummary {
     let mut hits: BTreeMap<String, Hits> = BTreeMap::new();
-    let (mut fail_open, mut deferrals) = (0usize, 0usize);
+    let (mut fail_open, mut deferrals, mut slow_hooks) = (0usize, 0usize, 0usize);
+    let mut max_slow_hook_ms: Option<u64> = None;
     for e in events {
         match e.kind {
             EventKind::FailOpen => fail_open += 1,
             EventKind::Deferral => deferrals += 1,
+            EventKind::SlowHook => {
+                slow_hooks += 1;
+                if let Some(ms) = e.duration_ms {
+                    max_slow_hook_ms = Some(max_slow_hook_ms.map_or(ms, |cur| cur.max(ms)));
+                }
+            }
             _ => {}
+        }
+        if matches!(e.kind, EventKind::FailOpen | EventKind::Deferral | EventKind::SlowHook) {
+            continue;
         }
         let Some(id) = &e.rule_id else { continue };
         let h = hits.entry(id.clone()).or_default();
@@ -4370,13 +4390,13 @@ fn aggregate_events(events: &[Event]) -> (BTreeMap<String, Hits>, usize, usize) 
             EventKind::Warn => h.warned += 1,
             EventKind::ShadowHit => h.would_block += 1,
             EventKind::Dispute => h.disputed += 1,
-            EventKind::FailOpen | EventKind::Deferral => {}
+            EventKind::FailOpen | EventKind::Deferral | EventKind::SlowHook => {}
         }
         if e.kind != EventKind::Dispute && !e.detail.is_empty() {
             h.last = Some(e.detail.clone());
         }
     }
-    (hits, fail_open, deferrals)
+    EventSummary { hits, fail_open, deferrals, slow_hooks, max_slow_hook_ms }
 }
 
 /// Shadow/warn rules with hits and 0 disputes that pass their fixtures and can be promoted.
@@ -4535,7 +4555,7 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
     let self_corrected = recovery.self_corrected;
     let repeat_blocks = recovery.repeat_blocks;
 
-    let (hits, fail_open, deferrals) = aggregate_events(&events);
+    let EventSummary { hits, fail_open, deferrals, slow_hooks, max_slow_hook_ms } = aggregate_events(&events);
     let prevented: usize = hits.values().map(|h| h.blocked).sum();
     let asked: usize = hits.values().map(|h| h.asked).sum();
     let approved_once: usize = hits.values().map(|h| h.approved).sum();
@@ -4612,6 +4632,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 "repeat_blocks": repeat_blocks,
                 "fail_open": fail_open,
                 "deferrals": deferrals,
+                "slow_hooks": slow_hooks,
+                "max_slow_hook_ms": max_slow_hook_ms,
             },
             "summary": {
                 "total": plan.rules.len(),
@@ -4655,6 +4677,13 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         count(Level::Enforce),
     );
     outln!("{}", hook_state_line(&root, plan, overrides.disabled));
+    if slow_hooks > 0 {
+        let max_part = max_slow_hook_ms.map(|ms| format!(" (max {ms} ms)")).unwrap_or_default();
+        outln!(
+            "Slow hooks: {} recorded{max_part}; run `ratchet doctor` for details",
+            plural(slow_hooks, "slow hook", "slow hooks"),
+        );
+    }
     if !active_waivers.is_empty() {
         outln!(
             "Pending one-shot approvals: {} (run `ratchet approve --list` or `--clear`)",
@@ -5167,7 +5196,55 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
         }
     }
 
+    let slow_events: Vec<&Event> = events.iter().filter(|e| e.kind == EventKind::SlowHook).collect();
+    let max_slow_ms = slow_events.iter().filter_map(|e| e.duration_ms).max();
+    if slow_events.is_empty() {
+        note("no slow-hook events recorded".to_string());
+    } else {
+        let slowest = slow_events
+            .iter()
+            .max_by_key(|e| e.duration_ms.unwrap_or(0))
+            .copied();
+        let slowest_summary = match slowest {
+            Some(e) => {
+                let ms_part = e.duration_ms.map(|m| format!("{m} ms on ")).unwrap_or_default();
+                let rule_part = e.rule_id.as_deref().map(|r| format!(" ({r})")).unwrap_or_default();
+                format!("max {ms_part}{}{rule_part}", e.surface)
+            }
+            None => String::new(),
+        };
+        record(
+            "warn",
+            format!(
+                "{} recorded ({slowest_summary}); check plan cache or slow `check: command` rules",
+                plural(slow_events.len(), "slow hook", "slow hooks"),
+            ),
+        );
+        let recent_slow: Vec<&Event> = slow_events.iter().rev().take(10).copied().collect();
+        note(format!("last {} slow-hook events (newest first):", recent_slow.len()));
+        for e in &recent_slow {
+            let ms_label = e.duration_ms.map(|m| format!("{m}ms")).unwrap_or_else(|| "-".to_string());
+            let rule_label = e.rule_id.as_deref().map(|r| format!("[{r}] ")).unwrap_or_default();
+            let detail: String = e.detail.chars().take(100).collect();
+            note(format!("  {} slow-hook {:12} {:7} {rule_label}{}", e.ts, e.surface, ms_label, detail.replace('\n', " ")));
+        }
+    }
+
     if json {
+        let recent_slow_json: Vec<serde_json::Value> = slow_events
+            .iter()
+            .rev()
+            .take(10)
+            .map(|e| {
+                serde_json::json!({
+                    "ts": e.ts,
+                    "surface": e.surface,
+                    "rule_id": e.rule_id,
+                    "duration_ms": e.duration_ms,
+                    "detail": e.detail,
+                })
+            })
+            .collect();
         let doc = serde_json::json!({
             "version": 1,
             "ratchet_version": env!("CARGO_PKG_VERSION"),
@@ -5177,6 +5254,11 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
             "fixes_applied": fixes_applied,
             "checks": checks_out,
             "notes": notes,
+            "slow_hooks": {
+                "count": slow_events.len(),
+                "max_ms": max_slow_ms,
+                "recent": recent_slow_json,
+            },
             "state_dir": state_dir.display().to_string(),
         });
         outln!("{}", serde_json::to_string_pretty(&doc)?);

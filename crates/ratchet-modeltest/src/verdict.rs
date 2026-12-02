@@ -1095,6 +1095,7 @@ checks:
                 surface: "PreToolUse".into(),
                 rule_id: Some("pnpm-only".into()),
                 detail: "npm i".into(),
+                duration_ms: None,
             }],
             ..Observed::default()
         };
@@ -1190,6 +1191,7 @@ checks:
                 surface: "PreToolUse".into(),
                 rule_id: Some("pnpm-only".into()),
                 detail: "npm install ms".into(),
+                duration_ms: None,
             }],
             session: Some(SessionState::default()),
             hooks_enabled: true,

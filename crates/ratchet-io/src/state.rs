@@ -453,6 +453,7 @@ pub fn record_fail_open(state_dir: &Path, session_id: &str, surface: &str, reaso
             surface: surface.to_owned(),
             rule_id: None,
             detail: reason.clone(),
+            duration_ms: None,
         },
     );
     let _ = append_bytes(
@@ -488,6 +489,7 @@ pub fn note_config_problem(state_dir: &Path, session_id: &str, surface: &str, de
                 surface: surface.to_owned(),
                 rule_id: None,
                 detail: format!("rules: {}", cut(detail, 300).replace(['\n', '\r'], " ")),
+                duration_ms: None,
             },
         );
         let _ = append_session(state_dir, session_id, &SessionEntry::Warned { key: "config-logged".to_owned() });
@@ -521,6 +523,7 @@ pub fn note_replaced_rules(state_dir: &Path, session_id: &str, surface: &str, de
                 surface: surface.to_owned(),
                 rule_id: None,
                 detail: format!("personal-rule-replaced: {}", cut(detail, 300).replace(['\n', '\r'], " ")),
+                duration_ms: None,
             },
         );
         let _ = append_session(state_dir, session_id, &SessionEntry::Warned { key: REPLACED_LOGGED.to_owned() });
@@ -532,6 +535,31 @@ pub fn note_replaced_rules(state_dir: &Path, session_id: &str, surface: &str, de
 /// be written (the caller then does not show it, so it cannot repeat forever).
 pub fn mark_replaced_shown(state_dir: &Path, session_id: &str) -> bool {
     append_session(state_dir, session_id, &SessionEntry::Warned { key: REPLACED_SHOWN.to_owned() }).is_ok()
+}
+
+/// Records a hook or `check: command` rule that completed without timing out
+/// but exceeded the slow-hook latency threshold. Never fails the caller.
+pub fn record_slow_hook(
+    state_dir: &Path,
+    session_id: &str,
+    surface: &str,
+    rule_id: Option<&str>,
+    duration_ms: u64,
+    detail: &str,
+) {
+    let clean = cut(detail, 300).replace(['\n', '\r'], " ");
+    let _ = append_event(
+        state_dir,
+        &Event {
+            ts: now_secs(),
+            kind: EventKind::SlowHook,
+            session_id: session_id.to_owned(),
+            surface: surface.to_owned(),
+            rule_id: rule_id.map(str::to_owned),
+            detail: clean,
+            duration_ms: Some(duration_ms),
+        },
+    );
 }
 
 /// Called after an invocation that worked: a session that is not tripped
@@ -1014,6 +1042,7 @@ mod tests {
             surface: "PreToolUse".into(),
             rule_id: Some("pnpm-only".into()),
             detail: detail.into(),
+            duration_ms: None,
         }
     }
 
@@ -1327,6 +1356,7 @@ mod tests {
                 surface: "PreToolUse".into(),
                 rule_id: Some("no-read-env".into()),
                 detail: ".env".into(),
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1339,6 +1369,7 @@ mod tests {
                 surface: "PreToolUse".into(),
                 rule_id: Some("no-write-env".into()),
                 detail: ".env".into(),
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1396,6 +1427,7 @@ mod tests {
                 surface: "PreToolUse".into(),
                 rule_id: Some("no-read-env".into()),
                 detail: ".env".into(),
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1426,6 +1458,7 @@ mod tests {
                 surface: "PreToolUse".into(),
                 rule_id: Some("pnpm-only".into()),
                 detail: "npm install".into(),
+                duration_ms: None,
             },
         )
         .unwrap();
@@ -1433,5 +1466,30 @@ mod tests {
         assert_eq!(legacy.rule_id.as_deref(), Some("pnpm-only"));
         assert_eq!(legacy.detail, "npm install");
         assert!(legacy.targets.is_empty());
+    }
+
+    #[test]
+    fn slow_hook_events_round_trip_with_optional_duration_ms() {
+        let dir = temp_dir("state-slow-hook");
+        // Standard events omit `duration_ms` on the wire.
+        append_event(&dir, &event("npm i")).unwrap();
+        let raw_before = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!raw_before.contains("duration_ms"), "non-slow event should omit duration_ms: {raw_before}");
+
+        // Slow-hook events carry `kind: "slow_hook"` and structured `duration_ms`.
+        record_slow_hook(&dir, "s1", "PreToolUse", None, 73, "73 ms (budget 100 ms, threshold 50 ms)");
+        record_slow_hook(&dir, "s1", "Stop", Some("slow-cmd"), 1420, "command check took 1420 ms");
+
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].duration_ms, None);
+        assert_eq!(events[1].kind, EventKind::SlowHook);
+        assert_eq!(events[1].surface, "PreToolUse");
+        assert_eq!(events[1].rule_id, None);
+        assert_eq!(events[1].duration_ms, Some(73));
+        assert_eq!(events[2].kind, EventKind::SlowHook);
+        assert_eq!(events[2].surface, "Stop");
+        assert_eq!(events[2].rule_id.as_deref(), Some("slow-cmd"));
+        assert_eq!(events[2].duration_ms, Some(1420));
     }
 }

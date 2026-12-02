@@ -64,18 +64,64 @@ pub fn deadline_for(event: HookEventName) -> Duration {
     }
 }
 
+/// Default slow-hook latency threshold per event (half of `deadline_for`):
+/// hooks that finish without timing out yet exceed this threshold record an
+/// `EventKind::SlowHook` event surfaced by `ratchet doctor` and `ratchet status`.
+pub fn slow_threshold_for(event: HookEventName) -> Duration {
+    match event {
+        HookEventName::SessionStart => Duration::from_millis(100),
+        HookEventName::PreToolUse => Duration::from_millis(50),
+        HookEventName::PostToolUse | HookEventName::PostToolUseFailure => Duration::from_millis(250),
+        HookEventName::Stop => Duration::from_millis(500),
+    }
+}
+
+fn deadline_scale() -> u32 {
+    std::env::var("RATCHET_DEADLINE_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| (1..=100).contains(n))
+        .unwrap_or(1)
+}
+
 /// `deadline_for`, stretched by `$RATCHET_DEADLINE_SCALE` (an integer from
 /// 1 to 100). The published deadlines assume a release build on an idle
 /// machine; the knob exists for debug builds, loaded CI runners and
 /// `ratchet doctor` experiments. It can only lengthen a deadline, and the
 /// harness `timeout` still bounds the process.
 fn effective_deadline(event: HookEventName) -> Duration {
-    let scale = std::env::var("RATCHET_DEADLINE_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|n| (1..=100).contains(n))
-        .unwrap_or(1);
-    deadline_for(event) * scale
+    deadline_for(event) * deadline_scale()
+}
+
+/// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
+/// `0` or `off` disables recording; a positive integer overrides the threshold
+/// in milliseconds (capped at 60 s).
+fn slow_hook_env_override() -> Option<Option<Duration>> {
+    let raw = std::env::var("RATCHET_SLOW_HOOK_MS").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        return Some(None);
+    }
+    let ms = trimmed.parse::<u64>().ok()?;
+    Some(Some(Duration::from_millis(ms.min(60_000))))
+}
+
+fn effective_slow_threshold(event: HookEventName) -> Option<Duration> {
+    if let Some(ov) = slow_hook_env_override() {
+        return ov;
+    }
+    Some(slow_threshold_for(event) * deadline_scale())
+}
+
+fn cmd_slow_threshold(timeout_secs: u32) -> Option<Duration> {
+    if let Some(ov) = slow_hook_env_override() {
+        return ov;
+    }
+    let base_ms = (u64::from(timeout_secs).saturating_mul(500)).min(1_000);
+    Some(Duration::from_millis(base_ms) * deadline_scale())
 }
 
 /// Where a fail-open of the running invocation is recorded.
@@ -683,6 +729,7 @@ fn handle_stale_stamp(
                 surface: event.as_str().to_owned(),
                 rule_id: None,
                 detail: format!("stale-hooks: installed {installed} != expected {expected}"),
+                duration_ms: None,
             },
         );
         let _ = state::append_session(
@@ -913,14 +960,37 @@ fn dispatch(
         arm_watchdog,
         started,
         raw_stdin: stdin,
+        cmd_elapsed: std::cell::Cell::new(Duration::ZERO),
     };
-    match &parsed {
+    let result = match &parsed {
         HookEvent::SessionStart(input) => session_start(&ctx, input),
         HookEvent::PreToolUse(input) => pre_tool_use(&ctx, input),
         HookEvent::PostToolUse(input) => post_tool_use(&ctx, input),
         HookEvent::PostToolUseFailure(input) => post_tool_use_failure(&ctx, input),
         HookEvent::Stop(input) => stop(&ctx, input),
+    };
+    if result.is_ok() {
+        // Subtract time already attributed to `check: command` rules so slow
+        // commands are reported against their specific `rule_id` without
+        // double-logging a generic slow `Stop` hook.
+        let hook_elapsed = started.elapsed().saturating_sub(ctx.cmd_elapsed.get());
+        if let Some(thresh) = effective_slow_threshold(event) {
+            if hook_elapsed >= thresh {
+                let ms = u64::try_from(hook_elapsed.as_millis()).unwrap_or(u64::MAX);
+                let budget_ms = effective_deadline(event).as_millis();
+                let thresh_ms = thresh.as_millis();
+                state::record_slow_hook(
+                    &state_dir,
+                    session_id,
+                    event.as_str(),
+                    None,
+                    ms,
+                    &format!("{ms} ms (budget {budget_ms} ms, threshold {thresh_ms} ms)"),
+                );
+            }
+        }
     }
+    result
 }
 
 /// What every handler needs, resolved once per invocation.
@@ -950,6 +1020,7 @@ pub struct Ctx<'a> {
     arm_watchdog: bool,
     started: Instant,
     raw_stdin: &'a [u8],
+    cmd_elapsed: std::cell::Cell<Duration>,
 }
 
 /// Cuts `s` to at most `max` bytes on a character boundary (the renderers
@@ -976,6 +1047,7 @@ fn log_event(ctx: &Ctx<'_>, kind: EventKind, session_id: &str, surface: HookEven
             surface: surface.as_str().to_owned(),
             rule_id: rule_id.map(str::to_owned),
             detail,
+            duration_ms: None,
         },
     );
 }
@@ -1016,6 +1088,7 @@ fn note_locked_rules(state_dir: &Path, session_id: &str, surface: &str, detail: 
                 surface: surface.to_owned(),
                 rule_id: None,
                 detail: format!("personal-rule-locked: {clean}"),
+                duration_ms: None,
             },
         );
         let _ = state::append_session(
@@ -2295,7 +2368,25 @@ fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, changes: &ChangeS
             .timeout_secs
             .unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS)
             .clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
+        let cmd_started = Instant::now();
         let outcome = run_bounded_command(ctx.root, &check.command, timeout_secs);
+        let cmd_elapsed = cmd_started.elapsed();
+        ctx.cmd_elapsed.set(ctx.cmd_elapsed.get().saturating_add(cmd_elapsed));
+        if matches!(outcome, CmdCheckOutcome::Passed | CmdCheckOutcome::Failed { .. }) {
+            if let Some(thresh) = cmd_slow_threshold(timeout_secs) {
+                if cmd_elapsed >= thresh {
+                    let ms = u64::try_from(cmd_elapsed.as_millis()).unwrap_or(u64::MAX);
+                    state::record_slow_hook(
+                        ctx.state_dir,
+                        session_id,
+                        HookEventName::Stop.as_str(),
+                        Some(&rule.id),
+                        ms,
+                        &format!("command check took {ms} ms (timeout {timeout_secs}s): {}", check.command),
+                    );
+                }
+            }
+        }
         let mut vars: BTreeMap<&str, String> = BTreeMap::new();
         vars.insert("command", check.command.clone());
         match outcome {
