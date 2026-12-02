@@ -1,0 +1,647 @@
+//! Shared helpers used across CLI subcommand modules.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, bail, Context, Result};
+use ratchet_core::skill::RuleOrigin;
+use ratchet_core::types::{EventKind, Level, Plan, Rule};
+use ratchet_io::{paths, plan as plan_io, skills, state};
+use ratchet_syntax::{checks, skill};
+
+use crate::catalogue::{self, LeftAsProse, Proposal};
+use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
+use crate::detect;
+use crate::style::{self, outln};
+
+/// Session files older than this are pruned by CLI commands.
+pub(crate) const SESSION_MAX_AGE_DAYS: u64 = 14;
+/// Left-as-prose comments written into `checks.yaml`.
+pub(crate) const MAX_PROSE_COMMENTS: usize = 30;
+
+pub(crate) fn find_root() -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    paths::repo_root(&cwd).ok_or_else(|| {
+        anyhow!("not inside a git repository (no .git found above {})", cwd.display())
+    })
+}
+
+pub(crate) fn load(root: &Path) -> Result<plan_io::Loaded> {
+    plan_io::load_plan(root)?.ok_or_else(|| {
+        anyhow!(
+            "no rules here: no {} and no ```rule block in CLAUDE.md, AGENTS.md, GEMINI.md, \
+             .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md or a SKILL.md; \
+             run `ratchet init` first, or add a rule block",
+            paths::CHECKS_FILE
+        )
+    })
+}
+
+pub(crate) fn parse_level(s: &str) -> Result<Level> {
+    Level::parse(s).ok_or_else(|| anyhow!("unknown level `{s}` (shadow, warn, ask, enforce)"))
+}
+
+pub(crate) fn unknown_rule(plan: &Plan, id: &str) -> anyhow::Error {
+    let mut ids: Vec<&str> = plan.rules.iter().map(|r| r.id.as_str()).collect();
+    ids.sort_unstable();
+    anyhow!("no check named `{id}`. Known checks: {}", ids.join(", "))
+}
+
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+pub(crate) fn short_source(source: &str, line: Option<u32>) -> String {
+    match line {
+        Some(n) => format!("{source}:{n}"),
+        None => source.to_string(),
+    }
+}
+
+pub(crate) fn print_warnings(warnings: &[checks::Diagnostic]) {
+    for w in warnings {
+        outln!("{} {}", style::yellow("note:"), ratchet_core::render::sanitize(&w.to_string()));
+    }
+}
+
+pub(crate) fn origin_label(origin: Option<&RuleOrigin>) -> Option<&'static str> {
+    match origin {
+        Some(RuleOrigin::Sidecar) => Some("sidecar"),
+        Some(RuleOrigin::Block { .. }) => Some("inline"),
+        Some(RuleOrigin::User { .. }) => Some("personal"),
+        None => None,
+    }
+}
+
+pub(crate) fn origin_label_or_sidecar(origin: Option<&RuleOrigin>) -> &'static str {
+    origin_label(origin).unwrap_or("sidecar")
+}
+
+pub(crate) fn personal_badge(origin: Option<&RuleOrigin>, locked: bool) -> &'static str {
+    if origin.is_some_and(RuleOrigin::is_user) {
+        if locked {
+            "[personal, locked]"
+        } else {
+            "[personal]"
+        }
+    } else if locked {
+        "[locked]"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn parse_duration_secs(spec: &str) -> Result<u64> {
+    let s = spec.trim();
+    if s.len() < 2 {
+        bail!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)");
+    }
+    let (num, unit) = s.split_at(s.len() - 1);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| anyhow!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)"))?;
+    let mult: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => bail!("invalid duration unit `{unit}` in `{spec}` (use s, m, h, d, or w)"),
+    };
+    n.checked_mul(mult).ok_or_else(|| anyhow!("duration `{spec}` is too large"))
+}
+
+pub(crate) fn format_utc_ts(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if mo <= 2 { y + 1 } else { y };
+    format!("{yr:04}-{mo:02}-{d:02} {h:02}:{m:02}:{s:02}Z")
+}
+
+pub(crate) fn event_kind_label(kind: EventKind) -> &'static str {
+    match kind {
+        EventKind::Violation => "violation",
+        EventKind::Ask => "ask",
+        EventKind::Warn => "warn",
+        EventKind::ShadowHit => "shadow",
+        EventKind::Approved => "approved",
+        EventKind::Dispute => "dispute",
+        EventKind::FailOpen => "fail-open",
+        EventKind::Deferral => "deferral",
+        EventKind::SlowHook => "slow-hook",
+    }
+}
+
+pub(crate) fn parse_event_kind(s: &str) -> Result<EventKind> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "violation" => Ok(EventKind::Violation),
+        "ask" => Ok(EventKind::Ask),
+        "warn" => Ok(EventKind::Warn),
+        "shadow" | "shadow-hit" | "shadow_hit" => Ok(EventKind::ShadowHit),
+        "approved" => Ok(EventKind::Approved),
+        "dispute" => Ok(EventKind::Dispute),
+        "fail-open" | "fail_open" => Ok(EventKind::FailOpen),
+        "deferral" => Ok(EventKind::Deferral),
+        "slow-hook" | "slow_hook" => Ok(EventKind::SlowHook),
+        _ => bail!(
+            "unknown event kind `{s}` (expected one of: violation, ask, warn, shadow, approved, dispute, fail-open, deferral, slow-hook)"
+        ),
+    }
+}
+
+/// Applies `requested` as the starting level for each rule while respecting
+/// `max_level` (e.g., hedged rules capped at `warn`) and fixture-polarity rules
+/// (rules without both `ok` and `bad` fixtures stay in `shadow` so generated
+/// configs always validate cleanly).
+pub(crate) fn effective_starting_level(rule: &Rule, requested: Level) -> Level {
+    let cap = if !rule.is_supported() || !rule.tests.has_both_polarities() {
+        Level::Shadow
+    } else {
+        rule.max_level.unwrap_or(Level::Enforce)
+    };
+    requested.min(cap)
+}
+
+pub(crate) fn apply_starting_level(rules: &mut [Rule], requested: Level) {
+    for rule in rules {
+        rule.level = effective_starting_level(rule, requested);
+    }
+}
+
+pub(crate) fn next_starting_level(level: Level) -> Level {
+    match level {
+        Level::Enforce => Level::Ask,
+        Level::Ask => Level::Warn,
+        Level::Warn => Level::Shadow,
+        Level::Shadow => Level::Enforce,
+    }
+}
+
+pub(crate) fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
+    let enforce = rules.iter().filter(|r| r.level == Level::Enforce).count();
+    let ask = rules.iter().filter(|r| r.level == Level::Ask).count();
+    let warn = rules.iter().filter(|r| r.level == Level::Warn).count();
+    let shadow = rules.iter().filter(|r| r.level == Level::Shadow).count();
+    let mut parts = Vec::new();
+    if enforce > 0 {
+        parts.push(format!("{enforce} enforce"));
+    }
+    if ask > 0 {
+        parts.push(format!("{ask} ask"));
+    }
+    if warn > 0 {
+        parts.push(format!("{warn} warn"));
+    }
+    if shadow > 0 {
+        parts.push(format!("{shadow} shadow"));
+    }
+    match parts.len() {
+        0 => fallback.as_str().to_string(),
+        1 => {
+            if enforce > 0 {
+                "enforce".to_string()
+            } else if ask > 0 {
+                "ask".to_string()
+            } else if warn > 0 {
+                "warn".to_string()
+            } else {
+                "shadow".to_string()
+            }
+        }
+        _ => parts.join(", "),
+    }
+}
+
+pub(crate) fn level_guidance_line(level: Level) -> &'static str {
+    match level {
+        Level::Enforce => "Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow --reason \"...\"` (or `ratchet wrong <id>` to mute locally).",
+        Level::Ask => "Installed at ask (prompts interactively on Claude Code & Cursor; falls back to deny + `ratchet approve` elsewhere).",
+        Level::Warn => "Installed at warn. Enforce anytime with `ratchet promote <id> --to enforce`, or silence with `ratchet demote <id> --to shadow --reason \"...\"`.",
+        Level::Shadow => "Installed at shadow (observing silently). Run `ratchet status` to review hits and `ratchet promote <id> --to warn|ask|enforce` when ready.",
+    }
+}
+
+/// Fast toolchain probe that skips the full-repo `find_migration_dirs` walk
+/// unless `need_migrations` is true (saving a 20k-entry walk on large repos).
+pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detect::Toolchain {
+    if need_migrations {
+        return detect::detect_toolchain(root);
+    }
+    let read_small = |path: &Path| -> Option<String> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        fs::read_to_string(path).ok()
+    };
+    let makefile_has_test = |dir: &Path| -> bool {
+        for makefile in ["Makefile", "makefile", "GNUmakefile"] {
+            if let Some(text) = read_small(&dir.join(makefile)) {
+                if text.lines().any(|l| {
+                    let t = l.trim_start();
+                    if t.starts_with('#') || l.starts_with('\t') {
+                        return false;
+                    }
+                    let Some((head, after)) = t.split_once(':') else { return false };
+                    if after.starts_with('=') || head.contains('=') {
+                        return false;
+                    }
+                    head.split_whitespace().any(|w| w == "test")
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let probe = |dir: &Path, rel_prefix: &str| -> detect::Toolchain {
+        let exists = |p: &str| dir.join(p).is_file();
+        let rel = |p: &str| if rel_prefix.is_empty() { p.to_string() } else { format!("{rel_prefix}/{p}") };
+        let mut package_manager = None;
+        let mut lockfile = None;
+        for (file, pm) in detect::LOCKFILES {
+            if exists(file) {
+                package_manager = Some(pm.to_string());
+                lockfile = Some(rel(file));
+                break;
+            }
+        }
+        let package_json = read_small(&dir.join("package.json"))
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        if package_manager.is_none() {
+            if let Some(pm) = package_json
+                .as_ref()
+                .and_then(|v| v.get("packageManager"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.split('@').next())
+            {
+                if ["pnpm", "yarn", "bun", "npm"].contains(&pm) {
+                    package_manager = Some(pm.to_string());
+                }
+            }
+        }
+        if package_manager.is_none() && exists("Cargo.toml") {
+            package_manager = Some("cargo".to_string());
+        }
+        let has_gradle = exists("build.gradle") || exists("build.gradle.kts");
+        let has_maven = exists("pom.xml");
+        let language = if package_json.is_some() {
+            detect::Language::Node
+        } else if exists("Cargo.toml") {
+            detect::Language::Rust
+        } else if exists("pyproject.toml") || exists("setup.py") || exists("requirements.txt") {
+            detect::Language::Python
+        } else if exists("go.mod") {
+            detect::Language::Go
+        } else if has_maven || has_gradle {
+            detect::Language::Java
+        } else {
+            detect::Language::Unknown
+        };
+        let mut test_command = None;
+        if let Some(script) = package_json
+            .as_ref()
+            .and_then(|v| v.get("scripts"))
+            .and_then(|s| s.get("test"))
+            .and_then(|t| t.as_str())
+        {
+            if !script.trim().is_empty() && !script.contains("no test specified") {
+                let pm = package_manager
+                    .as_deref()
+                    .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
+                    .unwrap_or("npm");
+                test_command = Some(format!("{pm} test"));
+            }
+        }
+        if test_command.is_none() && exists("Cargo.toml") {
+            test_command = Some("cargo test".to_string());
+        }
+        if test_command.is_none() && exists("pyproject.toml") {
+            test_command = Some(match package_manager.as_deref() {
+                Some("uv") => "uv run pytest".to_string(),
+                Some("poetry") => "poetry run pytest".to_string(),
+                _ => "pytest".to_string(),
+            });
+        }
+        if test_command.is_none() && exists("go.mod") {
+            test_command = Some("go test ./...".to_string());
+        }
+        if test_command.is_none() && has_gradle {
+            test_command = Some(if exists("gradlew") { "./gradlew test" } else { "gradle test" }.to_string());
+        }
+        if test_command.is_none() && has_maven {
+            test_command = Some(if exists("mvnw") { "./mvnw test" } else { "mvn test" }.to_string());
+        }
+        if test_command.is_none() && makefile_has_test(dir) {
+            test_command = Some("make test".to_string());
+        }
+        detect::Toolchain {
+            package_manager,
+            lockfile,
+            test_command,
+            language,
+            migration_dirs: Vec::new(),
+        }
+    };
+
+    let mut tc = probe(root, "");
+    if tc.language == detect::Language::Unknown {
+        const SKIP: [&str; 14] = [
+            ".git", ".hg", ".svn", "node_modules", "target", "dist", "build", "out", "vendor",
+            ".venv", "venv", "__pycache__", ".next", ".ratchet",
+        ];
+        let collect_children = |parent: &Path, prefix: &str, out: &mut Vec<(PathBuf, String)>| {
+            let Ok(read) = fs::read_dir(parent) else { return };
+            let mut names: Vec<String> = read
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().map(|t| t.is_dir() && !t.is_symlink()).unwrap_or(false))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| !n.starts_with('.') && !SKIP.contains(&n.as_str()))
+                .collect();
+            names.sort_unstable();
+            for name in names {
+                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                out.push((parent.join(&name), rel));
+            }
+        };
+        let mut level1 = Vec::new();
+        collect_children(root, "", &mut level1);
+        let mut subdirs = level1.clone();
+        for (p, rel) in &level1 {
+            collect_children(p, rel, &mut subdirs);
+        }
+        for (dir, rel) in subdirs {
+            let sub = probe(&dir, &rel);
+            if sub.language != detect::Language::Unknown {
+                tc.language = sub.language;
+                if tc.package_manager.is_none() {
+                    tc.package_manager = sub.package_manager;
+                }
+                if tc.lockfile.is_none() {
+                    tc.lockfile = sub.lockfile;
+                }
+                if tc.test_command.is_none() {
+                    tc.test_command = sub.test_command;
+                }
+                break;
+            }
+        }
+    }
+    tc
+}
+
+/// Auto-proposes toolchain-relevant starter packs when no prose sentences matched.
+pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain) -> Vec<Proposal> {
+    let mut pack_names: Vec<&'static str> = vec!["git-hygiene"];
+    if tc
+        .package_manager
+        .as_deref()
+        .is_some_and(|pm| matches!(pm, "pnpm" | "yarn" | "bun" | "npm" | "uv" | "poetry"))
+    {
+        pack_names.push("package-manager");
+    }
+    if tc.test_command.is_some() {
+        pack_names.push("tests-before-done");
+    }
+    match tc.language {
+        detect::Language::Node => pack_names.push("ts-hygiene"),
+        detect::Language::Python => pack_names.push("py-hygiene"),
+        detect::Language::Rust => pack_names.push("rust-hygiene"),
+        detect::Language::Go => pack_names.push("go-hygiene"),
+        detect::Language::Java | detect::Language::Unknown => {}
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::new();
+    for pack in pack_names {
+        let Some(rules) = catalogue::build_starter_pack(pack, tc) else { continue };
+        for rule in rules {
+            if !seen.insert(rule.id.clone()) {
+                continue;
+            }
+            if matches!(run_fixtures(&rule), FixtureOutcome::Ran { ref failures, .. } if !failures.is_empty()) {
+                continue;
+            }
+            out.push(Proposal { pack, rule, hedged: false });
+        }
+    }
+    out
+}
+
+pub(crate) fn prose_comments(left: &[LeftAsProse]) -> Vec<String> {
+    let mut out: Vec<String> = left
+        .iter()
+        .take(MAX_PROSE_COMMENTS)
+        .map(|l| format!("\"{}\" -> {} ({}:{})", l.text.replace('\n', " "), l.reason, l.source, l.line))
+        .collect();
+    if left.len() > MAX_PROSE_COMMENTS {
+        out.push(format!("... and {} more sentences", left.len() - MAX_PROSE_COMMENTS));
+    }
+    out
+}
+
+pub(crate) type InlineWriteOutcome = (Vec<(String, usize)>, Vec<Rule>);
+
+/// Inserts proposed rules inline as ```` ```rule ```` blocks into their source
+/// markdown files. Returns `(files_written, fallback_rules)` where any rule
+/// whose source is not a scanned guidance file (or failed safe insertion) is
+/// returned in `fallback_rules`.
+pub(crate) fn write_inline_proposals(root: &Path, rules: &[Rule]) -> Result<InlineWriteOutcome> {
+    let mut by_file: BTreeMap<String, Vec<&Rule>> = BTreeMap::new();
+    let mut fallback: Vec<Rule> = Vec::new();
+    for r in rules {
+        if skills::is_guidance_path(&r.from.source) && root.join(&r.from.source).is_file() {
+            by_file.entry(r.from.source.clone()).or_default().push(r);
+        } else {
+            fallback.push(r.clone());
+        }
+    }
+
+    let mut written: Vec<(String, usize)> = Vec::new();
+    for (rel, file_rules) in by_file {
+        let abs = root.join(&rel);
+        let text = fs::read_to_string(&abs).with_context(|| format!("cannot read {}", abs.display()))?;
+        let parsed = skill::parse_skill_file(&rel, &text);
+        let mut insertions: Vec<(u32, String)> = Vec::with_capacity(file_rules.len());
+        for r in &file_rules {
+            let line = r.from.line.unwrap_or(1);
+            let sec_idx = parsed
+                .sections
+                .iter()
+                .position(|s| s.start_line <= line && line <= s.end_line)
+                .unwrap_or_else(|| parsed.sections.len().saturating_sub(1));
+            let heading_slug = parsed.heading_of(sec_idx).map(|h| h.slug.as_str());
+            let block = skill::render_rule_block(r, heading_slug);
+            insertions.push((line, block));
+        }
+        match skill::insert_rule_blocks(&text, &insertions) {
+            Ok(updated) => {
+                state::write_atomic(&abs, updated.as_bytes())
+                    .with_context(|| format!("cannot write {}", abs.display()))?;
+                written.push((rel, file_rules.len()));
+            }
+            Err(err) => {
+                outln!(
+                    "note: could not insert inline rule blocks into {rel} ({err}); falling back to {}.",
+                    paths::CHECKS_FILE
+                );
+                for r in file_rules {
+                    fallback.push(r.clone());
+                }
+            }
+        }
+    }
+    Ok((written, fallback))
+}
+
+/// Merges `new_rules` into `.ratchet/checks.yaml` (preserving any existing
+/// sidecar rules), validating before atomic write.
+pub(crate) fn write_or_merge_checks_yaml(root: &Path, new_rules: &[Rule], comments: &[String]) -> Result<usize> {
+    let checks_file = paths::checks_path(root);
+    let mut existing: Vec<Rule> = if checks_file.exists() {
+        let bytes = fs::read(&checks_file).with_context(|| format!("cannot read {}", checks_file.display()))?;
+        checks::parse_checks(&bytes)
+            .map_err(|errs| {
+                anyhow!(
+                    "{} does not parse: {}",
+                    paths::CHECKS_FILE,
+                    errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
+                )
+            })?
+            .plan
+            .rules
+    } else {
+        Vec::new()
+    };
+    let mut seen: BTreeSet<String> = existing.iter().map(|r| r.id.clone()).collect();
+    let mut added = 0usize;
+    for r in new_rules {
+        if seen.insert(r.id.clone()) {
+            existing.push(r.clone());
+            added += 1;
+        }
+    }
+    if added == 0 {
+        return Ok(0);
+    }
+    let text = checks::render_checks(&existing, comments);
+    if let Err(errors) = checks::parse_checks(text.as_bytes()) {
+        let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+        bail!("internal error: the generated checks.yaml does not validate ({}); nothing written", list.join("; "));
+    }
+    if let Some(dir) = checks_file.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    state::write_atomic(&checks_file, text.as_bytes())
+        .with_context(|| format!("cannot write {}", checks_file.display()))?;
+    Ok(added)
+}
+
+/// Lines `ensure_exclude` may have added for `file`.
+pub(crate) fn is_exclude_line(line: &str, file: &str) -> bool {
+    let t = line.trim();
+    t == file || t.strip_prefix('/') == Some(file)
+}
+
+/// The shared git directory (the main one for a linked worktree).
+pub(crate) fn common_git_dir(root: &Path) -> PathBuf {
+    let dot_git = root.join(".git");
+    let git_dir = match fs::read_to_string(&dot_git) {
+        // A linked worktree or submodule: `.git` is a file `gitdir: <path>`.
+        Ok(text) => match text.trim().strip_prefix("gitdir:") {
+            Some(p) => root.join(p.trim()),
+            None => dot_git,
+        },
+        Err(_) => dot_git,
+    };
+    match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => git_dir.join(text.trim()),
+        Err(_) => git_dir,
+    }
+}
+
+pub(crate) fn remove_exclude_line(root: &Path, file: &str) -> bool {
+    let path = common_git_dir(root).join("info").join("exclude");
+    let Ok(text) = fs::read_to_string(&path) else { return false };
+    if !text.lines().any(|l| is_exclude_line(l, file)) {
+        return false;
+    }
+    let mut kept: String = text
+        .lines()
+        .filter(|l| !is_exclude_line(l, file))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    if !text.ends_with('\n') && kept.ends_with('\n') {
+        kept.pop();
+    }
+    state::write_atomic(&path, kept.as_bytes()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::{Language, Toolchain};
+    use ratchet_io::harness::HarnessId;
+
+    #[test]
+    fn exclude_lines_are_recognised() {
+        let file = HarnessId::Claude.hooks_rel_path();
+        assert!(is_exclude_line(".claude/settings.local.json", file));
+        assert!(is_exclude_line("/.claude/settings.local.json  ", file));
+        assert!(!is_exclude_line("# .claude/settings.local.json", file));
+        assert!(!is_exclude_line(".claude/settings.json", file));
+        assert!(is_exclude_line("/.agents/hooks.json", HarnessId::Antigravity.hooks_rel_path()));
+        assert!(!is_exclude_line("/.agents/hooks.json", file));
+    }
+
+    #[test]
+    fn starter_pack_fallback_proposes_valid_rules() {
+        let tc = Toolchain {
+            package_manager: Some("pnpm".into()),
+            lockfile: Some("pnpm-lock.yaml".into()),
+            test_command: Some("pnpm test".into()),
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let props = starter_pack_fallback(&tc);
+        assert!(props.iter().any(|p| p.rule.id == "no-verify"), "{props:?}");
+        assert!(props.iter().any(|p| p.rule.id == "pnpm-only"), "{props:?}");
+        assert!(props.iter().any(|p| p.rule.id == "tests-fresh"), "{props:?}");
+        assert!(props.iter().any(|p| p.rule.id == "no-skipped-tests"), "{props:?}");
+    }
+
+    #[test]
+    fn duration_utc_and_event_kind_helpers() {
+        assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+        assert_eq!(parse_duration_secs("15m").unwrap(), 900);
+        assert_eq!(parse_duration_secs("24h").unwrap(), 86_400);
+        assert_eq!(parse_duration_secs("7d").unwrap(), 7 * 86_400);
+        assert_eq!(parse_duration_secs("2w").unwrap(), 14 * 86_400);
+        assert!(parse_duration_secs("7x").is_err());
+        assert!(parse_duration_secs("d").is_err());
+        assert_eq!(format_utc_ts(0), "1970-01-01 00:00:00Z");
+        assert_eq!(format_utc_ts(1_700_000_000), "2023-11-14 22:13:20Z");
+        assert_eq!(parse_event_kind("slow-hook").unwrap(), EventKind::SlowHook);
+        assert_eq!(parse_event_kind("fail-open").unwrap(), EventKind::FailOpen);
+        assert_eq!(parse_event_kind("shadow").unwrap(), EventKind::ShadowHit);
+        assert!(parse_event_kind("bogus").is_err());
+    }
+}

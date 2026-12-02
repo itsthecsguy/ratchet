@@ -13,11 +13,13 @@ The body is `key: value` lines (not YAML): values are taken verbatim, keys may r
 | `when:` | Checked | Keys | `ok:` / `bad:` are |
 |---|---|---|---|
 | `run` | before a shell command runs | `deny:` (`PROGRAM [SUBCOMMAND] [FLAG] [*]`, comma list), `pattern:` (regex), `use:` (suggested replacement) | command lines |
-| `write` | before a file is written | `deny:` (path globs) | repo-relative paths |
-| `commit` (or `diff`) | on added lines, when the agent finishes and in CI | `pattern:` (regex), `in:` and `except:` (path globs) | single lines of a file |
-| `finish` | when the agent finishes | `require:` (a test command), `after:` (globs of files whose change makes the last run stale) | traces: `edit src/a.js -> run pnpm test -> stop` |
+| `write` | before a file is written | `deny:` (path globs), `pattern:` (optional regex matched against written content), `in:` and `except:` (path globs) | repo-relative paths |
+| `read` | before a file is read (read tool or shell readers) | `deny:` (path globs), `in:` and `except:` (path globs) | repo-relative paths |
+| `tool` | before an MCP or other tool call runs | `deny:` (tool name globs, e.g. `mcp__prod__*`), `pattern:` (optional regex on JSON arguments) | `<tool>` or `<tool> <json-args>` |
+| `commit` (or `diff`) | on added lines or via an external command, when the agent finishes and in CI | `pattern:` (regex on added lines) or `command:` (shell command) with optional `timeout:` (seconds), `in:` and `except:` (path globs) | single lines of a file (for `pattern:`) |
+| `finish` | when the agent finishes | `require:` (a test command) with optional `scoped:` (`yes`/`no`), or `command:` with optional `timeout:` (seconds); `after:` (globs of files whose change makes the last run stale) | traces: `edit src/a.js -> run pnpm test -> stop` (for `require:`) |
 
-Common keys: `level` (`enforce`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `id`, `reason`, `max_level`. `warn` and `enforce` require at least one `ok:` and one `bad:` example. A block containing `kind:` is parsed as a full `checks.yaml` rule in YAML (useful for diff checks such as append-only migrations).
+Common keys: `level` (`enforce`, `ask`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `id`, `reason`, `max_level`, `on_opaque` (`allow`, `ask`, `deny`), `fail_closed` (`true`/`false`), `locked` (`true`/`false`, for personal rules). `warn`, `ask`, and `enforce` require at least one `ok:` and one `bad:` example (except `command:` checks). A block containing `kind:` is parsed as a full `checks.yaml` rule in YAML (useful for diff checks such as append-only migrations).
 
 ### Scanned guidance paths (unified across all 9 harnesses)
 
@@ -60,6 +62,7 @@ Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the 
 | `E003` | A `bad:` example the rule does not catch. |
 | `E004` | An `ok:` example the rule catches. |
 | `E005` | Rule conflict: an `ok:` example or `fix:` command caught by another rule, or a `when: run` rule denying a `when: finish` test command. |
+| `E006` | Malformed or invalid YAML frontmatter in a guidance/skill file (syntax error, invalid field type, or missing required frontmatter field). |
 | `W101` | A rule missing an `ok:` or `bad:` example. |
 | `W102` | Unchecked claim: normative sentence (`never`, `always`, `must`, `do not`, `required`; in Japanese `必ず`, `禁止`, `〜しない`, ... — see SKILL-FORMAT) not covered by a rule. By default only **enforceable** claims are printed and prose/judgment claims are summarized (`--all` prints all; `--json` includes `"enforceable": true|false`). Silent under `Advice`/`Preferences`/`Guidelines`/`Style`/`Notes` headings and after `<!-- ratchet: advice -->`. |
 | `W103` | Stale reference: backticked path whose directory exists and file does not, missing `package.json` script, or missing `Makefile` target. |
@@ -67,6 +70,7 @@ Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the 
 | `W105` | Broken markdown link (`[label](path)`) or `@file` include pointing to a missing file. |
 | `W106` | Cross-file or lockfile contradiction across 6 toolchain domains (`npm`/`pnpm`/`yarn`/`bun`, `uv`/`poetry`/`pip`/`pipenv`, `pytest`/`unittest`, `ruff`/`flake8`, `biome`/`eslint`, `vitest`/`jest`). |
 | `W107` | Exact duplicate instruction paragraph across guidance files. Summary also estimates `~N always-loaded tokens`. |
+| `W108` | Dead glob pattern: a frontmatter `globs:` / `paths:` / `applyTo:` pattern or ` ```rule ` scope glob that matches zero files in the repository. |
 
 ---
 
@@ -124,6 +128,13 @@ One short-lived process runs per hook call. Compiled rules are cached in `$XDG_S
 | `ratchet try` | dry-run command check | **2.13 ms** median |
 | `ratchet lint` | `vercel/next.js` (35,492 files, 42 guidance files) | **36.1 ms** median |
 
+### Slow-hook latency observability
+
+Hooks that finish without timing out yet exceed half of their per-event deadline (`PreToolUse` > 50 ms, `SessionStart` > 100 ms, `PostToolUse` / `PostToolUseFailure` > 250 ms, `Stop` > 500 ms; scaled by `RATCHET_DEADLINE_SCALE`), or `check: { command }` rules exceeding `min(timeout_secs * 500 ms, 1000 ms)`, record a `slow_hook` event with `duration_ms` in `events.jsonl`.
+
+- **`ratchet doctor`** and **`ratchet status`** surface recent slow hooks (and `ratchet doctor --json` includes them under `"slow_hooks"`).
+- **`RATCHET_SLOW_HOOK_MS`**: set to a positive integer (milliseconds, capped at `60000`) to override the slow-hook threshold explicitly, or set to `0` / `off` to disable slow-hook recording.
+
 ### Exit discipline & fail-open guarantees
 
 - Internal error, malformed stdin, or watchdog overrun: exit 0, no output, logged locally (`ratchet doctor` surfaces it). Three internal errors in a session trip a circuit breaker.
@@ -170,8 +181,16 @@ A flag in the required command is part of the family: `require: go test -race` i
 
 ---
 
+## CLI Output & Color
+
+- CLI commands automatically apply ANSI color styling when `stdout` is a TTY and emit plain text when output is piped or redirected.
+- Use the global `--color <auto|always|never>` flag to control color explicitly.
+- Environment variables: `NO_COLOR` (any non-empty value) and `TERM=dumb` disable color; `FORCE_COLOR` / `CLICOLOR_FORCE` force color even when `stdout` is not a TTY.
+
+---
+
 ## Limits and what is not built
 
 - Headings must be ATX (`## title`); 4-space indented fences are reported as `E001` (auto-fixable with `ratchet lint --fix`).
 - AST rules (`check: { ast }`) are parsed and skipped (`check --ci` exits 3 if enforced); `check: { command }` runs at Stop and in `ratchet check`.
-- Not built: importers from external linter configs, `ratchet baseline`, pre-push hooks, native Windows support.
+- Not built: importers from external linter configs, `ratchet baseline`, pre-push hooks.

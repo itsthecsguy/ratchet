@@ -14,6 +14,8 @@ pub fn temp_dir(name: &str) -> PathBuf {
     dir.canonicalize().unwrap()
 }
 
+const GIT_NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Runs git in `dir` with a fixed identity and no user configuration.
 pub fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
@@ -21,7 +23,7 @@ pub fn git(dir: &Path, args: &[&str]) {
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

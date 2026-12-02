@@ -17,27 +17,37 @@
 //! - `SessionStart` -> `{"systemMessage":"..."}` or `{}`
 //! - `AfterTool` -> `{}`.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
-use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
+use crate::translate::{
+    empty_json, extract_exit_code, extract_system_message, first_non_empty_str, json_output,
+    non_empty_error, non_empty_str, normalize_event_name, normalize_tool,
+    parse_claude_pre_tool_output, run_adapter_entry, take_post_response, translate_input_bytes,
+    EventMeta, HookTranslator, PreToolDecision, ToolMap, Translation,
+};
+use crate::{Harness, Options};
 
 pub const HARNESS_ARG: &str = "gemini";
 
 const SHELL_TOOLS: [&str; 4] = ["run_shell_command", "Bash", "shell", "shell_command"];
 const EXTRA_WRITE_TOOLS: [&str; 5] = ["write_file", "replace", "edit_file", "create_file", "delete_file"];
 const EXTRA_READ_TOOLS: [&str; 2] = ["read_many_files", "read"];
+const WRITE_PATH_KEYS: [&str; 4] = ["file_path", "path", "target_file", "notebook_path"];
+const COMMAND_KEYS: [&str; 2] = ["command", "cmd"];
 
-fn normalize_event_name(event: &str) -> String {
-    event
-        .chars()
-        .filter(|c| *c != '-' && *c != '_' && *c != '.')
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+const TOOL_MAP: ToolMap<'static> = ToolMap {
+    shell_tools: &SHELL_TOOLS,
+    extra_write_tools: &EXTRA_WRITE_TOOLS,
+    extra_read_tools: &EXTRA_READ_TOOLS,
+    write_path_keys: &WRITE_PATH_KEYS,
+    command_keys: &COMMAND_KEYS,
+    include_run_in_background: false,
+};
+
+struct GeminiTranslator;
 
 /// Parses either a Gemini CLI native hook event name (`SessionStart`,
 /// `BeforeTool`, `AfterTool`, `AfterAgent`) or a standard Ratchet hook event
@@ -50,14 +60,6 @@ pub fn parse_event(event: &str) -> Option<HookEventName> {
         "posttoolusefailure" => Some(HookEventName::PostToolUseFailure),
         "afteragent" | "stop" => Some(HookEventName::Stop),
         _ => HookEventName::parse(event),
-    }
-}
-
-fn empty_json() -> HookOutput {
-    HookOutput {
-        exit_code: 0,
-        stdout: "{}".to_owned(),
-        stderr: String::new(),
     }
 }
 
@@ -74,230 +76,109 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
-        if let Some(out) = fail_closed_on_corrupt(event, Harness::Gemini, stdin, "corrupt hook payload") {
-            return out;
-        }
-        return empty_json();
-    }
-    let translated = catch_unwind(AssertUnwindSafe(|| translate_input(event, stdin))).ok().flatten();
-    let Some((inner_event, payload)) = translated else {
-        return empty_json();
-    };
-    let inner = Options {
-        stamp: options.stamp.clone(),
-        pattern: None,
-        quiet: options.quiet,
-        harness: Harness::Gemini,
-    };
-    let output = handle_claude_entry(inner_event, &payload, &inner, arm_watchdog, started);
-    catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_else(|_| empty_json())
+    run_adapter_entry(&GeminiTranslator, event, stdin, options, arm_watchdog, started)
 }
 
-fn non_empty_str(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
-}
+impl HookTranslator for GeminiTranslator {
+    fn harness(&self) -> Harness {
+        Harness::Gemini
+    }
 
-fn non_empty_error(value: &Value) -> Option<String> {
-    match value {
-        Value::Null | Value::Bool(false) => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Object(m) if m.is_empty() => None,
-        other => Some(other.to_string()),
+    fn fail_open_fallback(&self, _event: HookEventName) -> HookOutput {
+        empty_json()
     }
-}
 
-fn extract_write_path(tool_input: &Value) -> Option<String> {
-    ["file_path", "path", "target_file", "notebook_path"]
-        .iter()
-        .find_map(|k| non_empty_str(tool_input, k))
-}
+    fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
+        let meta = EventMeta {
+            session_id: first_non_empty_str(payload, &["session_id", "sessionId"]).unwrap_or_default(),
+            cwd: non_empty_str(payload, "cwd").unwrap_or_default(),
+            transcript_path: non_empty_str(payload, "transcript_path"),
+            tool_use_id: non_empty_str(payload, "tool_use_id"),
+        };
 
-fn normalize_tool(tool_name: &str, tool_input: &Value) -> Option<(String, Value)> {
-    if SHELL_TOOLS.contains(&tool_name) {
-        let command = non_empty_str(tool_input, "command").or_else(|| non_empty_str(tool_input, "cmd"))?;
-        return Some(("Bash".to_owned(), json!({ "command": command })));
+        let translated = match event {
+            HookEventName::SessionStart => meta.session_start(),
+            HookEventName::PreToolUse => {
+                let tool_name = non_empty_str(payload, "tool_name")?;
+                let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
+                meta.pre_tool(normalize_tool(&tool_name, tool_input, &TOOL_MAP)?)
+            }
+            HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
+                let tool_name = non_empty_str(payload, "tool_name")?;
+                if !SHELL_TOOLS.contains(&tool_name.as_str()) {
+                    return None;
+                }
+                let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
+                let norm = normalize_tool(&tool_name, tool_input, &TOOL_MAP)?;
+                if event == HookEventName::PostToolUseFailure {
+                    meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
+                } else {
+                    let resp = payload.get("tool_response");
+                    let failed_err = payload
+                        .get("error")
+                        .and_then(non_empty_error)
+                        .or_else(|| resp.and_then(|r| r.get("error")).and_then(non_empty_error))
+                        .or_else(|| {
+                            extract_exit_code(payload, &["tool_response"])
+                                .filter(|&c| c != 0)
+                                .map(|c| format!("Exit code {c}"))
+                        })
+                        .or_else(|| {
+                            resp.and_then(|r| r.get("success"))
+                                .and_then(Value::as_bool)
+                                .filter(|ok| !ok)
+                                .map(|_| "tool failed".to_owned())
+                        });
+                    match failed_err {
+                        Some(err) => meta.post_tool_failure(norm, Some(err)),
+                        None => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
+                    }
+                }
+            }
+            HookEventName::Stop => {
+                let active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+                let msg = first_non_empty_str(payload, &["prompt_response", "last_assistant_message"]);
+                meta.stop(active, msg)
+            }
+        };
+        Some(Translation::single(translated))
     }
-    if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-        let file_path = extract_write_path(tool_input)?;
-        let mut input = json!({ "file_path": file_path });
-        copy_write_content(&mut input, tool_input);
-        return Some((canonical.to_owned(), input));
-    }
-    if EXTRA_WRITE_TOOLS.contains(&tool_name) {
-        let file_path = extract_write_path(tool_input)?;
-        let mut input = json!({ "file_path": file_path });
-        copy_write_content(&mut input, tool_input);
-        return Some(("Write".to_owned(), input));
-    }
-    if READ_TOOLS.contains(&tool_name) || EXTRA_READ_TOOLS.contains(&tool_name) {
-        let file_path = extract_write_path(tool_input)?;
-        return Some(("Read".to_owned(), json!({ "file_path": file_path })));
-    }
-    if !tool_name.is_empty() {
-        let input = if tool_input.is_object() { tool_input.clone() } else { json!({}) };
-        return Some((tool_name.to_owned(), input));
-    }
-    None
-}
 
-fn response_exit_code(payload: &Value) -> Option<i64> {
-    payload
-        .get("exit_code")
-        .or_else(|| payload.get("exitCode"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            let resp = payload.get("tool_response")?;
-            resp.get("exit_code").or_else(|| resp.get("exitCode")).and_then(Value::as_i64)
-        })
+    fn translate_output(&self, event: HookEventName, output: &HookOutput) -> HookOutput {
+        translate_output(event, output)
+    }
 }
 
 /// Translates a Gemini CLI JSON hook payload into Claude-shaped event bytes.
 /// Returns `None` for invalid JSON or unsupported tools (fail open to `{}`).
 pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventName, Vec<u8>)> {
-    let payload: Value = serde_json::from_slice(stdin).ok()?;
-    let object = payload.as_object()?;
-
-    let session_id = non_empty_str(&payload, "session_id")
-        .or_else(|| non_empty_str(&payload, "sessionId"))
-        .unwrap_or_default();
-    let cwd = non_empty_str(&payload, "cwd").unwrap_or_default();
-
-    let mut out = json!({
-        "session_id": session_id,
-        "cwd": cwd,
-        "transcript_path": non_empty_str(&payload, "transcript_path"),
-    });
-
-    let inner = match event {
-        HookEventName::SessionStart => HookEventName::SessionStart,
-        HookEventName::PreToolUse => {
-            let tool_name = non_empty_str(&payload, "tool_name")?;
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let (tool, input) = normalize_tool(&tool_name, tool_input)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(non_empty_str(&payload, "tool_use_id"));
-            HookEventName::PreToolUse
-        }
-        HookEventName::PostToolUse => {
-            let tool_name = non_empty_str(&payload, "tool_name")?;
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return None;
-            }
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let (tool, input) = normalize_tool(&tool_name, tool_input)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(non_empty_str(&payload, "tool_use_id"));
-
-            let resp = object.get("tool_response");
-            let failed_err = object
-                .get("error")
-                .and_then(non_empty_error)
-                .or_else(|| resp.and_then(|r| r.get("error")).and_then(non_empty_error))
-                .or_else(|| {
-                    response_exit_code(&payload)
-                        .filter(|&c| c != 0)
-                        .map(|c| format!("Exit code {c}"))
-                })
-                .or_else(|| {
-                    resp.and_then(|r| r.get("success"))
-                        .and_then(Value::as_bool)
-                        .filter(|ok| !ok)
-                        .map(|_| "tool failed".to_owned())
-                });
-
-            if let Some(err) = failed_err {
-                out["error"] = json!(err);
-                HookEventName::PostToolUseFailure
-            } else {
-                match resp {
-                    Some(Value::Object(map)) => out["tool_response"] = Value::Object(map.clone()),
-                    Some(Value::String(s)) => out["tool_response"] = json!({ "stdout": s }),
-                    _ => {}
-                }
-                HookEventName::PostToolUse
-            }
-        }
-        HookEventName::PostToolUseFailure => {
-            let tool_name = non_empty_str(&payload, "tool_name")?;
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return None;
-            }
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let (tool, input) = normalize_tool(&tool_name, tool_input)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(non_empty_str(&payload, "tool_use_id"));
-            if let Some(err) = object.get("error").and_then(non_empty_error) {
-                out["error"] = json!(err);
-            }
-            HookEventName::PostToolUseFailure
-        }
-        HookEventName::Stop => {
-            let active = object.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            out["stop_hook_active"] = json!(active);
-            if let Some(msg) = non_empty_str(&payload, "prompt_response")
-                .or_else(|| non_empty_str(&payload, "last_assistant_message"))
-            {
-                out["last_assistant_message"] = json!(msg);
-            }
-            HookEventName::Stop
-        }
-    };
-    out["hook_event_name"] = json!(inner.as_str());
-    serde_json::to_vec(&out).ok().map(|bytes| (inner, bytes))
-}
-
-fn extract_system_message(output: &HookOutput) -> Option<String> {
-    if output.exit_code != 0 || output.stdout.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&output.stdout).ok()?;
-    let msg = value.get("systemMessage")?.as_str()?.trim();
-    (!msg.is_empty()).then(|| msg.to_owned())
+    translate_input_bytes(&GeminiTranslator, event, stdin)
 }
 
 /// Translates a Claude-shaped `HookOutput` into the Gemini CLI strict JSON
 /// contract (always exit 0; empty/allow emits `{}`).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
-    let emit = |val: Value| HookOutput { exit_code: 0, stdout: val.to_string(), stderr: String::new() };
     match event {
-        HookEventName::PreToolUse => {
-            if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
-                let specific = &value["hookSpecificOutput"];
-                if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask")) {
-                    if let Some(reason) = specific["permissionDecisionReason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                    {
-                        return emit(json!({ "decision": "deny", "reason": reason }));
-                    }
-                }
-                if let Some(msg) = value
-                    .get("systemMessage")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return emit(json!({ "decision": "allow", "systemMessage": msg }));
-                }
+        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
+            PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => {
+                json_output(json!({ "decision": "deny", "reason": reason }))
             }
-            empty_json()
-        }
+            PreToolDecision::Warn(msg) => {
+                json_output(json!({ "decision": "allow", "systemMessage": msg }))
+            }
+            PreToolDecision::Allow => empty_json(),
+        },
         HookEventName::Stop => {
             if output.exit_code == 2 && !output.stderr.trim().is_empty() {
-                return emit(json!({ "decision": "deny", "reason": output.stderr }));
+                return json_output(json!({ "decision": "deny", "reason": output.stderr }));
             }
             if let Some(msg) = extract_system_message(output) {
-                return emit(json!({ "decision": "allow", "systemMessage": msg }));
+                return json_output(json!({ "decision": "allow", "systemMessage": msg }));
             }
             empty_json()
         }
         HookEventName::SessionStart => match extract_system_message(output) {
-            Some(msg) => emit(json!({ "systemMessage": msg })),
+            Some(msg) => json_output(json!({ "systemMessage": msg })),
             None => empty_json(),
         },
         HookEventName::PostToolUse | HookEventName::PostToolUseFailure => empty_json(),

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use globset::GlobBuilder;
+use ratchet_core::glob::FastGlob;
 use ratchet_core::types::{
     ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, DiffCheck, DiffFixture, ExistedAt, Expect, Fixtures,
     FreshnessSpec, Kind, Level, LineCheck, OpaquePolicy, Plan, Provenance, Rule, RuleSpec, Scope, TraceFixture,
@@ -266,8 +266,8 @@ fn word_list(v: Option<&&Value>, at: &str, p: &mut Problems) -> Vec<String> {
 fn glob_list(v: Option<&&Value>, at: &str, p: &mut Problems) -> Vec<String> {
     let list = word_list(v, at, p);
     for glob in &list {
-        if let Err(e) = GlobBuilder::new(glob).literal_separator(true).build() {
-            p.error(format!("`{at}`: glob `{glob}` is not valid: {}", one_line(&e.kind().to_string())));
+        if let Err(e) = FastGlob::validate(glob) {
+            p.error(format!("`{at}`: glob `{glob}` is not valid: {}", one_line(&e.to_string())));
         }
     }
     list
@@ -288,7 +288,7 @@ pub(crate) fn regex_problem(pattern: &str) -> Option<String> {
 
 /// Why `glob` is not a usable glob, in one line; `None` when it compiles.
 pub(crate) fn glob_problem(glob: &str) -> Option<String> {
-    GlobBuilder::new(glob).literal_separator(true).build().err().map(|e| one_line(&e.kind().to_string()))
+    FastGlob::validate(glob).err().map(|e| one_line(&e.to_string()))
 }
 
 fn check_regex(pattern: &str, at: &str, p: &mut Problems) {

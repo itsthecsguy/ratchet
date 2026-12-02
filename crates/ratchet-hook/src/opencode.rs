@@ -12,13 +12,18 @@
 //! - `tool.execute.before` Allow / unsupported / errors -> `{"decision":"allow"}`
 //! - `tool.execute.after` / `session.start` -> `{}` (or `{"systemMessage":"..."}` on session start).
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
-use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
+use crate::translate::{
+    allow_json, empty_json, extract_exit_code, extract_system_message, first_non_empty_str,
+    json_output, non_empty_error, non_empty_str, normalize_event_name, normalize_tool,
+    parse_claude_pre_tool_output, run_adapter_entry, take_post_response, take_tool_input_field,
+    translate_input_bytes, EventMeta, HookTranslator, PreToolDecision, ToolMap, Translation,
+};
+use crate::{Harness, Options};
 
 pub const HARNESS_ARG: &str = "opencode";
 
@@ -35,14 +40,19 @@ const EXTRA_WRITE_TOOLS: [&str; 9] = [
     "apply_patch",
 ];
 const EXTRA_READ_TOOLS: [&str; 2] = ["read", "view"];
+const WRITE_PATH_KEYS: [&str; 5] = ["filePath", "file_path", "path", "notebook_path", "target_file"];
+const COMMAND_KEYS: [&str; 2] = ["command", "cmd"];
 
-fn normalize_event_name(event: &str) -> String {
-    event
-        .chars()
-        .filter(|c| *c != '-' && *c != '_' && *c != '.')
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+const TOOL_MAP: ToolMap<'static> = ToolMap {
+    shell_tools: &SHELL_TOOLS,
+    extra_write_tools: &EXTRA_WRITE_TOOLS,
+    extra_read_tools: &EXTRA_READ_TOOLS,
+    write_path_keys: &WRITE_PATH_KEYS,
+    command_keys: &COMMAND_KEYS,
+    include_run_in_background: false,
+};
+
+struct OpenCodeTranslator;
 
 /// Parses either an OpenCode plugin hook name (`tool.execute.before`,
 /// `tool.execute.after`, `session.created`, `session.start`, `session.idle`)
@@ -58,29 +68,6 @@ pub fn parse_event(event: &str) -> Option<HookEventName> {
     }
 }
 
-fn allow_json() -> HookOutput {
-    HookOutput {
-        exit_code: 0,
-        stdout: json!({ "decision": "allow" }).to_string(),
-        stderr: String::new(),
-    }
-}
-
-fn empty_json() -> HookOutput {
-    HookOutput {
-        exit_code: 0,
-        stdout: "{}".to_owned(),
-        stderr: String::new(),
-    }
-}
-
-fn fail_open_for(event: HookEventName) -> HookOutput {
-    match event {
-        HookEventName::PreToolUse => allow_json(),
-        _ => empty_json(),
-    }
-}
-
 /// Handles one OpenCode plugin event from raw stdin bytes without exiting.
 pub fn handle(event: HookEventName, stdin: &[u8], options: &Options) -> HookOutput {
     handle_entry(event, stdin, options, false, Instant::now())
@@ -93,213 +80,83 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
-        if let Some(out) = fail_closed_on_corrupt(event, Harness::OpenCode, stdin, "corrupt hook payload") {
-            return out;
+    run_adapter_entry(&OpenCodeTranslator, event, stdin, options, arm_watchdog, started)
+}
+
+impl HookTranslator for OpenCodeTranslator {
+    fn harness(&self) -> Harness {
+        Harness::OpenCode
+    }
+
+    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
+        match event {
+            HookEventName::PreToolUse => allow_json("decision", "allow"),
+            _ => empty_json(),
         }
-        return fail_open_for(event);
     }
-    let translated = catch_unwind(AssertUnwindSafe(|| translate_input(event, stdin))).ok().flatten();
-    let Some((inner_event, payload)) = translated else {
-        return fail_open_for(event);
-    };
-    let inner = Options {
-        stamp: options.stamp.clone(),
-        pattern: None,
-        quiet: options.quiet,
-        harness: Harness::OpenCode,
-    };
-    let output = handle_claude_entry(inner_event, &payload, &inner, arm_watchdog, started);
-    catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_else(|_| fail_open_for(event))
-}
 
-fn non_empty_str(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
-}
+    fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
+        let meta = EventMeta {
+            session_id: first_non_empty_str(payload, &["sessionID", "session_id", "sessionId"])
+                .unwrap_or_default(),
+            cwd: first_non_empty_str(payload, &["cwd", "directory", "worktree"]).unwrap_or_default(),
+            transcript_path: non_empty_str(payload, "transcript_path"),
+            tool_use_id: first_non_empty_str(payload, &["callID", "call_id", "tool_use_id", "toolUseId"]),
+        };
 
-fn non_empty_error(value: &Value) -> Option<String> {
-    match value {
-        Value::Null | Value::Bool(false) => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Object(m) if m.is_empty() => None,
-        other => Some(other.to_string()),
+        let translated = match event {
+            HookEventName::SessionStart => meta.session_start(),
+            HookEventName::PreToolUse => {
+                let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;
+                let args = take_tool_input_field(payload, &["args", "tool_input", "toolInput"]);
+                meta.pre_tool(normalize_tool(&tool_name, args, &TOOL_MAP)?)
+            }
+            HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
+                let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;
+                if !SHELL_TOOLS.contains(&tool_name.as_str()) {
+                    return None;
+                }
+                let args = take_tool_input_field(payload, &["args", "tool_input", "toolInput"]);
+                let norm = normalize_tool(&tool_name, args, &TOOL_MAP)?;
+                if event == HookEventName::PostToolUseFailure {
+                    meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
+                } else {
+                    let is_error = payload
+                        .get("isError")
+                        .or_else(|| payload.get("is_error"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let failed_err = payload
+                        .get("error")
+                        .and_then(non_empty_error)
+                        .or_else(|| {
+                            extract_exit_code(payload, &["metadata"])
+                                .filter(|&c| c != 0)
+                                .map(|c| format!("Exit code {c}"))
+                        })
+                        .or_else(|| is_error.then(|| "tool failed".to_owned()));
+                    match failed_err {
+                        Some(err) => meta.post_tool_failure(norm, Some(err)),
+                        None => meta.post_tool(norm, take_post_response(payload, &["output", "tool_response"])),
+                    }
+                }
+            }
+            HookEventName::Stop => {
+                let active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+                meta.stop(active, None)
+            }
+        };
+        Some(Translation::single(translated))
     }
-}
 
-fn parse_args(payload: &Value) -> Value {
-    let raw = payload
-        .get("args")
-        .or_else(|| payload.get("tool_input"))
-        .or_else(|| payload.get("toolInput"));
-    match raw {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-        Some(other) => other.clone(),
-        None => Value::Null,
+    fn translate_output(&self, event: HookEventName, output: &HookOutput) -> HookOutput {
+        translate_output(event, output)
     }
-}
-
-fn extract_write_path(args: &Value) -> Option<String> {
-    ["filePath", "file_path", "path", "notebook_path", "target_file"]
-        .iter()
-        .find_map(|k| non_empty_str(args, k))
-}
-
-fn normalize_tool(tool_name: &str, args: &Value) -> Option<(String, Value)> {
-    if SHELL_TOOLS.contains(&tool_name) {
-        let command = non_empty_str(args, "command").or_else(|| non_empty_str(args, "cmd"))?;
-        return Some(("Bash".to_owned(), json!({ "command": command })));
-    }
-    if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-        let file_path = extract_write_path(args)?;
-        let mut input = json!({ "file_path": file_path });
-        copy_write_content(&mut input, args);
-        return Some((canonical.to_owned(), input));
-    }
-    if EXTRA_WRITE_TOOLS.contains(&tool_name) {
-        let file_path = extract_write_path(args)?;
-        let mut input = json!({ "file_path": file_path });
-        copy_write_content(&mut input, args);
-        return Some(("Write".to_owned(), input));
-    }
-    if READ_TOOLS.contains(&tool_name) || EXTRA_READ_TOOLS.contains(&tool_name) {
-        let file_path = extract_write_path(args)?;
-        return Some(("Read".to_owned(), json!({ "file_path": file_path })));
-    }
-    if !tool_name.is_empty() {
-        let input = if args.is_object() { args.clone() } else { json!({}) };
-        return Some((tool_name.to_owned(), input));
-    }
-    None
-}
-
-fn extract_exit_code(payload: &Value) -> Option<i64> {
-    payload
-        .get("exitCode")
-        .or_else(|| payload.get("exit_code"))
-        .or_else(|| payload.get("exit"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            let meta = payload.get("metadata")?;
-            meta.get("exit")
-                .or_else(|| meta.get("exitCode"))
-                .or_else(|| meta.get("exit_code"))
-                .and_then(Value::as_i64)
-        })
 }
 
 /// Translates an OpenCode JSON hook payload into Claude-shaped event bytes.
 pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventName, Vec<u8>)> {
-    let payload: Value = serde_json::from_slice(stdin).ok()?;
-    let object = payload.as_object()?;
-
-    let session_id = non_empty_str(&payload, "sessionID")
-        .or_else(|| non_empty_str(&payload, "session_id"))
-        .or_else(|| non_empty_str(&payload, "sessionId"))
-        .unwrap_or_default();
-    let cwd = non_empty_str(&payload, "cwd")
-        .or_else(|| non_empty_str(&payload, "directory"))
-        .or_else(|| non_empty_str(&payload, "worktree"))
-        .unwrap_or_default();
-    let tool_use_id = non_empty_str(&payload, "callID")
-        .or_else(|| non_empty_str(&payload, "call_id"))
-        .or_else(|| non_empty_str(&payload, "tool_use_id"))
-        .or_else(|| non_empty_str(&payload, "toolUseId"));
-
-    let mut out = json!({
-        "session_id": session_id,
-        "cwd": cwd,
-        "transcript_path": non_empty_str(&payload, "transcript_path"),
-    });
-
-    let inner = match event {
-        HookEventName::SessionStart => HookEventName::SessionStart,
-        HookEventName::PreToolUse => {
-            let tool_name = non_empty_str(&payload, "tool")
-                .or_else(|| non_empty_str(&payload, "tool_name"))
-                .or_else(|| non_empty_str(&payload, "toolName"))?;
-            let args = parse_args(&payload);
-            let (tool, input) = normalize_tool(&tool_name, &args)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(tool_use_id);
-            HookEventName::PreToolUse
-        }
-        HookEventName::PostToolUse => {
-            let tool_name = non_empty_str(&payload, "tool")
-                .or_else(|| non_empty_str(&payload, "tool_name"))
-                .or_else(|| non_empty_str(&payload, "toolName"))?;
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return None;
-            }
-            let args = parse_args(&payload);
-            let (tool, input) = normalize_tool(&tool_name, &args)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(tool_use_id);
-
-            let is_error = object
-                .get("isError")
-                .or_else(|| object.get("is_error"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let failed_err = object
-                .get("error")
-                .and_then(non_empty_error)
-                .or_else(|| {
-                    extract_exit_code(&payload)
-                        .filter(|&c| c != 0)
-                        .map(|c| format!("Exit code {c}"))
-                })
-                .or_else(|| is_error.then(|| "tool failed".to_owned()));
-
-            if let Some(err) = failed_err {
-                out["error"] = json!(err);
-                HookEventName::PostToolUseFailure
-            } else {
-                match object.get("output").or_else(|| object.get("tool_response")) {
-                    Some(Value::Object(m)) => out["tool_response"] = Value::Object(m.clone()),
-                    Some(Value::String(s)) => out["tool_response"] = json!({ "stdout": s }),
-                    _ => {}
-                }
-                HookEventName::PostToolUse
-            }
-        }
-        HookEventName::PostToolUseFailure => {
-            let tool_name = non_empty_str(&payload, "tool")
-                .or_else(|| non_empty_str(&payload, "tool_name"))
-                .or_else(|| non_empty_str(&payload, "toolName"))?;
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return None;
-            }
-            let args = parse_args(&payload);
-            let (tool, input) = normalize_tool(&tool_name, &args)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(tool_use_id);
-            if let Some(err) = object.get("error").and_then(non_empty_error) {
-                out["error"] = json!(err);
-            }
-            HookEventName::PostToolUseFailure
-        }
-        HookEventName::Stop => {
-            out["stop_hook_active"] = json!(
-                object.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
-            );
-            HookEventName::Stop
-        }
-    };
-    out["hook_event_name"] = json!(inner.as_str());
-    serde_json::to_vec(&out).ok().map(|bytes| (inner, bytes))
-}
-
-fn extract_system_message(output: &HookOutput) -> Option<String> {
-    if output.exit_code != 0 || output.stdout.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&output.stdout).ok()?;
-    let msg = value.get("systemMessage")?.as_str()?.trim();
-    (!msg.is_empty()).then(|| msg.to_owned())
+    translate_input_bytes(&OpenCodeTranslator, event, stdin)
 }
 
 /// Translates a Claude-shaped `HookOutput` into the JSON contract consumed by
@@ -308,41 +165,27 @@ fn extract_system_message(output: &HookOutput) -> Option<String> {
 /// - `tool.execute.before` Warn -> `{"decision":"allow","systemMessage":"..."}`
 /// - `tool.execute.before` Allow -> `{"decision":"allow"}`
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
-    let emit = |val: Value| HookOutput { exit_code: 0, stdout: val.to_string(), stderr: String::new() };
     match event {
-        HookEventName::PreToolUse => {
-            if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
-                let specific = &value["hookSpecificOutput"];
-                if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask")) {
-                    if let Some(reason) = specific["permissionDecisionReason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                    {
-                        return emit(json!({ "decision": "deny", "reason": reason }));
-                    }
-                }
-                if let Some(msg) = value
-                    .get("systemMessage")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return emit(json!({ "decision": "allow", "systemMessage": msg }));
-                }
+        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
+            PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => {
+                json_output(json!({ "decision": "deny", "reason": reason }))
             }
-            allow_json()
-        }
+            PreToolDecision::Warn(msg) => {
+                json_output(json!({ "decision": "allow", "systemMessage": msg }))
+            }
+            PreToolDecision::Allow => allow_json("decision", "allow"),
+        },
         HookEventName::Stop => {
             if output.exit_code == 2 && !output.stderr.trim().is_empty() {
-                return emit(json!({ "decision": "deny", "reason": output.stderr }));
+                return json_output(json!({ "decision": "deny", "reason": output.stderr }));
             }
             if let Some(msg) = extract_system_message(output) {
-                return emit(json!({ "decision": "allow", "systemMessage": msg }));
+                return json_output(json!({ "decision": "allow", "systemMessage": msg }));
             }
             empty_json()
         }
         HookEventName::SessionStart => match extract_system_message(output) {
-            Some(msg) => emit(json!({ "systemMessage": msg })),
+            Some(msg) => json_output(json!({ "systemMessage": msg })),
             None => empty_json(),
         },
         HookEventName::PostToolUse | HookEventName::PostToolUseFailure => empty_json(),

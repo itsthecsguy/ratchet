@@ -31,7 +31,7 @@ path = "src/main.rs"
 ratchet-cli = { path = "crates/ratchet-cli" }
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -40,30 +40,31 @@ homepage = "https://github.com/itsthecsguy/ratchet"
 publish = true
 
 [workspace.dependencies]
-ratchet-core = { package = "ratchet-rules-core", version = "0.1.4", path = "crates/ratchet-core" }
-ratchet-shell = { version = "0.1.4", path = "crates/ratchet-shell" }
-ratchet-syntax = { version = "0.1.4", path = "crates/ratchet-syntax" }
-ratchet-io = { version = "0.1.4", path = "crates/ratchet-io" }
-ratchet-hook = { version = "0.1.4", path = "crates/ratchet-hook" }
-ratchet-modeltest = { version = "0.1.4", path = "crates/ratchet-modeltest" }
+ratchet-core = { package = "ratchet-rules-core", version = "0.1.5", path = "crates/ratchet-core" }
+ratchet-shell = { version = "0.1.5", path = "crates/ratchet-shell" }
+ratchet-syntax = { version = "0.1.5", path = "crates/ratchet-syntax" }
+ratchet-io = { version = "0.1.5", path = "crates/ratchet-io" }
+ratchet-hook = { version = "0.1.5", path = "crates/ratchet-hook" }
+ratchet-modeltest = { version = "0.1.5", path = "crates/ratchet-modeltest" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_yaml_ng = "0.10"
-regex = { version = "1", default-features = false, features = ["std", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-case", "unicode-perl"] }
-globset = { version = "0.4", default-features = false }
+regex = { version = "1", default-features = false, features = ["std", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "unicode-case", "unicode-perl"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 anyhow = "1"
 thiserror = "2"
 sha2 = "0.10"
 
-# Small and fast. `panic` stays "unwind": the hook entry relies on catch_unwind.
+# Small and fast. `main_entry` installs a re-entrancy-guarded panic hook that
+# writes valid fail-open/fail-closed output and exits 0/2 before aborting.
+# `[profile.dev]` / `cargo test` stay on default `unwind` for `catch_unwind` tests.
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
-panic = "unwind"
+panic = "abort"
 debug = false
 
 [profile.release.package.ratchet-rules-core]

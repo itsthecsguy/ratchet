@@ -45,7 +45,13 @@ use ratchet_io::paths;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
+use crate::translate::{
+    empty_json, extract_system_message, extract_write_path, json_output, non_empty_error,
+    non_empty_str, normalize_event_name, parse_claude_pre_tool_output, run_adapter_entry,
+    translate_input_bytes, EventMeta, HookTranslator, NormalizedTool, PreToolDecision,
+    TranslatedEvent, Translation,
+};
+use crate::{Harness, Options};
 
 pub use ratchet_io::antigravity::HARNESS_ARG;
 
@@ -54,14 +60,14 @@ const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 /// Maximum queued warning bytes read by `PostInvocation`.
 const MAX_WARN_QUEUE_BYTES: usize = 64 * 1024;
 
+const WRITE_PATH_KEYS: [&str; 5] = ["Path", "TargetFile", "AbsolutePath", "file_path", "path"];
+const READ_PATH_KEYS: [&str; 5] = ["Path", "AbsolutePath", "TargetFile", "file_path", "path"];
+
+struct AntigravityTranslator;
+
 /// True for `PostInvocation`, `post-invocation`, `post_invocation`, etc.
 pub fn is_post_invocation(event: &str) -> bool {
-    let norm: String = event
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    norm == "postinvocation"
+    normalize_event_name(event) == "postinvocation"
 }
 
 /// Sanitizes a session/conversation id identically to `ratchet_io::state`.
@@ -120,15 +126,6 @@ fn queue_warn_message(cwd: &str, session_id: &str, message: &str) {
     let _ = file.write_all(line.as_bytes());
 }
 
-fn extract_system_message(output: &HookOutput) -> Option<String> {
-    if output.exit_code != 0 || output.stdout.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&output.stdout).ok()?;
-    let msg = value.get("systemMessage")?.as_str()?.trim();
-    (!msg.is_empty()).then(|| msg.to_owned())
-}
-
 /// Handles one Antigravity event from raw stdin bytes without exiting.
 /// Anything that cannot be translated is silence (exit 0, nothing printed).
 pub fn handle(event: HookEventName, stdin: &[u8], options: &Options) -> HookOutput {
@@ -142,25 +139,7 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
-        if let Some(out) = fail_closed_on_corrupt(event, Harness::Antigravity, stdin, "corrupt hook payload") {
-            return out;
-        }
-        return HookOutput::silent();
-    }
-    let translated = catch_unwind(AssertUnwindSafe(|| translate_input_with_meta(event, stdin))).ok().flatten();
-    let Some((inner_event, payload, cwd, session_id)) = translated else { return HookOutput::silent() };
-    // One sync handler per event serves every rule: no `--pattern`, and
-    // `--async` does not exist here. Keep `harness: Harness::Antigravity` so
-    // stale-hook auto-resync targets `.agents/hooks.json`.
-    let inner = Options { stamp: options.stamp.clone(), pattern: None, quiet: false, harness: Harness::Antigravity };
-    let output = handle_claude_entry(inner_event, &payload, &inner, arm_watchdog, started);
-    if matches!(event, HookEventName::PreToolUse | HookEventName::Stop | HookEventName::SessionStart) {
-        if let Some(msg) = extract_system_message(&output) {
-            let _ = catch_unwind(AssertUnwindSafe(|| queue_warn_message(&cwd, &session_id, &msg)));
-        }
-    }
-    catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_default()
+    run_adapter_entry(&AntigravityTranslator, event, stdin, options, arm_watchdog, started)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -171,10 +150,6 @@ struct PostInvocationInput {
     cwd: String,
     #[serde(default, rename = "workspacePaths")]
     workspace_paths: Vec<String>,
-}
-
-fn empty_json_output() -> HookOutput {
-    HookOutput { exit_code: 0, stdout: "{}".to_owned(), stderr: String::new() }
 }
 
 /// Handles Antigravity's `PostInvocation` event: fast-path `stat` + atomic
@@ -190,7 +165,7 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
         return HookOutput::silent();
     };
     if input.conversation_id.is_empty() {
-        return empty_json_output();
+        return empty_json();
     }
     let cwd = if !input.cwd.is_empty() {
         PathBuf::from(&input.cwd)
@@ -199,15 +174,15 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
     } else {
         match std::env::current_dir() {
             Ok(p) => p,
-            Err(_) => return empty_json_output(),
+            Err(_) => return empty_json(),
         }
     };
-    let Some(root) = paths::repo_root(&cwd) else { return empty_json_output() };
+    let Some(root) = paths::repo_root(&cwd) else { return empty_json() };
     let state_dir = paths::state_dir(&root);
     let queue_path = warn_queue_path(&state_dir, &input.conversation_id);
     // Fast path: one stat when there are no queued warnings.
     if std::fs::symlink_metadata(&queue_path).is_err() {
-        return empty_json_output();
+        return empty_json();
     }
     static DRAIN_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = DRAIN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -217,7 +192,7 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
         std::process::id()
     ));
     if std::fs::rename(&queue_path, &drain_path).is_err() {
-        return empty_json_output();
+        return empty_json();
     }
     let mut raw = Vec::new();
     let read_ok = std::fs::File::open(&drain_path)
@@ -225,13 +200,13 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
         .is_ok();
     let _ = std::fs::remove_file(&drain_path);
     if !read_ok {
-        return empty_json_output();
+        return empty_json();
     }
     let markdown = String::from_utf8_lossy(&raw).trim().to_owned();
     if markdown.is_empty() {
-        return empty_json_output();
+        return empty_json();
     }
-    let out = json!({
+    json_output(json!({
         "injectSteps": [{
             "systemMessage": {
                 "systemMessage": "",
@@ -240,130 +215,123 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
                 }
             }
         }]
-    });
-    HookOutput { exit_code: 0, stdout: out.to_string(), stderr: String::new() }
+    }))
+}
+
+fn normalize_agy_tool(name: &str, args: Value) -> Option<NormalizedTool> {
+    if name == SHELL_TOOL {
+        return Some(NormalizedTool::bash(non_empty_str(&args, "CommandLine")?, None));
+    }
+    if FILE_TOOLS.contains(&name) {
+        return Some(NormalizedTool::write("Write", extract_write_path(&args, &WRITE_PATH_KEYS)?, Some(args)));
+    }
+    if READ_FILE_TOOLS.contains(&name) || READ_TOOLS.contains(&name) {
+        return Some(NormalizedTool::read(extract_write_path(&args, &READ_PATH_KEYS)?));
+    }
+    (!name.is_empty()).then(|| NormalizedTool::other(name.to_owned(), args))
+}
+
+impl HookTranslator for AntigravityTranslator {
+    fn harness(&self) -> Harness {
+        Harness::Antigravity
+    }
+
+    fn force_sync(&self) -> bool {
+        // One sync handler per event serves every rule: no `--pattern`, and
+        // `--async` does not exist here.
+        true
+    }
+
+    fn after_dispatch(
+        &self,
+        event: HookEventName,
+        translated: &TranslatedEvent,
+        claude_output: &HookOutput,
+    ) {
+        if matches!(event, HookEventName::PreToolUse | HookEventName::Stop | HookEventName::SessionStart) {
+            if let Some(msg) = extract_system_message(claude_output) {
+                queue_warn_message(translated.event.cwd(), translated.event.session_id(), &msg);
+            }
+        }
+    }
+
+    fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
+        let cwd = non_empty_str(payload, "cwd")
+            .or_else(|| {
+                payload
+                    .get("workspacePaths")?
+                    .as_array()?
+                    .iter()
+                    .find_map(|p| p.as_str().map(str::to_owned))
+            })
+            .unwrap_or_default();
+        let mut meta = EventMeta {
+            session_id: non_empty_str(payload, "conversationId").unwrap_or_default(),
+            cwd,
+            transcript_path: non_empty_str(payload, "transcriptPath"),
+            tool_use_id: None,
+        };
+
+        let translated = match event {
+            HookEventName::SessionStart => meta.session_start(),
+            HookEventName::PreToolUse | HookEventName::PostToolUse => {
+                let mut call = payload.as_object_mut()?.shift_remove("toolCall").unwrap_or(Value::Null);
+                let name = non_empty_str(&call, "name").unwrap_or_default();
+                if event == HookEventName::PostToolUse && name != SHELL_TOOL {
+                    return None;
+                }
+                meta.tool_use_id = non_empty_str(&call, "id");
+                let args = call.as_object_mut().and_then(|m| m.shift_remove("args")).unwrap_or(Value::Null);
+                let norm = normalize_agy_tool(&name, args)?;
+                if event == HookEventName::PreToolUse {
+                    meta.pre_tool(norm)
+                } else if let Some(err) = payload.get("error").and_then(non_empty_error) {
+                    // Fast failure signal: a non-empty `error` field proves the call
+                    // failed without opening `output.txt`.
+                    meta.post_tool_failure(norm, Some(err))
+                } else {
+                    let result = non_empty_str(payload, "artifactDirectoryPath")
+                        .zip(payload.get("stepIdx").and_then(Value::as_u64))
+                        .and_then(|(dir, step)| step_result(Path::new(&dir), step));
+                    let outcome = result.as_ref().map(|(code, _)| *code == 0);
+                    // Evidence of a pass needs a known exit status of 0.
+                    if outcome == Some(true) {
+                        let body = result.map(|(_, body)| body).unwrap_or_default();
+                        meta.post_tool(norm, Some(json!({ "stdout": body })))
+                    } else {
+                        let err = if outcome.is_none() { "outcome unknown" } else { "non-zero exit" };
+                        meta.post_tool_failure(norm, Some(err.to_owned()))
+                    }
+                }
+            }
+            HookEventName::Stop => {
+                // Never force-continue a user cancel, error, or budget/invocation cap.
+                if non_empty_str(payload, "terminationReason").is_some_and(|r| r != "NO_TOOL_CALL") {
+                    return None;
+                }
+                let again = payload.get("executionNum").and_then(Value::as_u64).unwrap_or(0) > 0
+                    || payload.get("continuationActive").and_then(Value::as_bool) == Some(true);
+                meta.stop(again, None)
+            }
+            // Not an event of this harness.
+            HookEventName::PostToolUseFailure => return None,
+        };
+        Some(Translation::single(translated))
+    }
+
+    fn translate_output(&self, event: HookEventName, output: &HookOutput) -> HookOutput {
+        translate_output(event, output)
+    }
 }
 
 /// The Claude-shaped event and payload for an Antigravity payload. `None`
 /// for anything Ratchet has no rule surface for (unknown tool, missing
 /// field, not JSON, or non-normal Stop `terminationReason`).
 pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventName, Vec<u8>)> {
-    translate_input_with_meta(event, stdin).map(|(ev, bytes, _, _)| (ev, bytes))
+    translate_input_bytes(&AntigravityTranslator, event, stdin)
 }
 
-fn translate_input_with_meta(
-    event: HookEventName,
-    stdin: &[u8],
-) -> Option<(HookEventName, Vec<u8>, String, String)> {
-    let payload: Value = serde_json::from_slice(stdin).ok()?;
-    let object = payload.as_object()?;
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-
-    let cwd = text(&payload, "cwd")
-        .or_else(|| object.get("workspacePaths")?.as_array()?.iter().find_map(|p| p.as_str().map(str::to_owned)))
-        .unwrap_or_default();
-    let session_id = text(&payload, "conversationId").unwrap_or_default();
-    let mut out = json!({
-        "session_id": session_id,
-        "cwd": cwd,
-        "transcript_path": text(&payload, "transcriptPath"),
-    });
-    let call = object.get("toolCall");
-    let name = call.and_then(|c| text(c, "name")).unwrap_or_default();
-    let args = call.and_then(|c| c.get("args")).cloned().unwrap_or(Value::Null);
-    let tool_input = |name: &str| -> Option<(String, Value)> {
-        if name == SHELL_TOOL {
-            return Some(("Bash".to_owned(), json!({ "command": text(&args, "CommandLine")? })));
-        }
-        if FILE_TOOLS.contains(&name) {
-            let path = ["Path", "TargetFile", "AbsolutePath", "file_path", "path"]
-                .iter()
-                .find_map(|key| text(&args, key))?;
-            let mut input = json!({ "file_path": path });
-            copy_write_content(&mut input, &args);
-            return Some(("Write".to_owned(), input));
-        }
-        if READ_FILE_TOOLS.contains(&name) || READ_TOOLS.contains(&name) {
-            let path = ["Path", "AbsolutePath", "TargetFile", "file_path", "path"]
-                .iter()
-                .find_map(|key| text(&args, key))?;
-            return Some(("Read".to_owned(), json!({ "file_path": path })));
-        }
-        if !name.is_empty() {
-            let input = if args.is_object() { args.clone() } else { json!({}) };
-            return Some((name.to_owned(), input));
-        }
-        None
-    };
-
-    let inner = match event {
-        HookEventName::SessionStart => HookEventName::SessionStart,
-        HookEventName::PreToolUse => {
-            let (tool, input) = tool_input(&name)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(call.and_then(|c| text(c, "id")));
-            HookEventName::PreToolUse
-        }
-        HookEventName::PostToolUse => {
-            if name != SHELL_TOOL {
-                return None;
-            }
-            let (tool, input) = tool_input(&name)?;
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(call.and_then(|c| text(c, "id")));
-            // Fast failure signal: a non-empty `error` field proves the call
-            // failed without opening `output.txt`.
-            let fast_error = object.get("error").and_then(|v| match v {
-                Value::Null | Value::Bool(false) => None,
-                Value::String(s) if s.trim().is_empty() => None,
-                Value::String(s) => Some(s.clone()),
-                Value::Object(m) if m.is_empty() => None,
-                other => Some(other.to_string()),
-            });
-            if let Some(err) = fast_error {
-                out["error"] = json!(err);
-                HookEventName::PostToolUseFailure
-            } else {
-                let result = text(&payload, "artifactDirectoryPath")
-                    .zip(object.get("stepIdx").and_then(Value::as_u64))
-                    .and_then(|(dir, step)| step_result(Path::new(&dir), step));
-                let outcome = result.as_ref().map(|(code, _)| *code == 0);
-                // Evidence of a pass needs a known exit status of 0. A failed
-                // run and an unknown outcome (no file, no exit line: a command
-                // still running in the background) both prove nothing.
-                if outcome == Some(true) {
-                    // The body decides for a piped or masked test run.
-                    let body = result.map(|(_, body)| body).unwrap_or_default();
-                    out["tool_response"] = json!({ "stdout": body });
-                    HookEventName::PostToolUse
-                } else {
-                    out["error"] = json!(if outcome.is_none() { "outcome unknown" } else { "non-zero exit" });
-                    HookEventName::PostToolUseFailure
-                }
-            }
-        }
-        HookEventName::Stop => {
-            // Never force-continue a user cancel, error, or budget/invocation cap.
-            if let Some(reason) = text(&payload, "terminationReason") {
-                if reason != "NO_TOOL_CALL" {
-                    return None;
-                }
-            }
-            let again = object.get("executionNum").and_then(Value::as_u64).unwrap_or(0) > 0
-                || object.get("continuationActive").and_then(Value::as_bool) == Some(true);
-            out["stop_hook_active"] = json!(again);
-            HookEventName::Stop
-        }
-        // Not an event of this harness.
-        HookEventName::PostToolUseFailure => return None,
-    };
-    out["hook_event_name"] = json!(inner.as_str());
-    serde_json::to_vec(&out).ok().map(|bytes| (inner, bytes, cwd, session_id))
-}
-
-fn output_path(artifact_dir: &Path, step: u64) -> std::path::PathBuf {
+fn output_path(artifact_dir: &Path, step: u64) -> PathBuf {
     artifact_dir.join(".system_generated").join("steps").join(step.to_string()).join("output.txt")
 }
 
@@ -410,25 +378,16 @@ pub fn exit_code(output: &str) -> Option<i32> {
 
 /// The Antigravity form of a Claude-shaped outcome for `event`.
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
-    let print = |value: Value| HookOutput { exit_code: 0, stdout: value.to_string(), stderr: String::new() };
     match event {
-        HookEventName::PreToolUse => {
-            let Ok(value) = serde_json::from_str::<Value>(&output.stdout) else { return HookOutput::silent() };
-            let specific = &value["hookSpecificOutput"];
-            match specific["permissionDecisionReason"].as_str() {
-                // An empty reason would still deny; never send one.
-                Some(reason)
-                    if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask"))
-                        && !reason.trim().is_empty() =>
-                {
-                    print(json!({ "decision": "deny", "reason": reason }))
-                }
-                // A `systemMessage` (warn line, label): no channel for it.
-                _ => HookOutput::silent(),
+        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
+            PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => {
+                json_output(json!({ "decision": "deny", "reason": reason }))
             }
-        }
+            // A `systemMessage` (warn line, label): delivered via `PostInvocation` queue.
+            PreToolDecision::Warn(_) | PreToolDecision::Allow => HookOutput::silent(),
+        },
         HookEventName::Stop if output.exit_code == 2 && !output.stderr.trim().is_empty() => {
-            print(json!({ "decision": "continue", "reason": output.stderr }))
+            json_output(json!({ "decision": "continue", "reason": output.stderr }))
         }
         _ => HookOutput::silent(),
     }

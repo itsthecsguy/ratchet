@@ -1,0 +1,677 @@
+//! Repository filesystem facts (`RepoFacts`, `DiskFacts`) and per-run cache (`Cached`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ratchet_core::skill::{MAX_SKILL_BYTES, SKILL_FILE_NAME};
+use ratchet_io::skills;
+
+use crate::detect::{self, Language, Toolchain};
+
+use super::infer_toolchain;
+
+/// What is known about the Makefile of one directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Makefile {
+    /// The directory has none.
+    Absent,
+    /// One with explicit targets only: these.
+    Targets(BTreeSet<String>),
+    /// One that can define targets a scan cannot see (pattern rules,
+    /// includes, computed names), or one that cannot be read.
+    Untrusted,
+}
+
+/// What W103 asks about a repository. A trait so the checks can be tested
+/// without a filesystem. The methods with a default answer "unknown", which
+/// always means "do not flag".
+pub trait RepoFacts: Sync {
+    /// Does this repo-relative path exist (file or directory)?
+    fn path_exists(&self, root: &Path, rel: &str) -> bool;
+    /// Script names of the root `package.json` and of every `package.json`
+    /// below it (a workspace script is run from its package); `None` when
+    /// the root has no readable `package.json` (then no script reference
+    /// is checked).
+    fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>>;
+    /// The Makefile of `dir` (repo-relative, `""` for the root).
+    fn makefile(&self, root: &Path, dir: &str) -> Makefile;
+    /// Names of the packages the repository's `package.json` files depend
+    /// on. `pnpm <x>`, `yarn <x>` and `bun run <x>` also run an installed
+    /// binary, and a binary is usually named like its package.
+    fn package_bins(&self, _root: &Path) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+    /// Combined `(package_scripts, package_bins)` fetched in a single pass
+    /// over `package.json` files when supported.
+    fn package_info(&self, root: &Path) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
+        (self.package_scripts(root), self.package_bins(root))
+    }
+    /// Fast single-file read of only the root `package.json` (`(scripts, bins)`).
+    /// Returns `None` when the implementation does not distinguish root from workspace.
+    fn root_package_info(&self, _root: &Path) -> Option<(Option<BTreeSet<String>>, BTreeSet<String>)> {
+        None
+    }
+    /// Full detected toolchain when the implementation has direct filesystem
+    /// access (`DiskFacts` delegates to `detect::detect_toolchain_fast`;
+    /// `migration_dirs` are populated lazily only when prose mentions migrations).
+    fn toolchain(&self, _root: &Path) -> Option<Toolchain> {
+        None
+    }
+    /// Lazily resolves `migrations/` directories when a file's prose mentions
+    /// migrations.
+    fn migration_dirs(&self, _root: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    /// Is this repo-relative path ignored by git (a file made at run time
+    /// is absent from a clean checkout without being stale)?
+    fn is_ignored(&self, _root: &Path, _rel: &str) -> bool {
+        false
+    }
+    /// Does some directory of the repository hold this relative path? A
+    /// guidance file sometimes writes a path relative to a directory it
+    /// has just named ("the plugin's `assets/logo.png`"); such a path
+    /// exists, only not from the root. Unknown counts as yes.
+    fn exists_somewhere(&self, _root: &Path, _rel: &str) -> bool {
+        true
+    }
+    /// The entries of a directory, for "did you mean" hints.
+    fn list_dir(&self, _root: &Path, _rel: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// Repo-relative file paths (`/` separators) for W108 zero-match glob
+    /// checks. `None` when unknown or too large to enumerate (skip W108).
+    fn repo_files(&self, _root: &Path) -> Option<Vec<String>> {
+        None
+    }
+    /// Reads a local source file (capped at 256 KiB) for W103 symbol checks.
+    fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
+        None
+    }
+    /// Environment variable names declared in `.env.example`, `.env.sample`,
+    /// or `.env.template` at `root`, paired with the primary template name.
+    /// `None` when none of those template files exist.
+    fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
+        None
+    }
+}
+
+/// `RepoFacts` over the real filesystem.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiskFacts;
+
+/// Maximum byte size of a local source file read for W103 symbol checks.
+const MAX_SYMBOL_FILE_BYTES: u64 = 256 * 1024;
+/// Maximum files enumerated for W108 glob matching before treating the repo as
+/// too large to index exhaustively.
+const MAX_REPO_INDEX_FILES: usize = 50_000;
+/// Template filenames consulted for W103 env-var reference checking.
+pub(super) const ENV_EXAMPLE_FILES: [&str; 3] = [".env.example", ".env.sample", ".env.template"];
+/// Directories skipped when indexing repository files for W108.
+pub(super) const REPO_INDEX_SKIP_DIRS: [&str; 17] = [
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "coverage",
+    ".next",
+    ".turbo",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".cache",
+    ".ratchet",
+];
+
+/// Directories a repository walk never enters.
+const WALK_SKIP_DIRS: [&str; 3] = ["node_modules", "target", ".git"];
+/// Directories pruned when scanning workspace `package.json` files (non-workspace
+/// test fixtures, examples, build outputs). Note: `docs` is intentionally NOT
+/// pruned because monorepos often have workspace apps like `apps/docs/package.json`.
+const PACKAGE_PRUNE_DIRS: [&str; 21] = [
+    "node_modules",
+    "target",
+    ".git",
+    "test",
+    "tests",
+    "examples",
+    "example",
+    "fixtures",
+    "__fixtures__",
+    "testdata",
+    "evals",
+    "bench",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    ".next",
+    ".turbo",
+    "coverage",
+    ".venv",
+    "venv",
+];
+/// `package.json` files read below the root, at most.
+const MAX_PACKAGE_FILES: usize = 200;
+/// Directories visited, at most, to see whether a path exists under some
+/// directory other than the ones a reference is resolved against.
+const MAX_SEARCH_DIRS: usize = 50_000;
+/// Directory levels below the root searched for workspace `package.json`.
+const MAX_PACKAGE_DEPTH: usize = 4;
+
+/// Joins a repo-relative path onto `root`; `None` when it is absolute or
+/// leaves the root.
+fn under_root(root: &Path, rel: &str) -> Option<PathBuf> {
+    let path = Path::new(rel);
+    if path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
+        Some(root.join(path))
+    } else {
+        None
+    }
+}
+
+fn read_package(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SKILL_BYTES {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// Every readable workspace `package.json` of the repository, the root's first;
+/// empty when the root has none. Prunes test/fixture/example/build directories.
+fn package_files(root: &Path) -> Vec<serde_json::Value> {
+    let Some(first) = read_package(&root.join("package.json")) else { return Vec::new() };
+    let mut out = vec![first];
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if out.len() >= MAX_PACKAGE_FILES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if depth < MAX_PACKAGE_DEPTH
+                    && !name.starts_with('.')
+                    && !PACKAGE_PRUNE_DIRS.contains(&name.as_ref())
+                {
+                    stack.push((entry.path(), depth + 1));
+                }
+            } else if kind.is_file() && name == "package.json" && depth > 0 && out.len() < MAX_PACKAGE_FILES {
+                out.extend(read_package(&entry.path()));
+            }
+        }
+    }
+    out
+}
+
+fn collect_package_value(file: &serde_json::Value, scripts: &mut BTreeSet<String>, bins: &mut BTreeSet<String>) {
+    object_keys(file, "scripts", scripts);
+    for key in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies", "bin"] {
+        object_keys(file, key, bins);
+    }
+}
+
+fn object_keys(value: &serde_json::Value, key: &str, out: &mut BTreeSet<String>) {
+    if let Some(map) = value.get(key).and_then(|v| v.as_object()) {
+        out.extend(map.keys().cloned());
+    }
+}
+
+/// Case-exact existence check for `base.join(rel)`. On case-insensitive
+/// filesystems (macOS APFS / Windows NTFS), verifies every path component
+/// against the actual directory entries so case mismatches are still caught.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn path_exists_exact(base: &Path, rel: &str) -> bool {
+    if base.join(rel).symlink_metadata().is_err() {
+        return false;
+    }
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let std::path::Component::Normal(seg) = comp else { continue };
+        let Ok(entries) = std::fs::read_dir(&cur) else { return false };
+        if !entries.flatten().any(|e| e.file_name() == seg) {
+            return false;
+        }
+        cur.push(seg);
+    }
+    true
+}
+
+/// Case-exact existence check for `base.join(rel)` on case-sensitive Unix.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn path_exists_exact(base: &Path, rel: &str) -> bool {
+    base.join(rel).symlink_metadata().is_ok()
+}
+
+impl RepoFacts for DiskFacts {
+    fn path_exists(&self, root: &Path, rel: &str) -> bool {
+        under_root(root, rel).is_some() && path_exists_exact(root, rel)
+    }
+
+    fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
+        let files = package_files(root);
+        if files.is_empty() {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        for file in &files {
+            object_keys(file, "scripts", &mut out);
+        }
+        Some(out)
+    }
+
+    fn makefile(&self, root: &Path, dir: &str) -> Makefile {
+        let Some(base) = under_root(root, dir) else { return Makefile::Untrusted };
+        for name in ["GNUmakefile", "makefile", "Makefile"] {
+            let path = base.join(name);
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > MAX_SKILL_BYTES {
+                return Makefile::Untrusted;
+            }
+            return match std::fs::read_to_string(&path).ok().and_then(|text| parse_make_targets(&text)) {
+                Some(targets) => Makefile::Targets(targets),
+                None => Makefile::Untrusted,
+            };
+        }
+        Makefile::Absent
+    }
+
+    fn package_bins(&self, root: &Path) -> BTreeSet<String> {
+        self.package_info(root).1
+    }
+
+    fn package_info(&self, root: &Path) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
+        let files = package_files(root);
+        if files.is_empty() {
+            return (None, BTreeSet::new());
+        }
+        let mut scripts = BTreeSet::new();
+        let mut bins = BTreeSet::new();
+        for file in &files {
+            collect_package_value(file, &mut scripts, &mut bins);
+        }
+        (Some(scripts), bins)
+    }
+
+    fn root_package_info(&self, root: &Path) -> Option<(Option<BTreeSet<String>>, BTreeSet<String>)> {
+        let Some(first) = read_package(&root.join("package.json")) else {
+            return Some((None, BTreeSet::new()));
+        };
+        let mut scripts = BTreeSet::new();
+        let mut bins = BTreeSet::new();
+        collect_package_value(&first, &mut scripts, &mut bins);
+        Some((Some(scripts), bins))
+    }
+
+    fn toolchain(&self, root: &Path) -> Option<Toolchain> {
+        Some(detect::detect_toolchain_fast(root))
+    }
+
+    fn migration_dirs(&self, root: &Path) -> Vec<String> {
+        detect::find_migration_dirs_for(root)
+    }
+
+    fn is_ignored(&self, root: &Path, rel: &str) -> bool {
+        // Asked only for a path about to be reported, so the child process
+        // is rare. When git cannot answer, the path counts as ignored:
+        // quiet when in doubt.
+        // A `--root` that is not a repository has no ignore rules to ask.
+        if root.join(".git").symlink_metadata().is_err() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        ratchet_io::git::is_ignored(root, rel, deadline).unwrap_or(true)
+    }
+
+    fn exists_somewhere(&self, root: &Path, rel: &str) -> bool {
+        if under_root(root, rel).is_none() {
+            return true;
+        }
+        // Asked only for a path about to be reported: one stat per
+        // directory of the repository, up to a limit past which the
+        // answer is "cannot tell".
+        let mut stack = vec![root.to_path_buf()];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            seen += 1;
+            if seen > MAX_SEARCH_DIRS {
+                return true;
+            }
+            if path_exists_exact(&dir, rel) {
+                return true;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !WALK_SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        false
+    }
+
+    fn list_dir(&self, root: &Path, rel: &str) -> Vec<String> {
+        let Some(dir) = under_root(root, rel) else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut out: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).take(2000).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn repo_files(&self, root: &Path) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        let mut path = root.to_path_buf();
+        let mut rel = String::new();
+        if !walk_repo_files_dfs(&mut path, &mut rel, &mut out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn read_source_file(&self, root: &Path, rel: &str) -> Option<String> {
+        let path = under_root(root, rel)?;
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_SYMBOL_FILE_BYTES {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn env_example_vars(&self, root: &Path) -> Option<(String, BTreeSet<String>)> {
+        let mut primary: Option<String> = None;
+        let mut vars = BTreeSet::new();
+        for name in ENV_EXAMPLE_FILES {
+            let path = root.join(name);
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() || meta.len() > MAX_SKILL_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            if primary.is_none() {
+                primary = Some(name.to_owned());
+            }
+            parse_env_example(&text, &mut vars);
+        }
+        primary.map(|name| (name, vars))
+    }
+}
+
+/// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
+/// is exceeded.
+fn walk_repo_files_dfs(path: &mut PathBuf, rel: &mut String, out: &mut Vec<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(&*path) else { return true };
+    let mut subdirs: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            if !REPO_INDEX_SKIP_DIRS.contains(&name.as_str()) {
+                subdirs.push(name);
+            }
+        } else if kind.is_file() {
+            if out.len() >= MAX_REPO_INDEX_FILES {
+                return false;
+            }
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            out.push(child);
+        }
+    }
+    for name in subdirs {
+        path.push(&name);
+        let prev_len = rel.len();
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        let ok = walk_repo_files_dfs(path, rel, out);
+        rel.truncate(prev_len);
+        path.pop();
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts `KEY=...` environment variable names from `.env.example` /
+/// `.env.sample` / `.env.template` files (including `# OPTIONAL_KEY=...`
+/// commented entries so documented optional variables do not false-positive).
+pub(super) fn parse_env_example(text: &str, out: &mut BTreeSet<String>) {
+    for raw in text.lines() {
+        let mut line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(comment) = line.strip_prefix('#') {
+            line = comment.trim_start();
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((lhs, _)) = line.split_once('=') else { continue };
+        let key = lhs.trim();
+        if !key.is_empty()
+            && key.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            out.insert(key.to_owned());
+        }
+    }
+}
+
+/// The explicit targets of a Makefile; `None` when the file can define
+/// targets this scan cannot see (pattern rules, includes, computed names,
+/// `$(eval ...)`).
+pub fn parse_make_targets(text: &str) -> Option<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let mut continued = false;
+    for raw in text.lines() {
+        let was_continued = continued;
+        continued = raw.trim_end().ends_with('\\');
+        if was_continued || raw.starts_with('\t') {
+            continue;
+        }
+        let line = raw.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let first = trimmed.split_whitespace().next().unwrap_or("");
+        if matches!(first, "include" | "-include" | "sinclude") || trimmed.starts_with("$(") || trimmed.starts_with("${") {
+            return None;
+        }
+        let Some(colon) = line.find(':') else { continue };
+        let head = &line[..colon];
+        let after = &line[colon + 1..];
+        // `NAME := value`, `NAME ::= value`, `NAME = a:b`, `NAME ?= a:b`.
+        if after.starts_with('=') || after.starts_with(":=") || head.contains('=') {
+            continue;
+        }
+        if head.contains('%') || head.contains('$') {
+            return None;
+        }
+        out.extend(head.split_whitespace().map(str::to_owned));
+    }
+    Some(out)
+}
+
+type PackageInfo = (Option<BTreeSet<String>>, BTreeSet<String>);
+type EnvExampleInfo = (String, BTreeSet<String>);
+type SourceFileCache = BTreeMap<(PathBuf, String), Option<Arc<String>>>;
+
+/// Cached file index for one repository (used by W108).
+pub(super) struct RepoFileIndex {
+    pub(super) files: Vec<String>,
+    /// True when the repo contains at least one non-guidance/non-meta file.
+    pub(super) has_source_files: bool,
+}
+
+fn is_guidance_or_meta_file(rel: &str) -> bool {
+    let rel = rel.strip_prefix("./").unwrap_or(rel);
+    if skills::classify_guidance(rel).is_some() {
+        return true;
+    }
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name == SKILL_FILE_NAME
+        || rel.starts_with(".ratchet/")
+        || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
+}
+
+/// `RepoFacts` answers kept for the run: a guidance file asks the same
+/// questions about its repository many times. Thread-safe so per-file checks
+/// can run in parallel via `std::thread::scope`.
+pub(super) struct Cached<'a> {
+    pub(super) inner: &'a dyn RepoFacts,
+    root_packages: Mutex<BTreeMap<PathBuf, Option<PackageInfo>>>,
+    packages: Mutex<BTreeMap<PathBuf, PackageInfo>>,
+    makefiles: Mutex<BTreeMap<(PathBuf, String), Makefile>>,
+    toolchains: Mutex<BTreeMap<PathBuf, Toolchain>>,
+    migration_dirs: Mutex<BTreeMap<PathBuf, Vec<String>>>,
+    repo_files: Mutex<BTreeMap<PathBuf, Option<Arc<RepoFileIndex>>>>,
+    source_files: Mutex<SourceFileCache>,
+    env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
+}
+
+impl<'a> Cached<'a> {
+    pub(super) fn new(inner: &'a dyn RepoFacts) -> Cached<'a> {
+        Cached {
+            inner,
+            root_packages: Mutex::default(),
+            packages: Mutex::default(),
+            makefiles: Mutex::default(),
+            toolchains: Mutex::default(),
+            migration_dirs: Mutex::default(),
+            repo_files: Mutex::default(),
+            source_files: Mutex::default(),
+            env_examples: Mutex::default(),
+        }
+    }
+
+    pub(super) fn repo_files(&self, root: &Path) -> Option<Arc<RepoFileIndex>> {
+        {
+            let guard = self.repo_files.lock().unwrap();
+            if let Some(hit) = guard.get(root) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.repo_files(root).map(|files| {
+            let has_source_files = files.iter().any(|f| !is_guidance_or_meta_file(f));
+            Arc::new(RepoFileIndex { files, has_source_files })
+        });
+        let mut guard = self.repo_files.lock().unwrap();
+        guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+    }
+
+    pub(super) fn source_file(&self, root: &Path, rel: &str) -> Option<Arc<String>> {
+        let key = (root.to_path_buf(), rel.to_owned());
+        {
+            let guard = self.source_files.lock().unwrap();
+            if let Some(hit) = guard.get(&key) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.read_source_file(root, rel).map(Arc::new);
+        let mut guard = self.source_files.lock().unwrap();
+        guard.entry(key).or_insert_with(|| computed).clone()
+    }
+
+    pub(super) fn env_example(&self, root: &Path) -> Option<Arc<EnvExampleInfo>> {
+        {
+            let guard = self.env_examples.lock().unwrap();
+            if let Some(hit) = guard.get(root) {
+                return hit.clone();
+            }
+        }
+        let computed = self.inner.env_example_vars(root).map(Arc::new);
+        let mut guard = self.env_examples.lock().unwrap();
+        guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+    }
+
+    pub(super) fn root_package_info(&self, root: &Path) -> Option<(Option<BTreeSet<String>>, BTreeSet<String>)> {
+        let mut guard = self.root_packages.lock().unwrap();
+        if let Some(hit) = guard.get(root) {
+            return hit.clone();
+        }
+        let computed = self.inner.root_package_info(root);
+        guard.insert(root.to_path_buf(), computed.clone());
+        computed
+    }
+
+    pub(super) fn package_info(&self, root: &Path) -> (Option<BTreeSet<String>>, BTreeSet<String>) {
+        let mut guard = self.packages.lock().unwrap();
+        if let Some(hit) = guard.get(root) {
+            return hit.clone();
+        }
+        let computed = self.inner.package_info(root);
+        guard.insert(root.to_path_buf(), computed.clone());
+        computed
+    }
+
+    pub(super) fn scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
+        self.package_info(root).0
+    }
+
+    pub(super) fn bins(&self, root: &Path) -> BTreeSet<String> {
+        self.package_info(root).1
+    }
+
+    pub(super) fn makefile(&self, root: &Path, dir: &str) -> Makefile {
+        let key = (root.to_path_buf(), dir.to_owned());
+        let mut guard = self.makefiles.lock().unwrap();
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+        let computed = self.inner.makefile(root, dir);
+        guard.insert(key, computed.clone());
+        computed
+    }
+
+    pub(super) fn toolchain(&self, root: Option<&Path>, needs_migrations: bool) -> Toolchain {
+        let Some(root) = root else {
+            return Toolchain {
+                package_manager: None,
+                lockfile: None,
+                test_command: None,
+                language: Language::Unknown,
+                migration_dirs: Vec::new(),
+            };
+        };
+        let mut tc = {
+            let guard = self.toolchains.lock().unwrap();
+            if let Some(hit) = guard.get(root) {
+                hit.clone()
+            } else {
+                drop(guard);
+                let computed = self.inner.toolchain(root).unwrap_or_else(|| infer_toolchain(Some(root), self));
+                let mut guard = self.toolchains.lock().unwrap();
+                guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+            }
+        };
+        if needs_migrations && tc.migration_dirs.is_empty() {
+            let mut guard = self.migration_dirs.lock().unwrap();
+            let dirs = if let Some(hit) = guard.get(root) {
+                hit.clone()
+            } else {
+                let computed = self.inner.migration_dirs(root);
+                guard.insert(root.to_path_buf(), computed.clone());
+                computed
+            };
+            tc.migration_dirs = dirs;
+        }
+        tc
+    }
+}
+

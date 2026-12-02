@@ -453,7 +453,7 @@ fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
     if sorted.is_empty() {
         return String::new();
     }
-    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    sorted.sort_unstable_by(|a, b| a.path.cmp(&b.path).then_with(|| a.change_hash.cmp(&b.change_hash)));
     let mut hasher = Sha256::new();
     for file in sorted {
         hasher.update(file.path.as_bytes());
@@ -581,7 +581,7 @@ pub fn evidence_with_output(
 /// Up to 3 paths, the session's own files first, then `and N more`.
 fn stale_files(in_scope: &[&FileChange]) -> String {
     let mut ordered: Vec<&FileChange> = in_scope.to_vec();
-    ordered.sort_by(|a, b| (a.pre_session, &a.path).cmp(&(b.pre_session, &b.path)));
+    ordered.sort_unstable_by(|a, b| (a.pre_session, &a.path).cmp(&(b.pre_session, &b.path)));
     let mut names: Vec<String> = ordered.iter().take(3).map(|f| f.path.clone()).collect();
     if ordered.len() > names.len() {
         names.push(format!("and {} more", ordered.len() - names.len()));
@@ -758,7 +758,7 @@ pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             timeout_secs: 2,
         });
     }
-    out.sort();
+    out.sort_unstable();
     out.dedup();
     out
 }

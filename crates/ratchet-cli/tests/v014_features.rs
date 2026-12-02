@@ -5,15 +5,26 @@
 //! - Unsupported harness skip/error handling for `--shared`.
 //! - Windows release / binstall / PowerShell installer wiring checks.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::fs;
+#[cfg(unix)]
+use std::io::Write;
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+use common::{TestRepo, BIN};
+#[cfg(unix)]
+use common::Out;
+#[cfg(unix)]
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
+fn new_repo(tag: &str) -> TestRepo {
+    TestRepo::new("v014", tag)
+}
 
 const RULES: &str = r#"# Team Rules
 
@@ -49,98 +60,6 @@ ok: edit src/a.ts -> run pnpm test -> stop
 bad: edit src/a.ts -> stop
 ```
 "#;
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-    xdg_config: PathBuf,
-}
-
-impl Repo {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("ratchet-v014-{}-{id}-{tag}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let dir = base.join("repo");
-        let state = base.join("state");
-        let xdg_config = base.join("xdg-config");
-        fs::create_dir_all(&dir).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&xdg_config).unwrap();
-        let repo = Self { dir, state, xdg_config };
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let p = self.dir.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(p, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(BIN)
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", BIN)
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env("XDG_CONFIG_HOME", &self.xdg_config)
-            .env_remove("RATCHET_CONFIG_DIR")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = fs::remove_dir_all(base);
-        }
-    }
-}
 
 #[cfg(unix)]
 fn build_minimal_path_without_ratchet(dir: &Path) -> PathBuf {
@@ -189,7 +108,7 @@ fn run_shell_hook(cwd: &Path, cmd: &str, payload: &str, path_env: &str, state_di
 fn sync_shared_multi_harness_fail_open_and_enforce() {
     use std::os::unix::fs::symlink;
 
-    let repo = Repo::new("multi-shared");
+    let repo = new_repo("multi-shared");
     repo.write("CLAUDE.md", RULES);
 
     // Pre-existing team config and foreign hooks across all 5 harnesses must survive intact.
@@ -420,7 +339,7 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
 
 #[test]
 fn sync_shared_all_skips_non_shared_harnesses_and_rejects_unsupported_only() {
-    let repo = Repo::new("shared-all");
+    let repo = new_repo("shared-all");
     repo.write("AGENTS.md", RULES);
     repo.commit("init");
 
@@ -460,19 +379,21 @@ fn sync_shared_all_skips_non_shared_harnesses_and_rejects_unsupported_only() {
 
 #[test]
 fn sync_shared_replaces_prior_local_hooks_cleanly() {
-    let repo = Repo::new("shared-upgrade");
+    let repo = new_repo("shared-upgrade");
     repo.write("AGENTS.md", RULES);
     repo.commit("init");
 
     // Local sync first writes hardcoded binary paths.
+    let bin_json = serde_json::to_string(BIN).unwrap();
+    let bin_json = bin_json.trim_matches('"');
     repo.ok(&["sync", "--harness", "cursor,codex,windsurf,gemini"]);
-    assert!(repo.read(".cursor/hooks.json").contains(BIN));
+    assert!(repo.read(".cursor/hooks.json").contains(bin_json));
 
     // Switching to `--shared` strips local handlers and writes wrapped handlers cleanly (no duplicates).
     repo.ok(&["sync", "--shared", "--harness", "cursor,codex,windsurf,gemini"]);
     for rel in [".cursor/hooks.json", ".codex/hooks.json", ".windsurf/hooks.json", ".gemini/settings.json"] {
         let raw = repo.read(rel);
-        assert!(!raw.contains(BIN), "{rel} still contains hardcoded local binary:\n{raw}");
+        assert!(!raw.contains(BIN) && !raw.contains(bin_json), "{rel} still contains hardcoded local binary:\n{raw}");
         assert!(raw.contains("command -v ratchet"), "{rel} missing shared wrapper:\n{raw}");
     }
 }
@@ -508,7 +429,7 @@ fn windows_distribution_files_are_consistent() {
 #[cfg(unix)]
 #[test]
 fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
-    let repo = Repo::new("shared-doctor-resync");
+    let repo = new_repo("shared-doctor-resync");
     repo.write("CLAUDE.md", RULES);
     repo.commit("init");
 
@@ -598,4 +519,79 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
     }
     let exclude2 = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
     assert!(!exclude2.contains(".claude/settings") && !exclude2.contains(".cursor/hooks.json"), "{exclude2}");
+}
+
+#[test]
+fn shared_hooks_not_clobbered_by_status_off_on_demote_and_promote() {
+    let repo = new_repo("shared-lifecycle");
+    repo.write("CLAUDE.md", RULES);
+    repo.commit("init");
+
+    let shared_files = [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+        ".gemini/settings.json",
+    ];
+    let bin_json = serde_json::to_string(BIN).unwrap();
+    let bin_json = bin_json.trim_matches('"');
+
+    let assert_shared_intact = |step: &str| {
+        assert!(
+            !repo.dir.join(".claude/settings.local.json").exists(),
+            "{step}: must not create .claude/settings.local.json"
+        );
+        for rel in shared_files {
+            let raw = repo.read(rel);
+            assert!(
+                raw.contains("command -v ratchet"),
+                "{step}: {rel} lost shared wrapper:\n{raw}"
+            );
+            assert!(
+                !raw.contains(BIN) && !raw.contains(bin_json),
+                "{step}: {rel} leaked local binary path:\n{raw}"
+            );
+        }
+        let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
+        for rel in shared_files {
+            assert!(
+                !exclude.contains(rel),
+                "{step}: {rel} must not be added to .git/info/exclude:\n{exclude}"
+            );
+        }
+    };
+
+    // 1. Sync shared hooks across all 5 repo-committable harnesses.
+    repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    assert_shared_intact("initial sync --shared");
+
+    // 2. Make hooks stale by adding a new rule, then run `status`:
+    //    auto-resync must preserve shared wrappers (never overwrite with local paths).
+    let updated_rules = format!(
+        "{RULES}\n## no-yarn\nNever run yarn.\n\n```rule\nid: no-yarn\nwhen: run\nlevel: enforce\ndeny: yarn *\nsay: Use pnpm.\nok: pnpm install\nbad: yarn install\n```\n"
+    );
+    repo.write("CLAUDE.md", &updated_rules);
+    let st = repo.ok(&["status"]);
+    assert!(st.contains("(shared,"), "status should report shared hooks:\n{st}");
+    assert_shared_intact("status on stale shared");
+
+    // 3. `ratchet off` must disable locally without stripping committed shared hook files.
+    let before_off: Vec<String> = shared_files.iter().map(|rel| repo.read(rel)).collect();
+    repo.ok(&["off"]);
+    assert_shared_intact("off");
+    for (rel, before) in shared_files.iter().zip(before_off.iter()) {
+        assert_eq!(&repo.read(rel), before, "off must not modify committed shared file {rel}");
+    }
+
+    // 4. `ratchet on` must re-enable without clobbering shared hooks with local paths.
+    repo.ok(&["on"]);
+    assert_shared_intact("on");
+
+    // 5. `ratchet demote` and `ratchet promote` must preserve shared wrappers across all 5 harnesses.
+    repo.ok(&["demote", "no-npm", "--to", "shadow", "--reason", "test shared preservation"]);
+    assert_shared_intact("demote");
+
+    repo.ok(&["promote", "no-npm", "--to", "enforce"]);
+    assert_shared_intact("promote");
 }

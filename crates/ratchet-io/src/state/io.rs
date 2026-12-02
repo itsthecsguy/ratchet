@@ -1,0 +1,167 @@
+//! Low-level state directory I/O primitives: timestamps, session file paths,
+//! bounded `O_APPEND` writes, JSONL reading, atomic writes (durable and
+//! ephemeral), auto-sync debounce stamps, and state removal.
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{bail, Context, Result};
+use ratchet_core::types::MAX_APPEND_BYTES;
+use serde::de::DeserializeOwned;
+
+pub(super) const SESSIONS_DIR: &str = "sessions";
+/// Log files larger than this are not read (they are append-only and tiny
+/// in practice; this only bounds memory on a damaged file).
+pub(super) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Milliseconds since the Unix epoch.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Seconds since the Unix epoch.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A session id as a file name: `[A-Za-z0-9_-]`, at most 128 bytes.
+pub(super) fn file_id(session_id: &str) -> String {
+    let mut id: String = session_id
+        .chars()
+        .take(128)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if id.is_empty() {
+        id.push('_');
+    }
+    id
+}
+
+pub(super) fn session_file(state_dir: &Path, session_id: &str, ext: &str) -> PathBuf {
+    state_dir.join(SESSIONS_DIR).join(format!("{}.{ext}", file_id(session_id)))
+}
+
+/// One `O_APPEND` write of `bytes`, creating the file and, only when
+/// needed, its directory.
+pub(super) fn append_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_APPEND_BYTES {
+        bail!("record of {} bytes exceeds the append limit", bytes.len());
+    }
+    let open = || OpenOptions::new().append(true).create(true).open(path);
+    let mut file = match open() {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            open()?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+pub(super) fn cut(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Parses every complete, valid line; a torn or foreign line is skipped.
+pub(super) fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
+    let bytes = match fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.len() > MAX_LOG_BYTES => bail!("{} is too large to read", path.display()),
+        Ok(_) => match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        },
+    };
+    Ok(bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .collect())
+}
+
+fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+    let parent = path.parent().context("path has no parent directory")?;
+    fs::create_dir_all(parent)?;
+    let name = path.file_name().context("path has no file name")?.to_string_lossy();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        // Close handle before renaming so Windows never fails with ERROR_SHARING_VIOLATION.
+        drop(file);
+        if let Ok(meta) = fs::metadata(path) {
+            let _ = fs::set_permissions(&tmp, meta.permissions());
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("writing {}", path.display()))
+}
+
+/// Writes `bytes` to `path` through a temporary file, `sync_all`, and an atomic
+/// rename, keeping the permissions of an existing file. Use for durable configs
+/// (`checks.yaml`, harness settings, `overrides.json`).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_impl(path, bytes, true)
+}
+
+/// Writes `bytes` to `path` through a temporary file and an atomic rename
+/// WITHOUT calling `sync_all()`. Use for regeneratable/ephemeral files on the
+/// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`).
+pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// Path to the per-harness hook auto-resync debounce stamp file.
+pub fn auto_sync_stamp_path(state_dir: &Path, harness: &str) -> PathBuf {
+    state_dir.join(format!("auto-sync-{harness}.stamp"))
+}
+
+/// Updates the per-harness auto-resync debounce stamp (best effort, ephemeral).
+pub fn set_auto_sync_stamp(state_dir: &Path, harness: &str, stamp: &str) {
+    let _ = write_atomic_nosync(&auto_sync_stamp_path(state_dir, harness), stamp.as_bytes());
+}
+
+/// Removes the per-harness auto-resync debounce stamp (best effort).
+pub fn clear_auto_sync_stamp(state_dir: &Path, harness: &str) {
+    let _ = fs::remove_file(auto_sync_stamp_path(state_dir, harness));
+}
+
+/// Removes the whole state directory (`ratchet uninstall`).
+pub fn remove_state(state_dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(state_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", state_dir.display())),
+    }
+}

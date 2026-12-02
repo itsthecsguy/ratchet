@@ -1,0 +1,424 @@
+//! Guidance file discovery and collection (`collect`, `walk_guidance`).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{anyhow, Context, Result};
+use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, SKILL_FILE_NAME};
+use ratchet_io::{paths, plan as plan_io, skills};
+
+use super::{LintFile, LintInput, LintOptions, PARALLEL_FILE_THRESHOLD};
+
+pub(super) fn tree_names(file: &SkillFile, text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if file.fences.is_empty() {
+        return out;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    for fence in &file.fences {
+        let (from, to) = (fence.open_line as usize, (fence.close_line as usize).saturating_sub(1));
+        for line in lines.get(from..to.max(from)).unwrap_or(&[]) {
+            let entry = line.trim_start_matches([' ', '\t', '|', '`', '-', '+', '\\', '\u{251c}', '\u{2500}', '\u{2514}', '\u{2502}']);
+            let drawn = line.len() - entry.len();
+            let branch = line[..drawn].contains(['|', '`', '+', '\u{251c}', '\u{2514}', '\u{2502}']);
+            if let Some(name) = entry.split_whitespace().next().filter(|_| branch) {
+                out.insert(name.trim_end_matches('/').to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Hidden directories that may hold guidance files when walking a directory.
+const WALK_HIDDEN_OK: [&str; 11] = [
+    ".claude",
+    ".agents",
+    ".agent",
+    ".cursor",
+    ".github",
+    ".gemini",
+    ".amp",
+    ".codex",
+    ".opencode",
+    ".windsurf",
+    ".clinerules",
+];
+
+/// Matches guidance file paths when walking a directory argument, unified with
+/// `ratchet_io::skills::classify_guidance` (plus standalone `SKILL.md` inside
+/// explicitly linted skill directories). Fast-rejects non-guidance extensions
+/// before formatting `dir_rel/name`.
+#[inline]
+fn is_guidance_file(dir_rel: &str, name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let is_md = bytes.ends_with(b".md");
+    let is_mdc = !is_md && bytes.ends_with(b".mdc");
+    if !is_md && !is_mdc {
+        return matches!(name, ".cursorrules" | ".windsurfrules" | ".clinerules") && dir_rel.is_empty();
+    }
+    if is_md && name == SKILL_FILE_NAME {
+        return true;
+    }
+    if dir_rel.is_empty() {
+        return skills::classify_guidance(name).is_some();
+    }
+    let rel = format!("{dir_rel}/{name}");
+    skills::classify_guidance(&rel).is_some()
+}
+
+/// Build/cache directories never entered when walking a directory for guidance files.
+const WALK_GUIDANCE_SKIP_DIRS: [&str; 15] = [
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    "coverage",
+    ".next",
+    ".turbo",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".hg",
+    ".svn",
+    ".ratchet",
+];
+
+/// Maximum depth walked by `walk_guidance` (covers every real guidance file
+/// while skipping deeply nested generated/e2e app trees).
+const WALK_GUIDANCE_MAX_DEPTH: usize = 7;
+
+/// Scans one directory for guidance files, returning child `(abs_path, rel)`
+/// subdirectories to descend into. Avoids allocating paths for non-matching files.
+fn scan_guidance_level(path: &Path, rel: &str, depth: usize, out: &mut Vec<String>) -> Vec<(PathBuf, String)> {
+    let Ok(entries) = std::fs::read_dir(path) else { return Vec::new() };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        // `file_type` does not follow symlinks: a linked file or
+        // directory is left alone, as in discovery.
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            let hidden = name.starts_with('.') && !WALK_HIDDEN_OK.contains(&name.as_str());
+            if !hidden && !WALK_GUIDANCE_SKIP_DIRS.contains(&name.as_str()) && depth < WALK_GUIDANCE_MAX_DEPTH {
+                let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+                subdirs.push((entry.path(), child));
+            }
+        } else if kind.is_file() && is_guidance_file(rel, &name) {
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            out.push(child);
+        }
+    }
+    subdirs
+}
+
+/// Depth-first walk that mutates `path` and `rel` in place (push/pop) so
+/// subdirectory traversal does not allocate full `PathBuf`s or joined `rel`
+/// strings at every directory.
+fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(&*path) else { return };
+    let descend = depth < WALK_GUIDANCE_MAX_DEPTH;
+    let mut subdirs: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            if descend {
+                let hidden = name.starts_with('.') && !WALK_HIDDEN_OK.contains(&name.as_str());
+                if !hidden && !WALK_GUIDANCE_SKIP_DIRS.contains(&name.as_str()) {
+                    subdirs.push(name);
+                }
+            }
+        } else if kind.is_file() && is_guidance_file(rel, &name) {
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            out.push(child);
+        }
+    }
+    for name in subdirs {
+        path.push(&name);
+        let prev_len = rel.len();
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        walk_guidance_dfs(path, rel, depth + 1, out);
+        rel.truncate(prev_len);
+        path.pop();
+    }
+}
+
+/// The guidance files under `dir`, as paths relative to it, sorted.
+/// Expands depth-0 -> depth-1 -> depth-2, then runs BOTH depth-2 -> depth-3
+/// expansion and depth-3+ DFS in parallel via `std::thread::scope`
+/// (`available_parallelism().min(8)`), eliminating both serial expansion cost
+/// and deep monorepo stragglers like `vercel-next.js`'s `test/e2e/`.
+pub(super) fn walk_guidance(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let level1 = scan_guidance_level(dir, "", 0, &mut out);
+    if level1.is_empty() {
+        out.sort_unstable();
+        return out;
+    }
+
+    let mut level2: Vec<(PathBuf, String)> = Vec::new();
+    for (p, rel) in level1 {
+        level2.extend(scan_guidance_level(&p, &rel, 1, &mut out));
+    }
+    if level2.is_empty() {
+        out.sort_unstable();
+        return out;
+    }
+
+    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if max_workers <= 1 || level2.len() < 8 {
+        for (mut path, mut rel) in level2 {
+            walk_guidance_dfs(&mut path, &mut rel, 2, &mut out);
+        }
+        out.sort_unstable();
+        return out;
+    }
+
+    type ScanBatch = (Vec<String>, Vec<(PathBuf, String)>);
+    // Phase 1: expand depth-2 directories into depth-3 work items in parallel.
+    let worker_count = max_workers.min(level2.len());
+    let next_l2 = AtomicUsize::new(0);
+    let phase1: Vec<ScanBatch> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work = &level2;
+            let next_idx = &next_l2;
+            handles.push(s.spawn(move || {
+                let mut local_files = Vec::new();
+                let mut local_l3 = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, rel)) = work.get(idx) else { break };
+                    local_l3.extend(scan_guidance_level(path, rel, 2, &mut local_files));
+                }
+                (local_files, local_l3)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    let mut level3: Vec<(PathBuf, String)> = Vec::new();
+    for (files, children) in phase1 {
+        out.extend(files);
+        level3.extend(children);
+    }
+    if level3.is_empty() {
+        out.sort_unstable();
+        return out;
+    }
+
+    // Phase 2: fan out depth-3+ subtrees in parallel with in-place DFS.
+    let worker_count = max_workers.min(level3.len());
+    let next_l3 = AtomicUsize::new(0);
+    let locals: Vec<Vec<String>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work = &level3;
+            let next_idx = &next_l3;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                let mut path_buf = PathBuf::new();
+                let mut rel_buf = String::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, rel)) = work.get(idx) else { break };
+                    path_buf.clear();
+                    path_buf.push(path);
+                    rel_buf.clear();
+                    rel_buf.push_str(rel);
+                    walk_guidance_dfs(&mut path_buf, &mut rel_buf, 3, &mut local);
+                }
+                local
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for local in locals {
+        out.extend(local);
+    }
+    out.sort_unstable();
+    out
+}
+
+pub(super) fn shown(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("./").unwrap_or(&text).to_owned()
+}
+
+/// Reads a guidance file; `Err` says why it is left out.
+fn read_guidance(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_SKILL_BYTES {
+        return Err(format!("{} bytes; files over {MAX_SKILL_BYTES} bytes are not linted", meta.len()));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())
+}
+
+/// Resolves the paths to files and reads them.
+///
+/// - No path: the repository around the current directory
+///   (`skills::discover`); outside a repository: `ROOT_FILES` and `SKILL.md`
+///   files found from the current directory with the same rules.
+/// - A file: that file, whatever its name.
+/// - A directory: every file named like a guidance file under it
+///   (`ROOT_FILES` names and `SKILL.md`), recursively, sorted; hidden
+///   directories other than `.claude` and `.agents`, `node_modules` and
+///   `target` are not entered.
+///
+/// Each file's `root` is the repository that contains it, if any. A file
+/// named explicitly that cannot be read is an error; one found in a
+/// directory is left out with a note on stderr.
+pub fn collect(options: &LintOptions) -> Result<LintInput> {
+    let cwd = std::env::current_dir().context("cannot read the current directory")?;
+    let cwd_root = paths::repo_root(&cwd);
+    let fallback_root = match &options.root {
+        Some(dir) => {
+            let abs = if dir.is_absolute() { dir.clone() } else { cwd.join(dir) };
+            if !abs.is_dir() {
+                return Err(anyhow!("--root {}: not a directory", dir.display()));
+            }
+            Some(abs)
+        }
+        None => None,
+    };
+    // (absolute path, path as the user would write it, named explicitly, known repo root if any)
+    let mut found: Vec<(PathBuf, String, bool, Option<PathBuf>)> = Vec::new();
+    if options.paths.is_empty() {
+        match &cwd_root {
+            Some(base) => {
+                let discovery = skills::discover(base)?;
+                for (path, why) in &discovery.skipped {
+                    eprintln!("ratchet lint: {path} is not linted: {why}");
+                }
+                found.extend(
+                    discovery
+                        .files
+                        .into_iter()
+                        .map(|rel| (base.join(&rel), rel, false, Some(base.clone()))),
+                );
+            }
+            // No repository, so no plan to mirror: the guidance names below
+            // the current directory (a skill folder has its SKILL.md at
+            // the top, which the scanned locations of a repository do not
+            // include).
+            None => found.extend(
+                walk_guidance(&cwd)
+                    .into_iter()
+                    .map(|rel| (cwd.join(&rel), rel, false, None)),
+            ),
+        }
+    } else {
+        for arg in &options.paths {
+            let abs = if arg.is_absolute() { arg.clone() } else { cwd.join(arg) };
+            let meta = std::fs::metadata(&abs).map_err(|e| anyhow!("{}: {e}", arg.display()))?;
+            if meta.is_dir() {
+                let dir_root = paths::repo_root(&abs);
+                for rel in walk_guidance(&abs) {
+                    found.push((abs.join(&rel), shown(&arg.join(&rel)), false, dir_root.clone()));
+                }
+            } else {
+                found.push((abs, shown(arg), true, None));
+            }
+        }
+    }
+
+    // A single discovery/walk already produces unique non-symlink paths; only
+    // canonicalize to deduplicate when multiple CLI path arguments were given.
+    let unique: Vec<(PathBuf, String, bool, Option<PathBuf>)> = if options.paths.len() > 1 {
+        let mut out = Vec::with_capacity(found.len());
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        for (abs, given, explicit, known_root) in found {
+            let key = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            if seen.insert(key) {
+                out.push((abs, given, explicit, known_root));
+            }
+        }
+        out
+    } else {
+        found
+    };
+
+    let load_one = |(abs, given, explicit, known_root): &(PathBuf, String, bool, Option<PathBuf>)| -> Result<Option<LintFile>, (String, String, bool)> {
+        let text = match read_guidance(abs) {
+            Ok(text) => text,
+            Err(why) => return Err((given.clone(), why, *explicit)),
+        };
+        let root = known_root
+            .clone()
+            .or_else(|| abs.parent().and_then(paths::repo_root))
+            .or_else(|| fallback_root.clone());
+        let rel = root.as_deref().and_then(|r| paths::repo_relative(r, &cwd, &abs.to_string_lossy()));
+        // A root without a usable relative path cannot resolve anything.
+        let root = if rel.is_some() { root } else { None };
+        let display = match (&rel, &root) {
+            (Some(rel), Some(_)) if root == cwd_root => rel.clone(),
+            _ => given.clone(),
+        };
+        Ok(Some(LintFile::new(&display, &text, root, rel)))
+    };
+
+    let mut input = LintInput::default();
+    let outcomes: Vec<Result<Option<LintFile>, (String, String, bool)>> = if unique.len() >= PARALLEL_FILE_THRESHOLD {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(8)
+            .min(unique.len());
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let items = &unique;
+                    let next_idx = &next_idx;
+                    s.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some(item) = items.get(idx) else { break };
+                            local.push(load_one(item));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(unique.len());
+            for h in handles {
+                all.extend(h.join().expect("collect worker panicked"));
+            }
+            all
+        })
+    } else {
+        unique.iter().map(load_one).collect()
+    };
+
+    for outcome in outcomes {
+        match outcome {
+            Ok(Some(lf)) => input.files.push(lf),
+            Ok(None) => {}
+            Err((given, why, true)) => return Err(anyhow!("{given}: {why}")),
+            Err((given, why, false)) => eprintln!("ratchet lint: {given} is not linted: {why}"),
+        }
+    }
+    input.files.sort_unstable_by(|a, b| a.file.path.cmp(&b.file.path));
+
+    let roots: BTreeSet<&PathBuf> = input.files.iter().filter_map(|f| f.root.as_ref()).collect();
+    for root in roots {
+        match plan_io::load_sidecar(root) {
+            Ok(Some(loaded)) => {
+                input.sidecars.insert(root.clone(), loaded.plan.rules);
+            }
+            Ok(None) => {}
+            // Lint is about the markdown; `ratchet status` reports a broken
+            // checks.yaml. Its ids are simply not compared.
+            Err(e) => eprintln!("ratchet lint: {} is not read: {e:#}", paths::checks_path(root).display()),
+        }
+    }
+    Ok(input)
+}
+

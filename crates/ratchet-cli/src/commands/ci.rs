@@ -1,0 +1,277 @@
+//! `ratchet git-hook`, `ratchet ci`, and `ratchet lint` orchestration.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use ratchet_io::{githook, paths, state};
+
+use crate::commands::harness::Manifest;
+use crate::commands::shared::{find_root, plural};
+use crate::style::{out, outln};
+use crate::{CiAction, GitHookAction};
+
+pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
+
+/// The workflow installs the release this binary came from (`RATCHET_VERSION`
+/// and the installer of the same tag), so a later release cannot change what
+/// CI runs. `check --ci` compares against a pull request's base, so it only
+/// runs for pull requests.
+const CI_WORKFLOW_YAML: &str = concat!(
+    "\
+name: Ratchet
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ratchet:
+    name: Lint, test & check rules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ratchet
+        env:
+          RATCHET_VERSION: v",
+    env!("CARGO_PKG_VERSION"),
+    "
+        run: |
+          if ! command -v ratchet >/dev/null 2>&1; then
+            curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" | sh
+            echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"
+          fi
+
+      - name: Lint guidance files
+        run: ratchet lint
+
+      - name: Verify rule examples
+        run: ratchet test
+
+      - name: Check PR diff and no-weaken policy
+        if: github.event_name == 'pull_request'
+        run: ratchet check --ci
+"
+);
+
+pub(crate) fn git_hook_install(root: &Path, force: bool) -> Result<i32> {
+    let state_dir = paths::state_dir(root);
+    let mut manifest = Manifest::load(&state_dir);
+    match githook::install_pre_commit(root, force)? {
+        githook::InstallOutcome::Installed { path, created } => {
+            manifest.git_hook_installed = true;
+            if created {
+                manifest.git_hook_created = true;
+            }
+            manifest.save(&state_dir);
+            outln!(
+                "{} git pre-commit hook in {}.",
+                if created { "Installed" } else { "Updated" },
+                path.display(),
+            );
+        }
+        githook::InstallOutcome::AlreadyInstalled { path } => {
+            if !manifest.git_hook_installed {
+                manifest.git_hook_installed = true;
+                manifest.save(&state_dir);
+            }
+            outln!("Git pre-commit hook already installed in {}.", path.display());
+        }
+        githook::InstallOutcome::SkippedExternalManager { manager, snippet } => {
+            outln!("Detected external hook manager `{manager}`; pre-commit hook not modified.");
+            outln!("Add this to your {manager} pre-commit hook (or re-run with --force):");
+            outln!("  {snippet}");
+        }
+    }
+    Ok(0)
+}
+
+fn git_hook_uninstall(root: &Path) -> Result<i32> {
+    let state_dir = paths::state_dir(root);
+    let mut manifest = Manifest::load(&state_dir);
+    let created = manifest.git_hook_created;
+    let removed = githook::uninstall_pre_commit(root, created)?;
+    if manifest.git_hook_installed || manifest.git_hook_created {
+        manifest.git_hook_installed = false;
+        manifest.git_hook_created = false;
+        manifest.save(&state_dir);
+    }
+    if removed {
+        outln!("Removed Ratchet pre-commit hook block.");
+    } else {
+        outln!("No Ratchet pre-commit hook block installed.");
+    }
+    Ok(0)
+}
+
+fn git_hook_status(root: &Path) -> Result<i32> {
+    let hook_path = githook::resolve_hooks_dir(root)?.join("pre-commit");
+    match githook::status_pre_commit(root)? {
+        githook::GitHookStatus::Installed => {
+            outln!("git pre-commit hook: installed ({})", hook_path.display());
+        }
+        githook::GitHookStatus::NotInstalled => {
+            outln!("git pre-commit hook: not installed (run `ratchet git-hook install`)");
+        }
+        githook::GitHookStatus::ExternalManager(manager) => {
+            outln!("git pre-commit hook: not installed (external manager `{manager}` detected)");
+            outln!("  snippet: {}", githook::HOOK_SNIPPET);
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) fn git_hook_cmd(action: GitHookAction) -> Result<i32> {
+    let root = find_root()?;
+    match action {
+        GitHookAction::Install { force } => git_hook_install(&root, force),
+        GitHookAction::Uninstall => git_hook_uninstall(&root),
+        GitHookAction::Status => git_hook_status(&root),
+    }
+}
+
+pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: bool) -> Result<i32> {
+    if print {
+        out!("{CI_WORKFLOW_YAML}");
+        return Ok(0);
+    }
+    let path = root.join(CI_WORKFLOW_FILE);
+    if path.exists() && !force {
+        if skip_existing {
+            outln!("{CI_WORKFLOW_FILE} already exists; skipped (run `ratchet ci init --force` to overwrite).");
+            return Ok(0);
+        }
+        bail!("{CI_WORKFLOW_FILE} already exists; pass --force to overwrite");
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    state::write_atomic(&path, CI_WORKFLOW_YAML.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))?;
+    outln!("Wrote {CI_WORKFLOW_FILE}. Commit this file.");
+    Ok(0)
+}
+
+pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
+    match action {
+        CiAction::Init { print: true, .. } => {
+            out!("{CI_WORKFLOW_YAML}");
+            Ok(0)
+        }
+        CiAction::Init { print: false, force } => {
+            let root = find_root()?;
+            ci_init_in(&root, false, force, false)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lint_cmd(
+    paths: Vec<PathBuf>,
+    json: bool,
+    strict: bool,
+    all: bool,
+    fix: bool,
+    rules: bool,
+    dry_run: bool,
+    root: Option<PathBuf>,
+) -> Result<i32> {
+    if !fix && !rules {
+        return if all {
+            crate::lint::run_with_options(&crate::lint::LintRunOptions {
+                paths,
+                json,
+                strict,
+                root,
+                show_all_prose: true,
+            })
+        } else {
+            crate::lint::run(&crate::lint::LintOptions { paths, json, strict, root })
+        };
+    }
+    let base = crate::lint::LintOptions { paths, json, strict, root };
+    let input = crate::lint::collect(&base)?;
+    let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
+    let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
+    let mid_report = if !dry_run && safe_result.fixes_applied > 0 {
+        let refreshed = crate::lint::collect(&base)?;
+        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
+    } else {
+        report
+    };
+    let rule_result = if rules {
+        crate::lint::apply_rule_fixes(&mid_report, dry_run)?
+    } else {
+        crate::lint::LintFixResult::default()
+    };
+    let final_report = if !dry_run && rule_result.fixes_applied > 0 {
+        let refreshed = crate::lint::collect(&base)?;
+        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
+    } else {
+        mid_report
+    };
+
+    if json {
+        let mut combined_details = safe_result.details.clone();
+        combined_details.extend(rule_result.details.clone());
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&crate::lint::render_json(&final_report)).unwrap_or_else(|_| serde_json::json!({}));
+        doc["fixes"] = serde_json::json!({
+            "dry_run": dry_run,
+            "files_modified": safe_result.files_modified + rule_result.files_modified,
+            "fixes_applied": safe_result.fixes_applied + rule_result.fixes_applied,
+            "details": combined_details,
+        });
+        if rules {
+            doc["rule_fixes"] = serde_json::json!({
+                "dry_run": dry_run,
+                "files_modified": rule_result.files_modified,
+                "rules_inserted": rule_result.fixes_applied,
+                "details": rule_result.details,
+            });
+        }
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        let suffix = if dry_run { " (dry-run)" } else { "" };
+        let mut printed_any = false;
+        if safe_result.fixes_applied > 0 {
+            let verb = if dry_run { "Would apply" } else { "Applied" };
+            outln!(
+                "{verb} {} across {}{suffix}:",
+                plural(safe_result.fixes_applied, "fix", "fixes"),
+                plural(safe_result.files_modified, "file", "files"),
+            );
+            for detail in &safe_result.details {
+                outln!("  {detail}");
+            }
+            printed_any = true;
+        }
+        if rule_result.fixes_applied > 0 {
+            let verb = if dry_run { "Would insert" } else { "Inserted" };
+            outln!(
+                "{verb} {} across {}{suffix}:",
+                plural(rule_result.fixes_applied, "rule block", "rule blocks"),
+                plural(rule_result.files_modified, "file", "files"),
+            );
+            for detail in &rule_result.details {
+                outln!("  {detail}");
+            }
+            printed_any = true;
+        }
+        if printed_any {
+            outln!();
+        } else if rules {
+            outln!("No automatic fixes or enforceable rule insertions available.");
+        } else {
+            outln!("No safe automatic fixes available.");
+        }
+        out!("{}", crate::lint::render_text_with_options(&final_report, all));
+    }
+    Ok(crate::lint::exit_status(&final_report, strict))
+}

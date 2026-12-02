@@ -245,7 +245,9 @@ fn smart_harness_autodetect_and_custom_bin_flag() {
     assert!(out.contains("Harnesses: gemini (GEMINI.md)"), "{out}");
     assert!(repo.dir.join(".gemini/settings.json").is_file());
     assert!(!repo.dir.join(".claude").exists(), "Gemini-only repo must not litter .claude/");
-    assert!(repo.read(".gemini/settings.json").contains(custom_bin.to_str().unwrap()));
+    let escaped_bin = serde_json::to_string(custom_bin.to_str().unwrap()).unwrap();
+    let escaped_bin = escaped_bin.trim_matches('"');
+    assert!(repo.read(".gemini/settings.json").contains(escaped_bin));
     assert!(out.contains("differs from the currently invoked binary"), "{out}");
 
     // Antigravity repo (.agents/) auto-detects antigravity without littering .claude/.

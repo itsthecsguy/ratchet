@@ -1,0 +1,675 @@
+//! `ratchet check`: evaluate artifact rules over CI range, staged changes, or worktree.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use ratchet_core::types::{ArtifactCheck, ChangeSet, Finding, Kind, Level, Plan, Rule};
+use ratchet_core::{artifact, render};
+use ratchet_io::{git, paths, plan as plan_io};
+use ratchet_syntax::weaken;
+
+use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
+use crate::commands::shared::{common_git_dir, find_root, load, plural};
+use crate::style::{self, outln};
+
+const EXIT_CLEAN: i32 = 0;
+const EXIT_FINDINGS: i32 = 1;
+const EXIT_COULD_NOT_EVALUATE: i32 = 3;
+
+pub(crate) fn check(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> i32 {
+    match check_inner(ci, staged, json, base, head) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("ratchet check: could not evaluate: {e:#}");
+            EXIT_COULD_NOT_EVALUATE
+        }
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn is_zero_sha(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b == b'0')
+}
+
+/// Candidate base revisions, most specific first.
+fn base_candidates(explicit: Option<&str>) -> Vec<String> {
+    if let Some(b) = explicit {
+        return vec![b.to_string()];
+    }
+    let mut out = Vec::new();
+    if let Some(sha) = env_nonempty("CI_MERGE_REQUEST_DIFF_BASE_SHA") {
+        out.push(sha);
+    }
+    for var in ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"] {
+        if let Some(branch) = env_nonempty(var) {
+            out.push(format!("origin/{branch}"));
+            out.push(branch);
+        }
+    }
+    for var in ["GITHUB_EVENT_BEFORE", "CI_COMMIT_BEFORE_SHA"] {
+        if let Some(sha) = env_nonempty(var).filter(|s| !is_zero_sha(s.trim())) {
+            out.push(sha);
+        }
+    }
+    out.extend(["origin/HEAD", "origin/main", "origin/master", "main", "master"].map(String::from));
+    out
+}
+
+fn short_rev(rev: &str) -> &str {
+    if rev.len() >= 40 && rev.chars().all(|c| c.is_ascii_hexdigit()) {
+        &rev[..12]
+    } else {
+        rev
+    }
+}
+
+fn gh_escape(s: &str, property: bool) -> String {
+    let mut out = s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    if property {
+        out = out.replace(':', "%3A").replace(',', "%2C");
+    }
+    out
+}
+
+fn finding_to_json(f: &Finding) -> serde_json::Value {
+    serde_json::json!({
+        "rule_id": f.rule_id,
+        "level": f.level.as_str(),
+        "path": f.path,
+        "line": f.line,
+        "message": f.message,
+        "observed": f.observed,
+    })
+}
+
+fn finding_place(f: &Finding) -> String {
+    match (&f.path, f.line) {
+        (Some(p), Some(l)) => format!("{p}:{l}"),
+        (Some(p), None) => p.clone(),
+        _ => "-".to_string(),
+    }
+}
+
+fn print_findings(findings: &[Finding], annotate: bool) {
+    let id_w = findings.iter().map(|f| f.rule_id.len()).max().unwrap_or(0);
+    let place_w = findings.iter().map(|f| finding_place(f).len()).max().unwrap_or(0);
+    for f in findings {
+        let place = finding_place(f);
+        let message = f.message.replace('\n', " ");
+        outln!(
+            "  {}  {}  {}  {}",
+            style::level_padded(f.level, 7),
+            style::styled_pad(&f.rule_id, id_w, style::bold),
+            style::styled_pad(&place, place_w, style::dim),
+            message,
+        );
+        if annotate {
+            let command = match f.level {
+                Level::Enforce => "error",
+                Level::Ask | Level::Warn => "warning",
+                Level::Shadow => "notice",
+            };
+            let mut props = Vec::new();
+            if let Some(p) = &f.path {
+                props.push(format!("file={}", gh_escape(p, true)));
+            }
+            if let Some(l) = f.line {
+                props.push(format!("line={l}"));
+            }
+            props.push(format!("title={}", gh_escape(&format!("ratchet {} ({})", f.rule_id, f.level.as_str()), true)));
+            outln!("::{command} {}::{}", props.join(","), gh_escape(&f.message, false));
+        }
+    }
+}
+
+const DEFAULT_CMD_CHECK_TIMEOUT_SECS: u32 = 30;
+const MAX_CMD_CHECK_TIMEOUT_SECS: u32 = 300;
+const MAX_CMD_CHECK_OUTPUT: usize = 4096;
+const MAX_CMD_SNIPPET_BYTES: usize = 240;
+
+fn read_bounded(reader: &mut dyn Read, max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max {
+                    let take = n.min(max - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
+    let pick = |raw: &[u8]| -> String {
+        let text = String::from_utf8_lossy(raw);
+        let clean = render::sanitize(&text);
+        clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let err = pick(stderr);
+    let out = pick(stdout);
+    let combined = match (err.is_empty(), out.is_empty()) {
+        (false, false) => format!("{err} | {out}"),
+        (false, true) => err,
+        (true, false) => out,
+        (true, true) => return String::new(),
+    };
+    render::truncate_bytes(&combined, MAX_CMD_SNIPPET_BYTES)
+}
+
+fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet, deadline: Instant) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for rule in plan.rules_of(Kind::Artifact) {
+        let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
+        let in_scope = if rule.scope.paths.is_empty() && rule.scope.exclude.is_empty() {
+            true
+        } else {
+            changes.files.iter().any(|f| artifact::scope_matches(&rule.scope, &f.path))
+        };
+        if !in_scope {
+            continue;
+        }
+        let timeout_secs = check.timeout_secs.unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS).clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
+        let cmd_deadline = (Instant::now() + Duration::from_secs(u64::from(timeout_secs))).min(deadline);
+        let mut cmd = if cfg!(windows) {
+            let mut c = std::process::Command::new("cmd");
+            c.arg("/C").arg(&check.command);
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&check.command);
+            c
+        };
+        cmd.current_dir(root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                findings.push(command_check_finding(
+                    rule,
+                    format!("failed to run `{}`: {e}", check.command),
+                    format!("{} (spawn error: {e})", check.command),
+                ));
+                continue;
+            }
+        };
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        if let Some(mut r) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let _ = out_tx.send(read_bounded(&mut r, MAX_CMD_CHECK_OUTPUT));
+            });
+        } else {
+            let _ = out_tx.send(Vec::new());
+        }
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        if let Some(mut r) = child.stderr.take() {
+            std::thread::spawn(move || {
+                let _ = err_tx.send(read_bounded(&mut r, MAX_CMD_CHECK_OUTPUT));
+            });
+        } else {
+            let _ = err_tx.send(Vec::new());
+        }
+
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if Instant::now() < cmd_deadline => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let drain_budget = Duration::from_millis(50);
+        let stdout = out_rx.recv_timeout(drain_budget).unwrap_or_default();
+        let stderr = err_rx.recv_timeout(drain_budget).unwrap_or_default();
+        let snippet = format_cmd_snippet(&stdout, &stderr);
+
+        if timed_out {
+            let detail = if snippet.is_empty() {
+                format!("timed out after {timeout_secs}s")
+            } else {
+                format!("timed out after {timeout_secs}s: {snippet}")
+            };
+            findings.push(command_check_finding(
+                rule,
+                detail.clone(),
+                format!("{} ({detail})", check.command),
+            ));
+            continue;
+        }
+        let Some(status) = status else {
+            findings.push(command_check_finding(
+                rule,
+                format!("failed while waiting for `{}`", check.command),
+                format!("{} (wait error)", check.command),
+            ));
+            continue;
+        };
+        if status.success() {
+            continue;
+        }
+        let exit_label = match status.code() {
+            Some(code) => format!("exit {code}"),
+            None => "killed by signal".to_string(),
+        };
+        let detail = if snippet.is_empty() {
+            exit_label
+        } else {
+            format!("{exit_label}: {snippet}")
+        };
+        findings.push(command_check_finding(
+            rule,
+            detail.clone(),
+            format!("{} ({detail})", check.command),
+        ));
+    }
+    findings
+}
+
+fn command_check_finding(rule: &Rule, detail: String, observed: String) -> Finding {
+    let base = rule.message.trim();
+    let message = if base.is_empty() {
+        detail
+    } else {
+        format!("{base} ({detail})")
+    };
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Artifact,
+        level: rule.level,
+        message,
+        fix: rule.fix.clone(),
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: Some(observed),
+        heuristic: false,
+    }
+}
+
+fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
+    let root = find_root()?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let annotate = ci && !json && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
+
+    if staged {
+        return check_staged(&root, json, deadline);
+    }
+    if !ci {
+        return check_worktree(&root, base, json, deadline);
+    }
+
+    let head = head.unwrap_or("HEAD");
+    let mut merge_base = None;
+    let mut tried = Vec::new();
+    for candidate in base_candidates(base) {
+        match git::merge_base(&root, &candidate, head, deadline) {
+            Ok(mb) if !mb.trim().is_empty() => {
+                merge_base = Some((candidate, mb.trim().to_string()));
+                break;
+            }
+            _ => tried.push(candidate),
+        }
+    }
+    let Some((base_name, mb)) = merge_base else {
+        let shallow_hint = if common_git_dir(&root).join("shallow").exists() {
+            " (this is a shallow clone: set `fetch-depth: 0` in actions/checkout)"
+        } else {
+            " (in CI shallow clones, set `fetch-depth: 0` in actions/checkout)"
+        };
+        bail!("no base revision found (tried {}); pass --base <rev>{shallow_hint}", tried.join(", "));
+    };
+
+    let read_at_base = |path: &str| -> Option<String> {
+        git::show_file(&root, &mb, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+    };
+    let read_at_head = |path: &str| -> Option<String> {
+        git::show_file(&root, head, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+    };
+    let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
+    let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
+
+    let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, head_loaded) {
+        (Some(loaded), head_loaded) => (loaded.plan, loaded.origins, "base commit", loaded.warnings, Some(head_loaded)),
+        (None, Ok(Some(loaded))) => {
+            (loaded.plan, loaded.origins, "head commit: the rules are new in this range", loaded.warnings, None)
+        }
+        (None, Err(e)) => return Err(e.context("the rules at the head commit")),
+        (None, Ok(None)) => {
+            if json {
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "version": 1,
+                        "mode": "ci",
+                        "base": mb,
+                        "head": head,
+                        "findings": [],
+                        "weakenings": [],
+                        "summary": { "enforce": 0, "warn": 0, "shadow": 0, "undeclared_weakenings": 0 },
+                    }))?
+                );
+            } else {
+                outln!(
+                    "ratchet check: no rules ({} or rule blocks) at {} or {}; nothing to check.",
+                    paths::CHECKS_FILE,
+                    short_rev(&mb),
+                    head
+                );
+            }
+            return Ok(EXIT_CLEAN);
+        }
+    };
+
+    let changes = git::range_changes(&root, &mb, head, deadline)?;
+    if !json {
+        outln!(
+            "{} {}..{} (base {}) · {} from the {} · {} changed",
+            style::bold("ratchet check:"),
+            short_rev(&mb),
+            short_rev(head),
+            base_name,
+            plural(plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
+            rules_from,
+            plural(changes.files.len(), "file", "files"),
+        );
+        for w in &warnings {
+            outln!("  note: {}", ratchet_core::render::sanitize(&w.to_string()));
+        }
+    }
+
+    let mut findings = artifact::evaluate_artifacts(&plan, &changes);
+    findings.extend(evaluate_command_checks(&root, &plan, &changes, deadline));
+    ratchet_core::types::sort_findings(&mut findings);
+    if !json {
+        print_findings(&findings, annotate);
+    }
+    let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
+    let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
+
+    let unevaluated: Vec<&str> = plan
+        .rules
+        .iter()
+        .filter(|r| r.kind == Kind::Artifact && !r.is_supported() && r.level == Level::Enforce)
+        .map(|r| r.id.as_str())
+        .collect();
+
+    let mut undeclared = 0usize;
+    let mut weakenings_json = Vec::new();
+    if let Some(head_loaded) = head_for_weaken {
+        let (head_plan, head_origins) = match head_loaded {
+            Ok(None) => (None, BTreeMap::new()),
+            Ok(Some(loaded)) => (Some(loaded.plan), loaded.origins),
+            Err(e) => {
+                if !json {
+                    outln!("  {} the rules at the head commit do not load: {e:#}", style::err("no-weaken:"));
+                    if annotate {
+                        outln!("::error file={},title=ratchet no-weaken::the rules at the head commit do not load", paths::CHECKS_FILE);
+                    }
+                }
+                weakenings_json.push(serde_json::json!({
+                    "rule_id": null,
+                    "file": paths::CHECKS_FILE,
+                    "what": format!("the rules at the head commit do not load: {e:#}"),
+                    "declared": false,
+                }));
+                undeclared += 1;
+                (Some(plan.clone()), BTreeMap::new())
+            }
+        };
+        let origin_file = |rule_id: &str| -> &str {
+            head_origins
+                .get(rule_id)
+                .or_else(|| base_origins.get(rule_id))
+                .map_or(paths::CHECKS_FILE, |o| o.file())
+        };
+        let mut weakenings = weaken::weakenings(&plan, head_plan.as_ref());
+        if let Some(head_plan) = &head_plan {
+            for was in plan.rules.iter().filter(|r| r.level == Level::Enforce) {
+                let Some(now) = head_plan.rule(&was.id) else { continue };
+                if std::mem::discriminant(&now.spec) != std::mem::discriminant(&was.spec)
+                    || (now.spec == was.spec && now.scope == was.scope)
+                {
+                    continue;
+                }
+                let mut probe = now.clone();
+                probe.tests = was.tests.clone();
+                if let FixtureOutcome::Ran { failures, .. } = run_fixtures(&probe) {
+                    if let Some(lost) = failures.iter().find(|f| f.ends_with("expected a hit")) {
+                        let what = lost.trim_end_matches(": expected a hit");
+                        weakenings.push(weaken::Weakening {
+                            rule_id: was.id.clone(),
+                            what: format!("no longer catches a fixture it caught at the base commit ({what})"),
+                            declared: now.demote_reason.is_some(),
+                        });
+                    }
+                }
+            }
+            weakenings.sort_unstable();
+        }
+        for w in weakenings {
+            let file = origin_file(&w.rule_id);
+            weakenings_json.push(serde_json::json!({
+                "rule_id": w.rule_id,
+                "file": file,
+                "what": w.what,
+                "declared": w.declared,
+            }));
+            if w.declared {
+                if !json {
+                    outln!(
+                        "  {} {} {} (declared with a reason; for human review)",
+                        style::warn("no-weaken:"),
+                        w.rule_id,
+                        w.what
+                    );
+                    if annotate {
+                        outln!(
+                            "::notice file={},title=ratchet declared weakening::{}",
+                            gh_escape(file, true),
+                            gh_escape(&format!("{} {}", w.rule_id, w.what), false)
+                        );
+                    }
+                }
+            } else {
+                undeclared += 1;
+                if !json {
+                    outln!(
+                        "  {} {} {} without a recorded reason (use `ratchet demote {} --reason \"...\"`)",
+                        style::err("no-weaken:"),
+                        w.rule_id,
+                        w.what,
+                        w.rule_id
+                    );
+                    if annotate {
+                        outln!(
+                            "::error file={},title=ratchet no-weaken::{}",
+                            gh_escape(file, true),
+                            gh_escape(&format!("{} {} without a recorded reason", w.rule_id, w.what), false)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if json {
+        let doc = serde_json::json!({
+            "version": 1,
+            "mode": "ci",
+            "base": mb,
+            "head": head,
+            "files_changed": changes.files.len(),
+            "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
+            "weakenings": weakenings_json,
+            "summary": {
+                "enforce": enforce,
+                "warn": warn,
+                "shadow": shadow,
+                "undeclared_weakenings": undeclared,
+            },
+        });
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        let enforce_s = plural(enforce, "finding", "findings");
+        let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
+        let weaken_s = plural(undeclared, "undeclared weakening", "undeclared weakenings");
+        let weaken_part = if undeclared > 0 { style::err(&weaken_s) } else { weaken_s };
+        outln!("Result: {enforce_part} · {warn} warn · {shadow} shadow · {weaken_part}");
+    }
+    if enforce > 0 || undeclared > 0 {
+        return Ok(EXIT_FINDINGS);
+    }
+    if !unevaluated.is_empty() {
+        eprintln!(
+            "ratchet check: could not evaluate enforce rule(s) {}: their check type is not built in this version",
+            unevaluated.join(", ")
+        );
+        return Ok(EXIT_COULD_NOT_EVALUATE);
+    }
+    Ok(EXIT_CLEAN)
+}
+
+/// `ratchet check --staged`: staged changes only (for git pre-commit hooks).
+fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
+    let Some(loaded) = plan_io::load_plan(root)? else {
+        if json {
+            let doc = serde_json::json!({
+                "version": 1,
+                "mode": "staged",
+                "files_changed": 0,
+                "findings": [],
+                "summary": { "enforce": 0, "warn": 0, "shadow": 0 },
+            });
+            outln!("{}", serde_json::to_string_pretty(&doc)?);
+        } else {
+            outln!("ratchet check: no rules; nothing to check.");
+        }
+        return Ok(EXIT_CLEAN);
+    };
+    let changes = git::staged_changes(root, deadline)?;
+    let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
+    ratchet_core::types::sort_findings(&mut findings);
+    let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
+    let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
+    if json {
+        let doc = serde_json::json!({
+            "version": 1,
+            "mode": "staged",
+            "files_changed": changes.files.len(),
+            "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
+            "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
+        });
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        outln!(
+            "{} staged changes · {} · {} staged",
+            style::bold("ratchet check:"),
+            plural(loaded.plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
+            plural(changes.files.len(), "file", "files"),
+        );
+        print_findings(&findings, false);
+        let enforce_s = plural(enforce, "finding", "findings");
+        let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
+        outln!("Result: {enforce_part} · {warn} warn · {shadow} shadow");
+    }
+    Ok(if enforce > 0 { EXIT_FINDINGS } else { EXIT_CLEAN })
+}
+
+/// `ratchet check` without `--ci` or `--staged`: the working tree (and untracked files)
+/// against `--base` (default `HEAD`), with the rules in the working tree.
+fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant) -> Result<i32> {
+    let loaded = load(root)?;
+    let base = match base {
+        Some(b) => b.to_string(),
+        None => git::head(root, deadline)?.unwrap_or_default(),
+    };
+    let changes = git::session_changes(root, &base, None, deadline)?;
+    let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
+    ratchet_core::types::sort_findings(&mut findings);
+    let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
+    let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
+    if json {
+        let doc = serde_json::json!({
+            "version": 1,
+            "mode": "worktree",
+            "base": if base.is_empty() { None } else { Some(&base) },
+            "files_changed": changes.files.len(),
+            "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
+            "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
+        });
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        outln!(
+            "{} working tree against {} · {} · {} changed",
+            style::bold("ratchet check:"),
+            if base.is_empty() { "the empty tree" } else { short_rev(&base) },
+            plural(loaded.plan.rules_of(Kind::Artifact).count(), "artifact rule", "artifact rules"),
+            plural(changes.files.len(), "file", "files"),
+        );
+        print_findings(&findings, false);
+        let enforce_s = plural(enforce, "finding", "findings");
+        let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
+        outln!("Result: {enforce_part} · {warn} warn · {shadow} shadow");
+    }
+    Ok(if enforce > 0 { EXIT_FINDINGS } else { EXIT_CLEAN })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_candidates_prefer_the_explicit_revision() {
+        assert_eq!(base_candidates(Some("abc")), ["abc"]);
+        let inferred = base_candidates(None);
+        assert!(inferred.ends_with(&[
+            "origin/HEAD".to_string(),
+            "origin/main".into(),
+            "origin/master".into(),
+            "main".into(),
+            "master".into()
+        ]));
+    }
+
+    #[test]
+    fn github_escaping() {
+        assert_eq!(gh_escape("a,b:c\n50%", true), "a%2Cb%3Ac%0A50%25");
+        assert_eq!(gh_escape("a,b:c", false), "a,b:c");
+    }
+
+    #[test]
+    fn short_rev_only_shortens_full_hashes() {
+        assert_eq!(short_rev("0123456789abcdef0123456789abcdef01234567"), "0123456789ab");
+        assert_eq!(short_rev("origin/main"), "origin/main");
+    }
+}

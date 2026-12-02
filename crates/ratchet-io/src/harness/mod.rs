@@ -1,22 +1,24 @@
 //! Unified 9-harness adapter registry (`HarnessId`, `HarnessCapabilities`,
-//! `HarnessAdapter`).
+//! `HarnessAdapter`) and shared JSON hook-file engine (`json_store`).
 //!
 //! Dispatches hook sync, sandbox sync, removal, stamp/binary inspection, and
 //! repository marker detection uniformly across all 9 supported coding agent
 //! harnesses without duplicating per-harness match ladders in downstream
 //! crates (`ratchet-cli`, `ratchet-hook`, `ratchet-modeltest`).
 
+pub mod json_store;
+
 use std::fmt;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
-use ratchet_core::types::{HandlerSpec, HookEventName, Plan};
+use anyhow::{bail, Result};
+use ratchet_core::types::Plan;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
-use crate::{amp, antigravity, codex, copilot, cursor, gemini, opencode, paths, settings, state, windsurf};
+use crate::settings::SyncReport;
+use crate::{amp, antigravity, codex, copilot, cursor, gemini, opencode, paths, settings, windsurf};
+
+use json_store::file_has_shared_hooks;
 
 /// Every coding-agent harness supported by Ratchet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -225,6 +227,18 @@ impl HarnessId {
     pub fn has_shared_hooks(self, root: &Path) -> bool {
         adapter(self).has_shared_hooks(root)
     }
+
+    /// Re-syncs hooks while preserving committed `--shared` mode when active;
+    /// otherwise re-syncs local hooks via [`Self::sync_in`].
+    pub fn resync_preserving_mode(
+        self,
+        root: &Path,
+        plan: &Plan,
+        bin: &Path,
+        state_dir: &Path,
+    ) -> Result<Option<SyncReport>> {
+        adapter(self).resync_preserving_mode(root, plan, bin, state_dir)
+    }
 }
 
 impl fmt::Display for HarnessId {
@@ -259,6 +273,21 @@ pub trait HarnessAdapter: Sync {
     fn has_shared_hooks(&self, _root: &Path) -> bool {
         false
     }
+    /// Re-syncs hooks while preserving committed `--shared` mode when active:
+    /// calls `sync_shared` if `has_shared_hooks(root)` is true, else `sync_in`.
+    fn resync_preserving_mode(
+        &self,
+        root: &Path,
+        plan: &Plan,
+        bin: &Path,
+        state_dir: &Path,
+    ) -> Result<Option<SyncReport>> {
+        if self.has_shared_hooks(root) {
+            self.sync_shared(root, plan)
+        } else {
+            self.sync_in(root, plan, bin, state_dir).map(Some)
+        }
+    }
 }
 
 /// Returns the static adapter for `id`.
@@ -281,10 +310,6 @@ pub fn all() -> &'static [&'static dyn HarnessAdapter] {
     &ALL_ADAPTERS
 }
 
-// ---------------------------------------------------------------------------
-// Marker helper & shared JSON/sandbox helpers for Claude / Antigravity / Codex
-// ---------------------------------------------------------------------------
-
 fn detect_markers(root: &Path, markers: &[(&'static str, bool)]) -> Vec<&'static str> {
     let mut found = Vec::new();
     for &(marker, is_dir) in markers {
@@ -295,323 +320,6 @@ fn detect_markers(root: &Path, markers: &[(&'static str, bool)]) -> Vec<&'static
         }
     }
     found
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-fn read_json_object(path: &Path) -> Result<Option<(String, Value)>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let val = if text.trim().is_empty() {
-        Value::Object(Map::new())
-    } else {
-        serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?
-    };
-    if !val.is_object() {
-        bail!("{} is not a JSON object; fix or remove it", path.display());
-    }
-    Ok(Some((text, val)))
-}
-
-fn render_json(val: &Value) -> Result<String> {
-    let mut text = serde_json::to_string_pretty(val)?;
-    text.push('\n');
-    Ok(text)
-}
-
-fn json_contains_shared_hook(val: &Value) -> bool {
-    match val {
-        Value::String(s) => settings::is_shared_hook_command(s),
-        Value::Array(arr) => arr.iter().any(json_contains_shared_hook),
-        Value::Object(map) => map.values().any(json_contains_shared_hook),
-        _ => false,
-    }
-}
-
-fn file_has_shared_hooks(path: &Path) -> bool {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    read_json_object(&path)
-        .ok()
-        .flatten()
-        .is_some_and(|(_, doc)| json_contains_shared_hook(&doc))
-}
-
-fn claude_installed_binaries(root: &Path) -> Vec<String> {
-    let path = paths::settings_local_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let Ok(Some((_, doc))) = read_json_object(&path) else { return Vec::new() };
-    let Some(hooks) = doc.get("hooks").and_then(Value::as_object) else { return Vec::new() };
-    let mut out: Vec<String> = hooks
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|entry| entry.get("hooks")?.as_array())
-        .flatten()
-        .filter_map(|h| {
-            let args = h.get("args")?.as_array()?;
-            if h.get("type")?.as_str()? == "command"
-                && args.first()?.as_str()? == "hook"
-                && args.iter().any(|a| a.as_str() == Some("--stamp"))
-            {
-                h.get("command")?.as_str().map(str::to_owned)
-            } else {
-                None
-            }
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn claude_remove_in(root: &Path, state_dir: &Path) -> Result<bool> {
-    if state_dir == paths::state_dir(root) {
-        return settings::remove_hooks(root);
-    }
-    let path = paths::settings_local_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let Some((old_text, old_value)) = read_json_object(&path)? else { return Ok(false) };
-    let new_value = settings::strip_hooks_block(&old_value);
-    if new_value == old_value {
-        return Ok(false);
-    }
-    let marker = state_dir.join("settings-created");
-    let empty = new_value.as_object().is_some_and(Map::is_empty);
-    if empty && marker.exists() {
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        let _ = std::fs::remove_file(&marker);
-        let dir_marker = state_dir.join("settings-dir-created");
-        if dir_marker.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-            let _ = std::fs::remove_file(&dir_marker);
-        }
-        return Ok(true);
-    }
-    let backup = state_dir.join("settings.orig");
-    if let Ok(original) = std::fs::read_to_string(&backup) {
-        let original_value = if original.trim().is_empty() {
-            Some(Value::Object(Map::new()))
-        } else {
-            serde_json::from_str::<Value>(&original).ok()
-        };
-        if original_value.as_ref() == Some(&new_value) {
-            if original != old_text {
-                state::write_atomic(&path, original.as_bytes())?;
-            }
-            let _ = std::fs::remove_file(&backup);
-            return Ok(true);
-        }
-    }
-    let new_text = render_json(&new_value)?;
-    if new_text != old_text {
-        state::write_atomic(&path, new_text.as_bytes())?;
-    }
-    Ok(true)
-}
-
-fn claude_sync_for_sandbox(root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-    let mut report = settings::sync_hooks_in(root, plan, bin, state_dir)?;
-    let mut handlers = handlers_for(plan);
-    let already_sync_start = handlers
-        .iter()
-        .any(|h| h.event == HookEventName::SessionStart && !h.is_async);
-    if already_sync_start {
-        return Ok(report);
-    }
-    handlers.retain(|h| h.event != HookEventName::SessionStart);
-    handlers.push(HandlerSpec {
-        event: HookEventName::SessionStart,
-        matcher: None,
-        if_filter: None,
-        is_async: false,
-        timeout_secs: 2,
-    });
-    handlers.sort();
-    handlers.dedup();
-
-    let path = paths::settings_local_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let existing = read_json_object(&path)?;
-    let old_value = existing.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| json!({}));
-    if existing.is_none() {
-        let parent_missing = path.parent().is_some_and(|p| !p.exists());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if std::fs::create_dir_all(state_dir).is_ok() {
-            let _ = std::fs::write(state_dir.join("settings-created"), b"");
-            if parent_missing {
-                let _ = std::fs::write(state_dir.join("settings-dir-created"), b"");
-            }
-        }
-    }
-    let stamp = hook_stamp(plan);
-    let updated = settings::apply_hooks_block(&old_value, &handlers, &bin.to_string_lossy(), &stamp);
-    let new_text = render_json(&updated)?;
-    if existing.as_ref().map(|(t, _)| t.as_str()) != Some(new_text.as_str()) {
-        state::write_atomic(&path, new_text.as_bytes())?;
-        report.changed = true;
-    }
-    report.handlers = handlers.len();
-    report.sync_handlers = handlers.iter().filter(|h| !h.is_async).count();
-    Ok(report)
-}
-
-fn antigravity_remove_in(root: &Path, state_dir: &Path) -> Result<bool> {
-    if state_dir == paths::state_dir(root) {
-        return antigravity::remove_hooks(root);
-    }
-    let path = antigravity::hooks_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let Some((old_text, old_value)) = read_json_object(&path)? else { return Ok(false) };
-    if old_value.get(antigravity::HOOK_NAME).is_none() {
-        return Ok(false);
-    }
-    let new_value = antigravity::apply_entry(&old_value, None);
-    let marker = state_dir.join("agy-hooks-created");
-    if new_value.as_object().is_some_and(Map::is_empty) && marker.exists() {
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        let _ = std::fs::remove_file(&marker);
-        let dir_marker = state_dir.join("agy-hooks-dir-created");
-        if dir_marker.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-            let _ = std::fs::remove_file(&dir_marker);
-        }
-        return Ok(true);
-    }
-    let backup = state_dir.join("agy-hooks.orig");
-    if let Ok(original) = std::fs::read_to_string(&backup) {
-        let original_value = if original.trim().is_empty() {
-            Some(Value::Object(Map::new()))
-        } else {
-            serde_json::from_str::<Value>(&original).ok()
-        };
-        if original_value.as_ref() == Some(&new_value) {
-            if original != old_text {
-                state::write_atomic(&path, original.as_bytes())?;
-            }
-            let _ = std::fs::remove_file(&backup);
-            return Ok(true);
-        }
-    }
-    let new_text = render_json(&new_value)?;
-    if new_text != old_text {
-        state::write_atomic(&path, new_text.as_bytes())?;
-    }
-    Ok(true)
-}
-
-fn antigravity_sync_for_sandbox(root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-    let mut report = antigravity::sync_hooks_in(root, plan, bin, state_dir)?;
-    let path = antigravity::hooks_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let existing = read_json_object(&path)?;
-    let mut doc = existing.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| json!({}));
-    if existing.is_none() {
-        let parent_missing = path.parent().is_some_and(|p| !p.exists());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if std::fs::create_dir_all(state_dir).is_ok() {
-            let _ = std::fs::write(state_dir.join("agy-hooks-created"), b"");
-            if parent_missing {
-                let _ = std::fs::write(state_dir.join("agy-hooks-dir-created"), b"");
-            }
-        }
-    }
-    let needs_start = doc
-        .get(antigravity::HOOK_NAME)
-        .and_then(|r| r.get("SessionStart"))
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    if !needs_start {
-        return Ok(report);
-    }
-    let stamp = hook_stamp(plan);
-    let cmd = format!(
-        "{} hook SessionStart --harness {} --stamp {stamp}",
-        sh_quote(&bin.to_string_lossy()),
-        antigravity::HARNESS_ARG
-    );
-    if let Some(root_map) = doc.as_object_mut() {
-        let entry = root_map
-            .entry(antigravity::HOOK_NAME.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !entry.is_object() {
-            *entry = Value::Object(Map::new());
-        }
-        if let Some(entry_map) = entry.as_object_mut() {
-            entry_map.insert("SessionStart".to_owned(), json!([{ "command": cmd, "timeout": 5 }]));
-        }
-    }
-    let new_text = render_json(&doc)?;
-    state::write_atomic(&path, new_text.as_bytes())?;
-    report.changed = true;
-    report.handlers += 1;
-    report.sync_handlers += 1;
-    Ok(report)
-}
-
-fn codex_sync_for_sandbox(root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-    let mut report = codex::sync_in(root, plan, bin, state_dir)?;
-    let path = codex::hooks_path(root);
-    let path = path.canonicalize().unwrap_or(path);
-    let existing = read_json_object(&path)?;
-    let mut doc = existing.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| json!({}));
-    if existing.is_none() {
-        let parent_missing = path.parent().is_some_and(|p| !p.exists());
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if std::fs::create_dir_all(state_dir).is_ok() {
-            let _ = std::fs::write(state_dir.join("codex-hooks-created"), b"");
-            if parent_missing {
-                let _ = std::fs::write(state_dir.join("codex-hooks-dir-created"), b"");
-            }
-        }
-    }
-    let needs_start = doc
-        .get("hooks")
-        .and_then(|h| h.get("SessionStart"))
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    if !needs_start {
-        return Ok(report);
-    }
-    let stamp = hook_stamp(plan);
-    let cmd = format!(
-        "{} hook SessionStart --harness {} --stamp {stamp}",
-        sh_quote(&bin.to_string_lossy()),
-        codex::HARNESS_ARG
-    );
-    if let Some(root_map) = doc.as_object_mut() {
-        let hooks = root_map.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
-        if !hooks.is_object() {
-            *hooks = Value::Object(Map::new());
-        }
-        if let Some(hooks_map) = hooks.as_object_mut() {
-            hooks_map.insert(
-                "SessionStart".to_owned(),
-                json!([{ "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }] }]),
-            );
-        }
-    }
-    let new_text = render_json(&doc)?;
-    state::write_atomic(&path, new_text.as_bytes())?;
-    report.changed = true;
-    report.handlers += 1;
-    report.sync_handlers += 1;
-    Ok(report)
 }
 
 // ---------------------------------------------------------------------------
@@ -677,19 +385,19 @@ impl HarnessAdapter for ClaudeAdapter {
         settings::sync_hooks_in(root, plan, bin, state_dir)
     }
     fn sync_for_sandbox(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-        claude_sync_for_sandbox(root, plan, bin, state_dir)
+        settings::sync_for_sandbox(root, plan, bin, state_dir)
     }
     fn remove_in(&self, root: &Path, state_dir: &Path) -> Result<bool> {
-        claude_remove_in(root, state_dir)
+        settings::remove_hooks_in(root, state_dir)
     }
     fn stamp(&self, root: &Path) -> Result<Option<String>> {
         settings::installed_stamp(root)
     }
     fn installed_binaries(&self, root: &Path) -> Vec<String> {
-        claude_installed_binaries(root)
+        settings::installed_binaries(root)
     }
     fn created_by_ratchet(&self, root: &Path) -> bool {
-        paths::state_dir(root).join("settings-created").exists()
+        paths::state_dir(root).join(settings::CREATED_MARKER).exists()
     }
     fn shared_hooks_rel_path(&self) -> Option<&'static str> {
         Some(settings::SETTINGS_SHARED_FILE)
@@ -715,10 +423,10 @@ impl HarnessAdapter for AntigravityAdapter {
         antigravity::sync_hooks_in(root, plan, bin, state_dir)
     }
     fn sync_for_sandbox(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-        antigravity_sync_for_sandbox(root, plan, bin, state_dir)
+        antigravity::sync_for_sandbox(root, plan, bin, state_dir)
     }
     fn remove_in(&self, root: &Path, state_dir: &Path) -> Result<bool> {
-        antigravity_remove_in(root, state_dir)
+        antigravity::remove_hooks_in(root, state_dir)
     }
     fn stamp(&self, root: &Path) -> Result<Option<String>> {
         antigravity::installed_stamp(root)
@@ -744,7 +452,7 @@ impl HarnessAdapter for CodexAdapter {
         codex::sync_in(root, plan, bin, state_dir)
     }
     fn sync_for_sandbox(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
-        codex_sync_for_sandbox(root, plan, bin, state_dir)
+        codex::sync_for_sandbox(root, plan, bin, state_dir)
     }
     fn remove_in(&self, root: &Path, state_dir: &Path) -> Result<bool> {
         codex::remove_in(root, state_dir)
@@ -757,6 +465,9 @@ impl HarnessAdapter for CodexAdapter {
     }
     fn created_by_ratchet(&self, root: &Path) -> bool {
         codex::created_by_ratchet(root)
+    }
+    fn post_sync_note(&self) -> Option<&'static str> {
+        Some(codex::POST_SYNC_NOTE)
     }
     fn shared_hooks_rel_path(&self) -> Option<&'static str> {
         Some(codex::HOOKS_PATH)
@@ -994,6 +705,7 @@ pub fn hooks_path(id: HarnessId, root: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::plan::plan_from_bytes;
+    use crate::settings::hook_stamp;
     use crate::testutil::temp_dir;
 
     const SAMPLE_YAML: &str = r#"ratchet: 1
@@ -1206,5 +918,48 @@ checks:
                 }
             }
         }
+    }
+
+    #[test]
+    fn resync_preserving_mode_keeps_shared_and_updates_local() {
+        let plan1 = sample_plan();
+        let plan2 = plan_from_bytes(
+            SAMPLE_YAML.replace("level: enforce", "level: warn").as_bytes(),
+            &|_| None,
+        )
+        .unwrap()
+        .plan;
+        let stamp2 = hook_stamp(&plan2);
+        let bin = Path::new("/abs/bin/ratchet");
+
+        for id in [HarnessId::Claude, HarnessId::Codex, HarnessId::Cursor, HarnessId::Gemini, HarnessId::Windsurf] {
+            let root = temp_dir(&format!("harness-resync-shared-{}", id.as_str()));
+            let state = temp_dir(&format!("harness-resync-state-{}", id.as_str()));
+            id.sync_shared(&root, &plan1).unwrap().unwrap();
+            assert!(id.has_shared_hooks(&root));
+
+            // Re-syncing with an updated plan must preserve shared mode and never write local binary paths.
+            let rep = id.resync_preserving_mode(&root, &plan2, bin, &state).unwrap().unwrap();
+            assert!(rep.changed, "{id}: expected shared resync to update stamp");
+            assert_eq!(rep.stamp, stamp2);
+            assert!(id.has_shared_hooks(&root), "{id}: shared mode must be preserved");
+            assert!(id.installed_binaries(&root).is_empty(), "{id}: must not overwrite shared hooks with local binary");
+            if id == HarnessId::Claude {
+                assert!(!root.join(paths::SETTINGS_LOCAL_FILE).exists(), "Claude shared resync must not create settings.local.json");
+            }
+        }
+
+        // Local hooks stay local.
+        let root = temp_dir("harness-resync-local");
+        let state = temp_dir("harness-resync-local-state");
+        HarnessId::Codex.sync_in(&root, &plan1, bin, &state).unwrap();
+        let rep = HarnessId::Codex.resync_preserving_mode(&root, &plan2, bin, &state).unwrap().unwrap();
+        assert!(rep.changed);
+        assert_eq!(rep.stamp, stamp2);
+        assert!(!HarnessId::Codex.has_shared_hooks(&root));
+        assert_eq!(HarnessId::Codex.installed_binaries(&root), vec!["/abs/bin/ratchet".to_owned()]);
+
+        // CodexAdapter exposes its post_sync_note.
+        assert_eq!(HarnessId::Codex.post_sync_note(), Some(codex::POST_SYNC_NOTE));
     }
 }

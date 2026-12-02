@@ -98,7 +98,7 @@ pub fn weakenings(base: &Plan, head: Option<&Plan>) -> Vec<Weakening> {
             report(String::from("fixture removed"));
         }
     }
-    out.sort();
+    out.sort_unstable();
     out
 }
 

@@ -464,7 +464,7 @@ pub fn compile_file(file: &SkillFile) -> Compiled {
             Err(errors) => out.diagnostics.extend(errors),
         }
     }
-    out.diagnostics.sort();
+    out.diagnostics.sort_unstable();
     out
 }
 
@@ -1117,7 +1117,7 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
         }
     }
     let (Some(id), Some(shape), true) = (id, shape, errors.is_empty()) else {
-        errors.sort();
+        errors.sort_unstable();
         return Err(errors);
     };
     let quote = quote_for(file, block).unwrap_or_else(|| id.clone());
@@ -1180,7 +1180,7 @@ fn compile_yaml_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<D
                 };
                 out.push(e001(path, pos, problem.message));
             }
-            out.sort();
+            out.sort_unstable();
             return Err(out);
         }
     };
@@ -1253,7 +1253,7 @@ pub fn compile_scenario(file: &SkillFile, block: &Block, section_rules: &[String
         },
     };
     if !errors.is_empty() {
-        errors.sort();
+        errors.sort_unstable();
         return Err(errors);
     }
     Ok(Scenario {
@@ -2061,7 +2061,7 @@ pub fn insert_rule_blocks(text: &str, insertions: &[(u32, String)]) -> Result<St
     }
 
     // Apply bottom-up so earlier insertions do not shift indices.
-    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
+    edits.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     for (insert_idx, blocks) in edits {
         if insert_idx > 0 {
             let prev = &mut lines[insert_idx - 1];

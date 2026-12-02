@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use regex::{Regex, RegexBuilder};
 
+use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::render;
 use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
@@ -600,7 +600,7 @@ impl<'a> PrefilterParser<'a> {
         // Deduplicate and drop any literal that already contains a shorter
         // literal in the same disjunction (e.g. `--force-with-lease` is
         // subsumed by `--force`).
-        all_lits.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        all_lits.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
         all_lits.dedup();
         let mut kept: Vec<String> = Vec::with_capacity(all_lits.len());
         for lit in all_lits {
@@ -1107,112 +1107,37 @@ fn env_prefix(cmd: &SimpleCommand) -> String {
     s
 }
 
-fn glob(pattern: &str) -> Option<GlobMatcher> {
+fn glob(pattern: &str) -> Option<FastGlob> {
     let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
-    GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|g| g.compile_matcher())
+    FastGlob::new(pattern).ok()
 }
 
 fn normalize_path(path: &str) -> &str {
-    let mut p = path;
-    while let Some(rest) = p.strip_prefix("./") {
-        p = rest;
-    }
-    p
+    strip_dot_slash(path)
 }
 
-/// Fast-path representation for common path-write globs (`pnpm-lock.yaml`,
-/// `**/pnpm-lock.yaml`, `**/.env*`, `**/*.gen.ts`) that avoids compiling a
-/// regex automaton on the hot `PreToolUse` path while preserving exact
-/// `globset` (`literal_separator(true)`) semantics.
-enum FastGlob {
-    Exact(String),
-    Prefix(String),
-    AnyDirExact(String),
-    AnyDirPrefix(String),
-    AnyDirSuffix(String),
-}
-
-impl FastGlob {
-    fn parse(pattern: &str) -> Option<FastGlob> {
-        if pattern.contains(['\\', '?', '[', ']', '{', '}']) {
-            return None;
-        }
-        if !pattern.contains('*') {
-            return Some(FastGlob::Exact(pattern.to_owned()));
-        }
-        if !pattern.contains('/') {
-            if let Some(prefix) = pattern.strip_suffix('*') {
-                if !prefix.is_empty() && !prefix.contains('*') {
-                    return Some(FastGlob::Prefix(prefix.to_owned()));
-                }
-            }
-        }
-        let rest = pattern.strip_prefix("**/")?;
-        if rest.is_empty() || rest.contains('/') {
-            return None;
-        }
-        if !rest.contains('*') {
-            return Some(FastGlob::AnyDirExact(rest.to_owned()));
-        }
-        if let Some(prefix) = rest.strip_suffix('*') {
-            if !prefix.is_empty() && !prefix.contains('*') {
-                return Some(FastGlob::AnyDirPrefix(prefix.to_owned()));
-            }
-        }
-        if let Some(suffix) = rest.strip_prefix('*') {
-            if !suffix.is_empty() && !suffix.contains('*') {
-                return Some(FastGlob::AnyDirSuffix(suffix.to_owned()));
-            }
-        }
-        None
-    }
-
-    fn is_match(&self, path: &str) -> bool {
-        match self {
-            FastGlob::Exact(exact) => path == exact,
-            FastGlob::Prefix(prefix) => {
-                path.strip_prefix(prefix.as_str()).is_some_and(|rest| !rest.contains('/'))
-            }
-            FastGlob::AnyDirExact(name) => path.rsplit('/').next().is_some_and(|b| !b.is_empty() && b == name),
-            FastGlob::AnyDirPrefix(prefix) => path.rsplit('/').next().is_some_and(|b| b.starts_with(prefix)),
-            FastGlob::AnyDirSuffix(suffix) => path.rsplit('/').next().is_some_and(|b| b.ends_with(suffix)),
-        }
-    }
-}
-
-/// Compiled glob collection using fast basename/exact checks plus a single
-/// `GlobSet` for general patterns.
+/// Compiled glob collection backed by zero-dep [`FastGlob`] matchers.
 struct GlobList {
-    fast: Vec<FastGlob>,
-    slow: Option<GlobSet>,
+    set: GlobSet,
 }
 
 impl GlobList {
     /// Compiles every glob; `None` when any glob is invalid.
     fn new(patterns: &[String]) -> Option<GlobList> {
-        let mut fast = Vec::new();
-        let mut builder = GlobSetBuilder::new();
-        let mut has_slow = false;
+        let mut globs = Vec::with_capacity(patterns.len());
         for raw in patterns {
             let p = raw.strip_prefix("./").unwrap_or(raw);
-            if let Some(fg) = FastGlob::parse(p) {
-                fast.push(fg);
-            } else {
-                let g = GlobBuilder::new(p).literal_separator(true).build().ok()?;
-                builder.add(g);
-                has_slow = true;
-            }
+            globs.push(FastGlob::new(p).ok()?);
         }
-        let slow = if has_slow { Some(builder.build().ok()?) } else { None };
-        Some(GlobList { fast, slow })
+        Some(GlobList { set: GlobSet::from_globs(globs) })
     }
 
     fn is_empty(&self) -> bool {
-        self.fast.is_empty() && self.slow.is_none()
+        self.set.is_empty()
     }
 
     fn is_match(&self, path: &str) -> bool {
-        self.fast.iter().any(|g| g.is_match(path)) || self.slow.as_ref().is_some_and(|s| s.is_match(path))
+        self.set.is_match(path)
     }
 }
 
@@ -2225,13 +2150,13 @@ pub fn decide_command_action(
             .unwrap_or(usize::MAX)
     };
     let mut enforce: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Enforce).collect();
-    enforce.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    enforce.sort_unstable_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
     enforce.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
     if !enforce.is_empty() {
         return Decision::Deny { reason: render::render_deny_all(&enforce) };
     }
     let mut ask: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Ask).collect();
-    ask.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    ask.sort_unstable_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
     ask.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
     if !ask.is_empty() {
         return Decision::Ask { reason: render::render_ask_all(&ask) };
@@ -2347,7 +2272,7 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             handlers.extend(patterns.into_iter().map(|(filter, all_shadow)| spec(filter, all_shadow)));
         }
     }
-    handlers.sort();
+    handlers.sort_unstable();
     handlers.dedup();
     handlers
 }

@@ -8,6 +8,7 @@ mod catalogue;
 mod commands;
 mod detect;
 mod lint;
+mod style;
 mod update;
 
 use std::path::PathBuf;
@@ -28,6 +29,9 @@ use clap::{Parser, Subcommand};
         6. ratchet approve [cmd]                                Allow one blocked command once without disabling the rule"
 )]
 struct Cli {
+    /// When to colorize output: auto (TTY), always, or never.
+    #[arg(long, global = true, value_enum, default_value_t = style::ColorChoice::Auto, value_name = "WHEN")]
+    color: style::ColorChoice,
     #[command(subcommand)]
     command: Command,
 }
@@ -61,12 +65,12 @@ pub(crate) enum CiAction {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Detect guidance and toolchain, propose checks (enforced by default; use --level warn|shadow to downgrade), and install hooks.
+    /// Detect guidance and toolchain, propose checks (enforced by default; use --level ask|warn|shadow to downgrade), and install hooks.
     Init {
         /// Accept all proposals without asking (non-interactive).
         #[arg(long)]
         yes: bool,
-        /// Starting level for proposed checks: enforce (default), warn, or shadow.
+        /// Starting level for proposed checks: enforce (default), ask, warn, or shadow.
         #[arg(long, value_name = "LEVEL")]
         level: Option<String>,
         /// Write proposed rules inline as ```rule blocks in their source guidance files.
@@ -97,7 +101,7 @@ enum Command {
     },
     /// Turnkey 1-command onboarding: audit, install rules (enforced by default), sync hooks, and run fixture self-test.
     Setup {
-        /// Starting level for installed rules: enforce (default), warn, or shadow.
+        /// Starting level for installed rules: enforce (default), ask, warn, or shadow.
         #[arg(long, value_name = "LEVEL")]
         level: Option<String>,
         /// Write proposed rules inline as ```rule blocks in their source guidance files.
@@ -129,7 +133,7 @@ enum Command {
         /// Explicit path to the ratchet binary to write into harness hooks.
         #[arg(long, value_name = "PATH", conflicts_with = "shared")]
         bin: Option<PathBuf>,
-        /// Write team-shared Claude Code hooks into `.claude/settings.json` with a graceful fallback when `ratchet` is not installed.
+        /// Write team-shared hooks with a graceful fallback when `ratchet` is not installed (supported: claude, cursor, codex, windsurf, gemini).
         #[arg(long)]
         shared: bool,
     },
@@ -152,7 +156,7 @@ enum Command {
         /// List available starter packs.
         #[arg(long)]
         list: bool,
-        /// Starting level for added checks: enforce (default), warn, or shadow.
+        /// Starting level for added checks: enforce (default), ask, warn, or shadow.
         #[arg(long, value_name = "LEVEL")]
         level: Option<String>,
         /// Append rules inline as ```rule blocks to FILE (default: existing CLAUDE.md/AGENTS.md/GEMINI.md).
@@ -176,7 +180,7 @@ enum Command {
         /// Print a compact, pipe-ready LLM prompt from unchecked guidance claims (pipe into an agent, then `ratchet propose --stdin`).
         #[arg(long, conflicts_with_all = ["stdin", "file"])]
         prompt: bool,
-        /// Starting level for accepted rules: enforce (default), warn, or shadow.
+        /// Starting level for accepted rules: enforce (default), ask, warn, or shadow.
         #[arg(long, value_name = "LEVEL")]
         level: Option<String>,
         /// Insert accepted rules inline as ```rule blocks into their source markdown files.
@@ -216,7 +220,7 @@ enum Command {
         #[arg(value_name = "COMMAND", trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Raise a check's level (shadow -> warn -> enforce).
+    /// Raise a check's level (shadow -> warn -> ask -> enforce).
     Promote {
         /// Check id to promote (omit when using --suggested).
         id: Option<String>,
@@ -286,6 +290,12 @@ enum Command {
         /// Filter events to one rule id.
         #[arg(long, value_name = "ID")]
         rule: Option<String>,
+        /// Filter events by kind: violation, ask, warn, shadow, approved, dispute, fail-open, deferral, or slow-hook.
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        /// Only show events within this window (e.g. 30m, 24h, 7d).
+        #[arg(long, value_name = "DURATION")]
+        since: Option<String>,
         /// Maximum number of events to show (newest first).
         #[arg(long, value_name = "N", default_value_t = 50)]
         limit: usize,
@@ -401,8 +411,8 @@ enum Command {
         /// Keep the sandboxes and print their paths.
         #[arg(long, requires = "models")]
         keep: bool,
-        /// Print the report (or --list-models catalog) as JSON.
-        #[arg(long, requires = "model_mode")]
+        /// Print fixture results, model-test report, or --list-models catalog as JSON.
+        #[arg(long)]
         json: bool,
     },
     /// Evaluate artifact rules over a commit range, working tree, or staged changes.
@@ -440,6 +450,7 @@ pub fn main_entry() {
     }
 
     let cli = Cli::parse();
+    style::set_color_choice(cli.color);
     let code = match commands::run(cli.command) {
         Ok(code) => code,
         Err(err) => {
@@ -479,6 +490,12 @@ mod tests {
             Command::Test { models, list_models, runs, enforce, .. } => {
                 assert!(models.is_empty() && !list_models && !enforce);
                 assert_eq!(runs, ratchet_modeltest::DEFAULT_RUNS);
+            }
+            _ => panic!("not test"),
+        }
+        match parse(&["test", "--json"]).unwrap().command {
+            Command::Test { models, list_models, json, .. } => {
+                assert!(models.is_empty() && !list_models && json);
             }
             _ => panic!("not test"),
         }
@@ -618,14 +635,20 @@ mod tests {
             }
             _ => panic!("not promote"),
         }
-        match parse(&["log", "--rule", "pnpm-only", "--limit", "10", "--json"]).unwrap().command {
-            Command::Log { rule, limit, json } => {
+        match parse(&["log", "--rule", "pnpm-only", "--kind", "slow-hook", "--since", "24h", "--limit", "10", "--json"]).unwrap().command {
+            Command::Log { rule, kind, since, limit, json } => {
                 assert_eq!(rule.as_deref(), Some("pnpm-only"));
+                assert_eq!(kind.as_deref(), Some("slow-hook"));
+                assert_eq!(since.as_deref(), Some("24h"));
                 assert_eq!(limit, 10);
                 assert!(json);
             }
             _ => panic!("not log"),
         }
+        let colored = parse(&["--color", "always", "status"]).unwrap();
+        assert_eq!(colored.color, style::ColorChoice::Always);
+        let uncolored = parse(&["status", "--color", "never"]).unwrap();
+        assert_eq!(uncolored.color, style::ColorChoice::Never);
         match parse(&["check", "--staged", "--json"]).unwrap().command {
             Command::Check { ci, staged, json, .. } => assert!(!ci && staged && json),
             _ => panic!("not check"),

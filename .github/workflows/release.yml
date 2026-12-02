@@ -18,8 +18,52 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: Verify tag version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.crates_tag || github.ref_name }}
+
+      - name: Verify release tag matches Cargo.toml workspace version
+        env:
+          RELEASE_TAG: ${{ inputs.crates_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
+          python3 - "$TAG" <<'PY'
+          import sys, tomllib
+
+          tag = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+
+          version = data["workspace"]["package"]["version"]
+          expected_tag = f"v{version}"
+          if tag != expected_tag:
+              print(
+                  f"ERROR: release tag '{tag}' does not match Cargo.toml [workspace.package] version '{version}' (expected '{expected_tag}')",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          for name, spec in data.get("workspace", {}).get("dependencies", {}).items():
+              if isinstance(spec, dict) and str(spec.get("path", "")).startswith("crates/"):
+                  dep_ver = spec.get("version")
+                  if dep_ver != version:
+                      print(
+                          f"ERROR: workspace dependency '{name}' version '{dep_ver}' does not match workspace version '{version}'",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+
+          print(f"Verified release tag '{tag}' matches Cargo.toml [workspace.package] version '{version}'.")
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: preflight
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -147,8 +191,8 @@ jobs:
 
   crates:
     name: Publish to crates.io
-    needs: publish
-    if: always() && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
+    needs: [preflight, publish]
+    if: always() && needs.preflight.result == 'success' && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -162,11 +206,58 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          set -euo pipefail
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
             echo "CARGO_REGISTRY_TOKEN not set; skipping crates.io publish."
             exit 0
           fi
-          for crate in ratchet-rules-core ratchet-shell ratchet-syntax ratchet-io ratchet-hook ratchet-modeltest ratchet-cli; do
-            cargo publish -p "$crate" --locked || true
-            sleep 20
+
+          crates=(
+            ratchet-rules-core
+            ratchet-shell
+            ratchet-syntax
+            ratchet-io
+            ratchet-hook
+            ratchet-modeltest
+            ratchet-cli
+          )
+          backoff_delays=(15 25 35 45 60)
+
+          for i in "${!crates[@]}"; do
+            crate="${crates[$i]}"
+            echo "=== Publishing ${crate} ==="
+            attempt=1
+            max_attempts=$((${#backoff_delays[@]} + 1))
+
+            while true; do
+              set +e
+              output="$(cargo publish -p "$crate" --locked 2>&1)"
+              rc=$?
+              set -e
+              printf '%s\n' "$output"
+
+              if [ "$rc" -eq 0 ]; then
+                echo "Published ${crate}."
+                if [ "$i" -lt $((${#crates[@]} - 1)) ]; then
+                  sleep 15
+                fi
+                break
+              fi
+
+              if printf '%s\n' "$output" | grep -Eiq 'already uploaded|already exists'; then
+                echo "${crate} is already published on crates.io; skipping."
+                break
+              fi
+
+              if [ "$attempt" -lt "$max_attempts" ] && printf '%s\n' "$output" | grep -Eiq 'failed to select a version|no matching package named|could not find .* in registry'; then
+                delay="${backoff_delays[$((attempt - 1))]}"
+                echo "Index propagation lag detected for ${crate} (attempt ${attempt}/${max_attempts}); retrying in ${delay}s..." >&2
+                sleep "$delay"
+                attempt=$((attempt + 1))
+                continue
+              fi
+
+              echo "ERROR: cargo publish failed for ${crate} (exit ${rc})." >&2
+              exit "$rc"
+            done
           done

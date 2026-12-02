@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex::Regex;
 
+use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::render::{render_template, sanitize, truncate_bytes};
 use crate::types::{
     sort_findings, ArtifactCheck, ChangeSet, DiffCheck, DiffFixture, FileChange, FileStatus, Finding, Kind,
@@ -18,35 +18,35 @@ const MAX_OBSERVED_BYTES: usize = 160;
 /// Compiles globs with `literal_separator(true)`; invalid globs are dropped
 /// (they match nothing).
 pub(crate) fn compile_globs(globs: &[String]) -> GlobSet {
-    let mut builder = GlobSetBuilder::new();
-    for glob in globs {
-        if let Ok(g) = GlobBuilder::new(glob).literal_separator(true).build() {
-            builder.add(g);
-        }
-    }
-    builder.build().unwrap_or_else(|_| GlobSet::empty())
+    GlobSet::compile_lossy(globs)
 }
 
 fn normalise(path: &str) -> &str {
-    path.strip_prefix("./").unwrap_or(path)
+    strip_dot_slash(path)
 }
 
-/// A compiled `Scope`.
-pub(crate) struct ScopeMatcher {
+/// A precompiled `Scope` matcher ready for repeated checks across many paths.
+#[derive(Debug, Clone)]
+pub struct ScopeMatcher {
     /// `None` when `paths` is empty: every path is included.
     include: Option<GlobSet>,
     exclude: GlobSet,
 }
 
 impl ScopeMatcher {
-    pub(crate) fn new(paths: &[String], exclude: &[String]) -> ScopeMatcher {
+    pub fn new(paths: &[String], exclude: &[String]) -> ScopeMatcher {
         ScopeMatcher {
             include: if paths.is_empty() { None } else { Some(compile_globs(paths)) },
             exclude: compile_globs(exclude),
         }
     }
 
-    pub(crate) fn matches(&self, path: &str) -> bool {
+    /// Precompiles `scope` for repeated matching across multiple paths.
+    pub fn from_scope(scope: &Scope) -> ScopeMatcher {
+        ScopeMatcher::new(&scope.paths, &scope.exclude)
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
         let path = normalise(path);
         self.include.as_ref().is_none_or(|set| set.is_match(path)) && !self.exclude.is_match(path)
     }
@@ -54,15 +54,22 @@ impl ScopeMatcher {
 
 /// True when the repo-relative `path` is inside `scope`: matches any
 /// `paths` glob (or `paths` is empty) and no `exclude` glob. Globs use
-/// globset with `literal_separator(true)`; an invalid glob matches nothing.
+/// `literal_separator(true)`; an invalid glob matches nothing.
+///
+/// Short-circuits on include/exclude patterns without precompiling unused
+/// globs; use [`ScopeMatcher::from_scope`] when checking many files against
+/// the same scope.
 pub fn scope_matches(scope: &Scope, path: &str) -> bool {
-    ScopeMatcher::new(&scope.paths, &scope.exclude).matches(path)
+    let path = normalise(path);
+    let included = scope.paths.is_empty() || scope.paths.iter().any(|g| FastGlob::matches_pattern(g, path));
+    included && !scope.exclude.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
 
 /// True when `path` matches any of `globs` (same glob semantics as
 /// `scope_matches`; an empty list matches nothing).
 pub fn any_glob_matches(globs: &[String], path: &str) -> bool {
-    !globs.is_empty() && compile_globs(globs).is_match(normalise(path))
+    let path = normalise(path);
+    globs.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
 
 /// True when `line` is a pure comment line (`//`, `/*`, `*`, or `#` —

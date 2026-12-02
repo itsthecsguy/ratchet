@@ -194,6 +194,7 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
             .unwrap_or_else(|| transcript::default_transcript_dirs(root));
         if !dirs.is_empty() {
             let scan = transcript::scan_dirs(&dirs, transcript::MAX_TOTAL_BYTES);
+            let canon_root = paths::canonical_root(root);
             report.sessions_scanned = scan.sessions_scanned;
             report.actions_scanned = scan.actions.len();
             for act in &scan.actions {
@@ -221,7 +222,7 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
                         // As the hook judges it: the typed path and what it
                         // resolves to through symlinks today, one hit per rule.
                         let mut seen: Vec<String> = Vec::new();
-                        for rel in paths::repo_relative_targets(root, root, file_path) {
+                        for rel in paths::repo_relative_targets_with_canon(root, canon_root.as_deref(), root, file_path) {
                             for finding in compiled_actions.evaluate_write(tool, &rel) {
                                 if seen.contains(&finding.rule_id) {
                                     continue;

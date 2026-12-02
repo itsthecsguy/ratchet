@@ -4,6 +4,7 @@
 //! replaced, backticks inside quoted commands are escaped, and every message
 //! is cut to its byte cap on a UTF-8 boundary.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, STOP_MAX_BYTES};
@@ -66,15 +67,26 @@ pub fn truncate_bytes(s: &str, max: usize) -> String {
 }
 
 /// `source:line` with a long source path shortened to its file name (e.g.
-/// `SKILL.md:9`); just the source when the line is unknown.
+/// `SKILL.md:9`); just the source when the line is unknown. Personal paths
+/// starting with `~/` (or `~\`) preserve a `~/…/` (or `~/`) indicator so
+/// user-level rule provenance stays visible.
 pub fn source_ref(source: &str, line: Option<u32>) -> String {
     let clean = sanitize(source);
-    let short = if clean.len() > 24 {
-        clean.rsplit('/').find(|part| !part.is_empty()).unwrap_or(clean.as_str())
+    let shortened: Cow<'_, str> = if clean.len() > 24 {
+        let file = clean.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(clean.as_str());
+        if let Some(rest) = clean.strip_prefix("~/").or_else(|| clean.strip_prefix("~\\")) {
+            if rest.contains(['/', '\\']) {
+                Cow::Owned(format!("~/…/{file}"))
+            } else {
+                Cow::Owned(format!("~/{file}"))
+            }
+        } else {
+            Cow::Borrowed(file)
+        }
     } else {
-        clean.as_str()
+        Cow::Borrowed(clean.as_str())
     };
-    let short = truncate_bytes(short, MAX_REF_BYTES - 11);
+    let short = truncate_bytes(&shortened, MAX_REF_BYTES - 11);
     match line {
         Some(n) => format!("{short}:{n}"),
         None => short,
@@ -148,7 +160,7 @@ fn headline_and_fix(finding: &Finding) -> (String, Option<String>) {
 /// keep their length, the long ones split what is left evenly.
 fn water_fill(lens: &[usize], budget: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lens.len()).collect();
-    order.sort_by_key(|&i| (lens[i], i));
+    order.sort_unstable_by_key(|&i| (lens[i], i));
     let mut out = vec![0; lens.len()];
     let mut remaining = budget;
     for (n, &i) in order.iter().enumerate() {
@@ -430,8 +442,8 @@ fn shorten_path(path: &str, max: usize) -> String {
     if path.len() <= max {
         return path.to_owned();
     }
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let first = path.split('/').next().unwrap_or("");
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let first = path.split(['/', '\\']).next().unwrap_or("");
     let keep_tail = |s: &str, max: usize| {
         if s.len() <= max {
             return s.to_owned();
@@ -636,6 +648,19 @@ pub fn render_replaced_line(count: usize, detail: &str) -> String {
     }
 }
 
+/// The once-per-session line for locked personal rules (`locked: true`) that
+/// overrode a colliding repository rule with the same id. `first` is the
+/// first of them; its file paths come from the repository, so it is
+/// sanitized and cut.
+pub fn render_locked_line(count: usize, first: &str) -> String {
+    let detail = truncate_bytes(&sanitize(first), 200);
+    if count == 1 {
+        format!("ratchet: 1 locked personal rule overrides a repository rule here ({detail}). Run ratchet status.")
+    } else {
+        format!("ratchet: {count} locked personal rules override repository rules here ({detail}). Run ratchet status.")
+    }
+}
+
 /// The once-per-session label:
 /// `ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.`
 /// (`1 check` in the singular.)
@@ -689,6 +714,10 @@ mod tests {
     #[test]
     fn source_ref_shortens_long_paths() {
         assert_eq!(source_ref(".claude/skills/ts-service/SKILL.md", Some(9)), "SKILL.md:9");
+        assert_eq!(source_ref(r".claude\skills\ts-service\SKILL.md", Some(9)), "SKILL.md:9");
+        assert_eq!(source_ref("~/.config/ratchet/rules.md", Some(6)), "~/…/rules.md:6");
+        assert_eq!(source_ref(r"~\.config\ratchet\rules.md", Some(6)), "~/…/rules.md:6");
+        assert_eq!(source_ref("~/rules.md", Some(6)), "~/rules.md:6");
         assert_eq!(source_ref("AGENTS.md", Some(14)), "AGENTS.md:14");
         assert_eq!(source_ref("AGENTS.md", None), "AGENTS.md");
     }
@@ -792,6 +821,7 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
 
         assert_eq!(shorten_path("a/b/c.ts", 48), "a/b/c.ts");
         assert_eq!(shorten_path(&format!("services/{}/invoice.ts", "x".repeat(80)), 30), "services/…/invoice.ts");
+        assert_eq!(shorten_path(&format!(r"services\{}\invoice.ts", "x".repeat(80)), 30), "services/…/invoice.ts");
         let long_name = shorten_path(&format!("src/{}.test.ts", "n".repeat(80)), 30);
         assert!(long_name.len() <= 30 && long_name.ends_with(".test.ts"), "{long_name}");
     }
@@ -851,6 +881,14 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
         );
         assert_eq!(render_label(2), "ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.");
         assert_eq!(render_label(1), "ratchet: 1 check not evaluated; CI will run it. Run ratchet doctor.");
+        assert_eq!(
+            render_locked_line(1, "no-force-push: ~/.config/ratchet/rules.md vs AGENTS.md"),
+            "ratchet: 1 locked personal rule overrides a repository rule here (no-force-push: ~/.config/ratchet/rules.md vs AGENTS.md). Run ratchet status."
+        );
+        assert_eq!(
+            render_locked_line(2, "no-force-push\nmore"),
+            "ratchet: 2 locked personal rules override repository rules here (no-force-push more). Run ratchet status."
+        );
         let g = finding("tests-fresh", "x");
         assert_eq!(
             render_still_open_line(&[f.clone(), g]),

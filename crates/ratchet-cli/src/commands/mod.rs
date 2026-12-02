@@ -1,0 +1,159 @@
+//! Command implementations.
+//!
+//! Exit codes: 0 success, 1 a negative answer (findings, failing fixtures,
+//! doctor problems, nothing written), 2 usage or environment error (from
+//! `main`), 3 `check` could not evaluate.
+
+mod approve;
+mod audit;
+mod check;
+mod ci;
+mod doctor;
+mod fixtures;
+mod harness;
+mod init;
+mod log;
+mod pack;
+mod propose;
+mod rules;
+mod setup;
+mod shared;
+mod status;
+mod sync;
+mod try_cmd;
+
+use anyhow::{anyhow, bail, Result};
+use ratchet_io::paths;
+
+use crate::Command;
+
+pub use fixtures::example_hit;
+#[cfg(test)]
+pub use fixtures::{run_fixtures, FixtureOutcome};
+
+/// Runs one CLI command and returns the process exit code.
+pub fn run(command: Command) -> Result<i32> {
+    match command {
+        Command::Hook { event, rest } => ratchet_hook::main_entry(&event, &rest),
+        Command::Init { yes, level, inline, dry_run, merge, no_hooks, harness, bin, git_hook, ci } => {
+            init::init(init::InitOptions {
+                yes,
+                level: level.as_deref(),
+                inline,
+                dry_run,
+                merge,
+                no_hooks,
+                harness: harness.as_deref(),
+                bin: bin.as_deref(),
+                git_hook,
+                ci,
+            })
+        }
+        Command::Setup { level, inline, git_hook, ci, harness, yes, dry_run } => setup::setup(setup::SetupOptions {
+            level: level.as_deref(),
+            inline,
+            git_hook,
+            ci,
+            harness: harness.as_deref(),
+            yes,
+            dry_run,
+        }),
+        Command::Sync { harness, bin, shared } => sync::sync(harness.as_deref(), bin.as_deref(), shared),
+        Command::Audit { commits, no_sessions, json } => audit::audit(commits, no_sessions, json),
+        Command::Add { pack, list, level, inline, no_hooks, harness } => {
+            pack::add_pack(pack.as_deref(), list, level.as_deref(), inline.as_deref(), no_hooks, harness.as_deref())
+        }
+        Command::Propose { stdin, file, prompt, level, inline, dry_run, no_hooks, harness } => {
+            propose::propose(propose::ProposeOptions {
+                stdin,
+                file: file.as_deref(),
+                prompt,
+                level: level.as_deref(),
+                inline,
+                dry_run,
+                no_hooks,
+                harness: harness.as_deref(),
+            })
+        }
+        Command::Try { write, content, read, tool, args, json, command } => try_cmd::try_cmd(try_cmd::TryOptions {
+            write: write.as_deref(),
+            content: content.as_deref(),
+            read: read.as_deref(),
+            tool: tool.as_deref(),
+            args: args.as_deref(),
+            json,
+            command: &command,
+        }),
+        Command::Promote { id, to, suggested } => {
+            if suggested {
+                if id.is_some() {
+                    bail!("cannot combine a check id with --suggested");
+                }
+                rules::promote_suggested(to.as_deref())
+            } else {
+                let id = id.ok_or_else(|| anyhow!("specify a check id, or pass --suggested"))?;
+                rules::promote(&id, to.as_deref())
+            }
+        }
+        Command::Demote { id, reason, to } => rules::demote(&id, &reason, to.as_deref()),
+        Command::Wrong { id } => rules::wrong(&id),
+        Command::Approve { write, read, tool, rule, ttl, uses, list, clear, json, command } => {
+            approve::approve(approve::ApproveOptions {
+                write: write.as_deref(),
+                read: read.as_deref(),
+                tool: tool.as_deref(),
+                rule: rule.as_deref(),
+                ttl: &ttl,
+                uses,
+                list,
+                clear,
+                json,
+                command: &command,
+                literal: approve::approve_has_double_dash(&std::env::args().collect::<Vec<_>>()),
+            })
+        }
+        Command::Status { json, all, since } => status::status(json, all, since.as_deref()),
+        Command::Log { rule, kind, since, limit, json } => log::log_events(log::LogOptions {
+            rule: rule.as_deref(),
+            kind: kind.as_deref(),
+            since: since.as_deref(),
+            limit,
+            json,
+        }),
+        Command::Doctor { fix, json } => doctor::doctor(fix, json),
+        Command::GitHook { action } => ci::git_hook_cmd(action),
+        Command::Ci { action } => ci::ci_cmd(action),
+        Command::Off => sync::off(),
+        Command::On => sync::on(),
+        Command::Uninstall { keep_rules } => sync::uninstall(keep_rules),
+        Command::Update { check, version, force, json } => crate::update::run(crate::update::UpdateOptions {
+            check,
+            version: version.as_deref(),
+            force,
+            json,
+        }),
+        Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
+            ci::lint_cmd(paths, json, strict, all, fix, rules, dry_run, root)
+        }
+        Command::Test { list_models: true, json, .. } => fixtures::test_list_models(json),
+        Command::Test { models, json, .. } if models.is_empty() => fixtures::test(json),
+        Command::Test { models, list_models: _, runs, rule, scenario, enforce, jobs, timeout, keep, json } => {
+            fixtures::test_models(ratchet_modeltest::Options {
+                root: shared::find_root()?,
+                ratchet_bin: paths::hook_binary_path(),
+                models,
+                runs,
+                rule,
+                scenario,
+                enforce,
+                jobs: jobs.max(1),
+                timeout_secs: timeout,
+                keep,
+                json,
+            })
+        }
+        Command::Check { ci, staged, json, base, head } => {
+            Ok(check::check(ci, staged, json, base.as_deref(), head.as_deref()))
+        }
+    }
+}
