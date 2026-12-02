@@ -195,17 +195,15 @@ fn path_binary_reason(bin: &str) -> &'static str {
 
 fn is_executable_file(candidate: &Path) -> bool {
     let Ok(meta) = fs::metadata(candidate) else { return false };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
-            return false;
-        }
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
-    true
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 /// Parses Windows `PATHEXT` (e.g. `.COM;.EXE;.BAT;.CMD`), falling back to
