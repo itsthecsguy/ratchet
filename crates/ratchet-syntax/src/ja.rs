@@ -8,7 +8,7 @@
 const ABSOLUTE_MARKERS: &[&str] = &[
     // Not bare 「絶対」: 「絶対パス」 is an absolute path.
     "必ず", "常に", "絶対に", "決して", "一切", "禁止", "厳禁", "必須", "てはいけない", "ではいけない", "てはならない",
-    "ではならない", "てはだめ", "ちゃだめ", "なければならない", "なくてはならない", "ねばならない", "ないといけない",
+    "ではならない", "てはだめ", "ちゃだめ", "なければならない", "なくてはならない", "ねばならない", "ないといけない", "ないとだめ", "ないとダメ", "なきゃだめ", "なきゃダメ",
     "ないでください", "べからず", "てはいけません", "てはなりません", "なければなりません", "不可",
 ];
 
@@ -50,17 +50,18 @@ pub fn is_japanese(text: &str) -> bool {
     text.chars().any(is_japanese_char)
 }
 
-/// Is `sentence` written in Japanese: more kana and kanji than English
-/// words, outside code spans? 「この変数は never 型を返す」 and 「必ず git pull
-/// を実行する」 are Japanese, "Never translate 「設定」 in UI strings." is
-/// English. (A Japanese word takes two or three characters.)
+/// Is `sentence` written in Japanese? The predicate decides: Japanese puts
+/// the verb last, so a sentence whose ending (outside code spans and
+/// asides) is kana or kanji is Japanese, if it also has hiragana (the
+/// particles) or no English word. 「この変数は never 型を返す」 and
+/// 「git reset HEAD を禁止」 are Japanese; "Never translate 「設定画面」." and
+/// "Never translate 設定画面." are English.
 pub fn is_japanese_sentence(sentence: &str) -> bool {
-    let prose = sentence.split('`').step_by(2);
-    let (ja, en) = prose.fold((0, 0), |(ja, en), part| {
-        let words = part.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).count();
-        (ja + part.chars().filter(|c| is_japanese_char(*c)).count(), en + words)
-    });
-    ja > en
+    let prose: String = sentence.split('`').step_by(2).collect();
+    let Some(last) = core(&prose).chars().next_back() else { return false };
+    let hiragana = prose.chars().any(|c| matches!(c, '\u{3040}'..='\u{309f}'));
+    let english = prose.split(|c: char| !c.is_ascii_alphabetic()).any(|w| !w.is_empty());
+    is_japanese_char(last) && (hiragana || !english)
 }
 
 /// `sentence` without what trails its predicate: closing punctuation,
@@ -393,6 +394,9 @@ mod tests {
             ("次の条件を満たすような", None),
             ("悪い例：「テストを回す（手元の設定を前提にしない）」", None),
             ("**閉じていない太字で始めて書く", None),
+            ("`pnpm test` を実行しないとダメ。", Some("ないとダメ")),
+            ("`pnpm test` を実行しないといけない。", Some("ないといけない")),
+            ("git reset HEAD を禁止。", Some("禁止")),
         ];
         for (sentence, want) in cases {
             assert_eq!(find_absolute(sentence).map(|(_, m)| m), *want, "{sentence}");
@@ -403,6 +407,10 @@ mod tests {
         assert!(is_japanese_sentence("必ず `cargo test --workspace --all-features` を走らせる"));
         assert!(!is_japanese_sentence("Never translate 「設定」 in UI strings."));
         assert!(!is_japanese_sentence("Never push to main."));
+        assert!(is_japanese_sentence("git reset HEAD を禁止。"));
+        assert!(is_japanese_sentence("`eval` 禁止。"));
+        assert!(!is_japanese_sentence("Never translate 「設定画面」."));
+        assert!(!is_japanese_sentence("Never translate 設定画面."));
         assert_eq!(classify("検証は不可欠である。"), (false, false));
         assert_eq!(classify("この規則は全面禁止ではなく、目安である。"), (false, false));
     }

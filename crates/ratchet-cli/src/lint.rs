@@ -6789,6 +6789,9 @@ mod tests {
             // The predicate's language picks the rules.
             ("- この変数は never 型を返す。", 0),
             ("- Never translate 「設定」 in UI strings.", 3),
+            ("- git reset HEAD を禁止。", 19),
+            ("- Never translate 「設定画面」.", 3),
+            ("- `pnpm test` を実行しないとダメ。", 19),
             ("- テストは CI で回す（手元の設定を前提にしない）。", 25),
         ];
         for (line, col) in cases {

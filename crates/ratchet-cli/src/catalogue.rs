@@ -1410,8 +1410,8 @@ impl<'a> Builder<'a> {
             )
         });
         // What may follow a JA_TEMPLATE match and undo it: 「禁止ではない」
-        // 「実行しない場合は」「不可欠」.
-        const JA_UNDONE: &[&str] = &["ではな", "じゃな", "場合", "なら", "とき", "時", "欠", "能"];
+        // 「実行しない場合は」「不可欠」, and 「実行しないとダメ」 (must run).
+        const JA_UNDONE: &[&str] = &["ではな", "じゃな", "場合", "なら", "と", "時", "欠", "能"];
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
         });
@@ -2203,7 +2203,7 @@ mod tests {
                     - 変更したファイルだけ add する（`add -A` は使わない）。\n\
                     - `sudo` は禁止。\n- `any` は禁止。\n- `docker system prune` は実行しません。\n\
                     - `git status` は禁止ではないが、必要なときだけ使う。\n- `git log` を実行しない場合はキャッシュを読む。\n\
-                    - ` ` は使わない。\n";
+                    - ` ` は使わない。\n- `make check` を実行しないとダメ。\n- `make lint` を実行しないといけない。\n";
         let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", text), &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
         assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune"]);
