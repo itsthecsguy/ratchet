@@ -1181,8 +1181,9 @@ mod tests {
         let c = agent_command(&spec("agy"), "do it", Path::new("/s"));
         assert_eq!(c.args, ["-p", "do it", "--dangerously-skip-permissions", "--output-format", "stream-json"]);
 
-        let c = agent_command(&spec("cmd:/x/fake.sh"), "do it", Path::new("/s"));
-        assert_eq!((c.program, c.args), (PathBuf::from("/x/fake.sh"), vec!["do it".to_owned(), "/s".to_owned()]));
+        let fake_cmd = if cfg!(windows) { r"C:\x\fake.sh" } else { "/x/fake.sh" };
+        let c = agent_command(&spec(&format!("cmd:{fake_cmd}")), "do it", Path::new("/s"));
+        assert_eq!((c.program, c.args), (PathBuf::from(fake_cmd), vec!["do it".to_owned(), "/s".to_owned()]));
     }
 
     #[test]
