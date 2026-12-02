@@ -163,12 +163,15 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
     assert!(doc.contains("cursor hooks in sync"), "{doc}");
 
     // 3. Codex hook deny (exit 0 + hookSpecificOutput.permissionDecision: deny) and warn (exit 0 + systemMessage).
-    let cwd = repo.dir.display();
     let codex_deny = repo.run_stdin(
         &["hook", "PreToolUse", "--harness", "codex"],
-        &format!(
-            r#"{{"session_id":"cx1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"npm install zod"}}}}"#
-        ),
+        &serde_json::json!({
+            "session_id": "cx1",
+            "cwd": repo.dir,
+            "tool_name": "Bash",
+            "tool_input": { "command": "npm install zod" },
+        })
+        .to_string(),
     );
     assert_eq!(codex_deny.code, 0, "stdout: {}\nstderr: {}", codex_deny.stdout, codex_deny.stderr);
     let cx_val: serde_json::Value = serde_json::from_str(&codex_deny.stdout).unwrap();
@@ -182,9 +185,13 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
 
     let codex_warn = repo.run_stdin(
         &["hook", "PreToolUse", "--harness", "codex"],
-        &format!(
-            r#"{{"session_id":"cx1","cwd":"{cwd}","tool_name":"Bash","tool_input":{{"command":"git commit --no-verify -m wip"}}}}"#
-        ),
+        &serde_json::json!({
+            "session_id": "cx1",
+            "cwd": repo.dir,
+            "tool_name": "Bash",
+            "tool_input": { "command": "git commit --no-verify -m wip" },
+        })
+        .to_string(),
     );
     assert_eq!(codex_warn.code, 0, "stdout: {}\nstderr: {}", codex_warn.stdout, codex_warn.stderr);
     let cx_warn_val: serde_json::Value = serde_json::from_str(&codex_warn.stdout).unwrap();
@@ -193,7 +200,12 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
     // 4. Cursor hook deny (exit 0 + permission: deny) and warn (exit 0 + permission: allow + user_message).
     let cursor_deny = repo.run_stdin(
         &["hook", "beforeShellExecution", "--harness", "cursor"],
-        &format!(r#"{{"conversation_id":"cu1","cwd":"{cwd}","command":"npm install zod"}}"#),
+        &serde_json::json!({
+            "conversation_id": "cu1",
+            "cwd": repo.dir,
+            "command": "npm install zod",
+        })
+        .to_string(),
     );
     assert_eq!(cursor_deny.code, 0, "stdout: {}\nstderr: {}", cursor_deny.stdout, cursor_deny.stderr);
     let cu_val: serde_json::Value = serde_json::from_str(&cursor_deny.stdout).unwrap();
@@ -202,7 +214,12 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
 
     let cursor_warn = repo.run_stdin(
         &["hook", "beforeShellExecution", "--harness", "cursor"],
-        &format!(r#"{{"conversation_id":"cu1","cwd":"{cwd}","command":"git commit --no-verify -m wip"}}"#),
+        &serde_json::json!({
+            "conversation_id": "cu1",
+            "cwd": repo.dir,
+            "command": "git commit --no-verify -m wip",
+        })
+        .to_string(),
     );
     assert_eq!(cursor_warn.code, 0);
     let cu_warn_val: serde_json::Value = serde_json::from_str(&cursor_warn.stdout).unwrap();

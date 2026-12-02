@@ -2932,7 +2932,11 @@ checks:
 
     // Corrupt JSON payload containing `"cwd"` fails CLOSED when `fail_closed: true`
     // and fails OPEN when `fail_closed: false` or shadow-only.
-    let corrupt_fc = format!(r#"{{"cwd":"{}", "broken": "#, fc_dir.display());
+    let corrupt_json = |dir: &std::path::Path| {
+        let cwd_json = serde_json::to_string(&dir.display().to_string()).unwrap();
+        format!(r#"{{"cwd":{cwd_json}, "broken": "#)
+    };
+    let corrupt_fc = corrupt_json(&fc_dir);
     let pre_fc = ratchet_hook::handle(HookEventName::PreToolUse, corrupt_fc.as_bytes(), None);
     let reason = deny_reason(&pre_fc);
     assert!(reason.contains("fail-closed"), "{reason}");
@@ -2951,11 +2955,11 @@ checks:
     let cpv: Value = serde_json::from_str(&copilot_fc.stdout).unwrap();
     assert_eq!(cpv["permissionDecision"], "deny", "{cpv}");
 
-    let corrupt_open = format!(r#"{{"cwd":"{}", "broken": "#, open_dir.display());
+    let corrupt_open = corrupt_json(&open_dir);
     assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, corrupt_open.as_bytes(), None), HookOutput::silent());
     assert_eq!(ratchet_hook::handle(HookEventName::Stop, corrupt_open.as_bytes(), None), HookOutput::silent());
 
-    let corrupt_shadow = format!(r#"{{"cwd":"{}", "broken": "#, shadow_dir.display());
+    let corrupt_shadow = corrupt_json(&shadow_dir);
     assert_eq!(
         ratchet_hook::handle(HookEventName::PreToolUse, corrupt_shadow.as_bytes(), None),
         HookOutput::silent()

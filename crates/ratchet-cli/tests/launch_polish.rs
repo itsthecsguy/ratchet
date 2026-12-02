@@ -334,11 +334,16 @@ fn status_reports_self_correction_and_repeat_blocks_only_when_nonzero() {
     assert_eq!(before_json["roi"]["repeat_blocks"], 0);
 
     // 2. Trigger 1st deny, 2nd identical retry (repeat block), then an allowed bash call (self-correction).
-    let cwd = repo.dir.display();
     let payload = |cmd: &str, id: &str| {
-        format!(
-            r#"{{"session_id":"s-recover","cwd":"{cwd}","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"{cmd}"}},"tool_use_id":"{id}"}}"#
-        )
+        serde_json::json!({
+            "session_id": "s-recover",
+            "cwd": repo.dir,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": cmd },
+            "tool_use_id": id,
+        })
+        .to_string()
     };
     let d1 = repo.run_stdin(&["hook", "PreToolUse"], &payload("npm install zod", "u1"));
     assert_eq!(d1.code, 0, "stderr: {}", d1.stderr);
