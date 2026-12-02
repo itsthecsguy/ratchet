@@ -88,7 +88,7 @@ pub fn run(command: Command) -> Result<i32> {
             yes,
             dry_run,
         }),
-        Command::Sync { harness, bin } => sync(harness.as_deref(), bin.as_deref()),
+        Command::Sync { harness, bin, shared } => sync(harness.as_deref(), bin.as_deref(), shared),
         Command::Audit { commits, no_sessions, json } => audit(commits, no_sessions, json),
         Command::Add { pack, list, level, inline, no_hooks, harness } => {
             add_pack(pack.as_deref(), list, level.as_deref(), inline.as_deref(), no_hooks, harness.as_deref())
@@ -125,8 +125,10 @@ pub fn run(command: Command) -> Result<i32> {
         }
         Command::Demote { id, reason, to } => demote(&id, &reason, to.as_deref()),
         Command::Wrong { id } => wrong(&id),
-        Command::Approve { write, rule, ttl, uses, list, clear, json, command } => approve(ApproveOptions {
+        Command::Approve { write, read, tool, rule, ttl, uses, list, clear, json, command } => approve(ApproveOptions {
             write: write.as_deref(),
+            read: read.as_deref(),
+            tool: tool.as_deref(),
             rule: rule.as_deref(),
             ttl: &ttl,
             uses,
@@ -535,6 +537,9 @@ fn sync_now(
     for &id in selected {
         let adapter = harness::adapter(id);
         let report = adapter.sync_in(root, plan, &binary, &state_dir)?;
+        // Keep the auto-sync debounce marker aligned with what was just synced
+        // so manual `ratchet sync` can never leave a poisoned older stamp.
+        state::set_auto_sync_stamp(&state_dir, id.as_str(), &report.stamp);
         if manifest.harnesses.insert(id) {
             manifest_changed = true;
         }
@@ -2580,11 +2585,8 @@ struct TryOptions<'a> {
 }
 
 fn normalize_cli_path(root: &Path, cwd: &Path, raw: &str) -> String {
-    if Path::new(raw).is_absolute() {
-        paths::repo_relative(root, cwd, raw).unwrap_or_else(|| raw.replace('\\', "/"))
-    } else {
-        raw.trim_start_matches("./").replace('\\', "/")
-    }
+    paths::repo_relative(root, cwd, raw)
+        .unwrap_or_else(|| raw.trim_start_matches("./").replace('\\', "/"))
 }
 
 /// The repo-relative paths a `--write` / `--read` argument names, as the
@@ -2610,13 +2612,35 @@ fn shell_line_findings(
     root: &Path,
     cwd: &Path,
     cmd_str: &str,
-) -> (Vec<Finding>, ratchet_shell::Lexed) {
-    let lexed = ratchet_shell::lex(cmd_str);
+) -> (Vec<Finding>, ratchet_shell::Lexed, Vec<String>) {
+    let mut lexed = ratchet_shell::lex(cmd_str);
+    ratchet_shell::expand_copy_move_dir_targets(&mut lexed.commands, |d| {
+        let p = Path::new(d);
+        if p.is_absolute() {
+            p.is_dir()
+        } else {
+            cwd.join(p).is_dir()
+        }
+    });
     let mut findings = compiled.evaluate_command(&lexed.commands);
-    findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| paths::repo_relative_targets(root, cwd, raw)));
+    let path_aliases = std::cell::RefCell::new(Vec::new());
+    let collect = |targets: Vec<String>| -> Vec<String> {
+        let mut aliases = path_aliases.borrow_mut();
+        for t in &targets {
+            if !aliases.contains(t) {
+                aliases.push(t.clone());
+            }
+        }
+        targets
+    };
+    findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| {
+        collect(paths::repo_relative_targets(root, cwd, raw))
+    }));
     if plan.has_read_rules() {
         let links = paths::LinkChecks::default();
-        findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| links.targets(root, cwd, raw)));
+        findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {
+            collect(links.targets(root, cwd, raw))
+        }));
     }
     if lexed.is_opaque() {
         let opaque_level = match plan.effective_opaque_policy() {
@@ -2630,7 +2654,7 @@ fn shell_line_findings(
         }
     }
     ratchet_core::types::sort_findings(&mut findings);
-    (findings, lexed)
+    (findings, lexed, path_aliases.into_inner())
 }
 
 fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
@@ -2644,7 +2668,7 @@ fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     let overrides = state::load_overrides(&state_dir);
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
-    let (mode, input_str, findings, freshness_matches) = if let Some(raw_path) = opts.write {
+    let (mode, input_str, findings, freshness_matches, path_aliases) = if let Some(raw_path) = opts.write {
         // Read the path as the hook reads a tool call: relative to the
         // current directory, and judged both as typed and as resolved
         // through symlinks.
@@ -2663,7 +2687,7 @@ fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
             }
         }
         ratchet_core::types::sort_findings(&mut findings);
-        ("write", rel, findings, Vec::new())
+        ("write", rel, findings, Vec::new(), targets)
     } else if let Some(raw_path) = opts.read {
         let targets = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
@@ -2675,14 +2699,15 @@ fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
                 }
             }
         }
-        ("read", rel, findings, Vec::new())
+        ratchet_core::types::sort_findings(&mut findings);
+        ("read", rel, findings, Vec::new(), targets)
     } else if let Some(tool_name) = opts.tool {
         let raw_args = opts.args.unwrap_or("{}");
         let findings = action::evaluate_tool(&loaded.plan, tool_name, raw_args);
-        ("tool", tool_name.to_owned(), findings, Vec::new())
+        ("tool", tool_name.to_owned(), findings, Vec::new(), Vec::new())
     } else {
         let cmd_str = join_try_command(opts.command);
-        let (findings, lexed) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &cmd_str);
+        let (findings, lexed, path_aliases) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &cmd_str);
 
         let mut fresh = Vec::new();
         for rule in loaded.plan.rules_of(Kind::Freshness) {
@@ -2707,7 +2732,7 @@ fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
                 fresh.push((rule.id.clone(), run, classification, counts_as_evidence));
             }
         }
-        ("command", cmd_str, findings, fresh)
+        ("command", cmd_str, findings, fresh, path_aliases)
     };
 
     let effective_level = |f: &Finding| -> Level {
@@ -2726,17 +2751,21 @@ fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
         _ => "bash",
     };
     let is_waived = |f: &Finding| -> bool {
-        let f_kind = if mode == "command" && f.path.is_some() { "write" } else { tool_kind };
-        let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or(&input_str);
-        let stripped = f
-            .observed
-            .as_deref()
-            .and_then(|o| o.strip_prefix("opaque:").or_else(|| o.strip_prefix("tool:")));
-        overrides.waivers.iter().any(|w| {
-            w.matches(&f.rule_id, subject, f_kind, now)
-                || (f_kind != tool_kind && w.matches(&f.rule_id, subject, tool_kind, now))
-                || stripped.is_some_and(|s| w.matches(&f.rule_id, s, f_kind, now))
-        })
+        let (subject, f_kind) = action::approval_key(&loaded.plan, f, tool_kind);
+        let subject = if subject.is_empty() { input_str.as_str() } else { subject };
+        if overrides.waivers.iter().any(|w| w.matches(&f.rule_id, subject, f_kind, now)) {
+            return true;
+        }
+        if matches!(f_kind, "write" | "read") {
+            for alias in &path_aliases {
+                if paths::same_write_target(&root, subject, alias)
+                    && overrides.waivers.iter().any(|w| w.matches(&f.rule_id, alias, f_kind, now))
+                {
+                    return true;
+                }
+            }
+        }
+        false
     };
 
     let enforce_count = findings.iter().filter(|f| effective_level(f) == Level::Enforce).count();
@@ -2889,7 +2918,6 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
     let maybe_configured = paths::checks_path(&root).is_file()
         || guidance_texts.iter().any(|(_, t)| t.contains("```rule") || t.contains("~~~rule"));
     let existing = if maybe_configured { plan_io::load_plan(&root)? } else { None };
-    let configured = existing.is_some();
 
     let mut rules: Vec<Rule> = Vec::new();
     let mut existing_levels: BTreeMap<String, Level> = BTreeMap::new();
@@ -2904,6 +2932,7 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
             rules.push(r);
         }
     }
+    let configured = paths::checks_path(&root).is_file() || !existing_levels.is_empty();
 
     let mut sentences = Vec::new();
     for (rel, text) in &guidance_texts {
@@ -2943,6 +2972,13 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
         .collect();
     hit_rules.sort_by(|(ra, ha), (rb, hb)| hb.count.cmp(&ha.count).then_with(|| ra.id.cmp(&rb.id)));
 
+    let state_dir = paths::state_dir(&root);
+    let recovery = if no_sessions {
+        RecoverySummary::default()
+    } else {
+        collect_recovery_summary(&state_dir, None)
+    };
+
     if json {
         let rules_json: Vec<serde_json::Value> = hit_rules
             .iter()
@@ -2967,6 +3003,17 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
             "sessions_scanned": report.sessions_scanned,
             "actions_scanned": report.actions_scanned,
             "total_hits": report.total_hits(),
+            "recovery": {
+                "sessions": recovery.sessions,
+                "blocks_evaluated": recovery.blocks_evaluated(),
+                "self_corrected": recovery.self_corrected,
+                "direct_self_corrected": recovery.direct_self_corrected,
+                "self_correction_rate": recovery.self_correction_rate(),
+                "direct_self_correction_rate": recovery.direct_self_correction_rate(),
+                "repeat_blocks": recovery.repeat_blocks,
+                "approved": recovery.approved_denies,
+                "unresolved_blocks": recovery.unresolved_blocks,
+            },
             "hits": rules_json,
         });
         outln!("{}", serde_json::to_string_pretty(&doc)?);
@@ -2989,6 +3036,9 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
             plural(report.actions_scanned, "action", "actions"),
             plural(report.total_hits(), "historical violation", "historical violations"),
         );
+        if let Some(line) = recovery.format_line(0) {
+            outln!("{line}");
+        }
     }
     if report.shallow_repo {
         outln!("Note: shallow git clone detected; commit history could not be scanned (run `git fetch --unshallow` for commit backtest).");
@@ -3496,11 +3546,143 @@ fn lint_cmd(
 // sync, off, on, uninstall
 // ---------------------------------------------------------------------------
 
-fn sync(harness: Option<&str>, bin: Option<&Path>) -> Result<i32> {
+const SHARED_HOOK_PREFIX: &str =
+    "sh -c 'command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }; exec ratchet \"$@\"' _ ";
+
+fn shell_quote_posix(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-'))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+fn is_shared_ratchet_handler(h: &serde_json::Value) -> bool {
+    h.get("type").and_then(serde_json::Value::as_str) == Some("command")
+        && h.get("command")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|c| c.starts_with(SHARED_HOOK_PREFIX) && c.contains(" --stamp "))
+}
+
+fn strip_shared_hooks(settings: &serde_json::Value) -> serde_json::Value {
+    let mut out = settings.clone();
+    let Some(hooks) = out.get_mut("hooks").and_then(serde_json::Value::as_object_mut) else { return out };
+    let mut touched = false;
+    let mut emptied = Vec::new();
+    for (event, entries) in hooks.iter_mut() {
+        let Some(entries) = entries.as_array_mut() else { continue };
+        let mut event_touched = false;
+        entries.retain_mut(|entry| {
+            let Some(list) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else { return true };
+            let before = list.len();
+            list.retain(|h| !is_shared_ratchet_handler(h));
+            if list.len() == before {
+                return true;
+            }
+            event_touched = true;
+            !list.is_empty()
+        });
+        if event_touched {
+            touched = true;
+            if entries.is_empty() {
+                emptied.push(event.clone());
+            }
+        }
+    }
+    for event in emptied {
+        hooks.remove(&event);
+    }
+    if touched && hooks.is_empty() {
+        if let Some(root) = out.as_object_mut() {
+            root.remove("hooks");
+        }
+    }
+    out
+}
+
+fn wrap_shared_handlers(doc: &mut serde_json::Value) {
+    let Some(hooks) = doc.get_mut("hooks").and_then(serde_json::Value::as_object_mut) else { return };
+    for entries in hooks.values_mut().filter_map(serde_json::Value::as_array_mut) {
+        for entry in entries {
+            let Some(list) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else { continue };
+            for handler in list {
+                let Some(obj) = handler.as_object_mut() else { continue };
+                if obj.get("type").and_then(serde_json::Value::as_str) != Some("command")
+                    || obj.get("command").and_then(serde_json::Value::as_str) != Some("ratchet")
+                {
+                    continue;
+                }
+                let Some(args) = obj.get("args").and_then(serde_json::Value::as_array) else { continue };
+                if args.first().and_then(serde_json::Value::as_str) != Some("hook") {
+                    continue;
+                }
+                let argv = args
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(shell_quote_posix)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                obj.insert("command".into(), serde_json::Value::String(format!("{SHARED_HOOK_PREFIX}{argv}")));
+                obj.remove("args");
+            }
+        }
+    }
+}
+
+fn sync_shared(root: &Path, plan: &Plan, harness: Option<&str>) -> Result<i32> {
+    if let Some(spec) = harness {
+        if !spec.trim().eq_ignore_ascii_case("claude") {
+            bail!("--shared currently supports Claude Code (.claude/settings.json) only");
+        }
+    }
+    let state_dir = paths::state_dir(root);
+    if state::load_overrides(&state_dir).disabled {
+        outln!("Ratchet is off on this machine; shared hooks block not written. Run `ratchet on` to restore it.");
+        return Ok(1);
+    }
+    let path = root.join(".claude").join("settings.json");
+    let prev_bytes = match fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let existing: serde_json::Value = match &prev_bytes {
+        None => serde_json::json!({}),
+        Some(b) if b.iter().all(u8::is_ascii_whitespace) => serde_json::json!({}),
+        Some(b) => serde_json::from_slice(b).with_context(|| format!("parsing {}", path.display()))?,
+    };
+    let handlers = settings::handlers_for(plan);
+    let stamp = settings::hook_stamp(plan);
+    let stripped = strip_shared_hooks(&existing);
+    let mut updated = settings::apply_hooks_block(&stripped, &handlers, "ratchet", &stamp);
+    wrap_shared_handlers(&mut updated);
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&updated)?);
+    let changed = prev_bytes.as_deref() != Some(rendered.as_bytes());
+    if changed {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        state::write_atomic(&path, rendered.as_bytes())?;
+    }
+    let _ = plan_io::warm_cache(root, &state_dir);
+    let verb = if changed { "written" } else { "unchanged" };
+    outln!(
+        "Shared Claude hooks {verb}: {} in .claude/settings.json (commit to share with your team), stamp {stamp}.",
+        plural(handlers.len(), "handler", "handlers"),
+    );
+    Ok(0)
+}
+
+fn sync(harness: Option<&str>, bin: Option<&Path>, shared: bool) -> Result<i32> {
     let root = find_root()?;
-    let det = resolve_targets(&root, harness)?;
     let loaded = load(&root)?;
     print_warnings(&loaded.warnings);
+    if shared {
+        return sync_shared(&root, &loaded.plan, harness);
+    }
+    let det = resolve_targets(&root, harness)?;
     outln!("Harnesses: {}", det.describe());
     Ok(if sync_now(&root, &loaded.plan, &det.targets(), bin, false)? { 0 } else { 1 })
 }
@@ -3513,6 +3695,7 @@ fn off() -> Result<i32> {
         if adapter.remove_in(&root, &state_dir)? {
             removed = true;
         }
+        state::clear_auto_sync_stamp(&state_dir, adapter.id().as_str());
     }
     state::update_overrides(&state_dir, |overrides| {
         overrides.disabled = true;
@@ -3587,6 +3770,7 @@ fn uninstall(keep_rules: bool) -> Result<i32> {
             };
             done.push(msg);
         }
+        state::clear_auto_sync_stamp(&state_dir, adapter.id().as_str());
     }
     if manifest.git_hook_installed
         && githook::uninstall_pre_commit(&root, manifest.git_hook_created)?
@@ -3787,6 +3971,8 @@ fn wrong(id: &str) -> Result<i32> {
 
 struct ApproveOptions<'a> {
     write: Option<&'a str>,
+    read: Option<&'a str>,
+    tool: Option<&'a str>,
     rule: Option<&'a str>,
     ttl: &'a str,
     uses: u32,
@@ -3806,7 +3992,7 @@ pub fn approve_has_double_dash(raw_args: &[String]) -> bool {
     while let Some(arg) = raw_args.get(i) {
         match arg.as_str() {
             "--" => return true,
-            "--write" | "--rule" | "--ttl" | "--uses" => i += 2,
+            "--write" | "--read" | "--tool" | "--rule" | "--ttl" | "--uses" => i += 2,
             a if a.starts_with('-') => i += 1,
             _ => return false,
         }
@@ -3970,21 +4156,30 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
         }
     }
 
-    // What to approve: one `(subject, tool kind)` per blocked thing, in the
-    // exact form the hook will look it up (`action::approval_key`).
+    // What to approve: one `(rule_id, subject, tool kind)` per blocked thing,
+    // in the exact form the hook will look it up (`action::approval_key`).
     let mut note: Option<String> = None;
-    let (rule_id, keys): (Option<String>, Vec<(String, String)>) = if let Some(raw_path) = opts.write {
-        let p = Path::new(raw_path);
-        let rel = if p.is_absolute() {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
-            paths::repo_relative(&root, &cwd, raw_path).unwrap_or_else(|| raw_path.replace('\\', "/"))
-        } else {
-            raw_path.trim_start_matches("./").replace('\\', "/")
-        };
+    let keys: Vec<(Option<String>, String, String)> = if let Some(raw_path) = opts.write {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let rel = normalize_cli_path(&root, &cwd, raw_path);
         if rel.trim().is_empty() {
             bail!("--write path must not be empty");
         }
-        (opts.rule.map(str::to_owned), vec![(normalize_deny_subject(&rel), "write".to_owned())])
+        vec![(opts.rule.map(str::to_owned), normalize_deny_subject(&rel), "write".to_owned())]
+    } else if let Some(raw_path) = opts.read {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+        let rel = normalize_cli_path(&root, &cwd, raw_path);
+        if rel.trim().is_empty() {
+            bail!("--read path must not be empty");
+        }
+        vec![(opts.rule.map(str::to_owned), normalize_deny_subject(&rel), "read".to_owned())]
+    } else if let Some(raw_tool) = opts.tool {
+        let norm = normalize_deny_subject(raw_tool);
+        if norm.is_empty() {
+            bail!("--tool name must not be empty");
+        }
+        let subject = if norm.starts_with("tool:") { norm } else { format!("tool:{norm}") };
+        vec![(opts.rule.map(str::to_owned), subject, "tool".to_owned())]
     } else if !opts.command.is_empty() {
         let joined = join_try_command(opts.command);
         if normalize_deny_subject(&joined).is_empty() {
@@ -3994,18 +4189,18 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
         // The blocked thing is often not the line as typed: one command of a
         // compound line, a word with its quotes removed, or the file a
         // redirect writes.
-        let mut keys: Vec<(String, String)> = Vec::new();
+        let mut keys: Vec<(Option<String>, String, String)> = Vec::new();
         if let Ok(loaded) = load(&root) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
             let compiled = action::CompiledActionSet::new(&loaded.plan);
-            let (findings, _) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &joined);
+            let (findings, _, _) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &joined);
             for f in findings.iter().filter(|f| matches!(f.level, Level::Ask | Level::Enforce)) {
                 if opts.rule.is_some_and(|only| only != f.rule_id) {
                     continue;
                 }
                 let (subject, kind) = action::approval_key(&loaded.plan, f, "bash");
-                let key = (normalize_deny_subject(subject), kind.to_owned());
-                if !key.0.is_empty() && !keys.contains(&key) {
+                let key = (opts.rule.map(str::to_owned), normalize_deny_subject(subject), kind.to_owned());
+                if !key.1.is_empty() && !keys.contains(&key) {
                     keys.push(key);
                 }
             }
@@ -4015,37 +4210,60 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
                 "note: no rule blocks `{}` as written, so this approval only matches that exact text. If words after the command were meant as Ratchet's flags, quote the command or put the flags first.",
                 render::sanitize(&joined)
             ));
-            keys.push((normalize_deny_subject(&joined), "bash".to_owned()));
+            keys.push((opts.rule.map(str::to_owned), normalize_deny_subject(&joined), "bash".to_owned()));
         }
-        (opts.rule.map(str::to_owned), keys)
+        keys
     } else {
         let Some(last) = state::last_blocked_call(&state_dir)? else {
             bail!(
-                "no recently blocked command or file write found; pass one explicitly, e.g. `ratchet approve \"npm install lodash\"` or `ratchet approve --write .env`"
+                "no recently blocked command or file write found; pass one explicitly, e.g. `ratchet approve \"npm install lodash\"`, `ratchet approve --write .env`, `ratchet approve --read .env`, or `ratchet approve --tool mcp__prod__sql`"
             );
         };
-        // Keep the approval to the kind of call that was blocked last: a
-        // write of `.env` blocked by two rules must not come back as an
-        // approval to read it, and neither must a read blocked a moment
-        // after a write of the same file. Rules of another kind that
-        // blocked the same subject are left out; without a loadable plan
-        // the kind is left open, as before.
-        let mut kind = String::new();
-        if let Ok(loaded) = load(&root) {
-            if let Some(last_kind) = last.last_rule.as_deref().and_then(|rule| action::approval_kind_of_rule(&loaded.plan, rule)) {
-                kind = last_kind.to_owned();
+        if !last.targets.is_empty() {
+            let mut targets: Vec<(Option<String>, String, String)> = last
+                .targets
+                .iter()
+                .filter(|t| opts.rule.is_none() || t.rule_id.is_none() || t.rule_id.as_deref() == opts.rule)
+                .map(|t| {
+                    (
+                        opts.rule.map(str::to_owned).or_else(|| t.rule_id.clone()),
+                        normalize_deny_subject(&t.subject),
+                        t.tool_kind.clone(),
+                    )
+                })
+                .filter(|(_, s, _)| !s.is_empty())
+                .collect();
+            if targets.is_empty() {
+                let subject = normalize_deny_subject(&last.detail);
+                let kind = opts
+                    .rule
+                    .and_then(|r| load(&root).ok().and_then(|l| action::approval_kind_of_rule(&l.plan, r)))
+                    .unwrap_or("")
+                    .to_owned();
+                targets.push((opts.rule.map(str::to_owned), subject, kind));
             }
+            targets
+        } else {
+            // Legacy fallback when only `events.jsonl` is present: keep the
+            // approval to the kind of call that was blocked last.
+            let mut kind = String::new();
+            if let Ok(loaded) = load(&root) {
+                if let Some(last_kind) =
+                    last.last_rule.as_deref().and_then(|rule| action::approval_kind_of_rule(&loaded.plan, rule))
+                {
+                    kind = last_kind.to_owned();
+                }
+            }
+            let resolved_rule = opts.rule.map(str::to_owned).or(last.rule_id);
+            let subject = normalize_deny_subject(&last.detail);
+            vec![(resolved_rule, subject, kind)]
         }
-        let kinds = vec![kind];
-        let resolved_rule = opts.rule.map(str::to_owned).or(last.rule_id);
-        let subject = normalize_deny_subject(&last.detail);
-        (resolved_rule, kinds.into_iter().map(|kind| (subject.clone(), kind)).collect())
     };
 
     let mut waivers: Vec<Waiver> = Vec::new();
-    for (subject, tool_kind) in keys {
+    for (rule_id, subject, tool_kind) in keys {
         let waiver = Waiver {
-            rule_id: rule_id.clone(),
+            rule_id,
             subject,
             tool_kind,
             created_at: now,
@@ -4294,6 +4512,78 @@ fn suggested_demotions(
     out
 }
 
+#[derive(Debug, Clone, Default)]
+struct RecoverySummary {
+    sessions: usize,
+    self_corrected: u64,
+    direct_self_corrected: u64,
+    unresolved_blocks: u64,
+    repeat_blocks: u64,
+    approved_denies: u64,
+}
+
+impl RecoverySummary {
+    fn blocks_evaluated(&self) -> u64 {
+        self.self_corrected.saturating_add(self.unresolved_blocks)
+    }
+
+    fn round3(num: u64, den: u64) -> Option<f64> {
+        if den == 0 {
+            return None;
+        }
+        Some(((num as f64 / den as f64) * 1000.0).round() / 1000.0)
+    }
+
+    fn self_correction_rate(&self) -> Option<f64> {
+        Self::round3(self.self_corrected, self.blocks_evaluated())
+    }
+
+    fn direct_self_correction_rate(&self) -> Option<f64> {
+        Self::round3(self.direct_self_corrected, self.blocks_evaluated())
+    }
+
+    fn format_line(&self, approved_once: usize) -> Option<String> {
+        let evaluated = self.blocks_evaluated();
+        if evaluated == 0 && self.self_corrected == 0 && self.repeat_blocks == 0 && approved_once == 0 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(pct) = (self.self_corrected * 100 + evaluated / 2).checked_div(evaluated) {
+            parts.push(format!(
+                "{} self-corrected ({pct}% of {evaluated}; {} direct)",
+                self.self_corrected, self.direct_self_corrected
+            ));
+        } else if self.self_corrected > 0 {
+            parts.push(format!("{} self-corrected", self.self_corrected));
+        }
+        if self.repeat_blocks > 0 {
+            parts.push(format!(
+                "{} escalated",
+                plural(self.repeat_blocks as usize, "repeat block", "repeat blocks")
+            ));
+        }
+        if approved_once > 0 {
+            parts.push(format!("{approved_once} approved once"));
+        }
+        Some(format!("Recovery: {}", parts.join(" · ")))
+    }
+}
+
+fn collect_recovery_summary(state_dir: &Path, min_ts: Option<u64>) -> RecoverySummary {
+    let session_ids = state::list_sessions(state_dir).unwrap_or_default();
+    let mut out = RecoverySummary { sessions: session_ids.len(), ..Default::default() };
+    for id in &session_ids {
+        if let Ok(sess) = state::load_session_since(state_dir, id, min_ts) {
+            out.self_corrected = out.self_corrected.saturating_add(sess.self_corrected);
+            out.direct_self_corrected = out.direct_self_corrected.saturating_add(sess.direct_self_corrected);
+            out.unresolved_blocks = out.unresolved_blocks.saturating_add(sess.unresolved_blocks());
+            out.repeat_blocks = out.repeat_blocks.saturating_add(sess.repeat_blocks);
+            out.approved_denies = out.approved_denies.saturating_add(sess.approved_denies);
+        }
+    }
+    out
+}
+
 fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let loaded = load(&root)?;
@@ -4316,15 +4606,10 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         Some(min_ts) => all_events.into_iter().filter(|e| e.ts >= min_ts).collect(),
         None => all_events,
     };
-    let session_ids = state::list_sessions(&state_dir).unwrap_or_default();
-    let sessions = session_ids.len();
-    let (mut self_corrected, mut repeat_blocks) = (0u64, 0u64);
-    for id in &session_ids {
-        if let Ok(sess) = state::load_session(&state_dir, id) {
-            self_corrected = self_corrected.saturating_add(sess.self_corrected);
-            repeat_blocks = repeat_blocks.saturating_add(sess.repeat_blocks);
-        }
-    }
+    let recovery = collect_recovery_summary(&state_dir, cutoff);
+    let sessions = recovery.sessions;
+    let self_corrected = recovery.self_corrected;
+    let repeat_blocks = recovery.repeat_blocks;
 
     let (hits, fail_open, deferrals) = aggregate_events(&events);
     let prevented: usize = hits.values().map(|h| h.blocked).sum();
@@ -4395,6 +4680,11 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 "disputes": disputes,
                 "sessions": sessions,
                 "self_corrected": self_corrected,
+                "direct_self_corrected": recovery.direct_self_corrected,
+                "blocks_evaluated": recovery.blocks_evaluated(),
+                "unresolved_blocks": recovery.unresolved_blocks,
+                "self_correction_rate": recovery.self_correction_rate(),
+                "direct_self_correction_rate": recovery.direct_self_correction_rate(),
                 "repeat_blocks": repeat_blocks,
                 "fail_open": fail_open,
                 "deferrals": deferrals,
@@ -4428,21 +4718,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         plural(disputes, "dispute", "disputes"),
         plural(sessions, "session", "sessions"),
     );
-    if self_corrected > 0 || repeat_blocks > 0 || approved_once > 0 {
-        let mut telemetry = Vec::new();
-        if self_corrected > 0 {
-            telemetry.push(format!("{self_corrected} self-corrected"));
-        }
-        if repeat_blocks > 0 {
-            telemetry.push(format!(
-                "{} escalated",
-                plural(repeat_blocks as usize, "repeat block", "repeat blocks")
-            ));
-        }
-        if approved_once > 0 {
-            telemetry.push(format!("{approved_once} approved once"));
-        }
-        outln!("Recovery: {}", telemetry.join(" · "));
+    if let Some(line) = recovery.format_line(approved_once) {
+        outln!("{line}");
     }
     let ask_count = count(Level::Ask);
     let ask_part = if ask_count > 0 { format!(" · {ask_count} ask") } else { String::new() };

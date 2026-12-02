@@ -343,6 +343,7 @@ fn strict(
     hashes: &BTreeMap<String, String>,
     user: &UserSet,
     read_source: &dyn Fn(&str) -> Option<String>,
+    read_user: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Loaded>> {
     if checks_bytes.is_none() && rule_block_count(set) == 0 && rule_block_count(&user.set) == 0 {
         return Ok(None);
@@ -364,7 +365,7 @@ fn strict(
         bail!("{}", list.join("; "));
     }
     warnings.extend(user_warnings(&combined));
-    fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, &user_guidance::read);
+    fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, read_user);
     let replaced = replaced_lines(&combined);
     let skipped = combined.user_problems.iter().map(skipped_line).collect();
     Ok(Some(Loaded {
@@ -385,6 +386,7 @@ fn lenient(
     hashes: &BTreeMap<String, String>,
     user: &UserSet,
     read_source: &dyn Fn(&str) -> Option<String>,
+    read_user: &dyn Fn(&str) -> Option<String>,
 ) -> CachedPlan {
     if checks_bytes.is_none() && rule_block_count(set) == 0 && rule_block_count(&user.set) == 0 {
         return CachedPlan::Missing;
@@ -451,7 +453,7 @@ fn lenient(
         }
     }
     if !user_unlined.is_empty() {
-        fill_block_quote_lines(&mut plan, &origins, &|_| None, &user_guidance::read);
+        fill_block_quote_lines(&mut plan, &origins, &|_| None, read_user);
     }
     CachedPlan::Ready { plan, skipped, origins, replaced }
 }
@@ -464,10 +466,10 @@ fn lenient(
 /// each file is read), the checks file, the guidance files.
 struct Gathered {
     inputs: RefCell<BTreeMap<String, InputStamp>>,
-    /// The opt-in list and each file it names (`~/...` or absolute),
-    /// stamped before they are read. Kept apart from `inputs`, which are
-    /// repo-relative.
-    user_inputs: BTreeMap<String, InputStamp>,
+    /// The opt-in list and each file it names (`~/...` or absolute), plus
+    /// any personal `from.source` read for a quote line, stamped before they
+    /// are read. Kept apart from `inputs`, which are repo-relative.
+    user_inputs: RefCell<BTreeMap<String, InputStamp>>,
     /// Where the opt-in list was looked for (`UserGuidance::list`).
     user_list: Option<PathBuf>,
     /// The home directory `~/` entries resolve against (`UserGuidance::home`).
@@ -509,7 +511,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
         .map(|source| {
             let stamp = match (&user.config_stamp, user.config.as_deref()) {
                 (Some(stamp), Some(config)) if config == source => stamp.clone(),
-                _ => user_guidance::stamp(source),
+                _ => user_guidance::stamp_with(source, user.home.as_deref()),
             };
             (source.to_owned(), stamp)
         })
@@ -523,13 +525,13 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
     });
     let user_hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let user_set = skills::load_skill_set(&user.files, &|source| {
-        let text = user_guidance::read(source)?;
+        let text = user_guidance::read_with(source, user.home.as_deref())?;
         user_hashes.borrow_mut().insert(source.to_owned(), sha_hex(text.as_bytes()));
         Some(text)
     });
     Ok(Gathered {
         inputs: RefCell::new(inputs),
-        user_inputs,
+        user_inputs: RefCell::new(user_inputs),
         user_list: user.list.clone(),
         user_home: user.home.clone(),
         checks,
@@ -557,12 +559,25 @@ impl Gathered {
         read_source(root, rel)
     }
 
+    /// Reads a personal rule's external `from.source`, recording its stamp in
+    /// `user_inputs` first so edits to the quoted file invalidate the cache.
+    fn read_user_source(&self, source: &str) -> Option<String> {
+        let home = self.user_home.as_deref();
+        if user_guidance::resolve_with(source, home).is_some() {
+            self.user_inputs
+                .borrow_mut()
+                .entry(source.to_owned())
+                .or_insert_with(|| user_guidance::stamp_with(source, home));
+        }
+        user_guidance::read_with(source, home)
+    }
+
     fn into_cache(self, mut result: CachedPlan) -> PlanCache {
         if let CachedPlan::Ready { ref mut plan, .. } = result {
             strip_fixtures(plan);
         }
         let repo = self.inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, user: false, stamp });
-        let user = self.user_inputs.into_iter().map(|(path, stamp)| CacheInput { path, user: true, stamp });
+        let user = self.user_inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, user: true, stamp });
         let inputs = repo.chain(user).collect();
         PlanCache {
             v: PLAN_CACHE_VERSION,
@@ -587,9 +602,14 @@ impl Gathered {
 /// a state directory, so the next hook call does not have to compile.
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
     let gathered = gather(root)?;
-    let loaded = strict(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &gathered.user, &|rel| {
-        gathered.read_source(root, rel)
-    })?;
+    let loaded = strict(
+        gathered.checks.as_deref(),
+        &gathered.set,
+        &gathered.hashes,
+        &gathered.user,
+        &|rel| gathered.read_source(root, rel),
+        &|src| gathered.read_user_source(src),
+    )?;
     let state_dir = paths::state_dir(root);
     if state_dir.is_dir() {
         let result = match &loaded {
@@ -723,7 +743,7 @@ pub fn load_plan_at(
         return Err(e.context(format!("reading the guidance files of {rev}")));
     }
     // CI: the repository's files at that commit, never a machine's own.
-    strict(checks_bytes.as_deref(), &set, &hashes.into_inner(), &UserSet::default(), read_source)
+    strict(checks_bytes.as_deref(), &set, &hashes.into_inner(), &UserSet::default(), read_source, &|_| None)
 }
 
 /// Sets the level of rule `id` in the file that defines it and returns
@@ -954,7 +974,7 @@ fn read_cache_with(
         .iter()
         .all(|input| {
             if input.user {
-                user_guidance::stamp(&input.path) == input.stamp
+                user_guidance::stamp_with(&input.path, user_home) == input.stamp
             } else {
                 inside_repo(&input.path) && stamp(root, &input.path) == input.stamp
             }
@@ -968,9 +988,14 @@ fn read_cache_with(
 /// and the next call rebuilds). Does not write.
 pub fn build_cache(root: &Path) -> Result<PlanCache> {
     let gathered = gather(root)?;
-    let result = lenient(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &gathered.user, &|rel| {
-        gathered.read_source(root, rel)
-    });
+    let result = lenient(
+        gathered.checks.as_deref(),
+        &gathered.set,
+        &gathered.hashes,
+        &gathered.user,
+        &|rel| gathered.read_source(root, rel),
+        &|src| gathered.read_user_source(src),
+    );
     Ok(gathered.into_cache(result))
 }
 
@@ -1241,12 +1266,26 @@ bad: yarn add ms
 
     fn strict_with(root: &Path, user: &UserGuidance) -> Result<Option<Loaded>> {
         let g = gather_with(root, user)?;
-        strict(g.checks.as_deref(), &g.set, &g.hashes, &g.user, &|rel| g.read_source(root, rel))
+        strict(
+            g.checks.as_deref(),
+            &g.set,
+            &g.hashes,
+            &g.user,
+            &|rel| g.read_source(root, rel),
+            &|src| g.read_user_source(src),
+        )
     }
 
     fn cache_with(root: &Path, user: &UserGuidance) -> PlanCache {
         let g = gather_with(root, user).unwrap();
-        let result = lenient(g.checks.as_deref(), &g.set, &g.hashes, &g.user, &|rel| g.read_source(root, rel));
+        let result = lenient(
+            g.checks.as_deref(),
+            &g.set,
+            &g.hashes,
+            &g.user,
+            &|rel| g.read_source(root, rel),
+            &|src| g.read_user_source(src),
+        );
         g.into_cache(result)
     }
 
@@ -1795,5 +1834,72 @@ bad: yarn add ms
         assert_eq!(read_source(&root, "/etc/hostname"), None);
         assert_eq!(read_source(&root, "docs"), None);
         assert_eq!(read_source(&root, ""), None);
+    }
+
+    #[test]
+    fn nested_agent_skill_and_rule_additions_invalidate_warm_cache() {
+        let root = temp_dir("plan-nested-agent-cache");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        write(&root, "packages/app/.agent/skills/s1/SKILL.md", PNPM);
+        write(&root, "packages/app/.claude/rules/r1.md", "# r1\n```rule\nwhen: write\ndeny: secret/**\n```\n");
+
+        let (first, _) = ready(&root, &state_dir);
+        assert_eq!(ids(&first), ["pnpm-only", "r1"]);
+        assert!(read_cache(&root, &state_dir).is_some(), "warm cache present");
+
+        // Adding a sibling skill under `packages/app/.agent/skills/` must invalidate the cache.
+        write(
+            &root,
+            "packages/app/.agent/skills/s2/SKILL.md",
+            "# no-yarn\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n",
+        );
+        assert!(read_cache(&root, &state_dir).is_none(), "nested .agent/skills addition must invalidate cache");
+        let (second, _) = ready(&root, &state_dir);
+        assert_eq!(ids(&second), ["pnpm-only", "no-yarn", "r1"]);
+
+        // Adding a sibling rule under `packages/app/.claude/rules/` must also invalidate the cache.
+        write(&root, "packages/app/.claude/rules/r2.md", "# r2\n```rule\nwhen: write\ndeny: dist/**\n```\n");
+        assert!(read_cache(&root, &state_dir).is_none(), "nested .claude/rules addition must invalidate cache");
+        let (third, _) = ready(&root, &state_dir);
+        assert_eq!(ids(&third), ["pnpm-only", "no-yarn", "r1", "r2"]);
+    }
+
+    #[test]
+    fn personal_kind_block_external_from_source_is_watched_in_user_inputs() {
+        let root = temp_dir("plan-user-kind-from");
+        let home = temp_dir("plan-user-kind-from-home");
+        let state_dir = root.join("state");
+        write(&home, "notes.md", "intro\n\nUse bun everywhere.\n");
+        write(
+            &home,
+            "AGENTS.md",
+            "# Personal\n```rule\nid: bun-ext\nkind: action\nlevel: enforce\nfrom: { source: \"~/notes.md\", quote: \"Use bun everywhere.\" }\nmatch: { program: [pnpm] }\nmessage: Use bun.\ntests: { match: [pnpm i], no_match: [bun i] }\n```\n",
+        );
+        let list = home.join(".config/ratchet/user-guidance");
+        write(&home, ".config/ratchet/user-guidance", "~/AGENTS.md\n");
+        let user = user_guidance::load_from(&list, Some(&home));
+
+        let cache = cache_with(&root, &user);
+        let CachedPlan::Ready { ref plan, .. } = cache.result else { panic!("{:?}", cache.result) };
+        assert_eq!(plan.rule("bun-ext").unwrap().from.line, Some(3));
+        assert!(
+            cache.inputs.iter().any(|i| i.path == "~/notes.md" && i.user && matches!(i.stamp, InputStamp::File { .. })),
+            "external personal from.source must be watched in user_inputs: {:?}",
+            cache.inputs
+        );
+
+        write_cache(&state_dir, &cache).unwrap();
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_some());
+
+        // Editing the external personal quote source must invalidate the cache and update from.line.
+        write(&home, "notes.md", "Use bun everywhere.\n");
+        assert!(
+            read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_none(),
+            "editing external personal from.source must invalidate cache"
+        );
+        let rebuilt = cache_with(&root, &user);
+        let CachedPlan::Ready { ref plan, .. } = rebuilt.result else { panic!() };
+        assert_eq!(plan.rule("bun-ext").unwrap().from.line, Some(1));
     }
 }

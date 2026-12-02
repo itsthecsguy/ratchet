@@ -243,6 +243,7 @@ impl Fixture {
             .env("TMPDIR", &self.tmp)
             .env("RATCHET_STATE_DIR", &self.state)
             .env("RATCHET_BIN", ratchet())
+            .env("RATCHET_DEADLINE_SCALE", "20")
             .env("FAKE_PIDFILE", self.base.join("pid"))
             // A caller's switch must not turn the sandbox hooks off.
             .env("RATCHET", "0");

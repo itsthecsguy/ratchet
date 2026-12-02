@@ -71,6 +71,7 @@ impl Repo {
             .current_dir(&self.dir)
             .args(args)
             .env("RATCHET_STATE_DIR", &self.state)
+            .env("RATCHET_DEADLINE_SCALE", "20")
             .output()
             .unwrap()
     }
@@ -82,6 +83,7 @@ impl Repo {
             .arg(event)
             .args(extra_args)
             .env("RATCHET_STATE_DIR", &self.state)
+            .env("RATCHET_DEADLINE_SCALE", "20")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

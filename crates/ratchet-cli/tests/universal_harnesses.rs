@@ -64,6 +64,7 @@ impl Repo {
             .current_dir(&self.dir)
             .env("RATCHET_STATE_DIR", &self.state)
             .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
+            .env("RATCHET_DEADLINE_SCALE", "20")
             .env("XDG_CONFIG_HOME", self.dir.parent().unwrap().join("xdg-config"))
             .env_remove("RATCHET")
             .env_remove("GITHUB_ACTIONS")

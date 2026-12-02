@@ -30,7 +30,11 @@ fn git(dir: &Path, args: &[&str]) {
 
 fn ratchet(dir: &Path, state: &Path, args: &[&str], path_prefix: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
-    cmd.current_dir(dir).args(args).env_remove("RATCHET_STATE_DIR").env("XDG_STATE_HOME", state);
+    cmd.current_dir(dir)
+        .args(args)
+        .env_remove("RATCHET_STATE_DIR")
+        .env("XDG_STATE_HOME", state)
+        .env("RATCHET_DEADLINE_SCALE", "20");
     if let Some(prefix) = path_prefix {
         let path = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{}:{path}", prefix.display()));

@@ -81,6 +81,12 @@ fn words(text: &str) -> Vec<String> {
 }
 
 fn classify(text: &str) -> (bool, bool) {
+    let (normative, hedged) = classify_english(text);
+    let (ja_normative, ja_hedged) = crate::ja::classify(text);
+    (normative || ja_normative, hedged || ja_hedged)
+}
+
+fn classify_english(text: &str) -> (bool, bool) {
     let words = words(text);
     let joined = words.join(" ");
     let has_phrase = |phrases: &[&str]| {
@@ -136,8 +142,20 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
     while let Some((i, c)) = iter.next() {
         match c {
             '`' => in_code = !in_code,
-            '(' if !in_code => depth += 1,
-            ')' if !in_code => depth = depth.saturating_sub(1),
+            '(' | '（' | '「' | '『' if !in_code => depth += 1,
+            ')' | '）' | '」' | '』' if !in_code => depth = depth.saturating_sub(1),
+            // Japanese full stops need no space after them.
+            '。' | '！' | '？' if !in_code && depth == 0 => {
+                let mut end = i + c.len_utf8();
+                while end < bytes.len() && matches!(bytes[end], b'"' | b'\'' | b')' | b']' | b'*' | b'_') {
+                    end += 1;
+                }
+                out.push((start, &line[start..end]));
+                while iter.peek().is_some_and(|(k, _)| *k < end) {
+                    iter.next();
+                }
+                start = end;
+            }
             '.' | '!' | '?' if !in_code && depth == 0 => {
                 // Closing quotes, brackets and emphasis stay with the sentence.
                 let mut end = i + 1;
@@ -315,5 +333,22 @@ mod tests {
         for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish."] {
             assert_eq!(classify(text), (false, false), "{text}");
         }
+    }
+
+    #[test]
+    fn japanese_sentences() {
+        let text = "## 規則\n- **変更履歴は必ず先頭に書く。** 古い節は消さない（「履歴。」に残す）。\n- push を忘れない\n";
+        let sentences = split_sentences("CLAUDE.md", text);
+        let got: Vec<(u32, &str, bool)> = sentences.iter().map(|s| (s.line, s.text.as_str(), s.normative)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (2, "**変更履歴は必ず先頭に書く。**", true),
+                (2, "古い節は消さない（「履歴。」に残す）。", true),
+                (3, "push を忘れない", true),
+            ]
+        );
+        let quoted: Vec<String> = split_line("\"ルール1。\" 必ずルール2を守る。").iter().map(|(_, s)| s.trim().to_owned()).collect();
+        assert_eq!(quoted, ["\"ルール1。\"", "必ずルール2を守る。"]);
     }
 }

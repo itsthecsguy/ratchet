@@ -96,6 +96,7 @@ impl Repo {
             .current_dir(&self.dir)
             .env("RATCHET_STATE_DIR", &self.state)
             .env("RATCHET_BIN", BIN)
+            .env("RATCHET_DEADLINE_SCALE", "20")
             .env_remove("RATCHET")
             .env_remove("GITHUB_ACTIONS");
         cmd

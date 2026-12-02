@@ -2365,6 +2365,11 @@ fn is_instruction(sentence: &str, lower: &str, at: usize, absolute: &str) -> boo
 /// The first absolute of `sentence` that reads as an instruction: `(byte
 /// offset, absolute)`. `sentence` has its code spans masked.
 fn find_absolute(sentence: &str) -> Option<(usize, &'static str)> {
+    // The sentence's language picks the rules: in 「この変数は never 型を返す」
+    // the English word is a term.
+    if ratchet_syntax::ja::is_japanese_sentence(sentence) {
+        return ratchet_syntax::ja::find_absolute(sentence);
+    }
     let lower = sentence.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'\'';
@@ -2525,7 +2530,7 @@ fn check_unchecked_claims_with_prose(
     let abs_re = absolutes_prefilter_re();
     for line in prose {
         if covered_sections.contains(&line.section)
-            || !abs_re.is_match(&line.text)
+            || (!abs_re.is_match(&line.text) && !ratchet_syntax::ja::is_japanese(&line.text))
             || file.is_advice(line.section, line.line)
         {
             continue;
@@ -4426,7 +4431,7 @@ fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTreeMap<usize, 
 // ---------------------------------------------------------------------------
 
 fn is_skill_md_path(path: &str) -> bool {
-    path.rsplit('/').next().unwrap_or(path) == SKILL_FILE_NAME
+    path.rsplit(['/', '\\']).next().unwrap_or(path) == SKILL_FILE_NAME
 }
 
 fn is_glob_frontmatter_key(key: &str) -> bool {
@@ -6771,6 +6776,33 @@ mod tests {
     }
 
     #[test]
+    fn w102_japanese() {
+        // (line, column in characters); 0 = no claim.
+        let cases: &[(&str, u32)] = &[
+            ("- push を忘れない。", 11),
+            ("- コミットは必ず署名する。", 8),
+            ("- `eval` の使用は禁止。", 14),
+            ("- 失敗はユーザーに報告する。", 0),
+            ("- この検査は `ず` を含んでもパスの誤りを拾う。", 0),
+            ("- 設定はまだ入っていない。", 0),
+            ("- **テストを書く。** 読む側もテストの無い変更を受け入れない。", 3),
+            // The predicate's language picks the rules.
+            ("- この変数は never 型を返す。", 0),
+            ("- Never translate 「設定」 in UI strings.", 3),
+            ("- git reset HEAD を禁止。", 19),
+            ("- Never translate 「設定画面」.", 3),
+            ("- `pnpm test` を実行しないとダメ。", 19),
+            ("- テストは CI で回す（手元の設定を前提にしない）。", 25),
+        ];
+        for (line, col) in cases {
+            let report = one_file(&format!("# Project\n\n{line}\n"));
+            let got = at(&report, &[Code::W102]);
+            let want: Vec<String> = if *col == 0 { Vec::new() } else { vec![format!("3:{col} W102")] };
+            assert_eq!(got.first().cloned().into_iter().collect::<Vec<_>>(), want, "{line}: {got:?}");
+        }
+    }
+
+    #[test]
     fn w102_where_it_is_not_raised() {
         let rule = "```rule\nwhen: run\ndeny: npm\nok: pnpm i\nbad: npm i\n```\n";
         // (name, markdown, expected diagnostics)
@@ -8032,5 +8064,14 @@ after: src/**
             &facts,
         );
         assert_eq!(msgs, ["env var `STRIPE_WEBHOOK_KEY` is not declared in `.env.example`"]);
+    }
+
+    #[test]
+    fn is_skill_md_path_handles_posix_and_windows_separators() {
+        assert!(is_skill_md_path("SKILL.md"));
+        assert!(is_skill_md_path(".claude/skills/deploy/SKILL.md"));
+        assert!(is_skill_md_path(r".claude\skills\deploy\SKILL.md"));
+        assert!(is_skill_md_path(r"packages\app\.agent\skills\lint\SKILL.md"));
+        assert!(!is_skill_md_path(r".claude\skills\deploy\README.md"));
     }
 }

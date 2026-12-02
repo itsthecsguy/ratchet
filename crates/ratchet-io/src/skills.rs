@@ -515,22 +515,34 @@ fn scan_nested_dir(
     if nested_claude {
         record_direct_file(root, &format!("{rel}/.claude/CLAUDE.md"), out, stamps);
         let rules_rel = format!("{rel}/.claude/rules");
-        if std::fs::symlink_metadata(root.join(&rules_rel)).is_ok_and(|m| m.is_dir()) {
-            walk_rules_dir(root, &rules_rel, &[".md"], 0, false, out, stamps);
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&rules_rel)) {
+            if meta.is_dir() {
+                record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
+                walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
+            }
         }
         let skills_rel = format!("{rel}/.claude/skills");
-        if std::fs::symlink_metadata(root.join(&skills_rel)).is_ok_and(|m| m.is_dir()) {
-            walk_skills(root, &skills_rel, 0, out, stamps);
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skills_rel)) {
+            if meta.is_dir() {
+                record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
+                walk_skills(root, &skills_rel, 0, out, stamps);
+            }
         }
     }
     for agents in nested_agents {
         let rules_rel = format!("{rel}/{agents}/rules");
-        if std::fs::symlink_metadata(root.join(&rules_rel)).is_ok_and(|m| m.is_dir()) {
-            walk_rules_dir(root, &rules_rel, &[".md"], 0, false, out, stamps);
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&rules_rel)) {
+            if meta.is_dir() {
+                record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
+                walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
+            }
         }
         let skills_rel = format!("{rel}/{agents}/skills");
-        if std::fs::symlink_metadata(root.join(&skills_rel)).is_ok_and(|m| m.is_dir()) {
-            walk_skills(root, &skills_rel, 0, out, stamps);
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skills_rel)) {
+            if meta.is_dir() {
+                record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
+                walk_skills(root, &skills_rel, 0, out, stamps);
+            }
         }
     }
     if nested_gemini {
@@ -678,6 +690,7 @@ fn walk_nested_root(
 
     for (local_out, local_stamps) in results {
         out.files.extend(local_out.files);
+        out.dirs.extend(local_out.dirs);
         out.skipped.extend(local_out.skipped);
         if let (Some(dst), Some(src)) = (stamps.as_deref_mut(), local_stamps) {
             dst.extend(src);
@@ -1120,6 +1133,33 @@ mod tests {
             assert!(
                 matches!(stamps.get(f), Some(InputStamp::File { .. })),
                 "missing file stamp for {f}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_skills_and_rules_dirs_are_recorded_in_stamps_and_dirs() {
+        let root = temp_dir("skills-nested-stamps");
+        write(&root, "packages/app/.agent/skills/s1/SKILL.md", RULE);
+        write(&root, "packages/app/.claude/skills/s1/SKILL.md", RULE);
+        write(&root, "packages/app/.agents/skills/s1/SKILL.md", RULE);
+        write(&root, "packages/app/.agent/rules/r1.md", RULE);
+        write(&root, "packages/app/.claude/rules/r1.md", RULE);
+        write(&root, "packages/app/.agents/rules/r1.md", RULE);
+
+        let (found, stamps) = discover_with_stamps(&root).unwrap();
+        for dir in [
+            "packages/app/.agent/skills",
+            "packages/app/.claude/skills",
+            "packages/app/.agents/skills",
+            "packages/app/.agent/rules",
+            "packages/app/.claude/rules",
+            "packages/app/.agents/rules",
+        ] {
+            assert!(found.dirs.iter().any(|d| d == dir), "missing {dir} in dirs: {:?}", found.dirs);
+            assert!(
+                matches!(stamps.get(dir), Some(InputStamp::Dir { .. })),
+                "missing dir stamp for {dir}: {stamps:?}"
             );
         }
     }

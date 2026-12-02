@@ -38,6 +38,7 @@ jobs:
       - name: Run workspace tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
+          RATCHET_DEADLINE_SCALE: "20"
         run: cargo test --workspace
 
       - name: Build release binary

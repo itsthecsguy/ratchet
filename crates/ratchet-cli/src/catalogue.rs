@@ -1401,6 +1401,43 @@ impl<'a> Builder<'a> {
         static TEMPLATE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|do not|don't|must not|mustn't)[*_]*\s+(?:ever\s+)?(?:(run|use|call|invoke|execute|start)\s+)?`([^`]+)`")
         });
+        // Japanese puts the verb after the command: 「`git push -f` は使わない」
+        // 「`npm` を実行しないこと」「`rm -rf` は禁止」. Group 1 the command,
+        // groups 2-5 the verb (none: a bare 「禁止」, read as "use").
+        static JA_TEMPLATE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(
+                r"`([^`]+)`\s*(?:は|を|も)?\s*(?:(使わ|使用し|実行し|走らせ|呼ば|叩か|打た|流さ)(?:ない|ず)|(使い|使用し|実行し)ません|(使っ|使用し|実行し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(の使用|の実行|使うの|使用するの|実行するの)?(?:は)?(?:禁止|厳禁|不可))",
+            )
+        });
+        // A negation prohibits only where the sentence ends or a prohibitive
+        // form follows (「〜しないこと」「〜しないでください」「〜しないように」).
+        // Anything else makes it part of a larger phrase: a noun modifier
+        // (「使わない理由」), a condition (「使わない場合」), a double negative
+        // (「使わないとダメ」「使わないわけにはいかない」), a modal (「使わない
+        // ほうがよい」「使わないだろう」), or 「不可欠」.
+        fn ja_prohibits(rest: &str, zu: bool) -> bool {
+            let rest = rest.trim_start_matches([' ', '*', '_']);
+            if zu {
+                // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
+                return !rest.starts_with("とも") && !rest.starts_with("に済");
+            }
+            if let Some(after) = rest.strip_prefix('で') {
+                // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
+                // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
+                return after.is_empty()
+                    || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
+                    || (after.starts_with('す') && !after.starts_with("すか"));
+            }
+            if let Some(after) = rest.strip_prefix("こと") {
+                return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
+            }
+            if let Some(after) = rest.strip_prefix("されて") {
+                return !after.contains("いな") && !after.contains("いません");
+            }
+            rest.is_empty()
+                || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+                || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+        }
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
         });
@@ -1417,19 +1454,31 @@ impl<'a> Builder<'a> {
             }
             let text = self.sentences[i].text.clone();
             let bytes = text.as_bytes();
-            let Some(caps) = TEMPLATE.captures(bytes) else { continue };
-            let verb = caps
-                .get(1)
-                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
-                .map(|s| s.to_ascii_lowercase());
-            let Ok(first_cmd) = std::str::from_utf8(&caps[2]) else { continue };
-            let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
-            let mut cursor = caps.get(0).unwrap().end();
-            while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
-                if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
-                    commands.push(next_cmd.trim().to_string());
+            let (verb, first_cmd, mut cursor, english) = if let Some(caps) = TEMPLATE.captures(bytes) {
+                let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
+                (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
+            } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
+                let end = caps.get(0).unwrap().end();
+                if !ja_prohibits(&text[end..], text[..end].ends_with('ず')) {
+                    continue;
                 }
-                cursor += next_caps.get(0).unwrap().end();
+                let verb = (2..=5).find_map(|g| caps.get(g)).map_or("use", |m| {
+                    let v = m.as_bytes();
+                    if v.starts_with("使".as_bytes()) || v.starts_with("の使".as_bytes()) { "use" } else { "run" }
+                });
+                (Some(verb.to_string()), caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), end, false)
+            } else {
+                continue;
+            };
+            let Some(first_cmd) = first_cmd else { continue };
+            let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
+            if english {
+                while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
+                    if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
+                        commands.push(next_cmd.trim().to_string());
+                    }
+                    cursor += next_caps.get(0).unwrap().end();
+                }
             }
             let inline_alt: Option<String> = ALT_CMD
                 .captures(&bytes[cursor..])
@@ -1446,7 +1495,12 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let words: Vec<&str> = code.split_whitespace().collect();
-                if words.len() == 1 && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
+                if words.is_empty() {
+                    last_defer = Some("the quoted text is not a plain command");
+                    continue;
+                }
+                // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
+                if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
                     last_defer = Some("bare subcommand without a program name");
                     continue;
                 }
@@ -2165,6 +2219,42 @@ mod tests {
         // `any` and bare subcommand `push` are left as prose.
         assert_eq!(p.left_as_prose.len(), 2);
         assert!(p.left_as_prose.iter().any(|l| l.text.contains("`push`")));
+    }
+
+    #[test]
+    fn never_run_japanese() {
+        let tc = pnpm();
+        let text = "- `git reset --hard` は使わない。\n- `docker compose down -v` を実行しないこと。\n- `terraform apply` は禁止。\n\
+                    - `git add -A` せず、変更したファイルだけ add する。\n- `push` は使わない。\n- `git status` を実行して差分を見る。\n\
+                    - 変更したファイルだけ add する（`add -A` は使わない）。\n\
+                    - `sudo` は禁止。\n- `any` は禁止。\n- `docker system prune` は実行しません。\n\
+                    - `git status` は禁止ではないが、必要なときだけ使う。\n- `git log` を実行しない場合はキャッシュを読む。\n\
+                    - ` ` は使わない。\n- `make check` を実行しないとダメ。\n- `make lint` を実行しないといけない。\n\
+                    - `git clean -fdx` を使っちゃダメ。\n- `git gc --prune=now` を実行するのは禁止。\n- `kubectl delete ns` を使わないで下さい。\n\
+                    - `docker volume prune` を使わない理由を書く。\n- `make dist` を使わないわけにはいかない。\n- `make docs` を使わないほうがよい。\n\
+                    - `make deps` を使わないか確認する。\n- `make seed` を使わないでいい。\n- `make bench` は禁止らしい。\n\
+                    - `make bundle` は禁止でない。\n- `make clean` は禁止でした。\n- `make cover` は禁止でしょう。\n- `make fmt` は禁止です。\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", text), &tc);
+        let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
+        assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune", "no-git-clean-fdx", "no-git-gc-prune-now", "no-kubectl-delete-ns", "no-make-fmt"]);
+        // An empty quote is no command (it used to index an empty word list).
+        assert!(propose(&[sentence(1, "Never use ` `.")], &tc).proposals.is_empty());
+    }
+
+    #[test]
+    fn never_run_ignores_empty_backticks_without_panicking() {
+        let tc = pnpm();
+        let p = propose(
+            &[
+                sentence(1, "Never use ` `."),
+                sentence(2, "Never run `   ` or `\t`."),
+                sentence(3, "Never `   `."),
+                sentence(4, "Never run ` ` or `git reset --hard`."),
+            ],
+            &tc,
+        );
+        let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
+        assert_eq!(ids, ["no-git-reset-hard"]);
     }
 
     #[test]

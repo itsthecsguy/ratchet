@@ -393,6 +393,15 @@ An absolute counts only where it reads as an instruction. The test is positional
 
 Measured across public skill repositories: about nine in ten W102s are instructions or requirements on reading; the price is that some real claims phrased as descriptions are missed.
 
+**Japanese.** Japanese has no spaces between words and puts the verb last, so markers are substrings and the ending carries the instruction. The ending also picks the language: a sentence is read with the Japanese rules (`ratchet-syntax/src/ja.rs`) instead of the English ones when both hold: its last character (ignoring code spans and parenthesized asides) is kana or kanji, and it either contains hiragana or contains no English words. So an English word in a Japanese sentence is a term (`この変数は never 型を返す`), `git reset HEAD を禁止。` is Japanese, and `Never translate 「設定画面」.` is English. Sentences end at `。`, `！`, `？` (no space needed), not inside `「」`, `『』` or `（）`. A sentence is a claim when it has:
+
+- an absolute: `必ず`, `常に`, `絶対に`, `決して`, `一切`, `禁止`, `厳禁`, `必須`, `不可`, `禁物`, `〜てはいけない`, `〜てはならない`, `〜なければならない`, `〜ないといけない`, `〜ないとダメ`, `〜ちゃダメ`, `〜べきではない`, `〜ないでください`, ...;
+- a prohibitive or obligatory ending: `〜しない`, `〜しないこと`, `〜すること`, `〜するな`, `〜しません`, `〜しないでおく`;
+- a negative continuative before an instruction: `〜せず、〜する`;
+- a bold instruction (`**〜する。**`, `**〜する**: ...`), or one of the above in a parenthesized aside (`〜する（〜は使わない）`).
+
+Not: a descriptive negative (`できない`, `いない`, `かもしれない`, `されない`, `分からない`), the negative of a verb the reader does not choose to do (`動作しない`, `変わらない`, `要らない`), a negation over the whole sentence (`必ずしも〜とは限らない`, `常に〜わけではない`), a guess, hearsay or the past (`〜だろう`, `〜らしい`, `〜していた`), a negated or longer word (`禁止ではない`, `不可欠`), a marker in quotes, named (`禁止 と書く`) or in a condition or reason clause that ends before the instruction (`必ず通る経路なら省く`, `禁止されていても、`), a hedged sentence (`なるべく`, `推奨`, `基本的に`), a question, or a short label (`禁止:`, `**必須**`). Plain instructions in the dictionary form (`〜する`) are not absolutes, as in English, but `ratchet init` reads them as rules. The `never_run` template also reads ``` `cmd` は使わない ```, ``` `cmd` を実行しない ```, ``` `cmd` は禁止 ``` and ``` `cmd` を使っちゃダメ ```, but only where the sentence ends, a punctuation mark follows, or a prohibitive form does (`こと`, `ように`, `ないで(ください)`), or as `〜せず` before an instruction. Anything else makes the negation part of a larger phrase: ``` `cmd` を使わない理由 ```, `使わないわけにはいかない` (must use), `使わないほうがよい`, `使わないか確認する`, `禁止らしい`.
+
 **W103: stale reference.** In prose only. Three kinds:
 
 - a backticked span that is a single token with a directory part and a file extension or a closing slash (`scripts/release.sh`, `docs/adr/`), and does not exist;

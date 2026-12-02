@@ -1446,6 +1446,9 @@ pub struct RecentDeny {
     /// marks this rule as self-corrected.
     #[serde(default)]
     pub pending_correction: bool,
+    /// True once this pending deny was repeated before a clean retry.
+    #[serde(default)]
+    pub repeated_while_pending: bool,
 }
 
 /// One line of `sessions/<session-id>.jsonl`.
@@ -1515,6 +1518,13 @@ pub struct SessionState {
     /// same kind in this session (counted once per pending deny).
     #[serde(default)]
     pub self_corrected: u64,
+    /// Count of pending denied rules followed directly by an allowed tool call
+    /// of the same kind with zero repeat blocks in between.
+    #[serde(default)]
+    pub direct_self_corrected: u64,
+    /// Count of pending denied rules cleared by human `ratchet approve` waivers.
+    #[serde(default)]
+    pub approved_denies: u64,
 }
 
 impl SessionState {
@@ -1571,7 +1581,12 @@ impl SessionState {
         {
             let mut entry = self.recent_denies.remove(pos);
             entry.count = entry.count.saturating_add(1);
-            entry.pending_correction = true;
+            if entry.pending_correction {
+                entry.repeated_while_pending = true;
+            } else {
+                entry.pending_correction = true;
+                entry.repeated_while_pending = false;
+            }
             if !tool_kind.is_empty() {
                 entry.tool_kind = tool_kind.to_owned();
             }
@@ -1586,6 +1601,7 @@ impl SessionState {
             tool_kind: tool_kind.to_owned(),
             count: 1,
             pending_correction: true,
+            repeated_while_pending: false,
         });
         if self.recent_denies.len() > MAX_RECENT_DENIES {
             self.recent_denies.remove(0);
@@ -1612,19 +1628,25 @@ impl SessionState {
     }
 
     /// Marks pending denied rules matching `tool_kind` as self-corrected once,
-    /// incrementing `self_corrected` by the number of distinct rules cleared.
+    /// incrementing `self_corrected` by the number of distinct rules cleared
+    /// and `direct_self_corrected` for those with zero repeat blocks while pending.
     pub fn mark_self_corrected(&mut self, tool_kind: &str) -> u64 {
-        let mut cleared: BTreeSet<String> = BTreeSet::new();
+        let mut cleared: BTreeMap<String, bool> = BTreeMap::new();
         for entry in &mut self.recent_denies {
             if entry.pending_correction
                 && (tool_kind.is_empty() || entry.tool_kind.is_empty() || entry.tool_kind == tool_kind)
             {
                 entry.pending_correction = false;
-                cleared.insert(entry.rule_id.clone());
+                let repeated = entry.repeated_while_pending;
+                entry.repeated_while_pending = false;
+                let slot = cleared.entry(entry.rule_id.clone()).or_insert(false);
+                *slot |= repeated;
             }
         }
         let delta = cleared.len() as u64;
+        let direct = cleared.values().filter(|&&repeated| !repeated).count() as u64;
         self.self_corrected = self.self_corrected.saturating_add(delta);
+        self.direct_self_corrected = self.direct_self_corrected.saturating_add(direct);
         delta
     }
 
@@ -1633,11 +1655,29 @@ impl SessionState {
     /// incrementing `self_corrected`.
     pub fn clear_pending_on_approval(&mut self, rule_id: &str, subject: &str) {
         let norm = normalize_deny_subject(subject);
+        let mut cleared = false;
         for entry in &mut self.recent_denies {
             if entry.pending_correction && entry.rule_id == rule_id && entry.subject == norm {
                 entry.pending_correction = false;
+                entry.repeated_while_pending = false;
+                cleared = true;
             }
         }
+        if cleared {
+            self.approved_denies = self.approved_denies.saturating_add(1);
+        }
+    }
+
+    /// Distinct rules currently denied in this session without a subsequent
+    /// clean retry or human approval.
+    pub fn unresolved_blocks(&self) -> u64 {
+        let mut pending: BTreeSet<&str> = BTreeSet::new();
+        for entry in &self.recent_denies {
+            if entry.pending_correction {
+                pending.insert(entry.rule_id.as_str());
+            }
+        }
+        pending.len() as u64
     }
 
     /// Digest recorded by the latest Stop, if any.
