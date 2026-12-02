@@ -10,6 +10,9 @@ const ABSOLUTE_MARKERS: &[&str] = &[
     "必ず", "常に", "絶対に", "決して", "一切", "禁止", "厳禁", "必須", "てはいけない", "ではいけない", "てはならない",
     "ではならない", "てはだめ", "ちゃだめ", "なければならない", "なくてはならない", "ねばならない", "ないといけない", "ないとだめ", "ないとダメ", "なきゃだめ", "なきゃダメ",
     "ないでください", "べからず", "てはいけません", "てはなりません", "なければなりません", "不可",
+    // Spoken and kanji spellings: 「しちゃダメ」「しなければだめ」「しないで下さい」.
+    "てはダメ", "ちゃダメ", "じゃだめ", "じゃダメ", "なければだめ", "なければダメ", "ないで下さい", "禁物", "べきではない",
+    "べきでない",
 ];
 
 /// 「不可」 inside a longer word: 不可欠 (essential), 不可能 (impossible).
@@ -24,8 +27,9 @@ const HEDGE_MARKERS: &[&str] = &[
 /// Connectives that end a condition or reason clause: a marker before one
 /// of them belongs to that clause, not to the instruction
 /// (「必ず通る経路なら省く」).
-const CONDITION_ENDS: &[&str] =
-    &["なら", "場合", "ときは", "ときに", "とき、", "時は", "際は", "際に", "れば", "たら", "ので", "ため", "けれど", "のに"];
+const CONDITION_ENDS: &[&str] = &[
+    "なら", "場合", "ときは", "ときに", "とき、", "時は", "際は", "際に", "れば", "たら", "ので", "ため", "けれど", "のに",
+];
 
 /// Negative endings that state a fact, not an instruction: 「できない」
 /// (cannot), 「いない」 (is not), 「しかない」 (only), 「かもしれない」.
@@ -34,6 +38,27 @@ const DESCRIPTIVE_NEGATIVES: &[&str] = &[
     "にならない", "切れない", "きれない", "かねない", "得ない", "されない", "られない", "わからない", "分からない", "できません",
     "出来ません", "ありません", "いません", "されません", "られません", "しれません", "限りません", "わかりません", "分かりません",
 ];
+
+/// Verbs whose subject is not the reader: 「値は変わらない」「Windows では
+/// 動作しない」 state a fact. A prohibition needs a verb the reader does on
+/// purpose. Stems before 「ない」 (and 「ません」 for the する verbs).
+const NON_VOLITIONAL: &[&str] = &[
+    "要ら", "いら", "変わら", "残ら", "動か", "通ら", "起き", "効か", "足り", "壊れ", "消え", "落ち", "止まら", "終わら",
+    "間に合わ", "動作し", "存在し", "一致し", "発生し", "成功し", "失敗し", "変化し", "対応し", "該当し", "依存し", "影響し",
+    "機能し", "反応し", "完了し",
+];
+
+/// Endings that put the whole sentence out of the reader's hands: a
+/// negation over its scope (「必ずしも〜とは限らない」「常に〜わけではない」),
+/// a guess, hearsay, or the past (「以前は必ず確認していた」).
+const NOT_AN_INSTRUCTION: &[&str] = &[
+    "わけではない", "わけじゃない", "わけではありません", "とは限らない", "とは限りません", "とは言えない", "とはいえない",
+    "とは言えません", "必要はない", "必要はありません", "必要ない", "だろう", "でしょう", "らしい", "ようだ", "そうだ", "た",
+    "だった", "でした",
+];
+
+/// What follows a marker that is named, not used: 「見出しには 禁止 と書く」.
+const QUOTATIVES: &[&str] = &["と書", "という", "と呼", "と表示", "と記", "と入力", "と出"];
 
 /// Kana before 「ない」 in the negative of a verb (書かない, しない, 使わない).
 const NEGATIVE_STEMS: &str = "わかがさしたなばまらせけめれべねえへてで";
@@ -105,7 +130,10 @@ fn char_before(s: &str, suffix: &str) -> Option<char> {
 /// 「〜しないこと」「〜すること」「〜するな」「〜しません」? Returns the byte
 /// offset of the ending and the ending.
 fn rule_ending(core: &str) -> Option<(usize, &'static str)> {
-    let descriptive = |s: &str| DESCRIPTIVE_NEGATIVES.iter().any(|d| s.ends_with(d));
+    let descriptive = |s: &str| {
+        DESCRIPTIVE_NEGATIVES.iter().any(|d| s.ends_with(d))
+            || NON_VOLITIONAL.iter().any(|v| s.ends_with(&format!("{v}ない")) || s.ends_with(&format!("{v}ません")))
+    };
     if let Some(before) = core.strip_suffix("こと") {
         // 「〜すること」, or 「〜しないこと」 but not 「少ないこと」「できないこと」.
         let stem = before.chars().next_back();
@@ -115,7 +143,7 @@ fn rule_ending(core: &str) -> Option<(usize, &'static str)> {
             return Some((before.len(), "こと"));
         }
     }
-    for ending in ["ないで", "ないように"] {
+    for ending in ["ないで", "ないように", "ないでおく"] {
         if core.ends_with(ending) {
             return Some((core.len() - ending.len(), ending));
         }
@@ -141,7 +169,7 @@ fn rule_ending(core: &str) -> Option<(usize, &'static str)> {
 /// (「〜する」「〜書く」) or a request (「〜してください」)? States of
 /// being (「ある」「いる」「できる」「なる」) are descriptions.
 fn plain_ending(core: &str) -> bool {
-    if core.ends_with("ください") {
+    if core.ends_with("ください") || core.ends_with("下さい") {
         return true;
     }
     // The polite form 「〜します」 of a procedure.
@@ -175,11 +203,19 @@ fn not_a_sentence(sentence: &str, core: &str) -> bool {
 fn absolute_marker(core: &str) -> Option<(usize, &'static str)> {
     let own = |at: usize, marker: &str| {
         let after = &core[at + marker.len()..];
-        let negated = after.starts_with("ではな") || after.starts_with("じゃな") || (marker == "不可" && after.starts_with(NOT_FUKA));
+        let negated = after.starts_with("ではな")
+            || after.starts_with("じゃな")
+            || (marker == "不可" && after.starts_with(NOT_FUKA))
+            // 「必ずしも」: not necessarily.
+            || (marker == "必ず" && after.starts_with("しも"))
+            || QUOTATIVES.iter().any(|q| after.trim_start().starts_with(q));
         // The condition must close the marker's own clause: 「必ず通る経路なら省く」,
         // not 「禁止とし、必要な場合は…」 or 「必ず再現させるための…」.
         let clause = after.split(['、', '，']).next().unwrap_or(after);
-        let conditional = CONDITION_ENDS.iter().any(|c| clause.match_indices(c).any(|(i, _)| !clause[i..].starts_with("ための")));
+        let conditional = CONDITION_ENDS.iter().any(|c| clause.match_indices(c).any(|(i, _)| !clause[i..].starts_with("ための")))
+            // 「禁止されていても、」「絶対に通るから、」: only before a comma, since
+            // 「main から切る」 is "from".
+            || (clause.len() < after.len() && ["ても", "でも", "から"].iter().any(|e| clause.ends_with(e)));
         !negated && !conditional && !quoted_at(core, at)
     };
     ABSOLUTE_MARKERS
@@ -198,7 +234,7 @@ pub fn find_absolute(sentence: &str) -> Option<(usize, &'static str)> {
         return None;
     }
     let core = core(sentence);
-    if not_a_sentence(sentence, core) || HEDGE_MARKERS.iter().any(|h| core.contains(h)) {
+    if not_a_sentence(sentence, core) || hedged(core) || NOT_AN_INSTRUCTION.iter().any(|e| core.ends_with(e)) {
         return None;
     }
     if let Some(found) = absolute_marker(core) {
@@ -277,6 +313,11 @@ fn asides(s: &str) -> Vec<(usize, &str)> {
 }
 
 
+/// Does a softening word stand in `core`? 「べきではない」 is a firm "must not".
+fn hedged(core: &str) -> bool {
+    HEDGE_MARKERS.iter().any(|h| core.contains(h) && !(*h == "べき" && (core.contains("べきではな") || core.contains("べきでな"))))
+}
+
 /// Is a Japanese sentence a rule (`normative`), and is it softened
 /// (`hedged`)? A rule ends in an instruction or carries an absolute.
 pub fn classify(sentence: &str) -> (bool, bool) {
@@ -287,7 +328,7 @@ pub fn classify(sentence: &str) -> (bool, bool) {
     if not_a_sentence(sentence, core) {
         return (false, false);
     }
-    let hedged = HEDGE_MARKERS.iter().any(|h| core.contains(h));
+    let hedged = hedged(core);
     let normative = hedged
         || absolute_marker(core).is_some()
         || rule_ending(core).is_some()
@@ -397,6 +438,30 @@ mod tests {
             ("`pnpm test` を実行しないとダメ。", Some("ないとダメ")),
             ("`pnpm test` を実行しないといけない。", Some("ないといけない")),
             ("git reset HEAD を禁止。", Some("禁止")),
+            // Spoken and kanji spellings.
+            ("本番で実行しちゃダメ。", Some("ちゃダメ")),
+            ("テストを実行しなければだめ。", Some("なければだめ")),
+            ("本番で実行しないで下さい。", Some("ないで下さい")),
+            ("本番で実行するべきではない。", Some("べきではない")),
+            ("本番で実行するのは禁物。", Some("禁物")),
+            ("本番では実行しないでおく。", Some("ないでおく")),
+            // Partial negation: the negation takes the absolute in its scope.
+            ("必ずしも全件を検査するとは限らない。", None),
+            ("必ずしもテストを書く必要はない。", None),
+            ("常に速いわけではない。", None),
+            ("絶対に安全とは言えない。", None),
+            // The subject is not the reader.
+            ("このオプションは Windows では動作しない。", None),
+            ("値は変わらない。", None),
+            ("テストは要らない。", None),
+            ("秘密はログに入れない。", Some("ない")),
+            // Not the speaker's instruction: a guess, hearsay, the past, a name.
+            ("push しないといけないだろう。", None),
+            ("main への push は禁止らしい。", None),
+            ("以前は必ず手で確認していた。", None),
+            ("見出しには 禁止 と書く。", None),
+            ("禁止されていても、ログは読む。", None),
+            ("絶対に通るから、検査は省く。", None),
         ];
         for (sentence, want) in cases {
             assert_eq!(find_absolute(sentence).map(|(_, m)| m), *want, "{sentence}");

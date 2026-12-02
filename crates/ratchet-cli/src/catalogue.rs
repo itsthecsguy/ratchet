@@ -1406,12 +1406,36 @@ impl<'a> Builder<'a> {
         // groups 2-5 the verb (none: a bare 「禁止」, read as "use").
         static JA_TEMPLATE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(
-                r"`([^`]+)`\s*(?:は|を|も)?\s*(?:(使わ|使用し|実行し|走らせ|呼ば|叩か)(?:ない|ず)|(使い|使用し|実行し)ません|(使っ|使用し|実行し)て(?:は)?(?:いけない|ならない)|(の使用|の実行)?(?:は)?(?:禁止|厳禁|不可))",
+                r"`([^`]+)`\s*(?:は|を|も)?\s*(?:(使わ|使用し|実行し|走らせ|呼ば|叩か|打た|流さ)(?:ない|ず)|(使い|使用し|実行し)ません|(使っ|使用し|実行し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(の使用|の実行|使うの|使用するの|実行するの)?(?:は)?(?:禁止|厳禁|不可))",
             )
         });
-        // What may follow a JA_TEMPLATE match and undo it: 「禁止ではない」
-        // 「実行しない場合は」「不可欠」, and 「実行しないとダメ」 (must run).
-        const JA_UNDONE: &[&str] = &["ではな", "じゃな", "場合", "なら", "と", "時", "欠", "能"];
+        // A negation prohibits only where the sentence ends or a prohibitive
+        // form follows (「〜しないこと」「〜しないでください」「〜しないように」).
+        // Anything else makes it part of a larger phrase: a noun modifier
+        // (「使わない理由」), a condition (「使わない場合」), a double negative
+        // (「使わないとダメ」「使わないわけにはいかない」), a modal (「使わない
+        // ほうがよい」「使わないだろう」), or 「不可欠」.
+        fn ja_prohibits(rest: &str, zu: bool) -> bool {
+            let rest = rest.trim_start_matches([' ', '*', '_']);
+            if zu {
+                // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
+                return !rest.starts_with("とも") && !rest.starts_with("に済");
+            }
+            if let Some(after) = rest.strip_prefix('で') {
+                // 「ないでください」「ないでおく」, not 「ないでいい」「ないでも構わない」
+                // or 「禁止ではない」.
+                return !["は", "いい", "よい", "良い", "も", "構わ", "大丈夫", "済"].iter().any(|w| after.starts_with(w));
+            }
+            if let Some(after) = rest.strip_prefix("こと") {
+                return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
+            }
+            if let Some(after) = rest.strip_prefix("されて") {
+                return !after.contains("いな") && !after.contains("いません");
+            }
+            rest.is_empty()
+                || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+                || ["ように", "です", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+        }
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
         });
@@ -1433,7 +1457,7 @@ impl<'a> Builder<'a> {
                 (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let end = caps.get(0).unwrap().end();
-                if JA_UNDONE.iter().any(|w| bytes[end..].starts_with(w.as_bytes())) {
+                if !ja_prohibits(&text[end..], text[..end].ends_with('ず')) {
                     continue;
                 }
                 let verb = (2..=5).find_map(|g| caps.get(g)).map_or("use", |m| {
@@ -2203,10 +2227,13 @@ mod tests {
                     - 変更したファイルだけ add する（`add -A` は使わない）。\n\
                     - `sudo` は禁止。\n- `any` は禁止。\n- `docker system prune` は実行しません。\n\
                     - `git status` は禁止ではないが、必要なときだけ使う。\n- `git log` を実行しない場合はキャッシュを読む。\n\
-                    - ` ` は使わない。\n- `make check` を実行しないとダメ。\n- `make lint` を実行しないといけない。\n";
+                    - ` ` は使わない。\n- `make check` を実行しないとダメ。\n- `make lint` を実行しないといけない。\n\
+                    - `git clean -fdx` を使っちゃダメ。\n- `git gc --prune=now` を実行するのは禁止。\n- `kubectl delete ns` を使わないで下さい。\n\
+                    - `docker volume prune` を使わない理由を書く。\n- `make dist` を使わないわけにはいかない。\n- `make docs` を使わないほうがよい。\n\
+                    - `make deps` を使わないか確認する。\n- `make seed` を使わないでいい。\n- `make bench` は禁止らしい。\n";
         let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", text), &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
-        assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune"]);
+        assert_eq!(ids, ["no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-sudo", "no-docker-system-prune", "no-git-clean-fdx", "no-git-gc-prune-now", "no-kubectl-delete-ns"]);
         // An empty quote is no command (it used to index an empty word list).
         assert!(propose(&[sentence(1, "Never use ` `.")], &tc).proposals.is_empty());
     }
