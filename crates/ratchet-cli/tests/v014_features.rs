@@ -1,0 +1,601 @@
+//! Integration tests for v0.1.4 features:
+//! - Multi-harness `ratchet sync --shared` across Claude Code, Cursor, Codex CLI,
+//!   Windsurf, and Gemini CLI (graceful missing-binary fail-open + ratchet-on-PATH
+//!   enforcement + foreign hook preservation + no `.git/info/exclude` pollution).
+//! - Unsupported harness skip/error handling for `--shared`.
+//! - Windows release / binstall / PowerShell installer wiring checks.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{json, Value};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
+
+const RULES: &str = r#"# Team Rules
+
+```rule
+id: no-npm
+when: run
+level: enforce
+deny: npm *
+use: pnpm
+say: Use pnpm instead of npm.
+ok: pnpm add zod
+bad: npm install zod
+```
+
+```rule
+id: protect-env
+when: write
+level: enforce
+deny: **/.env*
+say: Never edit {{file}}.
+ok: src/app.ts
+bad: .env
+```
+
+```rule
+id: tests-pass
+when: finish
+level: enforce
+after: src/**/*.ts
+require: pnpm test
+say: Run pnpm test before stopping.
+ok: edit src/a.ts -> run pnpm test -> stop
+bad: edit src/a.ts -> stop
+```
+"#;
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+struct Repo {
+    dir: PathBuf,
+    state: PathBuf,
+    xdg_config: PathBuf,
+}
+
+impl Repo {
+    fn new(tag: &str) -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("ratchet-v014-{}-{id}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        let state = base.join("state");
+        let xdg_config = base.join("xdg-config");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&xdg_config).unwrap();
+        let repo = Self { dir, state, xdg_config };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, text).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.dir.join(rel)).unwrap()
+    }
+
+    fn commit(&self, msg: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", msg]);
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let out = Command::new(BIN)
+            .args(args)
+            .current_dir(&self.dir)
+            .env("RATCHET_STATE_DIR", &self.state)
+            .env("RATCHET_BIN", BIN)
+            .env("RATCHET_DEADLINE_SCALE", "20")
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
+            .env_remove("RATCHET_CONFIG_DIR")
+            .env_remove("RATCHET")
+            .env_remove("GITHUB_ACTIONS")
+            .output()
+            .unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
+        out.stdout
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        if let Some(base) = self.dir.parent() {
+            let _ = fs::remove_dir_all(base);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn build_minimal_path_without_ratchet(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::symlink;
+
+    let bin_dir = dir.join("no-ratchet-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    for tool in ["sh", "cat"] {
+        let src = ["/bin", "/usr/bin"]
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| panic!("could not locate `{tool}` in /bin or /usr/bin"));
+        let dst = bin_dir.join(tool);
+        if !dst.exists() {
+            symlink(src, dst).unwrap();
+        }
+    }
+    bin_dir
+}
+
+#[cfg(unix)]
+fn run_shell_hook(cwd: &Path, cmd: &str, payload: &str, path_env: &str, state_dir: &Path) -> Out {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", cmd])
+        .current_dir(cwd)
+        .env("PATH", path_env)
+        .env("RATCHET_STATE_DIR", state_dir)
+        .env("RATCHET_DEADLINE_SCALE", "20")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sync_shared_multi_harness_fail_open_and_enforce() {
+    use std::os::unix::fs::symlink;
+
+    let repo = Repo::new("multi-shared");
+    repo.write("CLAUDE.md", RULES);
+
+    // Pre-existing team config and foreign hooks across all 5 harnesses must survive intact.
+    repo.write(
+        ".claude/settings.json",
+        r#"{"permissions":{"allow":["Read"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo foreign-claude"}]}]}}"#,
+    );
+    repo.write(
+        ".cursor/hooks.json",
+        r#"{"version":1,"hooks":{"beforeShellExecution":[{"command":"echo foreign-cursor","timeout":3}]}}"#,
+    );
+    repo.write(
+        ".codex/hooks.json",
+        r#"{"custom":"keep-codex","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo foreign-codex"}]}]}}"#,
+    );
+    repo.write(
+        ".windsurf/hooks.json",
+        r#"{"hooks":{"pre_run_command":[{"command":"echo foreign-windsurf","show_output":false}]}}"#,
+    );
+    repo.write(
+        ".gemini/settings.json",
+        r#"{"theme":"dark","hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"name":"foreign","type":"command","command":"echo foreign-gemini"}]}]}}"#,
+    );
+    repo.commit("init");
+
+    // 1. Sync shared hooks for all 5 repo-committable harnesses.
+    let out = repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    for expected in [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+        ".gemini/settings.json",
+    ] {
+        assert!(out.contains(expected), "missing `{expected}` in output:\n{out}");
+    }
+
+    // 2. Tracked team config files must NEVER be added to `.git/info/exclude`.
+    let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
+    for tracked in [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+        ".gemini/settings.json",
+    ] {
+        assert!(!exclude.contains(tracked), "{tracked} must not be excluded:\n{exclude}");
+    }
+
+    // 3. Verify foreign settings & hooks are preserved and graceful wrapper is present.
+    let claude_raw = repo.read(".claude/settings.json");
+    let cursor_raw = repo.read(".cursor/hooks.json");
+    let codex_raw = repo.read(".codex/hooks.json");
+    let windsurf_raw = repo.read(".windsurf/hooks.json");
+    let gemini_raw = repo.read(".gemini/settings.json");
+
+    assert!(claude_raw.contains("echo foreign-claude") && claude_raw.contains("\"Read\""));
+    assert!(cursor_raw.contains("echo foreign-cursor"));
+    assert!(codex_raw.contains("echo foreign-codex") && codex_raw.contains("keep-codex"));
+    assert!(windsurf_raw.contains("echo foreign-windsurf"));
+    assert!(gemini_raw.contains("echo foreign-gemini") && gemini_raw.contains("\"dark\""));
+
+    let wrapper_needle = "command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }";
+    for (name, raw) in [
+        ("claude", &claude_raw),
+        ("cursor", &cursor_raw),
+        ("codex", &codex_raw),
+        ("windsurf", &windsurf_raw),
+        ("gemini", &gemini_raw),
+    ] {
+        assert!(raw.contains(wrapper_needle), "{name} missing graceful wrapper:\n{raw}");
+    }
+
+    // 4. Second run is completely idempotent (unchanged + byte-identical).
+    let out2 = repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    assert_eq!(out2.matches("unchanged").count(), 5, "expected 5 unchanged lines:\n{out2}");
+    assert_eq!(repo.read(".claude/settings.json"), claude_raw);
+    assert_eq!(repo.read(".cursor/hooks.json"), cursor_raw);
+    assert_eq!(repo.read(".codex/hooks.json"), codex_raw);
+    assert_eq!(repo.read(".windsurf/hooks.json"), windsurf_raw);
+    assert_eq!(repo.read(".gemini/settings.json"), gemini_raw);
+
+    // 5. Extract each harness's shell hook command and test BOTH:
+    //    (a) missing `ratchet` on PATH -> exit 0, empty stdout, empty stderr
+    //    (b) `ratchet` on PATH -> enforces `no-npm` and denies `npm install lodash`
+    let claude_doc: Value = serde_json::from_str(&claude_raw).unwrap();
+    let cursor_doc: Value = serde_json::from_str(&cursor_raw).unwrap();
+    let codex_doc: Value = serde_json::from_str(&codex_raw).unwrap();
+    let windsurf_doc: Value = serde_json::from_str(&windsurf_raw).unwrap();
+    let gemini_doc: Value = serde_json::from_str(&gemini_raw).unwrap();
+
+    let claude_cmd = claude_doc["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["matcher"] == "Bash")
+        .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("claude shared bash command");
+
+    let cursor_cmd = cursor_doc["hooks"]["beforeShellExecution"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("cursor shared shell command");
+
+    let codex_cmd = codex_doc["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["matcher"] == "Bash")
+        .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("codex shared bash command");
+
+    let windsurf_cmd = windsurf_doc["hooks"]["pre_run_command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("windsurf shared pre_run_command");
+
+    let gemini_cmd = gemini_doc["hooks"]["BeforeTool"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["matcher"] == "run_shell_command")
+        .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("gemini shared BeforeTool command");
+
+    let base = repo.dir.parent().unwrap();
+    let no_ratchet_dir = build_minimal_path_without_ratchet(base);
+    let no_ratchet_path = no_ratchet_dir.display().to_string();
+
+    let with_ratchet_dir = base.join("with-ratchet-bin");
+    fs::create_dir_all(&with_ratchet_dir).unwrap();
+    symlink(BIN, with_ratchet_dir.join("ratchet")).unwrap();
+    let with_ratchet_path = format!("{}:{}", with_ratchet_dir.display(), no_ratchet_path);
+
+    let claude_payload = json!({
+        "session_id": "s-claude",
+        "cwd": repo.dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "npm install lodash" }
+    })
+    .to_string();
+
+    let cursor_payload = json!({
+        "conversation_id": "s-cursor",
+        "cwd": repo.dir,
+        "command": "npm install lodash"
+    })
+    .to_string();
+
+    let codex_payload = json!({
+        "session_id": "s-codex",
+        "cwd": repo.dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "npm install lodash" }
+    })
+    .to_string();
+
+    let windsurf_payload = json!({
+        "agent_action_name": "pre_run_command",
+        "trajectory_id": "s-windsurf",
+        "tool_info": {
+            "command_line": "npm install lodash",
+            "cwd": repo.dir
+        }
+    })
+    .to_string();
+
+    let gemini_payload = json!({
+        "session_id": "s-gemini",
+        "cwd": repo.dir,
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "npm install lodash" }
+    })
+    .to_string();
+
+    // (a) Missing `ratchet` on PATH -> every harness drains stdin and exits 0 silently.
+    for (name, cmd, payload) in [
+        ("claude", claude_cmd, &claude_payload),
+        ("cursor", cursor_cmd, &cursor_payload),
+        ("codex", codex_cmd, &codex_payload),
+        ("windsurf", windsurf_cmd, &windsurf_payload),
+        ("gemini", gemini_cmd, &gemini_payload),
+    ] {
+        let miss = run_shell_hook(&repo.dir, cmd, payload, &no_ratchet_path, &repo.state);
+        assert_eq!(miss.code, 0, "{name} miss should exit 0, stderr: {}", miss.stderr);
+        assert!(miss.stdout.is_empty(), "{name} miss stdout should be empty, got: {}", miss.stdout);
+        assert!(miss.stderr.is_empty(), "{name} miss stderr should be empty, got: {}", miss.stderr);
+    }
+
+    // (b) `ratchet` on PATH -> every harness enforces and denies `npm install lodash`.
+    let claude_hit = run_shell_hook(&repo.dir, claude_cmd, &claude_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(claude_hit.code, 0, "claude stderr: {}", claude_hit.stderr);
+    let claude_out: Value = serde_json::from_str(&claude_hit.stdout).unwrap();
+    assert_eq!(claude_out["hookSpecificOutput"]["permissionDecision"], "deny", "{}", claude_hit.stdout);
+    assert!(claude_hit.stdout.contains("no-npm"), "{}", claude_hit.stdout);
+
+    let cursor_hit = run_shell_hook(&repo.dir, cursor_cmd, &cursor_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(cursor_hit.code, 0, "cursor stderr: {}", cursor_hit.stderr);
+    let cursor_out: Value = serde_json::from_str(&cursor_hit.stdout).unwrap();
+    assert_eq!(cursor_out["permission"], "deny", "{}", cursor_hit.stdout);
+    assert!(cursor_hit.stdout.contains("no-npm"), "{}", cursor_hit.stdout);
+
+    let codex_hit = run_shell_hook(&repo.dir, codex_cmd, &codex_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(codex_hit.code, 0, "codex stderr: {}", codex_hit.stderr);
+    let codex_out: Value = serde_json::from_str(&codex_hit.stdout).unwrap();
+    assert_eq!(codex_out["hookSpecificOutput"]["permissionDecision"], "deny", "{}", codex_hit.stdout);
+    assert!(codex_hit.stdout.contains("no-npm"), "{}", codex_hit.stdout);
+
+    let windsurf_hit = run_shell_hook(&repo.dir, windsurf_cmd, &windsurf_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(windsurf_hit.code, 2, "windsurf deny must exit 2, stdout={} stderr={}", windsurf_hit.stdout, windsurf_hit.stderr);
+    assert!(windsurf_hit.stdout.is_empty(), "windsurf deny stdout should be empty: {}", windsurf_hit.stdout);
+    assert!(windsurf_hit.stderr.contains("no-npm"), "windsurf stderr: {}", windsurf_hit.stderr);
+
+    let gemini_hit = run_shell_hook(&repo.dir, gemini_cmd, &gemini_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(gemini_hit.code, 0, "gemini stderr: {}", gemini_hit.stderr);
+    let gemini_out: Value = serde_json::from_str(&gemini_hit.stdout).unwrap();
+    assert_eq!(gemini_out["decision"], "deny", "{}", gemini_hit.stdout);
+    assert!(gemini_hit.stdout.contains("no-npm"), "{}", gemini_hit.stdout);
+}
+
+#[test]
+fn sync_shared_all_skips_non_shared_harnesses_and_rejects_unsupported_only() {
+    let repo = Repo::new("shared-all");
+    repo.write("AGENTS.md", RULES);
+    repo.commit("init");
+
+    // `--harness all` syncs the 5 supported team-shared harnesses and notes skipped ones.
+    let out = repo.ok(&["sync", "--shared", "--harness", "all"]);
+    for rel in [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+        ".gemini/settings.json",
+    ] {
+        assert!(repo.dir.join(rel).is_file(), "expected {rel} to exist");
+        assert!(out.contains(rel), "expected {rel} in output:\n{out}");
+    }
+    assert!(out.contains("skipped"), "expected skip note for non-shared harnesses:\n{out}");
+    assert!(out.contains("opencode") && out.contains("amp"), "{out}");
+
+    // Nothing added to `.git/info/exclude` (only git's default comment lines).
+    let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
+    let non_comment: Vec<&str> = exclude
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert!(non_comment.is_empty(), "shared sync must not touch exclude:\n{exclude}");
+
+    // Explicitly passing ONLY an unsupported harness returns a clear error.
+    let err = repo.run(&["sync", "--shared", "--harness", "opencode"]);
+    assert_ne!(err.code, 0, "expected error for unsupported --shared harness");
+    assert!(
+        err.stderr.contains("--shared does not support opencode"),
+        "unexpected stderr: {}",
+        err.stderr
+    );
+}
+
+#[test]
+fn sync_shared_replaces_prior_local_hooks_cleanly() {
+    let repo = Repo::new("shared-upgrade");
+    repo.write("AGENTS.md", RULES);
+    repo.commit("init");
+
+    // Local sync first writes hardcoded binary paths.
+    repo.ok(&["sync", "--harness", "cursor,codex,windsurf,gemini"]);
+    assert!(repo.read(".cursor/hooks.json").contains(BIN));
+
+    // Switching to `--shared` strips local handlers and writes wrapped handlers cleanly (no duplicates).
+    repo.ok(&["sync", "--shared", "--harness", "cursor,codex,windsurf,gemini"]);
+    for rel in [".cursor/hooks.json", ".codex/hooks.json", ".windsurf/hooks.json", ".gemini/settings.json"] {
+        let raw = repo.read(rel);
+        assert!(!raw.contains(BIN), "{rel} still contains hardcoded local binary:\n{raw}");
+        assert!(raw.contains("command -v ratchet"), "{rel} missing shared wrapper:\n{raw}");
+    }
+}
+
+#[test]
+fn windows_distribution_files_are_consistent() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    let cargo_toml = fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]"));
+    assert!(cargo_toml.contains("pkg-fmt = \"zip\""));
+    assert!(cargo_toml.contains(".zip"));
+
+    let release_yml = fs::read_to_string(workspace_root.join(".github/workflows/release.yml")).unwrap();
+    assert!(release_yml.contains("windows-latest"));
+    assert!(release_yml.contains("x86_64-pc-windows-msvc"));
+    assert!(release_yml.contains("ratchet-*.zip"));
+    assert!(release_yml.contains("Compress-Archive"));
+    assert!(release_yml.contains("sha256sum ratchet-*.tar.gz ratchet-*.zip > SHA256SUMS.txt"));
+
+    let install_ps1 = fs::read_to_string(workspace_root.join("scripts/install.ps1")).unwrap();
+    assert!(install_ps1.contains("x86_64-pc-windows-msvc"));
+    assert!(install_ps1.contains("RATCHET_VERSION"));
+    assert!(install_ps1.contains("SHA256SUMS.txt"));
+    assert!(install_ps1.contains("Get-FileHash"));
+    assert!(install_ps1.contains("-Algorithm SHA256"));
+    assert!(install_ps1.contains("LOCALAPPDATA"));
+    assert!(install_ps1.contains("ratchet.exe"));
+    assert!(install_ps1.contains("--version"));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
+    let repo = Repo::new("shared-doctor-resync");
+    repo.write("CLAUDE.md", RULES);
+    repo.commit("init");
+
+    // 1. Sync `--shared` across all 5 supported harnesses (no local hooks, no exclude entries).
+    repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    assert!(
+        !repo.dir.join(".claude/settings.local.json").exists(),
+        "sync --shared must not create .claude/settings.local.json"
+    );
+
+    // 2. `ratchet doctor` exits 0 and reports shared hooks in sync; `status` reports shared too.
+    let doc = repo.run(&["doctor"]);
+    assert_eq!(doc.code, 0, "doctor failed after --shared:\nstdout: {}\nstderr: {}", doc.stdout, doc.stderr);
+    assert!(doc.stdout.contains("shared"), "doctor should note shared hooks:\n{}", doc.stdout);
+    assert!(doc.stdout.contains(".claude/settings.json"), "{}", doc.stdout);
+
+    let status = repo.ok(&["status"]);
+    assert!(status.contains("hooks: in sync (shared,"), "status should recognize Claude shared hooks:\n{status}");
+    assert!(status.contains("cursor hooks: in sync (shared,"), "{status}");
+
+    // 3. `ratchet doctor --fix` when in sync must NOT clobber shared wrappers,
+    //    must NOT create `.claude/settings.local.json`, and must NOT touch `.git/info/exclude`.
+    let before_claude = repo.read(".claude/settings.json");
+    let before_cursor = repo.read(".cursor/hooks.json");
+    let doc_fix = repo.run(&["doctor", "--fix"]);
+    assert_eq!(doc_fix.code, 0, "doctor --fix failed:\n{}\n{}", doc_fix.stdout, doc_fix.stderr);
+    assert!(!repo.dir.join(".claude/settings.local.json").exists());
+    assert_eq!(repo.read(".claude/settings.json"), before_claude);
+    assert_eq!(repo.read(".cursor/hooks.json"), before_cursor);
+    let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!exclude.contains(".claude/settings"), "exclude touched:\n{exclude}");
+    assert!(!exclude.contains(".cursor/hooks.json"), "exclude touched:\n{exclude}");
+
+    // 4. Add a new rule so the expected stamp changes -> stale-stamp hook fire MUST NOT
+    //    auto-overwrite shared files or create `.claude/settings.local.json`, and MUST suggest `--shared`.
+    let updated_rules = format!(
+        "{RULES}\n## no-yarn\nNever run yarn.\n\n```rule\nid: no-yarn\nwhen: run\nlevel: enforce\ndeny: yarn *\nsay: Use pnpm instead of yarn.\nok: pnpm install\nbad: yarn install\n```\n"
+    );
+    repo.write("CLAUDE.md", &updated_rules);
+
+    let payload = json!({
+        "session_id": "s-stale-shared",
+        "cwd": repo.dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo hi" }
+    })
+    .to_string();
+    let mut child = Command::new(BIN)
+        .args(["hook", "PreToolUse", "--stamp", "0000000000000000"])
+        .current_dir(&repo.dir)
+        .env("RATCHET_STATE_DIR", &repo.state)
+        .env("RATCHET_DEADLINE_SCALE", "20")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let hook_out = child.wait_with_output().unwrap();
+    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+    assert!(hook_out.status.success(), "stale hook failed: {}", String::from_utf8_lossy(&hook_out.stderr));
+    assert!(
+        hook_stdout.contains("ratchet sync --shared"),
+        "expected stale shared-hooks hint in hook output:\n{hook_stdout}"
+    );
+    assert!(
+        !repo.dir.join(".claude/settings.local.json").exists(),
+        "stale hook fire must not create .claude/settings.local.json"
+    );
+    assert_eq!(repo.read(".claude/settings.json"), before_claude, "stale hook must not silently edit committed file");
+
+    // 5. `ratchet doctor --fix` on stale shared hooks updates them IN PLACE with shared wrappers.
+    let doc_fix2 = repo.run(&["doctor", "--fix"]);
+    assert_eq!(doc_fix2.code, 0, "doctor --fix on stale shared failed:\n{}\n{}", doc_fix2.stdout, doc_fix2.stderr);
+    assert!(!repo.dir.join(".claude/settings.local.json").exists());
+    for rel in [
+        ".claude/settings.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".windsurf/hooks.json",
+        ".gemini/settings.json",
+    ] {
+        let raw = repo.read(rel);
+        assert!(raw.contains("command -v ratchet"), "{rel} lost shared wrapper after doctor --fix:\n{raw}");
+        assert!(!raw.contains(BIN), "{rel} leaked local binary path after doctor --fix:\n{raw}");
+    }
+    let exclude2 = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
+    assert!(!exclude2.contains(".claude/settings") && !exclude2.contains(".cursor/hooks.json"), "{exclude2}");
+}

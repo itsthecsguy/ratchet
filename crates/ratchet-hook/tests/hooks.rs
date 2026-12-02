@@ -596,7 +596,7 @@ fn invalid_checks_yaml_is_a_labelled_config_state_not_a_breaker_trip() {
     let line = system_message(&bash(&dir, "d6", "yarn add zod"));
     assert_eq!(
         line,
-        "ratchet: 1 check is invalid and not evaluated (no-yarn: unknown key `bogus_key` in `check` (allowed: id, kind, from, level, max_level, message, fix, reason, tests, on_opaque, fail_closed, match, suggest, scope)). Run ratchet doctor."
+        "ratchet: 1 check is invalid and not evaluated (no-yarn: unknown key `bogus_key` in `check` (allowed: id, kind, from, level, max_level, message, fix, reason, tests, on_opaque, fail_closed, locked, match, suggest, scope)). Run ratchet doctor."
     );
     assert_eq!(bash(&dir, "d6", "yarn add zod"), HookOutput::silent(), "said once per session");
     assert!(!state::breaker_tripped(&state_of(&dir), "d6"));
@@ -3707,4 +3707,50 @@ checks:
     let last_read = state::last_blocked_call(&sd).unwrap().unwrap();
     assert_eq!(last_read.targets.len(), 1, "{last_read:?}");
     assert_eq!(last_read.targets[0].tool_kind, "read");
+}
+
+#[test]
+fn locked_personal_rule_override_notifies_once_per_session() {
+    let dir = repo("locked-personal-notice", &ENFORCE);
+    let sd = state_of(&dir);
+    std::fs::create_dir_all(&sd).unwrap();
+
+    // Build a warm cache for `dir` and inject a `locked_overrides` note as
+    // produced when a `locked: true` personal rule overrides a repo rule.
+    let mut cache = ratchet_io::plan::build_cache(&dir).unwrap();
+    if let ratchet_io::plan::CachedPlan::Ready { ref mut plan, ref mut locked_overrides, .. } = cache.result {
+        plan.replaces_personal = true;
+        if let Some(r) = plan.rules.iter_mut().find(|r| r.id == "pnpm-only") {
+            r.locked = true;
+        }
+        locked_overrides.push(
+            "pnpm-only: the locked personal rule at ~/.agents/AGENTS.md:6 overrides the repository rule in .ratchet/checks.yaml".into(),
+        );
+    } else {
+        panic!("expected Ready cache");
+    }
+    ratchet_io::plan::write_cache(&sd, &cache).unwrap();
+
+    // First visible call in session `s1` surfaces the locked override note once.
+    let note = "1 locked personal rule overrides a repository rule here";
+    let first = start(&dir, "s1");
+    let msg = system_message(&first);
+    assert!(msg.contains(note) && msg.contains("~/.agents/AGENTS.md:6"), "{msg}");
+
+    // Subsequent calls in `s1` stay silent for passing commands, while still enforcing.
+    assert_eq!(bash(&dir, "s1", "pnpm i"), HookOutput::silent(), "said once per session");
+    assert!(deny_reason(&bash(&dir, "s1", "npm i")).contains("pnpm-only"));
+
+    // Only one `personal-rule-locked` deferral event is recorded for `s1`.
+    let events = state::read_events(&sd).unwrap();
+    let locked_events: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == EventKind::Deferral && e.detail.starts_with("personal-rule-locked:"))
+        .collect();
+    assert_eq!(locked_events.len(), 1, "{locked_events:?}");
+
+    // A fresh session `s2` hears the notice once as well.
+    let second = bash(&dir, "s2", "pnpm i");
+    assert!(system_message(&second).contains(note));
+    assert_eq!(bash(&dir, "s2", "pnpm i"), HookOutput::silent());
 }

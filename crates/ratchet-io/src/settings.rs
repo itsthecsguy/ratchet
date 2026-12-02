@@ -61,6 +61,42 @@ const DIR_CREATED_MARKER: &str = "settings-dir-created";
 /// The user's settings file as it was before Ratchet first wrote to it.
 const BACKUP_FILE: &str = "settings.orig";
 
+/// Repo-relative path of the team-shared Claude Code settings file.
+pub const SETTINGS_SHARED_FILE: &str = ".claude/settings.json";
+
+/// POSIX shell wrapper prefix used by `ratchet sync --shared` so teammates
+/// without `ratchet` on `PATH` drain stdin and exit 0 silently.
+pub const SHARED_HOOK_PREFIX: &str =
+    "sh -c 'command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }; exec ratchet \"$@\"' _ ";
+
+fn shell_quote_posix(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-'))
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+/// Builds a team-shared POSIX hook command that invokes `ratchet <args...>`
+/// when `ratchet` is on `PATH`, or drains stdin and exits 0 silently when absent.
+pub fn shared_hook_command(args: &[&str]) -> String {
+    let argv = args
+        .iter()
+        .map(|a| shell_quote_posix(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{SHARED_HOOK_PREFIX}{argv}")
+}
+
+/// True when `cmd` is a team-shared Ratchet hook wrapper command.
+pub fn is_shared_hook_command(cmd: &str) -> bool {
+    cmd.starts_with(SHARED_HOOK_PREFIX)
+}
+
 /// What `sync_hooks` did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SyncReport {
@@ -175,13 +211,27 @@ fn is_ratchet_handler(handler: &Value) -> bool {
         && args.iter().any(|a| a.as_str() == Some("--stamp"))
 }
 
+fn is_shared_ratchet_handler(handler: &Value) -> bool {
+    handler.get("type").and_then(Value::as_str) == Some("command")
+        && handler
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| is_shared_hook_command(c) && c.contains(" --stamp "))
+}
+
 fn handler_stamp(handler: &Value) -> Option<String> {
-    if !is_ratchet_handler(handler) {
-        return None;
+    if is_ratchet_handler(handler) {
+        let args = handler.get("args")?.as_array()?;
+        let at = args.iter().position(|a| a.as_str() == Some("--stamp"))?;
+        return Some(args.get(at + 1).and_then(Value::as_str).unwrap_or("").to_owned());
     }
-    let args = handler.get("args")?.as_array()?;
-    let at = args.iter().position(|a| a.as_str() == Some("--stamp"))?;
-    Some(args.get(at + 1).and_then(Value::as_str).unwrap_or("").to_owned())
+    if is_shared_ratchet_handler(handler) {
+        let cmd = handler.get("command")?.as_str()?;
+        let after = cmd.split_once(" --stamp ")?.1;
+        let tok = after.split_whitespace().next().unwrap_or("");
+        return Some(tok.trim_matches('\'').to_owned());
+    }
+    None
 }
 
 /// The `--pattern` value of a filtered handler: the program of
@@ -229,16 +279,39 @@ fn handler_json(spec: &HandlerSpec, binary: &str, stamp: &str) -> Value {
     Value::Object(h)
 }
 
-/// Pure: returns `settings` (the parsed file, or `{}`) with Ratchet's
-/// handlers replaced by `handlers` for `binary` and `stamp`. Empty entries
-/// and an empty `hooks` object left behind by removal are dropped.
-pub fn apply_hooks_block(
-    settings: &serde_json::Value,
+fn shared_handler_json(spec: &HandlerSpec, stamp: &str) -> Value {
+    let mut h = Map::new();
+    h.insert("type".into(), json!("command"));
+    let mut args: Vec<String> = vec![
+        "hook".into(),
+        spec.event.as_str().into(),
+        "--stamp".into(),
+        stamp.into(),
+    ];
+    if let Some(pattern) = handler_pattern(spec) {
+        args.push("--pattern".into());
+        args.push(pattern);
+    }
+    if spec.is_async {
+        args.push("--async".into());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    h.insert("command".into(), json!(shared_hook_command(&arg_refs)));
+    if let Some(filter) = &spec.if_filter {
+        h.insert("if".into(), json!(filter));
+    }
+    h.insert("timeout".into(), json!(spec.timeout_secs));
+    if spec.is_async {
+        h.insert("async".into(), json!(true));
+    }
+    Value::Object(h)
+}
+
+fn apply_hooks_with(
+    mut out: Value,
     handlers: &[HandlerSpec],
-    binary: &str,
-    stamp: &str,
-) -> serde_json::Value {
-    let mut out = strip_hooks_block(settings);
+    build: impl Fn(&HandlerSpec) -> Value,
+) -> Value {
     if handlers.is_empty() {
         return out;
     }
@@ -264,7 +337,7 @@ pub fn apply_hooks_block(
         if let Some(m) = matcher {
             entry.insert("matcher".into(), json!(m));
         }
-        let list: Vec<Value> = specs.iter().map(|s| handler_json(s, binary, stamp)).collect();
+        let list: Vec<Value> = specs.iter().map(|s| build(s)).collect();
         entry.insert("hooks".into(), Value::Array(list));
         let slot = hooks.entry(event.as_str()).or_insert_with(|| Value::Array(Vec::new()));
         if !slot.is_array() {
@@ -277,8 +350,7 @@ pub fn apply_hooks_block(
     out
 }
 
-/// Pure: returns `settings` without any Ratchet handler.
-pub fn strip_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
+fn strip_hooks_with(settings: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
     let mut out = settings.clone();
     let Some(hooks) = out.get_mut("hooks").and_then(Value::as_object_mut) else { return out };
     let mut touched = false;
@@ -289,7 +361,7 @@ pub fn strip_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
         entries.retain_mut(|entry| {
             let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
             let before = list.len();
-            list.retain(|h| !is_ratchet_handler(h));
+            list.retain(|h| !predicate(h));
             if list.len() == before {
                 return true;
             }
@@ -312,6 +384,40 @@ pub fn strip_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
         }
     }
     out
+}
+
+/// Pure: returns `settings` (the parsed file, or `{}`) with Ratchet's
+/// handlers replaced by `handlers` for `binary` and `stamp`. Empty entries
+/// and an empty `hooks` object left behind by removal are dropped.
+pub fn apply_hooks_block(
+    settings: &serde_json::Value,
+    handlers: &[HandlerSpec],
+    binary: &str,
+    stamp: &str,
+) -> serde_json::Value {
+    let stripped = strip_hooks_block(settings);
+    apply_hooks_with(stripped, handlers, |s| handler_json(s, binary, stamp))
+}
+
+/// Pure: returns `settings` with team-shared Ratchet handlers (using
+/// [`shared_hook_command`]) replaced by `handlers` and `stamp`.
+pub fn apply_shared_hooks_block(
+    settings: &serde_json::Value,
+    handlers: &[HandlerSpec],
+    stamp: &str,
+) -> serde_json::Value {
+    let stripped = strip_shared_hooks_block(settings);
+    apply_hooks_with(stripped, handlers, |s| shared_handler_json(s, stamp))
+}
+
+/// Pure: returns `settings` without any local Ratchet handler.
+pub fn strip_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
+    strip_hooks_with(settings, is_ratchet_handler)
+}
+
+/// Pure: returns `settings` without any Ratchet handler (local or shared).
+pub fn strip_shared_hooks_block(settings: &serde_json::Value) -> serde_json::Value {
+    strip_hooks_with(settings, |h| is_shared_ratchet_handler(h) || is_ratchet_handler(h))
 }
 
 /// Pure: the stamp of the first Ratchet handler found, if any.
@@ -418,6 +524,43 @@ pub fn sync_hooks_in(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) 
     Ok(report)
 }
 
+/// Writes team-shared Claude Code hooks for `plan` into
+/// `<root>/.claude/settings.json` using [`shared_hook_command`] so teammates
+/// without `ratchet` on `PATH` silently pass through. Never touches
+/// `.git/info/exclude` or local state markers.
+pub fn sync_shared_in(root: &Path, plan: &Plan) -> Result<SyncReport> {
+    let path = root.join(SETTINGS_SHARED_FILE);
+    let path = path.canonicalize().unwrap_or(path);
+    let existing = read_settings(&path)?;
+    let handlers = handlers_for(plan);
+    let stamp = hook_stamp(plan);
+    let (old_text, old_value) = match &existing {
+        Some((t, v)) => (Some(t.as_str()), v.clone()),
+        None => (None, Value::Object(Map::new())),
+    };
+    let new_value = apply_shared_hooks_block(&old_value, &handlers, &stamp);
+    let new_text = render(&new_value)?;
+    let mut report = SyncReport {
+        changed: false,
+        handlers: handlers.len(),
+        sync_handlers: handlers.iter().filter(|h| !h.is_async).count(),
+        stamp,
+    };
+    if old_text == Some(new_text.as_str()) {
+        return Ok(report);
+    }
+    if existing.is_none() && handlers.is_empty() {
+        return Ok(report);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    state::write_atomic(&path, new_text.as_bytes())?;
+    report.changed = true;
+    Ok(report)
+}
+
 /// Removes the hooks block (`ratchet off`, `uninstall`). Deletes the file
 /// when nothing else is left in it and Ratchet created it. Returns whether
 /// anything changed.
@@ -467,9 +610,35 @@ pub fn remove_hooks(root: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The stamp currently in the settings file, if a block is present.
+/// The stamp currently in `.claude/settings.local.json`, falling back to
+/// team-shared hooks in `.claude/settings.json`.
 pub fn installed_stamp(root: &Path) -> Result<Option<String>> {
-    Ok(read_settings(&settings_target(root))?.and_then(|(_, v)| find_stamp(&v)))
+    if let Some(stamp) = read_settings(&settings_target(root))?.and_then(|(_, v)| find_stamp(&v)) {
+        return Ok(Some(stamp));
+    }
+    let shared_path = root.join(SETTINGS_SHARED_FILE);
+    let shared_target = shared_path.canonicalize().unwrap_or(shared_path);
+    Ok(read_settings(&shared_target)?.and_then(|(_, v)| find_stamp(&v)))
+}
+
+/// True when Claude Code uses committed shared hooks (`.claude/settings.json`)
+/// without a local `.claude/settings.local.json` Ratchet hooks block.
+pub fn has_shared_hooks(root: &Path) -> bool {
+    let has_local = read_settings(&settings_target(root))
+        .ok()
+        .flatten()
+        .and_then(|(_, v)| find_stamp(&v))
+        .is_some();
+    if has_local {
+        return false;
+    }
+    let shared_path = root.join(SETTINGS_SHARED_FILE);
+    let shared_target = shared_path.canonicalize().unwrap_or(shared_path);
+    read_settings(&shared_target)
+        .ok()
+        .flatten()
+        .and_then(|(_, v)| find_stamp(&v))
+        .is_some()
 }
 
 /// Adds `.claude/settings.local.json` to `.git/info/exclude` when git does

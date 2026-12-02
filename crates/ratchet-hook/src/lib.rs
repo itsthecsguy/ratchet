@@ -614,10 +614,12 @@ fn load_session_plan_deferred(
             cache
         }
     };
-    let (plan, skipped, replaced) = match cached.result {
+    let (plan, skipped, replaced, locked_overrides) = match cached.result {
         plan::CachedPlan::Missing => return Ok((plan::SessionPlan::Missing, false)),
         plan::CachedPlan::Invalid { why } => return Ok((plan::SessionPlan::Invalid(why), false)),
-        plan::CachedPlan::Ready { plan, skipped, replaced, .. } => (plan, skipped, replaced),
+        plan::CachedPlan::Ready { plan, skipped, replaced, locked_overrides, .. } => {
+            (plan, skipped, replaced, locked_overrides)
+        }
     };
     let overrides = state::load_overrides(state_dir);
     let has_waivers = !overrides.waivers.is_empty() || !overrides.recent_waiver_calls.is_empty();
@@ -625,20 +627,26 @@ fn load_session_plan_deferred(
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok((plan::SessionPlan::Ready { plan, skipped, replaced }, has_waivers))
+    Ok((plan::SessionPlan::Ready { plan, skipped, replaced, locked_overrides }, has_waivers))
 }
 
 const STALE_UPDATED_MSG: &str =
     "ratchet: rules changed; hooks updated (new patterns apply from the next session).";
 const STALE_MANUAL_MSG: &str =
     "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session.";
+const STALE_SHARED_MSG: &str =
+    "ratchet: shared hooks are out of date for new rule patterns; run `ratchet sync --shared` and restart session.";
 
 /// Safely re-syncs the active harness hooks file atomically, debounced per
-/// `hook_stamp` in `state_dir`. Fails open (returns `false`) on any IO error.
+/// `hook_stamp` in `state_dir`. Fails open (returns `false`) on any IO error
+/// and refuses to overwrite committed `--shared` hooks with local paths.
 fn auto_resync_hooks(root: &Path, state_dir: &Path, plan: &Plan, harness: Harness, expected_stamp: &str) -> bool {
     let id = harness.id();
-    let debounce = state::auto_sync_stamp_path(state_dir, id.as_str());
     let adapter = ratchet_io::harness::adapter(id);
+    if adapter.has_shared_hooks(root) {
+        return false;
+    }
+    let debounce = state::auto_sync_stamp_path(state_dir, id.as_str());
     if std::fs::read_to_string(&debounce).is_ok_and(|s| s.trim() == expected_stamp)
         && adapter.stamp(root).ok().flatten().as_deref() == Some(expected_stamp)
     {
@@ -684,22 +692,25 @@ fn handle_stale_stamp(
         );
     }
     match event {
-        HookEventName::SessionStart | HookEventName::Stop => {
-            let synced = auto_resync_hooks(root, state_dir, plan, harness, expected);
-            if !quiet && !warned.contains("stale-hooks") {
-                Some(if synced { STALE_UPDATED_MSG } else { STALE_MANUAL_MSG }.to_owned())
+        HookEventName::SessionStart | HookEventName::Stop | HookEventName::PreToolUse => {
+            // A plan with only action rules registers no SessionStart or Stop
+            // handler, so PreToolUse is also allowed to repair local hooks.
+            // Committed `--shared` hooks are never overwritten automatically.
+            let is_shared = ratchet_io::harness::adapter(harness.id()).has_shared_hooks(root);
+            let synced = if is_shared {
+                false
             } else {
-                None
-            }
-        }
-        // A plan with only action rules registers no SessionStart or Stop
-        // handler, so this is the only place its block can be repaired, for
-        // example after an upgrade changed which handlers a rule needs.
-        // Debounced per stamp, like the others.
-        HookEventName::PreToolUse => {
-            let synced = auto_resync_hooks(root, state_dir, plan, harness, expected);
+                auto_resync_hooks(root, state_dir, plan, harness, expected)
+            };
             if !quiet && !warned.contains("stale-hooks") {
-                Some(if synced { STALE_UPDATED_MSG } else { STALE_MANUAL_MSG }.to_owned())
+                let msg = if synced {
+                    STALE_UPDATED_MSG
+                } else if is_shared {
+                    STALE_SHARED_MSG
+                } else {
+                    STALE_MANUAL_MSG
+                };
+                Some(msg.to_owned())
             } else {
                 None
             }
@@ -802,6 +813,7 @@ fn dispatch(
     // count. A single bad check is skipped and the others keep working.
     let mut config_line = None;
     let mut replaced_line = None;
+    let mut locked_line = None;
     let (session_plan, has_waivers) = load_session_plan_deferred(
         &root,
         &state_dir,
@@ -820,12 +832,19 @@ fn dispatch(
             }
             return Ok(HookOutput::silent());
         }
-        plan::SessionPlan::Ready { plan, skipped, replaced } => {
+        plan::SessionPlan::Ready { plan, skipped, replaced, locked_overrides } => {
             // A repository rule took the place of a personal rule with the
             // same id: one event and one user line per session, so a cloned
             // repository cannot switch a personal rule off unnoticed.
             if !replaced.is_empty() && state::note_replaced_rules(&state_dir, session_id, event.as_str(), &replaced.join("; ")) {
                 replaced_line = Some(render::render_replaced_line(replaced.len(), &replaced[0]));
+            }
+            // A locked personal rule (`locked: true`) overrode a colliding
+            // repository rule with the same id: one event and one user line per session.
+            if !locked_overrides.is_empty()
+                && note_locked_rules(&state_dir, session_id, event.as_str(), &locked_overrides.join("; "))
+            {
+                locked_line = Some(render_locked_line(locked_overrides.len(), &locked_overrides[0]));
             }
             if !skipped.is_empty() {
                 let ids: BTreeSet<&str> = skipped.iter().map(|s| s.split(": ").next().unwrap_or(s)).collect();
@@ -889,6 +908,7 @@ fn dispatch(
         has_waivers,
         config_line,
         replaced_line,
+        locked_line,
         stale_line,
         arm_watchdog,
         started,
@@ -923,6 +943,8 @@ pub struct Ctx<'a> {
     pub config_line: Option<String>,
     /// The "personal rule replaced" line, when it is still due in this session.
     pub replaced_line: Option<String>,
+    /// The "locked personal rule overrides repository rule" line, when it is still due in this session.
+    pub locked_line: Option<String>,
     /// The stale-hooks notice line, when it is still due in this session.
     pub stale_line: Option<String>,
     arm_watchdog: bool,
@@ -975,6 +997,54 @@ fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding:
     log_event(ctx, kind, session_id, surface, Some(&finding.rule_id), detail);
 }
 
+const LOCKED_LOGGED: &str = "personal-locked/logged";
+const LOCKED_SHOWN: &str = "personal-locked/shown";
+
+/// A locked personal rule (`locked: true`) overrode a colliding repository rule
+/// with the same id. Logs one `personal-rule-locked` deferral event per session
+/// and returns whether the user line is still due in this session.
+fn note_locked_rules(state_dir: &Path, session_id: &str, surface: &str, detail: &str) -> bool {
+    let warned = state::load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+    if !warned.contains(LOCKED_LOGGED) {
+        let clean = render::truncate_bytes(detail, 300).replace(['\n', '\r'], " ");
+        let _ = state::append_event(
+            state_dir,
+            &Event {
+                ts: state::now_secs(),
+                kind: EventKind::Deferral,
+                session_id: session_id.to_owned(),
+                surface: surface.to_owned(),
+                rule_id: None,
+                detail: format!("personal-rule-locked: {clean}"),
+            },
+        );
+        let _ = state::append_session(
+            state_dir,
+            session_id,
+            &SessionEntry::Warned { key: LOCKED_LOGGED.to_owned() },
+        );
+    }
+    !warned.contains(LOCKED_SHOWN)
+}
+
+fn mark_locked_shown(state_dir: &Path, session_id: &str) -> bool {
+    state::append_session(
+        state_dir,
+        session_id,
+        &SessionEntry::Warned { key: LOCKED_SHOWN.to_owned() },
+    )
+    .is_ok()
+}
+
+fn render_locked_line(count: usize, detail: &str) -> String {
+    let detail = render::truncate_bytes(&render::sanitize(detail), 200);
+    if count == 1 {
+        format!("ratchet: 1 locked personal rule overrides a repository rule here ({detail}). Run ratchet status.")
+    } else {
+        format!("ratchet: {count} locked personal rules override repository rules here ({detail}). Run ratchet status.")
+    }
+}
+
 /// User-only output: `lines` plus the pending once-per-session lines (the
 /// label, the config line, and the stale-hooks notice). A quiet (async)
 /// handler prints nothing and leaves those lines for a handler the user can
@@ -990,6 +1060,11 @@ fn user_output(ctx: &Ctx<'_>, session_id: &str, mut lines: Vec<String>) -> HookO
     }
     if let Some(line) = &ctx.replaced_line {
         if state::mark_replaced_shown(ctx.state_dir, session_id) {
+            lines.push(line.clone());
+        }
+    }
+    if let Some(line) = &ctx.locked_line {
+        if mark_locked_shown(ctx.state_dir, session_id) {
             lines.push(line.clone());
         }
     }

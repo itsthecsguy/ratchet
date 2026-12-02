@@ -49,6 +49,11 @@ pub struct Loaded {
     /// among `warnings`; kept apart so the plan cache can hand it to the
     /// hooks, which tell it once per session.
     pub replaced: Vec<String>,
+    /// One line per locked personal rule (`locked: true`) that overrode a
+    /// colliding repository rule with the same id (`<id>: the locked personal
+    /// rule at ... overrides ...`). Also among `warnings`; handed to hooks so
+    /// the override is told once per session.
+    pub locked_overrides: Vec<String>,
     /// One `file:line: problem` line per personal rule that was left out
     /// (also among `warnings`), in the form the plan cache keeps in
     /// `CachedPlan::Ready::skipped`.
@@ -124,6 +129,9 @@ struct Combined {
     /// One `(id, message)` per personal rule that a repository rule with the
     /// same id replaced: told by `status`, `sync` and `doctor`.
     replaced: Vec<(String, String)>,
+    /// One `(id, message)` per locked personal rule (`locked: true`) that
+    /// overrode a repository rule with the same id.
+    locked_overrides: Vec<(String, String)>,
 }
 
 /// The opt-in user-wide guidance files, compiled on their own. Kept apart
@@ -257,24 +265,44 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
     let mut user_problems: Vec<skill_types::Diagnostic> =
         user.set.diagnostics.iter().filter(|d| !in_scenario_block(&user.set, d)).cloned().collect();
     let mut replaced = Vec::new();
+    let mut locked_overrides = Vec::new();
+    let mut seen_user: BTreeMap<String, RuleOrigin> = BTreeMap::new();
     for block in &user.set.rules {
         let RuleOrigin::Block { file, line } = &block.origin else { continue };
         let id = &block.rule.id;
+        let user_origin = RuleOrigin::User { file: file.clone(), line: *line };
+        if let Some(first) = seen_user.get(id) {
+            user_problems.push(duplicate_id(id, file, *line, first));
+            continue;
+        }
+        seen_user.insert(id.clone(), user_origin.clone());
         match origins.get(id) {
-            Some(first @ RuleOrigin::User { .. }) => user_problems.push(duplicate_id(id, file, *line, first)),
+            Some(repo) if block.rule.locked => {
+                let repo_where = whereabouts(repo);
+                if let Some(slot) = rules.iter_mut().find(|r| r.id == *id) {
+                    *slot = block.rule.clone();
+                } else {
+                    rules.push(block.rule.clone());
+                }
+                origins.insert(id.clone(), user_origin);
+                locked_overrides.push((
+                    id.clone(),
+                    format!("the locked personal rule at {file}:{line} overrides the repository rule {repo_where}"),
+                ));
+            }
             Some(repo) => replaced.push((
                 id.clone(),
                 format!("the personal rule at {file}:{line} is replaced by the repository rule {}", whereabouts(repo)),
             )),
             None => {
-                origins.insert(id.clone(), RuleOrigin::User { file: file.clone(), line: *line });
+                origins.insert(id.clone(), user_origin);
                 rules.push(block.rule.clone());
             }
         }
     }
     user_problems.sort();
     let source_hash = source_hash(sidecar_hash.as_deref(), set, hashes, user);
-    let replaces_personal = !replaced.is_empty();
+    let replaces_personal = !replaced.is_empty() || !locked_overrides.is_empty();
     Combined {
         plan: Plan { version, rules, source_hash, replaces_personal },
         origins,
@@ -282,18 +310,23 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
         problems,
         user_problems,
         replaced,
+        locked_overrides,
     }
 }
 
 /// The personal-file notes of `combined` as warnings: a rule that does not
-/// compile is left out, a replaced rule is named.
+/// compile is left out, a replaced or locked-override rule is named.
 fn user_warnings(combined: &Combined) -> Vec<Diagnostic> {
     let skipped = combined
         .user_problems
         .iter()
         .map(|d| Diagnostic::warning(None, format!("{} (personal file: left out)", d.headline())));
     let replaced = combined.replaced.iter().map(|(id, message)| Diagnostic::warning(Some(id), message.clone()));
-    skipped.chain(replaced).collect()
+    let locked = combined
+        .locked_overrides
+        .iter()
+        .map(|(id, message)| Diagnostic::warning(Some(id), message.clone()));
+    skipped.chain(replaced).chain(locked).collect()
 }
 
 /// One problem as the hooks tell it: `file:line: message`.
@@ -304,6 +337,12 @@ fn skipped_line(d: &skill_types::Diagnostic) -> String {
 /// The replaced personal rules of `combined`, one `<id>: <message>` line each.
 fn replaced_lines(combined: &Combined) -> Vec<String> {
     combined.replaced.iter().map(|(id, message)| format!("{id}: {message}")).collect()
+}
+
+/// The locked personal rules of `combined` that overrode repository rules,
+/// one `<id>: <message>` line each.
+fn locked_override_lines(combined: &Combined) -> Vec<String> {
+    combined.locked_overrides.iter().map(|(id, message)| format!("{id}: {message}")).collect()
 }
 
 /// Fills `from.line` of block rules that carry their own `from` (a `kind:`
@@ -367,6 +406,7 @@ fn strict(
     warnings.extend(user_warnings(&combined));
     fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, read_user);
     let replaced = replaced_lines(&combined);
+    let locked_overrides = locked_override_lines(&combined);
     let skipped = combined.user_problems.iter().map(skipped_line).collect();
     Ok(Some(Loaded {
         plan: combined.plan,
@@ -374,6 +414,7 @@ fn strict(
         origins: combined.origins,
         scenarios: combined.scenarios,
         replaced,
+        locked_overrides,
         skipped,
     }))
 }
@@ -407,6 +448,7 @@ fn lenient(
     };
     let combined = combine(sidecar, set, hashes, user);
     let replaced = replaced_lines(&combined);
+    let locked_overrides = locked_override_lines(&combined);
     let Combined { mut plan, origins, problems, user_problems, .. } = combined;
     // A scenario is not the hooks' business: only rule problems are told.
     skipped.extend(
@@ -455,7 +497,7 @@ fn lenient(
     if !user_unlined.is_empty() {
         fill_block_quote_lines(&mut plan, &origins, &|_| None, read_user);
     }
-    CachedPlan::Ready { plan, skipped, origins, replaced }
+    CachedPlan::Ready { plan, skipped, origins, replaced, locked_overrides }
 }
 
 // ---------------------------------------------------------------------------
@@ -620,6 +662,7 @@ pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
                 skipped: l.skipped.clone(),
                 origins: l.origins.clone(),
                 replaced: l.replaced.clone(),
+                locked_overrides: l.locked_overrides.clone(),
             },
             None => CachedPlan::Missing,
         };
@@ -627,6 +670,22 @@ pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
         let _ = write_cache(&state_dir, &gathered.into_cache(result));
     }
     Ok(loaded)
+}
+
+/// Loads ONLY the repository's own rules (`checks.yaml` + repo guidance
+/// blocks), ignoring `~/.config/ratchet/user-guidance`. Used by `init`,
+/// `setup`, `propose`, `audit`, and `add` so a `locked: true` personal rule
+/// cannot hide a colliding repository rule and trigger duplicate `E002` writes.
+pub fn load_repo_plan(root: &Path) -> Result<Option<Loaded>> {
+    let gathered = gather_with(root, &UserGuidance::default())?;
+    strict(
+        gathered.checks.as_deref(),
+        &gathered.set,
+        &gathered.hashes,
+        &gathered.user,
+        &|rel| gathered.read_source(root, rel),
+        &|src| gathered.read_user_source(src),
+    )
 }
 
 /// The rules of `.ratchet/checks.yaml` alone, strict, without the rule
@@ -647,9 +706,11 @@ pub enum SessionPlan {
     /// never counts toward the circuit breaker.
     Invalid(String),
     /// The usable rules, plus one `<id or file:line>: problem` line per
-    /// rule that did not validate and was left out, and one line per
-    /// personal rule that a repository rule replaced (`Loaded::replaced`).
-    Ready { plan: Plan, skipped: Vec<String>, replaced: Vec<String> },
+    /// rule that did not validate and was left out, one line per personal
+    /// rule that a repository rule replaced (`Loaded::replaced`), and one
+    /// line per locked personal rule that overrode a repository rule
+    /// (`Loaded::locked_overrides`).
+    Ready { plan: Plan, skipped: Vec<String>, replaced: Vec<String>, locked_overrides: Vec<String> },
 }
 
 /// The lenient loader of the hooks. HOT PATH: PreToolUse p50 <= 5 ms.
@@ -680,10 +741,12 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
             cache
         }
     };
-    let (plan, skipped, replaced) = match cached.result {
+    let (plan, skipped, replaced, locked_overrides) = match cached.result {
         CachedPlan::Missing => return Ok(SessionPlan::Missing),
         CachedPlan::Invalid { why } => return Ok(SessionPlan::Invalid(why)),
-        CachedPlan::Ready { plan, skipped, replaced, .. } => (plan, skipped, replaced),
+        CachedPlan::Ready { plan, skipped, replaced, locked_overrides, .. } => {
+            (plan, skipped, replaced, locked_overrides)
+        }
     };
     let overrides = state::load_overrides(state_dir);
     let mut plan = plan.with_overrides(&overrides.wrong);
@@ -692,7 +755,7 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok(SessionPlan::Ready { plan, skipped, replaced })
+    Ok(SessionPlan::Ready { plan, skipped, replaced, locked_overrides })
 }
 
 /// Parses rules from bytes read elsewhere (the base commit in CI), filling
@@ -703,7 +766,15 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
     let mut warnings = parsed.warnings;
     warnings.extend(checks::verify_quotes(&mut plan, read_source));
     let origins = sidecar_origins(&plan);
-    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new(), replaced: Vec::new(), skipped: Vec::new() })
+    Ok(Loaded {
+        plan,
+        warnings,
+        origins,
+        scenarios: Vec::new(),
+        replaced: Vec::new(),
+        locked_overrides: Vec::new(),
+        skipped: Vec::new(),
+    })
 }
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
@@ -806,7 +877,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
 pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 /// Bumped whenever `PlanCache` or the meaning of a field changes; a cache
 /// with another number is ignored and rebuilt.
-pub const PLAN_CACHE_VERSION: u32 = 2;
+pub const PLAN_CACHE_VERSION: u32 = 3;
 
 /// What a cached input looked like when the cache was built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,12 +917,15 @@ pub enum CachedPlan {
     Invalid { why: String },
     /// The usable rules (quote lines already filled) and one line per
     /// skipped rule or block. `replaced`: `Loaded::replaced`.
+    /// `locked_overrides`: `Loaded::locked_overrides`.
     Ready {
         plan: Plan,
         skipped: Vec<String>,
         origins: Origins,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         replaced: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locked_overrides: Vec<String>,
     },
 }
 
@@ -1901,5 +1975,90 @@ bad: yarn add ms
         let rebuilt = cache_with(&root, &user);
         let CachedPlan::Ready { ref plan, .. } = rebuilt.result else { panic!() };
         assert_eq!(plan.rule("bun-ext").unwrap().from.line, Some(1));
+    }
+
+    #[test]
+    fn a_locked_personal_rule_overrides_a_colliding_repository_rule() {
+        let root = temp_dir("plan-user-locked");
+        let home = temp_dir("plan-user-locked-home");
+        let state_dir = root.join("state");
+
+        // Repository rule with id `pnpm-only` at `shadow` matching only `yarn`.
+        let repo_md = "# Project\n\n## pnpm-only\nWeak repo rule.\n\n```rule\nwhen: run\nlevel: shadow\ndeny: yarn *\nok: pnpm add ms\nbad: yarn add ms\n```\n";
+        write(&root, "CLAUDE.md", repo_md);
+
+        // Personal rule with the same id, `locked: true`, `level: enforce`, matching `npm`.
+        let personal_locked = "# Personal\n\n## pnpm-only\nNever use npm.\n\n```rule\nwhen: run\nlevel: enforce\nlocked: true\ndeny: npm *\nsay: Locked personal rule: use pnpm.\nok: pnpm add ms\nbad: npm install ms\n```\n";
+        let mine = home.join("rules.md");
+        write(&home, "rules.md", personal_locked);
+        let user = user_list(&home, &[&mine]);
+        let mine_source = mine.to_string_lossy().into_owned();
+
+        let loaded = strict_with(&root, &user).unwrap().unwrap();
+        assert_eq!(ids(&loaded.plan), ["pnpm-only"]);
+        assert!(loaded.plan.replaces_personal);
+        let rule = loaded.plan.rule("pnpm-only").unwrap();
+        assert!(rule.locked);
+        assert_eq!(rule.level, Level::Enforce);
+        assert_eq!(rule.action().unwrap().matcher.program, ["npm"]);
+        assert_eq!(loaded.origins.get("pnpm-only"), Some(&RuleOrigin::User { file: mine_source.clone(), line: 6 }));
+        assert!(loaded.replaced.is_empty(), "{:?}", loaded.replaced);
+        let expected_note = format!(
+            "pnpm-only: the locked personal rule at {mine_source}:6 overrides the repository rule at CLAUDE.md:6"
+        );
+        assert_eq!(loaded.locked_overrides, std::slice::from_ref(&expected_note));
+        assert_eq!(
+            loaded.warnings.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            std::slice::from_ref(&expected_note)
+        );
+
+        // Cache stores `locked: true` and `locked_overrides`, and invalidates when toggling `locked: true` -> `false`.
+        let cache = cache_with(&root, &user);
+        let json = serde_json::to_string(&cache).unwrap();
+        assert!(json.contains("\"locked\":true"), "{json}");
+        assert!(json.contains("\"locked_overrides\""), "{json}");
+        write_cache(&state_dir, &cache).unwrap();
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_some());
+
+        write(&home, "rules.md", &personal_locked.replace("locked: true", "locked: false"));
+        assert!(
+            read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_none(),
+            "toggling locked: true -> false must invalidate plan.cache.json"
+        );
+        let unlocked = strict_with(&root, &user).unwrap().unwrap();
+        assert!(!unlocked.plan.rule("pnpm-only").unwrap().locked);
+        assert_eq!(unlocked.plan.rule("pnpm-only").unwrap().level, Level::Shadow);
+        assert_eq!(unlocked.origins.get("pnpm-only"), Some(&RuleOrigin::Block { file: "CLAUDE.md".into(), line: 6 }));
+        assert!(unlocked.locked_overrides.is_empty());
+        assert_eq!(unlocked.replaced.len(), 1);
+
+        // First listed personal file wins even when a second personal file sets `locked: true`.
+        let second = home.join("second.md");
+        write(&home, "second.md", personal_locked);
+        let both = user_list(&home, &[&mine, &second]);
+        let loaded_both = strict_with(&root, &both).unwrap().unwrap();
+        assert_eq!(
+            loaded_both.origins.get("pnpm-only"),
+            Some(&RuleOrigin::Block { file: "CLAUDE.md".into(), line: 6 }),
+            "first personal file was unlocked so repo rule won; second personal file must not override"
+        );
+        assert!(loaded_both.locked_overrides.is_empty(), "{:?}", loaded_both.locked_overrides);
+        assert_eq!(loaded_both.replaced.len(), 1);
+        assert!(
+            loaded_both.warnings.iter().any(|w| w.to_string().contains("E002") && w.to_string().contains("personal file: left out")),
+            "{:?}",
+            loaded_both.warnings
+        );
+
+        // Two personal files without a repo collision: first wins even if second has `locked: true`.
+        let bare = temp_dir("plan-user-locked-bare");
+        let loaded_bare = strict_with(&bare, &both).unwrap().unwrap();
+        assert!(!loaded_bare.plan.rule("pnpm-only").unwrap().locked);
+        assert_eq!(loaded_bare.origins.get("pnpm-only"), Some(&RuleOrigin::User { file: mine_source, line: 6 }));
+        assert!(
+            loaded_bare.warnings.iter().any(|w| w.to_string().contains("E002")),
+            "{:?}",
+            loaded_bare.warnings
+        );
     }
 }

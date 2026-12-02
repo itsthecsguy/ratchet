@@ -55,7 +55,7 @@ use anyhow::{bail, Context, Result};
 use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The settings file, relative to the repo root.
@@ -116,6 +116,10 @@ fn command_line(binary: &str, event: &str, stamp: &str) -> String {
     format!("{} hook {event} --harness {HARNESS_ARG} --stamp {stamp}", sh_quote(binary))
 }
 
+fn shared_command_line(event: &str, stamp: &str) -> String {
+    settings::shared_hook_command(&["hook", event, "--harness", HARNESS_ARG, "--stamp", stamp])
+}
+
 fn has_flag_pair(words: &[&str], flag: &str, expected: &str) -> bool {
     words.windows(2).any(|w| w[0] == flag && w[1] == expected)
 }
@@ -148,13 +152,16 @@ fn handler_binary(handler: &Value) -> Option<String> {
         return None;
     }
     let cmd = handler.get("command")?.as_str()?;
+    if settings::is_shared_hook_command(cmd) {
+        return None;
+    }
     match cmd.strip_prefix('\'') {
         Some(rest) => rest.split_once("' hook ").map(|(bin, _)| bin.replace("'\\''", "'")),
         None => cmd.split_whitespace().next().map(str::to_owned),
     }
 }
 
-fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool) -> (Vec<(&'static str, Value)>, usize) {
+fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str, force_session_start: bool) -> (Vec<(&'static str, Value)>, usize) {
     let specs = handlers_for(plan);
     let has = |event: HookEventName, tools: &[&str]| {
         specs.iter().any(|h| {
@@ -163,10 +170,14 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
         })
     };
     let handler = |name: &str, event: &str, timeout: u32| {
+        let cmd = match binary {
+            Some(bin) => command_line(bin, event, stamp),
+            None => shared_command_line(event, stamp),
+        };
         json!({
             "name": name,
             "type": "command",
-            "command": command_line(binary, event, stamp),
+            "command": cmd,
             "timeout": timeout,
         })
     };
@@ -252,7 +263,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
 fn apply_hooks_block_inner(
     doc: &Value,
     plan: &Plan,
-    binary: &str,
+    binary: Option<&str>,
     stamp: &str,
     force_session_start: bool,
 ) -> (Value, usize) {
@@ -285,7 +296,13 @@ fn apply_hooks_block_inner(
 /// Pure: returns `doc` with Ratchet's Gemini CLI handlers replaced for `plan`,
 /// `binary`, and `stamp`. Preserves all foreign keys and user handlers.
 pub fn apply_hooks_block(doc: &Value, plan: &Plan, binary: &str, stamp: &str) -> (Value, usize) {
-    apply_hooks_block_inner(doc, plan, binary, stamp, false)
+    apply_hooks_block_inner(doc, plan, Some(binary), stamp, false)
+}
+
+/// Pure: returns `doc` with team-shared Ratchet Gemini CLI handlers (graceful
+/// missing-binary wrapper) replaced for `plan` and `stamp`.
+pub fn apply_shared_hooks_block(doc: &Value, plan: &Plan, stamp: &str) -> (Value, usize) {
+    apply_hooks_block_inner(doc, plan, None, stamp, false)
 }
 
 /// Pure: returns `doc` without any Ratchet Gemini CLI handlers.
@@ -398,8 +415,9 @@ fn sync_inner(
         Some((t, v)) => (Some(t.as_str()), v.clone()),
         None => (None, Value::Object(Map::new())),
     };
+    let bin = bin_path.to_string_lossy();
     let (new_value, handlers) =
-        apply_hooks_block_inner(&old_value, plan, &bin_path.to_string_lossy(), &stamp, force_session_start);
+        apply_hooks_block_inner(&old_value, plan, Some(&bin), &stamp, force_session_start);
     let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
     if new_value == old_value && existing.is_some() {
         return Ok(report);
@@ -450,6 +468,37 @@ pub fn sync_in(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> R
 /// [`sync_in`] guaranteeing a `SessionStart` hook for sandbox verification.
 pub fn sync_for_sandbox(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> Result<SyncReport> {
     sync_inner(root, plan, bin_path, state_dir, true)
+}
+
+/// Writes team-shared Gemini CLI hooks (with graceful missing-binary fallback)
+/// into `<root>/.gemini/settings.json` without touching local state markers or
+/// `.git/info/exclude`.
+pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
+    let path = target(root);
+    let existing = read_doc(&path)?;
+    let stamp = hook_stamp(plan);
+    let (old_text, old_value) = match &existing {
+        Some((t, v)) => (Some(t.as_str()), v.clone()),
+        None => (None, Value::Object(Map::new())),
+    };
+    let (new_value, handlers) = apply_shared_hooks_block(&old_value, plan, &stamp);
+    let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
+    if new_value == old_value && existing.is_some() {
+        return Ok(report);
+    }
+    if existing.is_none() && handlers == 0 {
+        return Ok(report);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let new_text = render(&new_value)?;
+    if old_text != Some(new_text.as_str()) {
+        state::write_atomic(&path, new_text.as_bytes())?;
+        report.changed = true;
+    }
+    Ok(report)
 }
 
 /// Removes Ratchet's Gemini CLI handlers from `<root>/.gemini/settings.json`.

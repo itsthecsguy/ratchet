@@ -54,7 +54,7 @@ use anyhow::{bail, Context, Result};
 use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The hooks file, relative to the repo root.
@@ -115,6 +115,10 @@ fn command_line(binary: &str, event: HookEventName, stamp: &str) -> String {
     format!("{} hook {} --harness {HARNESS_ARG} --stamp {stamp}", sh_quote(binary), event.as_str())
 }
 
+fn shared_command_line(event: HookEventName, stamp: &str) -> String {
+    settings::shared_hook_command(&["hook", event.as_str(), "--harness", HARNESS_ARG, "--stamp", stamp])
+}
+
 fn has_flag_pair(words: &[&str], flag: &str, expected: &str) -> bool {
     words.windows(2).any(|w| w[0] == flag && w[1] == expected)
 }
@@ -144,6 +148,9 @@ fn entry_binary(entry: &Value) -> Option<String> {
         return None;
     }
     let cmd = entry.get("command")?.as_str()?;
+    if settings::is_shared_hook_command(cmd) {
+        return None;
+    }
     match cmd.strip_prefix('\'') {
         Some(rest) => rest.split_once("' hook ").map(|(bin, _)| bin.replace("'\\''", "'")),
         None => cmd.split_whitespace().next().map(str::to_owned),
@@ -151,7 +158,7 @@ fn entry_binary(entry: &Value) -> Option<String> {
 }
 
 /// Pure: builds the `(cursor_event, hook_entry)` pairs for `plan`.
-fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool) -> Vec<(&'static str, Value)> {
+fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str, force_session_start: bool) -> Vec<(&'static str, Value)> {
     let specs = handlers_for(plan);
     let has = |event: HookEventName, tools: &[&str]| {
         specs.iter().any(|h| {
@@ -162,7 +169,11 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
     let fail_closed = plan.has_fail_closed();
     let item = |event: HookEventName, timeout: u32, matcher: Option<&str>| {
         let mut map = Map::new();
-        map.insert("command".into(), json!(command_line(binary, event, stamp)));
+        let cmd = match binary {
+            Some(bin) => command_line(bin, event, stamp),
+            None => shared_command_line(event, stamp),
+        };
+        map.insert("command".into(), json!(cmd));
         if let Some(m) = matcher {
             map.insert("matcher".into(), json!(m));
         }
@@ -205,7 +216,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str, force_session_start: bool
 fn apply_hooks_block_inner(
     doc: &Value,
     plan: &Plan,
-    binary: &str,
+    binary: Option<&str>,
     stamp: &str,
     force_session_start: bool,
 ) -> (Value, usize) {
@@ -241,7 +252,13 @@ fn apply_hooks_block_inner(
 /// `binary`, and `stamp`. Ensures `"version": 1` when installing handlers,
 /// while preserving foreign keys and user hooks.
 pub fn apply_hooks_block(doc: &Value, plan: &Plan, binary: &str, stamp: &str) -> (Value, usize) {
-    apply_hooks_block_inner(doc, plan, binary, stamp, false)
+    apply_hooks_block_inner(doc, plan, Some(binary), stamp, false)
+}
+
+/// Pure: returns `doc` with team-shared Ratchet Cursor handlers (graceful
+/// missing-binary wrapper) replaced for `plan` and `stamp`.
+pub fn apply_shared_hooks_block(doc: &Value, plan: &Plan, stamp: &str) -> (Value, usize) {
+    apply_hooks_block_inner(doc, plan, None, stamp, false)
 }
 
 /// Pure: returns `doc` without any Ratchet Cursor handlers.
@@ -351,8 +368,9 @@ fn sync_inner(
         Some((t, v)) => (Some(t.as_str()), v.clone()),
         None => (None, Value::Object(Map::new())),
     };
+    let bin = bin_path.to_string_lossy();
     let (new_value, handlers) =
-        apply_hooks_block_inner(&old_value, plan, &bin_path.to_string_lossy(), &stamp, force_session_start);
+        apply_hooks_block_inner(&old_value, plan, Some(&bin), &stamp, force_session_start);
     let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
     if new_value == old_value && existing.is_some() {
         return Ok(report);
@@ -399,6 +417,37 @@ pub fn sync_in(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> R
 /// only has action or prose rules (for model-test sandbox verification).
 pub fn sync_for_sandbox(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> Result<SyncReport> {
     sync_inner(root, plan, bin_path, state_dir, true)
+}
+
+/// Writes team-shared Cursor hooks (with graceful missing-binary fallback)
+/// into `<root>/.cursor/hooks.json` without touching local state markers or
+/// `.git/info/exclude`.
+pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
+    let path = target(root);
+    let existing = read_doc(&path)?;
+    let stamp = hook_stamp(plan);
+    let (old_text, old_value) = match &existing {
+        Some((t, v)) => (Some(t.as_str()), v.clone()),
+        None => (None, Value::Object(Map::new())),
+    };
+    let (new_value, handlers) = apply_shared_hooks_block(&old_value, plan, &stamp);
+    let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
+    if new_value == old_value && existing.is_some() {
+        return Ok(report);
+    }
+    if existing.is_none() && handlers == 0 {
+        return Ok(report);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let new_text = render(&new_value)?;
+    if old_text != Some(new_text.as_str()) {
+        state::write_atomic(&path, new_text.as_bytes())?;
+        report.changed = true;
+    }
+    Ok(report)
 }
 
 /// Removes Ratchet's Cursor handlers from `<root>/.cursor/hooks.json`.

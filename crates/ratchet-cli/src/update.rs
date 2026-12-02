@@ -45,6 +45,11 @@ impl Drop for StagedFileGuard {
 }
 
 fn release_target() -> Result<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        return Ok("x86_64-pc-windows-msvc");
+    }
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
@@ -54,6 +59,15 @@ fn release_target() -> Result<&'static str> {
             "no prebuilt release binary for {os}/{arch}; update from source with:\n  cargo install --git {DEFAULT_REPO_URL} --locked ratchet-cli"
         ),
     }
+}
+
+fn archive_name_for(tag: &str, target: &str) -> String {
+    let ext = if target.contains("windows") { "zip" } else { "tar.gz" };
+    format!("ratchet-{tag}-{target}.{ext}")
+}
+
+fn binary_filename_for(target: &str) -> &'static str {
+    if target.contains("windows") { "ratchet.exe" } else { "ratchet" }
 }
 
 /// Base repository URL. In release builds this is strictly pinned to the
@@ -162,6 +176,7 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
         return normalize_tag(text.trim());
     }
     require_cmd("curl")?;
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let out = Command::new("curl")
         .args([
             "-fsSLI",
@@ -170,7 +185,7 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
             "--max-time",
             "30",
             "-o",
-            "/dev/null",
+            null_sink,
             "-w",
             "%{url_effective}",
             &format!("{base_url}/releases/latest"),
@@ -264,13 +279,102 @@ fn check_dir_writable(dir: &Path) -> Result<()> {
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let hint = if cfg!(windows) {
+                r"reinstall to %LOCALAPPDATA%\ratchet\bin via scripts/install.ps1"
+            } else {
+                "reinstall to ~/.local/bin via scripts/install.sh"
+            };
             bail!(
-                "cannot write to {} (permission denied). Re-run with elevated permissions or reinstall to ~/.local/bin via scripts/install.sh",
+                "cannot write to {} (permission denied). Re-run with elevated permissions or {hint}",
                 dir.display()
             );
         }
         Err(e) => Err(e).with_context(|| format!("checking write access to {}", dir.display())),
     }
+}
+
+#[cfg(not(windows))]
+fn extract_archive(archive_path: &Path, archive_name: &str, dest_dir: &Path) -> Result<()> {
+    let tar_out = Command::new("tar")
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+        .context("running tar to extract release archive")?;
+    if !tar_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tar_out.stderr);
+        bail!("failed to extract {archive_name}: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract_archive(archive_path: &Path, archive_name: &str, dest_dir: &Path) -> Result<()> {
+    // Windows 10 1803+ and Windows 11 ship bsdtar (`tar.exe`), which extracts `.zip` directly.
+    if let Ok(out) = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .output()
+    {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    // Fallback to PowerShell `Expand-Archive` (passing paths via env vars avoids quoting issues).
+    let ps_out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Expand-Archive -LiteralPath $env:RATCHET_ZIP -DestinationPath $env:RATCHET_DEST -Force",
+        ])
+        .env("RATCHET_ZIP", archive_path)
+        .env("RATCHET_DEST", dest_dir)
+        .output()
+        .context("running PowerShell Expand-Archive to extract release archive")?;
+    if !ps_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ps_out.stderr);
+        bail!("failed to extract {archive_name}: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn swap_executable(staged_path: &Path, dest_exe: &Path) -> Result<()> {
+    fs::rename(staged_path, dest_exe).with_context(|| {
+        format!("replacing {} with {}", dest_exe.display(), staged_path.display())
+    })
+}
+
+#[cfg(windows)]
+fn swap_executable(staged_path: &Path, dest_exe: &Path) -> Result<()> {
+    // Windows locks the currently executing `.exe` against overwrite/deletion,
+    // but allows renaming it to a sibling `.old` path before moving the new binary in place.
+    let mut old_name = dest_exe.as_os_str().to_os_string();
+    old_name.push(".old");
+    let old_path = PathBuf::from(old_name);
+    let _ = fs::remove_file(&old_path);
+    let moved_old = if dest_exe.exists() {
+        fs::rename(dest_exe, &old_path).with_context(|| {
+            format!("moving running executable {} to {}", dest_exe.display(), old_path.display())
+        })?;
+        true
+    } else {
+        false
+    };
+    if let Err(err) = fs::rename(staged_path, dest_exe) {
+        if moved_old {
+            let _ = fs::rename(&old_path, dest_exe);
+        }
+        return Err(err).with_context(|| {
+            format!("replacing {} with {}", dest_exe.display(), staged_path.display())
+        });
+    }
+    let _ = fs::remove_file(&old_path);
+    Ok(())
 }
 
 pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
@@ -322,6 +426,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         return Ok(0);
     }
 
+    #[cfg(not(windows))]
     require_cmd("tar")?;
     let dest_exe = target_executable_path()?;
     let install_dir = dest_exe
@@ -341,7 +446,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         .with_context(|| format!("creating temp directory {}", tmp_dir.display()))?;
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
 
-    let archive_name = format!("ratchet-{target_tag}-{target}.tar.gz");
+    let archive_name = archive_name_for(&target_tag, target);
     let download_base = format!("{base_url}/releases/download/{target_tag}");
     let archive_path = tmp_dir.join(&archive_name);
     let sums_path = tmp_dir.join("SHA256SUMS.txt");
@@ -361,19 +466,11 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         );
     }
 
-    let tar_out = Command::new("tar")
-        .arg("-xzf")
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&tmp_dir)
-        .output()
-        .context("running tar to extract release archive")?;
-    if !tar_out.status.success() {
-        let stderr = String::from_utf8_lossy(&tar_out.stderr);
-        bail!("failed to extract {archive_name}: {}", stderr.trim());
-    }
+    extract_archive(&archive_path, &archive_name, &tmp_dir)?;
 
-    let extracted_bin = tmp_dir.join(format!("ratchet-{target_tag}-{target}")).join("ratchet");
+    let extracted_bin = tmp_dir
+        .join(format!("ratchet-{target_tag}-{target}"))
+        .join(binary_filename_for(target));
     if !extracted_bin.is_file() {
         bail!(
             "release archive {archive_name} did not contain expected binary at {}",
@@ -382,6 +479,9 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     }
 
     // Stage inside `install_dir` so final rename is atomic on the same filesystem.
+    #[cfg(windows)]
+    let staged_path = install_dir.join(format!(".ratchet.update.{}.exe", std::process::id()));
+    #[cfg(not(windows))]
     let staged_path = install_dir.join(format!(".ratchet.update.{}.tmp", std::process::id()));
     let mut staged_guard = StagedFileGuard(Some(staged_path.clone()));
     fs::copy(&extracted_bin, &staged_path)
@@ -407,9 +507,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         );
     }
 
-    fs::rename(&staged_path, &dest_exe).with_context(|| {
-        format!("replacing {} with {}", dest_exe.display(), staged_path.display())
-    })?;
+    swap_executable(&staged_path, &dest_exe)?;
     staged_guard.disarm();
 
     if opts.json {
@@ -457,12 +555,33 @@ mod tests {
     #[test]
     fn sha256_manifest_parser_finds_exact_archive() {
         let hash = "a".repeat(64);
-        let sums = format!("# comment\n{hash}  ratchet-v0.1.1-x86_64-unknown-linux-gnu.tar.gz\n");
+        let win_hash = "b".repeat(64);
+        let sums = format!(
+            "# comment\n{hash}  ratchet-v0.1.1-x86_64-unknown-linux-gnu.tar.gz\n{win_hash}  ratchet-v0.1.4-x86_64-pc-windows-msvc.zip\n"
+        );
         assert_eq!(
             parse_expected_sha256(&sums, "ratchet-v0.1.1-x86_64-unknown-linux-gnu.tar.gz").unwrap(),
             hash
         );
+        assert_eq!(
+            parse_expected_sha256(&sums, "ratchet-v0.1.4-x86_64-pc-windows-msvc.zip").unwrap(),
+            win_hash
+        );
         assert!(parse_expected_sha256(&sums, "other.tar.gz").is_err());
         assert!(parse_expected_sha256("notahash  a.tar.gz\n", "a.tar.gz").is_err());
+    }
+
+    #[test]
+    fn windows_and_unix_archive_and_binary_names() {
+        assert_eq!(
+            archive_name_for("v0.1.4", "x86_64-pc-windows-msvc"),
+            "ratchet-v0.1.4-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(binary_filename_for("x86_64-pc-windows-msvc"), "ratchet.exe");
+        assert_eq!(
+            archive_name_for("v0.1.4", "x86_64-unknown-linux-gnu"),
+            "ratchet-v0.1.4-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(binary_filename_for("x86_64-unknown-linux-gnu"), "ratchet");
     }
 }

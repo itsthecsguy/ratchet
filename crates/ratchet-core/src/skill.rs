@@ -42,7 +42,7 @@ pub const ADVICE_HEADINGS: [&str; 5] = ["advice", "preferences", "guidelines", "
 // ---------------------------------------------------------------------------
 
 /// Keys valid in every shorthand rule block.
-pub const RULE_COMMON_KEYS: [&str; 11] = [
+pub const RULE_COMMON_KEYS: [&str; 12] = [
     "id",
     "when",
     "level",
@@ -54,6 +54,7 @@ pub const RULE_COMMON_KEYS: [&str; 11] = [
     "max_level",
     "on_opaque",
     "fail_closed",
+    "locked",
 ];
 /// Extra keys per `when:` value.
 pub const RULE_RUN_KEYS: [&str; 3] = ["deny", "pattern", "use"];

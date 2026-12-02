@@ -209,6 +209,22 @@ impl HarnessId {
     pub fn post_sync_note(self) -> Option<&'static str> {
         adapter(self).post_sync_note()
     }
+
+    /// Repo-relative path to the team-shared hooks file, if `--shared` is supported.
+    pub fn shared_hooks_rel_path(self) -> Option<&'static str> {
+        adapter(self).shared_hooks_rel_path()
+    }
+
+    /// Syncs team-shared hooks (with graceful missing-binary fallback) into `root`.
+    /// Returns `Ok(None)` when this harness does not support `--shared`.
+    pub fn sync_shared(self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        adapter(self).sync_shared(root, plan)
+    }
+
+    /// True when committed `--shared` Ratchet hooks are currently active for this harness.
+    pub fn has_shared_hooks(self, root: &Path) -> bool {
+        adapter(self).has_shared_hooks(root)
+    }
 }
 
 impl fmt::Display for HarnessId {
@@ -233,6 +249,15 @@ pub trait HarnessAdapter: Sync {
     fn created_by_ratchet(&self, root: &Path) -> bool;
     fn post_sync_note(&self) -> Option<&'static str> {
         None
+    }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        None
+    }
+    fn sync_shared(&self, _root: &Path, _plan: &Plan) -> Result<Option<SyncReport>> {
+        Ok(None)
+    }
+    fn has_shared_hooks(&self, _root: &Path) -> bool {
+        false
     }
 }
 
@@ -298,6 +323,23 @@ fn render_json(val: &Value) -> Result<String> {
     let mut text = serde_json::to_string_pretty(val)?;
     text.push('\n');
     Ok(text)
+}
+
+fn json_contains_shared_hook(val: &Value) -> bool {
+    match val {
+        Value::String(s) => settings::is_shared_hook_command(s),
+        Value::Array(arr) => arr.iter().any(json_contains_shared_hook),
+        Value::Object(map) => map.values().any(json_contains_shared_hook),
+        _ => false,
+    }
+}
+
+fn file_has_shared_hooks(path: &Path) -> bool {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    read_json_object(&path)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, doc)| json_contains_shared_hook(&doc))
 }
 
 fn claude_installed_binaries(root: &Path) -> Vec<String> {
@@ -649,6 +691,15 @@ impl HarnessAdapter for ClaudeAdapter {
     fn created_by_ratchet(&self, root: &Path) -> bool {
         paths::state_dir(root).join("settings-created").exists()
     }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(settings::SETTINGS_SHARED_FILE)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        settings::sync_shared_in(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        settings::has_shared_hooks(root)
+    }
 }
 
 impl HarnessAdapter for AntigravityAdapter {
@@ -707,6 +758,15 @@ impl HarnessAdapter for CodexAdapter {
     fn created_by_ratchet(&self, root: &Path) -> bool {
         codex::created_by_ratchet(root)
     }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(codex::HOOKS_PATH)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        codex::sync_shared(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        file_has_shared_hooks(&codex::hooks_path(root))
+    }
 }
 
 impl HarnessAdapter for CursorAdapter {
@@ -736,6 +796,15 @@ impl HarnessAdapter for CursorAdapter {
     fn created_by_ratchet(&self, root: &Path) -> bool {
         cursor::created_by_ratchet(root)
     }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(cursor::HOOKS_PATH)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        cursor::sync_shared(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        file_has_shared_hooks(&cursor::hooks_path(root))
+    }
 }
 
 impl HarnessAdapter for GeminiAdapter {
@@ -764,6 +833,15 @@ impl HarnessAdapter for GeminiAdapter {
     }
     fn created_by_ratchet(&self, root: &Path) -> bool {
         gemini::created_by_ratchet(root)
+    }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(gemini::HOOKS_PATH)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        gemini::sync_shared(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        file_has_shared_hooks(&gemini::hooks_path(root))
     }
 }
 
@@ -895,6 +973,15 @@ impl HarnessAdapter for WindsurfAdapter {
     }
     fn post_sync_note(&self) -> Option<&'static str> {
         Some(windsurf::POST_SYNC_NOTE)
+    }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> {
+        Some(windsurf::HOOKS_PATH)
+    }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        windsurf::sync_shared(root, plan).map(Some)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        file_has_shared_hooks(&windsurf::hooks_path(root))
     }
 }
 
@@ -1075,6 +1162,48 @@ checks:
                 HarnessId::Copilot => assert!(text.contains("preToolUse"), "{text}"),
                 HarnessId::OpenCode => assert!(text.contains("tool.execute.before"), "{text}"),
                 HarnessId::Windsurf => assert!(text.contains("pre_mcp_tool_use"), "{text}"),
+            }
+        }
+    }
+
+    #[test]
+    fn sync_shared_covers_five_repo_committable_harnesses() {
+        let plan = sample_plan();
+        let expected_stamp = hook_stamp(&plan);
+
+        for &a in all() {
+            let id = a.id();
+            let root = temp_dir(&format!("harness-shared-{}", id.as_str()));
+            match id {
+                HarnessId::Claude
+                | HarnessId::Codex
+                | HarnessId::Cursor
+                | HarnessId::Gemini
+                | HarnessId::Windsurf => {
+                    let rel = a.shared_hooks_rel_path().expect("expected shared path");
+                    let rep1 = a.sync_shared(&root, &plan).unwrap().expect("expected report");
+                    assert!(rep1.changed, "{id}: first shared sync should change");
+                    assert!(rep1.handlers >= 1, "{id}: expected >= 1 handler");
+                    assert_eq!(rep1.stamp, expected_stamp);
+
+                    let text = std::fs::read_to_string(root.join(rel)).unwrap();
+                    let expected_escaped = serde_json::to_string(settings::SHARED_HOOK_PREFIX).unwrap();
+                    let expected_inner = expected_escaped.trim_matches('"');
+                    assert!(text.contains(expected_inner), "{id}: missing shared wrapper:\n{text}");
+
+                    // Second shared sync is idempotent.
+                    let rep2 = a.sync_shared(&root, &plan).unwrap().expect("expected report");
+                    assert!(!rep2.changed, "{id}: second shared sync should be unchanged");
+
+                    // Shared hooks resolve `ratchet` from PATH, not a hardcoded binary path.
+                    assert!(a.has_shared_hooks(&root), "{id}: has_shared_hooks should be true");
+                    assert_eq!(a.stamp(&root).unwrap().as_deref(), Some(expected_stamp.as_str()));
+                    assert!(a.installed_binaries(&root).is_empty(), "{id}: shared hooks should not report hardcoded binaries");
+                }
+                _ => {
+                    assert!(a.shared_hooks_rel_path().is_none(), "{id}: unexpected shared path");
+                    assert!(a.sync_shared(&root, &plan).unwrap().is_none(), "{id}: expected None");
+                }
             }
         }
     }

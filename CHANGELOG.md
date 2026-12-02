@@ -4,8 +4,18 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-01
+
+### Added
+- **`.pre-commit-hooks.yaml` for `pre-commit` and `prek` (#8)**: exposes `ratchet-check` (defaulting to `--staged`, customizable via `args` such as `--ci`) and `ratchet-lint` (customizable via `args` such as `--strict`) using `language: rust` backed by a thin non-published root package (`ratchet-pre-commit`) so `pre-commit` and `prek` can install directly from a pinned git tag.
+- **Windows release artifacts, PowerShell installer, `binstall`, and `ratchet update`**: `.github/workflows/release.yml` now builds and checksums `ratchet-<tag>-x86_64-pc-windows-msvc.zip`, `scripts/install.ps1` verifies SHA-256 and installs `ratchet.exe` on Windows, `crates/ratchet-cli/Cargo.toml` adds Windows `binstall` `.zip` metadata, and `ratchet update` handles Windows `.zip` extraction and safe `.exe` swap.
+- **Multi-harness team-shared hooks (`ratchet sync --shared`)**: extended graceful missing-binary fallback hooks beyond Claude Code (`.claude/settings.json`) to Cursor (`.cursor/hooks.json`), Codex CLI (`.codex/hooks.json`), Windsurf (`.windsurf/hooks.json`), and Gemini CLI (`.gemini/settings.json`) without modifying `.git/info/exclude`.
+- **Japanese triggers for built-in templates**: `ratchet init` / `ratchet setup` now match Japanese phrasing for package manager rules (`pnpm`/`uv`/`bun`/`yarn`), `.env` write protection, `no-force-push`, `no-verify`, and `tests-fresh` (with negative/hedged Japanese false-positive guards).
+- **Opt-in locked personal rules (`locked: true`)**: personal rules loaded from `~/.config/ratchet/user-guidance` can set `locked: true` so a colliding repository rule with the same `id` cannot weaken or override them, surfacing a once-per-session `personal-rule-locked` notice and `ratchet status` note while keeping CI and `ratchet lint` isolated from personal rules.
+
 ### Fixed
-- **A flag a `when: finish` rule requires counts wherever it stands after the subcommand.** With `require: go test -race`, `go test ./... -race` was not taken as a run of the family, because the family's words were matched in order and the package came first; `cargo test parser --all-features` against `require: cargo test --all-features` failed the same way. A required flag is now found anywhere after the subcommand words and before `--`, with its value when the family gives one (`--fail-on warning`, also as `--fail-on=warning`). A family that opens with a flag (`python -m pytest`) keeps its order.
+- **`no-skipped-tests` false positives on string literals and comments**: anchored `#[ignore]`, `it.skip`/`describe.only`, `@pytest.mark.skip`, `t.Skip`, and `@Disabled`/`@Ignore` patterns to line starts so string literals like `"#[ignore]"` and comments are no longer flagged in `ratchet audit` or `ratchet check`.
+- **A flag a `when: finish` rule requires counts wherever it stands after the subcommand (#9).** With `require: go test -race`, `go test ./... -race` was not taken as a run of the family, because the family's words were matched in order and the package came first; `cargo test parser --all-features` against `require: cargo test --all-features` failed the same way. A required flag is now found anywhere after the subcommand words and before `--`, with its value when the family gives one (`--fail-on warning`, also as `--fail-on=warning`). A family that opens with a flag (`python -m pytest`) keeps its order.
 
 ## [0.1.3] - 2026-12-01
 

@@ -27,7 +27,9 @@ use ratchet_core::types::{
     Level, LineCheck, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 use ratchet_syntax::guidance::Sentence;
+use ratchet_syntax::ja;
 use regex::bytes::{Regex as BytesRegex, RegexBuilder as BytesRegexBuilder};
+use regex::Regex as UnicodeRegex;
 
 use crate::detect::{Language, Toolchain, LOCKFILES};
 
@@ -113,6 +115,426 @@ fn any_ascii_ci(haystack: &str, needles: &[&[u8]]) -> bool {
     needles.iter().any(|n| contains_ascii_ci(haystack, n))
 }
 
+/// A Japanese negation prohibits only where the sentence ends or a prohibitive
+/// form follows (`〜しないこと`, `〜しないでください`, `〜しないように`).
+/// Anything else makes it part of a larger phrase: a noun modifier
+/// (`使わない理由`), a condition (`使わない場合`), a double negative
+/// (`使わないとダメ`, `使わないわけにはいかない`), a modal (`使わないほうがよい`,
+/// `使わないだろう`), or `不可欠`.
+fn ja_prohibits(rest: &str, zu: bool) -> bool {
+    let rest = rest.trim_start_matches([' ', '*', '_']);
+    if zu {
+        // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
+        return !rest.starts_with("とも") && !rest.starts_with("に済");
+    }
+    if let Some(after) = rest.strip_prefix('で') {
+        // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
+        // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
+        return after.is_empty()
+            || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
+            || (after.starts_with('す') && !after.starts_with("すか"));
+    }
+    if let Some(after) = rest.strip_prefix("こと") {
+        return !["はな", "もな", "がな", "はあり", "ではな", "じゃな"]
+            .iter()
+            .any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("されて") {
+        return !after.contains("いな") && !after.contains("いません");
+    }
+    rest.is_empty()
+        || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+        || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+}
+
+/// True when a Japanese sentence is hedged, descriptive, a question, or
+/// negated in scope (e.g. `〜とは限らない`, `〜わけではない`, `〜禁止ではない`,
+/// `〜する必要はない`, `〜できない`, `なるべく`, `推奨`).
+fn ja_disqualified(text: &str) -> bool {
+    if !ja::is_japanese(text) {
+        return false;
+    }
+    let trimmed = text.trim().trim_end_matches([' ', '\t', '。', '．', '.', '！', '!', '*', '_']);
+    if trimmed.ends_with(['？', '?', 'か', '」', '』'])
+        || trimmed.ends_with("だった")
+        || trimmed.ends_with("でした")
+    {
+        return true;
+    }
+    // Reuse `ratchet_syntax::ja::classify` for the authoritative Japanese hedge list.
+    if ja::classify(text).1 {
+        return true;
+    }
+    const HEDGES: &[&str] = &[
+        "なるべく", "できるだけ", "出来るだけ", "できれば", "推奨", "望ましい",
+        "ほうがよい", "方がよい", "ほうが良い", "方が良い", "ほうがいい", "方がいい",
+    ];
+    const DISQUALIFIERS: &[&str] = &[
+        "とは限らない",
+        "とは限りません",
+        "必ずしも",
+        "わけではない",
+        "わけじゃない",
+        "わけではありません",
+        "とは言えない",
+        "とはいえない",
+        "とは言えません",
+        "必要はない",
+        "必要はありません",
+        "必要ない",
+        "禁止ではない",
+        "禁止でない",
+        "禁止じゃない",
+        "禁止でした",
+        "禁止でしょう",
+        "禁止らしい",
+        "できない",
+        "出来ない",
+        "できません",
+        "出来ません",
+        "使えない",
+        "使えません",
+        "かもしれない",
+        "かもしれません",
+        "だろう",
+        "でしょう",
+        "らしい",
+        "ようだ",
+        "そうだ",
+    ];
+    HEDGES.iter().any(|h| text.contains(h)) || DISQUALIFIERS.iter().any(|d| text.contains(d))
+}
+
+/// True when `rest` (immediately following a positive Japanese instruction predicate)
+/// closes an instruction rather than a condition (`場合`, `とき`, `なら`) or hedge.
+fn ja_positive_ok(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t', '*', '_']);
+    if rest.is_empty()
+        || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+    {
+        return true;
+    }
+    if let Some(after) = rest.strip_prefix("こと") {
+        let bad = ["はな", "もな", "がな", "はあり", "ではな", "じゃな", "ができ", "が出来", "もでき", "はでき"];
+        return !bad.iter().any(|w| after.starts_with(w))
+            && (after.is_empty()
+                || after.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', '\n']));
+    }
+    if let Some(after) = rest.strip_prefix("ように") {
+        return after.is_empty()
+            || after.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', 'す', 'し', '心']);
+    }
+    false
+}
+
+/// True when `after_target` contains a Japanese prohibition matched by `pred_re`
+/// in the same clause (not across `。`/`;`/`；` or a conditional like `場合`/`なら`)
+/// and `ja_prohibits` accepts what follows the match.
+fn ja_clause_prohibits(after_target: &str, pred_re: &UnicodeRegex) -> bool {
+    let clause = after_target.split(['。', ';', '；']).next().unwrap_or(after_target);
+    pred_re.find_iter(clause).any(|m| {
+        let between = &clause[..m.start()];
+        if ["場合", "とき", "時は", "なら"].iter().any(|c| between.contains(c)) {
+            return false;
+        }
+        ja_prohibits(&clause[m.end()..], m.as_str().ends_with('ず'))
+    })
+}
+
+/// True when a preceding clause in the same Japanese sentence introduces a
+/// condition (`〜場合は`, `〜ときは`, `〜時は`, `〜なら`, `〜れば`, `〜たら`),
+/// making a following instruction conditional rather than unconditional.
+fn ja_has_preceding_conditional(before: &str) -> bool {
+    let sent_before = before.rsplit(['。', ';', '；']).next().unwrap_or(before);
+    const COND: &[&str] = &[
+        "場合は",
+        "場合に",
+        "場合、",
+        "場合,",
+        "ときは",
+        "ときに",
+        "とき、",
+        "とき,",
+        "時は",
+        "時に",
+        "時、",
+        "時,",
+        "ならば",
+        "なら",
+        "すれば",
+        "あれば",
+        "いれば",
+        "なければ",
+        "ければ",
+        "たら",
+    ];
+    COND.iter().any(|c| sent_before.contains(c))
+}
+
+fn ja_pm_prohibition_re() -> &'static UnicodeRegex {
+    static RE: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?:使わ|使用し|利用し|実行し|呼ば|叩か|打た|に(?:は)?し|選ば|採用し)(?:ない|ず)|(?:使い|使用し|利用し|実行し|に(?:は)?し|選び|採用し)ません|(?:使っ|使用し|利用し|実行し|に(?:は)?し|選ん|採用し)(?:て(?:は)?|で(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|に(?:は)?しないで(?:ください|下さい)?|(?:使う|使用する|利用する|実行する|にする|選ぶ|採用する)(?:な|べきではな|べきでな)|(?:は|を)?避け(?:る|ます|て(?:ください|下さい)?|ろ)|(?:の?(?:使用|利用|実行)|(?:使う|使用する|利用する|実行する)の)?(?:は|を|も)?(?:禁止|厳禁|不可)",
+        )
+        .expect("ja pm prohibition regex")
+    });
+    &RE
+}
+
+/// True when `pm` appears in a Japanese prohibition or `ではなく` exclusion
+/// (e.g. `npm は使わない`, `npm、yarn は禁止`, `npm ではなく pnpm`, `` `pnpm dev` は使わない ``).
+fn ja_pm_negated_in_sentence(text: &str, pm: &str) -> bool {
+    if !ja::is_japanese(text) || !contains_ascii_ci(text, pm.as_bytes()) {
+        return false;
+    }
+    let Some(own_re) = pm_own_re(pm) else { return false };
+    static DEWANAKU: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"^(?:`|\s|コマンド|など|等)*(?:ではなく|じゃなく|ではなくて|の代わりに|じゃなくて|以外)")
+            .expect("ja dewanaku regex")
+    });
+    for m in own_re.find_iter(text.as_bytes()) {
+        let after = &text[m.end()..];
+        let after_span = if text[..m.start()].matches('`').count() % 2 == 1 {
+            after.split_once('`').map(|(_, r)| r).unwrap_or(after)
+        } else {
+            after
+        };
+        if DEWANAKU.is_match(after_span) {
+            return true;
+        }
+        let clause = after_span.split(['。', ';', '；']).next().unwrap_or(after_span);
+        if let Some(pm_match) = ja_pm_prohibition_re().find(clause) {
+            let between = &clause[..pm_match.start()];
+            let crosses_other_pred = [
+                "使う", "使い", "使用す", "利用す", "採用", "統一", "ではなく", "じゃなく", "場合", "とき", "時は",
+                "なら",
+            ]
+            .iter()
+            .any(|w| between.contains(w));
+            if !crosses_other_pred
+                && ja_prohibits(&clause[pm_match.end()..], pm_match.as_str().ends_with('ず'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a Japanese sentence expresses a positive package-manager policy for `pm`
+/// (e.g. `` `pnpm` を使う ``, `pnpm を使用`, `npm ではなく pnpm`, `uv を使う`).
+fn is_ja_pm_policy_sentence(text: &str, pm: &str) -> bool {
+    if !ja::is_japanese(text) || ja_disqualified(text) || !contains_ascii_ci(text, pm.as_bytes()) {
+        return false;
+    }
+    if ja_pm_negated_in_sentence(text, pm) {
+        return false;
+    }
+    let Some(own_re) = pm_own_re(pm) else { return false };
+    if text.contains("パッケージマネージャ")
+        && !ja_has_preceding_conditional(text)
+        && ![
+            "不要",
+            "避け",
+            "以外",
+            "にしない",
+            "にはしない",
+            "にしません",
+            "にしないで",
+            "でない",
+            "ではない",
+            "じゃない",
+            "禁止",
+            "厳禁",
+            "不可",
+            "使わない",
+            "使いません",
+            "使用しない",
+            "使用しません",
+            "利用しない",
+            "利用しません",
+        ]
+        .iter()
+        .any(|w| text.contains(w))
+        && own_re.is_match(text.as_bytes())
+    {
+        return true;
+    }
+    static CORE_SUBCMD: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"^(?:\s+(?:add|remove|install|sync|lock))?`").expect("core subcmd")
+    });
+    static POS_PRED: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"^(?:\s|を|は|が|で|のみ|だけ|だけを使用|だけを|のみを|を常に|を必ず|で統一|で管理|として)*(?:使う|使います|使って(?:ください|下さい)?|使用する|使用します|使用して(?:ください|下さい)?|使用|利用する|利用します|利用して(?:ください|下さい)?|利用|採用する|採用|統一する|統一|のみ|だけ)",
+        )
+        .expect("ja pm positive pred")
+    });
+    static AFTER_DEWANAKU: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"(?:ではなく|じゃなく|ではなくて|の代わりに|じゃなくて)[、,\s`]*$")
+            .expect("ja after dewanaku")
+    });
+    for m in own_re.find_iter(text.as_bytes()) {
+        let before = &text[..m.start()];
+        let after = &text[m.end()..];
+        let in_backticks = before.matches('`').count() % 2 == 1;
+        let after_token = if in_backticks {
+            let Some(sub) = CORE_SUBCMD.find(after) else {
+                continue;
+            };
+            &after[sub.end()..]
+        } else {
+            after
+        };
+        if let Some(pm_pred) = POS_PRED.find(after_token) {
+            if ja_positive_ok(&after_token[pm_pred.end()..]) {
+                return true;
+            }
+        }
+        if AFTER_DEWANAKU.is_match(before) && ja_positive_ok(after_token) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ja_no_verify_match(text: &str) -> bool {
+    if !ja::is_japanese(text) || ja_disqualified(text) {
+        return false;
+    }
+    static JA_NO_VERIFY_FLAG: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"(?i)--no-verify\b|git\s+commit\b[^\n。`]*\s-n\b").expect("ja no-verify flag")
+    });
+    static JA_FLAG_PROHIB: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?:は|を|も)?(?:禁止|厳禁|不可)|(?:付け|つけ|指定し|使わ|使用し|実行し|コミットし|し)(?:ない|ず)|(?:付け|つけ|指定し|使い|使用し|実行し|コミットし|し)ません|(?:付け|つけ|指定し|使っ|使用し|実行し|コミットし|し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(?:付ける|つける|指定する|使う|使用する|実行する|コミットする|する)(?:な|の(?:は)?(?:禁止|厳禁|不可)|べきではな|べきでな)",
+        )
+        .expect("ja flag prohib")
+    });
+    for m in JA_NO_VERIFY_FLAG.find_iter(text) {
+        if ja_has_preceding_conditional(&text[..m.start()]) {
+            continue;
+        }
+        let after = text[m.end()..].trim_start_matches('`');
+        if ja_clause_prohibits(after, &JA_FLAG_PROHIB) {
+            return true;
+        }
+    }
+    static JA_HOOK_KW: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"(?i)(?:フック|pre-commit|pre-push|\bhooks?\b)").expect("ja hook kw")
+    });
+    static JA_HOOK_SKIP_PROHIB: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?:スキップ|skip|無効化|回避|バイパス|無視)(?:は|を|も)?(?:禁止|厳禁|不可)|(?:(?:スキップ|skip|無効化|回避|バイパス|無視)し|飛ばさ)(?:ない|ず)|(?:(?:スキップ|skip|無効化|回避|バイパス|無視)し|飛ばし)ません|(?:(?:スキップ|skip|無効化|回避|バイパス|無視)し|飛ばし)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(?:(?:スキップ|skip|無効化|回避|バイパス|無視)する|飛ばす)(?:な|の(?:は)?(?:禁止|厳禁|不可)|べきではな|べきでな)",
+        )
+        .expect("ja hook skip prohib")
+    });
+    for m in JA_HOOK_KW.find_iter(text) {
+        if ja_has_preceding_conditional(&text[..m.start()]) {
+            continue;
+        }
+        let after = text[m.end()..].trim_start_matches('`');
+        if ja_clause_prohibits(after, &JA_HOOK_SKIP_PROHIB) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ja_force_push_match(cleaned: &str) -> bool {
+    if !ja::is_japanese(cleaned) || ja_disqualified(cleaned) {
+        return false;
+    }
+    static JA_FORCE_KW: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?i)(?:force[- ]?push|強制\s*(?:プッシュ|push)|git\s+push\b[^\n。`]*?(?:--force\b|\s-f\b))",
+        )
+        .expect("ja force push kw")
+    });
+    static JA_FORCE_PROHIB: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?:は|を|も)?(?:禁止|厳禁|不可)|(?:し|行わ|使わ|使用し|実行し)(?:ない|ず)|(?:し|行い|使い|使用し|実行し)ません|(?:し|行っ|使っ|使用し|実行し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(?:する|行う|使う|使用する|実行する)(?:な|の(?:は)?(?:禁止|厳禁|不可)|べきではな|べきでな)",
+        )
+        .expect("ja force push prohib")
+    });
+    for m in JA_FORCE_KW.find_iter(cleaned) {
+        if ja_has_preceding_conditional(&cleaned[..m.start()]) {
+            continue;
+        }
+        let after = cleaned[m.end()..].trim_start_matches('`');
+        if ja_clause_prohibits(after, &JA_FORCE_PROHIB) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ja_tests_fresh_match(text: &str) -> bool {
+    if !ja::is_japanese(text) || ja_disqualified(text) {
+        return false;
+    }
+    static JA_TEST_RE: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?i)(?:テスト(?:スイート)?|\btests?\b)`?\s*(?:を|は|が)\s*(?:必ず|常に|すべて|全て|全部|一度|一通り|しっかり)?\s*(?:(?:実行|実施)(?:する|します|して(?:ください|下さい)?|し(?:ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ)|なくては(?:ならない|なりません)|ねばならない|なきゃ(?:ダメ|だめ)))|回(?:す|します|して(?:ください|下さい)?|さ(?:ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ)|なくては(?:ならない|なりません)|なきゃ(?:ダメ|だめ)))|走らせ(?:る|ます|て(?:ください|下さい)?|ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ))|通(?:す|します|して(?:ください|下さい)?|る|ります|さ(?:ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ))|ら(?:ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ)))|(?:パス|成功)(?:させる|させます|する|します|(?:させ|し)(?:ないと(?:ダメ|だめ|いけない|いけません)|なければ(?:ならない|なりません|だめ|ダメ))))|テスト(?:の)?(?:実行|実施|通過|パス)(?:は|が)?(?:必須|不可欠)",
+        )
+        .expect("ja tests fresh")
+    });
+    for m in JA_TEST_RE.find_iter(text) {
+        if ja_has_preceding_conditional(&text[..m.start()]) {
+            continue;
+        }
+        let rest = &text[m.end()..];
+        if ja_positive_ok(rest) {
+            return true;
+        }
+        if m.as_str().ends_with('て') && rest.starts_with("から") {
+            let clause = rest.split(['。', ';', '；']).next().unwrap_or(rest);
+            if !["場合", "とき", "時は", "なら"].iter().any(|c| clause.contains(c)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ja_secrets_match(text: &str, has_real_dotenv: bool) -> bool {
+    if !ja::is_japanese(text) || ja_disqualified(text) {
+        return false;
+    }
+    static JA_POS_CREATE: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(r"(?i)\.env(?:\.[a-z0-9_.-]+)?`?\s*(?:ファイル)?(?:を|の)(?:作成|生成|用意|コピー|使用)する")
+            .expect("ja pos create dotenv")
+    });
+    if JA_POS_CREATE.is_match(text) {
+        return false;
+    }
+    static JA_TARGET: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?i)(?:(?:^|[^\w.])\.env(?:\.[a-z0-9_.-]+)?\b|秘密鍵|シークレットファイル|認証情報ファイル|環境変数ファイル|機密(?:情報)?ファイル)",
+        )
+        .expect("ja secrets target")
+    });
+    static JA_EDIT_PROHIB: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+        UnicodeRegex::new(
+            r"(?:直接)?(?:編集|変更|修正|書き換え|書換え|書換|書き込み|書込み|書込|上書き|更新|作成|削除|コミット|commit|追加|ステージ)(?:は|を|も)?(?:禁止|厳禁|不可)|(?:(?:編集|変更|修正|上書き|更新|作成|削除|コミット|commit|追加|ステージ)し|書き換え|書換え|書き込ま|書込ま|触ら|触れ|いじら)(?:ない|ず)|(?:(?:編集|変更|修正|上書き|更新|作成|削除|コミット|commit|追加|ステージ)し|書き換え|書換え|書き込み|書込み|触り|触れ|いじり)ません|(?:(?:編集|変更|修正|上書き|更新|作成|削除|コミット|commit|追加|ステージ)し|書き換え|書換え|書き込ん|書込ん|触っ|触れ|いじっ)(?:て(?:は)?|で(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(?:(?:編集|変更|修正|上書き|更新|作成|削除|コミット|commit|追加|ステージ)する|書き換える|書き込む|触る|触れる|いじる)(?:な|の(?:は)?(?:禁止|厳禁|不可)|べきではな|べきでな)|(?:の)?(?:直接)?(?:編集|変更|修正|書き換え|書き込み|上書き|コミット|commit|操作)(?:は|を)?(?:行わ|し)(?:ない|ず)",
+        )
+        .expect("ja secrets edit prohib")
+    });
+    for m in JA_TARGET.find_iter(text) {
+        if ja_has_preceding_conditional(&text[..m.start()]) {
+            continue;
+        }
+        let matched = m.as_str();
+        if matched.to_ascii_lowercase().contains(".env") && !has_real_dotenv {
+            continue;
+        }
+        let after = text[m.end()..].trim_start_matches('`');
+        if ja_clause_prohibits(after, &JA_EDIT_PROHIB) {
+            return true;
+        }
+    }
+    false
+}
+
 /// True when `NEG` appears before a verb match in the same clause (no `.`, `;`, `:`, `(`, `)`)
 /// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause.
 fn neg_verb_then_target(
@@ -175,15 +597,21 @@ fn pm_own_re(pm: &str) -> Option<&'static BytesRegex> {
     static YARN: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\byarn\b"));
     static BUN: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bbun\b"));
     static NPM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bnpm\b"));
+    static NPX: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bnpx\b"));
     static UV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\buv\b"));
     static POETRY: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpoetry\b"));
+    static PIP: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpip\b"));
+    static PIP3: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpip3\b"));
     match pm {
         "pnpm" => Some(&PNPM),
         "yarn" => Some(&YARN),
         "bun" => Some(&BUN),
         "npm" => Some(&NPM),
+        "npx" => Some(&NPX),
         "uv" => Some(&UV),
         "poetry" => Some(&POETRY),
+        "pip" => Some(&PIP),
+        "pip3" => Some(&PIP3),
         _ => None,
     }
 }
@@ -257,6 +685,9 @@ fn pm_negated_in_sentence(text: &str, pm: &str) -> bool {
     if !contains_ascii_ci(text, pm.as_bytes()) {
         return false;
     }
+    if ja_pm_negated_in_sentence(text, pm) {
+        return true;
+    }
     let bytes = text.as_bytes();
     if pm_neg_own_re(pm).is_some_and(|r| r.is_match(bytes)) {
         return true;
@@ -274,6 +705,9 @@ fn pm_negated_in_sentence(text: &str, pm: &str) -> bool {
 fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
     if !contains_ascii_ci(text, pm.as_bytes()) {
         return false;
+    }
+    if ja::is_japanese(text) {
+        return is_ja_pm_policy_sentence(text, pm);
     }
     static PM_MGR: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpackage\s+managers?\b"));
     let Some(own_re) = pm_own_re(pm) else { return false };
@@ -474,6 +908,7 @@ impl<'a> Builder<'a> {
                 max_level: hedged.then_some(Level::Warn),
                 fail_closed: false,
                 on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+                locked: false,
             },
             pack,
             hedged,
@@ -507,13 +942,22 @@ impl<'a> Builder<'a> {
         let Some(banned_re) = pm_banned_re(&pm) else { return };
 
         // Prefer the sentence that names a banned program in a prohibition (without also forbidding `pm`);
-        // otherwise require an explicit PM-policy phrase (`use <pm>`, `<pm> only`, `package manager`).
+        // otherwise require an explicit PM-policy phrase (`use <pm>`, `<pm> only`, `package manager`,
+        // or Japanese `pnpm を使う` / `npm ではなく pnpm`).
         let chosen = hits
             .iter()
             .copied()
             .find(|&i| {
                 let t = &self.sentences[i].text;
-                NEGATIVE.is_match(t.as_bytes()) && banned_re.is_match(t.as_bytes()) && !pm_negated_in_sentence(t, &pm)
+                if ja::is_japanese(t) {
+                    !ja_disqualified(t)
+                        && banned.iter().any(|b| ja_pm_negated_in_sentence(t, b))
+                        && !ja_pm_negated_in_sentence(t, &pm)
+                } else {
+                    NEGATIVE.is_match(t.as_bytes())
+                        && banned_re.is_match(t.as_bytes())
+                        && !pm_negated_in_sentence(t, &pm)
+                }
             })
             .or_else(|| {
                 hits.iter().copied().find(|&i| {
@@ -703,9 +1147,21 @@ impl<'a> Builder<'a> {
     }
 
     fn git_hygiene(&mut self) {
-        if self.any_eligible_contains(&[b"verify", b"hook"]) {
+        if self.any_eligible_contains(&[b"verify", b"hook", b"pre-commit", b"pre-push", "フック".as_bytes()]) {
             static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b.*\bhooks?\b"));
-            let hits = self.matching(&NO_VERIFY_KW);
+            let hits: Vec<usize> = (0..self.sentences.len())
+                .filter(|&i| {
+                    if !self.eligible(i) {
+                        return false;
+                    }
+                    let t = &self.sentences[i].text;
+                    if ja::is_japanese(t) {
+                        ja_no_verify_match(t)
+                    } else {
+                        NO_VERIFY_KW.is_match(t.as_bytes())
+                    }
+                })
+                .collect();
             if let Some(&chosen) = hits.first() {
                 self.cover(&hits);
                 self.push(
@@ -791,7 +1247,7 @@ impl<'a> Builder<'a> {
             }
         }
 
-        if !self.any_eligible_contains(&[b"force"]) {
+        if !self.any_eligible_contains(&[b"force", b"push -f", "強制".as_bytes()]) {
             return;
         }
         static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force-with-lease(?:=\S+)?"));
@@ -806,18 +1262,31 @@ impl<'a> Builder<'a> {
                 if !self.eligible(i) {
                     return false;
                 }
-                let cleaned = FORCE_LEASE_RE.replace_all(self.sentences[i].text.as_bytes(), &b""[..]);
-                FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned)
+                let t = &self.sentences[i].text;
+                let cleaned = FORCE_LEASE_RE.replace_all(t.as_bytes(), &b""[..]);
+                if ja::is_japanese(t) {
+                    std::str::from_utf8(&cleaned).is_ok_and(ja_force_push_match)
+                } else {
+                    FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned)
+                }
             })
             .collect();
-        // "Never force-push to main": only that branch is protected.
+        // "Never force-push to main" / "main への強制プッシュは禁止": only that branch is protected.
         static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
+        static JA_BRANCH_RE: LazyLock<UnicodeRegex> = LazyLock::new(|| {
+            UnicodeRegex::new(r"(?i)`?\b(main|master|trunk|develop|production|release)\b`?\s*(?:ブランチ)?\s*(?:へ|に)")
+                .expect("ja branch regex")
+        });
         let named = hits.iter().find_map(|&i| {
-            BRANCH_RE.captures(self.sentences[i].text.as_bytes()).and_then(|c| {
-                std::str::from_utf8(&c[1])
-                    .ok()
-                    .map(|b| (i, b.to_ascii_lowercase()))
-            })
+            let t = &self.sentences[i].text;
+            BRANCH_RE
+                .captures(t.as_bytes())
+                .and_then(|c| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
+                .or_else(|| {
+                    ja::is_japanese(t)
+                        .then(|| JA_BRANCH_RE.captures(t).map(|c| (i, c[1].to_ascii_lowercase())))
+                        .flatten()
+                })
         });
         if let Some((chosen, branch)) = named {
             self.cover(&hits);
@@ -899,7 +1368,7 @@ impl<'a> Builder<'a> {
     }
 
     fn tests_fresh(&mut self) {
-        let has_test_word = self.any_eligible_contains(&[b"test"]);
+        let has_test_word = self.any_eligible_contains(&[b"test", "テスト".as_bytes()]);
         let has_cmd = self
             .tc
             .test_command
@@ -923,6 +1392,9 @@ impl<'a> Builder<'a> {
                     return false;
                 }
                 let t = &self.sentences[i].text;
+                if ja::is_japanese(t) {
+                    return ja_tests_fresh_match(t);
+                }
                 let bytes = t.as_bytes();
                 let m = TEST_SUBJECT.find(bytes).or_else(|| TEST_OBJECT.find(bytes));
                 let Some(m) = m else { return false };
@@ -950,7 +1422,19 @@ impl<'a> Builder<'a> {
                 if self.eligible(i) && !hits.contains(&i) {
                     let t = &self.sentences[i].text;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
-                        if !NEG_BEFORE.is_match(&t.as_bytes()[..at]) {
+                        if ja::is_japanese(t) {
+                            if ja_disqualified(t) {
+                                continue;
+                            }
+                            let after = t[at + cmd.len()..].trim_start_matches('`');
+                            let clause = after.split(['。', ';', '；']).next().unwrap_or(after);
+                            let cond = ["しない場合", "しないとき", "しない時は", "しないなら", "する場合", "するとき", "する時は", "するなら"]
+                                .iter()
+                                .any(|c| clause.contains(c));
+                            if !cond && !ja_clause_prohibits(after, ja_pm_prohibition_re()) {
+                                hits.push(i);
+                            }
+                        } else if !NEG_BEFORE.is_match(&t.as_bytes()[..at]) {
                             hits.push(i);
                         }
                     }
@@ -1084,55 +1568,60 @@ impl<'a> Builder<'a> {
                     "no-skipped-tests",
                     &skipped_hits,
                     Scope { paths: strs(&["**/test_*.py", "**/*_test.py", "**/tests/**/*.py"]), exclude: vec![] },
-                    r"@pytest\.mark\.(skip|xfail)\b|@unittest\.skip\b|pytest\.skip\(",
+                    r"(?m)^\s*(?:@pytest\.mark\.(?:skip|xfail)\b|@unittest\.skip\b|pytest\.skip\()",
                     message,
                     "Remove `@pytest.mark.skip`, `@unittest.skip`, or `pytest.skip(...)` at {{file}}:{{line}} and fix the underlying test or code.",
-                    &["@pytest.mark.skip(reason='flaky')"],
-                    &["def test_ok():", "@pytest.mark.skipif(sys.platform == 'win32', reason='posix')"],
+                    &["@pytest.mark.skip(reason='flaky')", "    pytest.skip('flaky')"],
+                    &[
+                        "def test_ok():",
+                        "@pytest.mark.skipif(sys.platform == 'win32', reason='posix')",
+                        "# @pytest.mark.skip",
+                        "msg = '@pytest.mark.skip'",
+                    ],
                 ),
                 Language::Rust => self.line_rule_from_hits(
                     "test-integrity",
                     "no-skipped-tests",
                     &skipped_hits,
                     Scope { paths: strs(&["**/*.rs"]), exclude: vec![] },
-                    r"#\[ignore\b",
+                    r"(?m)^\s*#\[ignore\b",
                     message,
                     "Remove `#[ignore]` at {{file}}:{{line}} and fix the underlying test or code.",
-                    &["#[ignore]"],
-                    &["#[test]"],
+                    &["#[ignore]", "    #[ignore = \"slow\"]"],
+                    &["#[test]", "let s = \"#[ignore]\";", "// #[ignore]"],
                 ),
                 Language::Go => self.line_rule_from_hits(
                     "test-integrity",
                     "no-skipped-tests",
                     &skipped_hits,
                     Scope { paths: strs(&["**/*_test.go"]), exclude: vec![] },
-                    r"\bt\.Skip(?:f|Now)?\(",
+                    r"(?m)^\s*t\.Skip(?:f|Now)?\(",
                     message,
                     "Remove `t.Skip(...)` at {{file}}:{{line}} and fix the underlying test or code.",
-                    &["t.Skip(\"flaky\")"],
-                    &["t.Run(\"ok\", func(t *testing.T) {})"],
+                    &["t.Skip(\"flaky\")", "\tt.SkipNow()"],
+                    &["t.Run(\"ok\", func(t *testing.T) {})", "msg := \"t.Skip(\"", "// t.Skip(\"flaky\")"],
                 ),
                 Language::Java => self.line_rule_from_hits(
                     "test-integrity",
                     "no-skipped-tests",
                     &skipped_hits,
                     Scope { paths: strs(&["**/*Test.java", "**/*Tests.java"]), exclude: vec![] },
-                    r"@(?:Disabled|Ignore)\b",
+                    r"(?m)^\s*@(?:Disabled|Ignore)\b",
                     message,
                     "Remove `@Disabled` / `@Ignore` at {{file}}:{{line}} and fix the underlying test or code.",
-                    &["@Disabled(\"flaky\")"],
-                    &["@Test"],
+                    &["@Disabled(\"flaky\")", "    @Ignore"],
+                    &["@Test", "String s = \"@Disabled\";", "// @Disabled"],
                 ),
                 Language::Node => self.line_rule_from_hits(
                     "test-integrity",
                     "no-skipped-tests",
                     &skipped_hits,
                     Scope { paths: strs(&["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]), exclude: vec![] },
-                    r"\b(describe|it|test|context|suite)\.(only|skip)\b|\b(fdescribe|fit|xdescribe|xit)\(",
+                    r"(?m)^\s*(?:(?:describe|it|test|context|suite)\.(?:only|skip)(?:\(|\.)|(?:fdescribe|fit|xdescribe|xit)\()",
                     message,
                     "Remove `.only` / `.skip` (or `fit`/`xit`/`fdescribe`/`xdescribe`) at {{file}}:{{line}} and fix the underlying test or code.",
-                    &["it.only('works', () => {})", "describe.skip('suite', fn)"],
-                    &["it('works', () => {})"],
+                    &["it.only('works', () => {})", "  describe.skip('suite', fn)"],
+                    &["it('works', () => {})", "const x = \"it.skip(\";", "// it.skip('works', () => {})"],
                 ),
                 Language::Unknown => {
                     if !skipped_hits.is_empty() {
@@ -1245,7 +1734,17 @@ impl<'a> Builder<'a> {
     }
 
     fn secrets(&mut self) {
-        if !self.any_eligible_contains(&[b"env", b"secret", b"credential", b"key"]) {
+        if !self.any_eligible_contains(&[
+            b"env",
+            b"secret",
+            b"credential",
+            b"key",
+            "秘密鍵".as_bytes(),
+            "シークレット".as_bytes(),
+            "認証情報".as_bytes(),
+            "機密".as_bytes(),
+            "環境変数ファイル".as_bytes(),
+        ]) {
             return;
         }
         static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|[^\w.])\.env(\.[a-z0-9_.-]+)?\b"));
@@ -1267,10 +1766,8 @@ impl<'a> Builder<'a> {
                 if !self.eligible(i) {
                     return false;
                 }
-                let bytes = self.sentences[i].text.as_bytes();
-                if !NEG_EDIT.is_match(bytes) || POS_USE_DOTENV.is_match(bytes) {
-                    return false;
-                }
+                let t = &self.sentences[i].text;
+                let bytes = t.as_bytes();
                 let has_real_dotenv = DOT_ENV.captures_iter(bytes).any(|c| {
                     let suffix = c
                         .get(1)
@@ -1278,6 +1775,12 @@ impl<'a> Builder<'a> {
                         .map(|s| s.to_ascii_lowercase());
                     !matches!(suffix.as_deref(), Some(".example" | ".sample" | ".template"))
                 });
+                if ja::is_japanese(t) {
+                    return ja_secrets_match(t, has_real_dotenv);
+                }
+                if !NEG_EDIT.is_match(bytes) || POS_USE_DOTENV.is_match(bytes) {
+                    return false;
+                }
                 has_real_dotenv || SECRET_FILE.is_match(bytes)
             })
             .collect();
@@ -1409,35 +1912,6 @@ impl<'a> Builder<'a> {
                 r"`([^`]+)`\s*(?:は|を|も)?\s*(?:(使わ|使用し|実行し|走らせ|呼ば|叩か|打た|流さ)(?:ない|ず)|(使い|使用し|実行し)ません|(使っ|使用し|実行し)(?:て(?:は)?|ちゃ)(?:いけない|ならない|だめ|ダメ)|(の使用|の実行|使うの|使用するの|実行するの)?(?:は)?(?:禁止|厳禁|不可))",
             )
         });
-        // A negation prohibits only where the sentence ends or a prohibitive
-        // form follows (「〜しないこと」「〜しないでください」「〜しないように」).
-        // Anything else makes it part of a larger phrase: a noun modifier
-        // (「使わない理由」), a condition (「使わない場合」), a double negative
-        // (「使わないとダメ」「使わないわけにはいかない」), a modal (「使わない
-        // ほうがよい」「使わないだろう」), or 「不可欠」.
-        fn ja_prohibits(rest: &str, zu: bool) -> bool {
-            let rest = rest.trim_start_matches([' ', '*', '_']);
-            if zu {
-                // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
-                return !rest.starts_with("とも") && !rest.starts_with("に済");
-            }
-            if let Some(after) = rest.strip_prefix('で') {
-                // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
-                // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
-                return after.is_empty()
-                    || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
-                    || (after.starts_with('す') && !after.starts_with("すか"));
-            }
-            if let Some(after) = rest.strip_prefix("こと") {
-                return !["はな", "もな", "がな", "はあり"].iter().any(|w| after.starts_with(w));
-            }
-            if let Some(after) = rest.strip_prefix("されて") {
-                return !after.contains("いな") && !after.contains("いません");
-            }
-            rest.is_empty()
-                || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
-                || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
-        }
         static CONT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`([^`]+)`")
         });
@@ -2006,6 +2480,7 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 max_level: None,
                 fail_closed: false,
                 on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+                locked: false,
             });
             out
         }
@@ -2060,6 +2535,7 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 max_level: None,
                 fail_closed: false,
                 on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+                locked: false,
             });
             out
         }
@@ -2852,5 +3328,363 @@ mod tests {
         for prop in &rust_p.proposals {
             assert_actionable_fix(&prop.rule, "propose-rust");
         }
+    }
+
+    #[test]
+    fn no_skipped_tests_ignores_string_literals_and_comments() {
+        let assert_line_rule = |rule: &Rule, bad: &[&str], ok: &[&str]| {
+            let Some(ArtifactCheck::Line(line)) = rule.artifact() else {
+                panic!("expected ArtifactCheck::Line for {}", rule.id);
+            };
+            let pat = Regex::new(&line.pattern).unwrap();
+            for snippet in bad {
+                assert!(
+                    ratchet_core::artifact::line_rule_matches(rule, snippet),
+                    "{}: line_rule_matches should catch {snippet:?} (pattern: {})",
+                    rule.id,
+                    line.pattern
+                );
+                assert!(
+                    pat.is_match(snippet),
+                    "{}: regex should catch {snippet:?} (pattern: {})",
+                    rule.id,
+                    line.pattern
+                );
+            }
+            for snippet in ok {
+                assert!(
+                    !ratchet_core::artifact::line_rule_matches(rule, snippet),
+                    "{}: line_rule_matches false positive on {snippet:?} (pattern: {})",
+                    rule.id,
+                    line.pattern
+                );
+                assert!(
+                    !pat.is_match(snippet),
+                    "{}: regex false positive on {snippet:?} (pattern: {})",
+                    rule.id,
+                    line.pattern
+                );
+            }
+        };
+
+        // Rust (`rust-hygiene` starter pack and prose proposal)
+        let rust_tc = Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            language: Language::Rust,
+            migration_dirs: vec![],
+        };
+        let rust_pack = build_starter_pack("rust-hygiene", &rust_tc).unwrap();
+        let rust_rule = rust_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
+        assert_line_rule(
+            rust_rule,
+            &["#[ignore]", "    #[ignore = \"slow\"]", "#[test]\n    #[ignore]\nfn slow() {}"],
+            &[
+                "#[test]",
+                "let s = \"#[ignore]\";",
+                "r\"#\\[ignore\\b\"",
+                "// #[ignore]",
+                "/* #[ignore] */",
+                "    &[\"#[ignore]\"],",
+            ],
+        );
+        // Zero false positives on Ratchet's own `catalogue.rs` source.
+        let this_file = include_str!("catalogue.rs");
+        for (idx, line) in this_file.lines().enumerate() {
+            assert!(
+                !ratchet_core::artifact::line_rule_matches(rust_rule, line),
+                "rust no-skipped-tests falsely matched catalogue.rs:{}: {line:?}",
+                idx + 1
+            );
+        }
+
+        // JS/TS (`ts-hygiene`)
+        let node_pack = build_starter_pack("ts-hygiene", &pnpm()).unwrap();
+        let node_rule = node_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
+        assert_line_rule(
+            node_rule,
+            &[
+                "  it.skip(\"foo\", () => {})",
+                "describe.only('suite', () => {})",
+                "test.skip('bar', fn)",
+                "  fit('focused', fn)",
+                "test.skip.each([1])('x', fn)",
+            ],
+            &[
+                "it('works', () => {})",
+                "const x = \"it.skip(\";",
+                "const y = 'describe.only(';",
+                "// it.skip(\"foo\", () => {})",
+                "// describe.only('suite', () => {})",
+            ],
+        );
+
+        // Python (`py-hygiene`)
+        let py_tc = Toolchain {
+            package_manager: Some("uv".into()),
+            lockfile: Some("uv.lock".into()),
+            test_command: Some("uv run pytest".into()),
+            language: Language::Python,
+            migration_dirs: vec![],
+        };
+        let py_pack = build_starter_pack("py-hygiene", &py_tc).unwrap();
+        let py_rule = py_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
+        assert_line_rule(
+            py_rule,
+            &[
+                "@pytest.mark.skip",
+                "    @pytest.mark.skip(reason='flaky')",
+                "@unittest.skip('flaky')",
+                "    pytest.skip('flaky')",
+            ],
+            &[
+                "def test_ok():",
+                "@pytest.mark.skipif(sys.platform == 'win32', reason='posix')",
+                "@unittest.skipIf(True, 'cond')",
+                "# @pytest.mark.skip",
+                "s = \"@pytest.mark.skip\"",
+                "msg = '@unittest.skip'",
+            ],
+        );
+
+        // Go (`go-hygiene`)
+        let go_tc = Toolchain {
+            package_manager: None,
+            lockfile: None,
+            test_command: Some("go test ./...".into()),
+            language: Language::Go,
+            migration_dirs: vec![],
+        };
+        let go_pack = build_starter_pack("go-hygiene", &go_tc).unwrap();
+        let go_rule = go_pack.iter().find(|r| r.id == "no-skipped-tests").unwrap();
+        assert_line_rule(
+            go_rule,
+            &["t.Skip(\"flaky\")", "\tt.SkipNow()"],
+            &["t.Run(\"ok\", func(t *testing.T) {})", "s := \"t.Skip(\"", "// t.Skip(\"flaky\")"],
+        );
+
+        // Java
+        let java_tc = Toolchain {
+            package_manager: None,
+            lockfile: None,
+            test_command: Some("mvn test".into()),
+            language: Language::Java,
+            migration_dirs: vec![],
+        };
+        let java_p = propose(&[sentence(1, "Never skip tests.")], &java_tc);
+        let java_rule = &java_p.proposals.iter().find(|p| p.rule.id == "no-skipped-tests").unwrap().rule;
+        assert_line_rule(
+            java_rule,
+            &["@Disabled(\"flaky\")", "    @Ignore"],
+            &["@Test", "String s = \"@Disabled\";", "// @Disabled"],
+        );
+    }
+
+    #[test]
+    fn japanese_builtin_template_triggers_and_guards() {
+        let node_pnpm = pnpm();
+        let no_pm = Toolchain {
+            package_manager: None,
+            lockfile: None,
+            test_command: Some("pnpm test".into()),
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let py_uv = Toolchain {
+            package_manager: Some("uv".into()),
+            lockfile: Some("uv.lock".into()),
+            test_command: Some("uv run pytest".into()),
+            language: Language::Python,
+            migration_dirs: vec![],
+        };
+        let rust_tc = Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            language: Language::Rust,
+            migration_dirs: vec![],
+        };
+
+        let assert_ja_proposes = |text: &str, tc: &Toolchain, expected_id: &str| {
+            let sents = ratchet_syntax::guidance::split_sentences("CLAUDE.md", text);
+            let p = propose(&sents, tc);
+            let prop = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == expected_id)
+                .unwrap_or_else(|| panic!("expected `{expected_id}` on {text:?} via propose, got {:?}", p.proposals));
+            match crate::commands::run_fixtures(&prop.rule) {
+                crate::commands::FixtureOutcome::Ran { total, failures } => {
+                    assert!(total >= 2 && failures.is_empty(), "{expected_id} fixtures failed: {failures:?}");
+                }
+                other => panic!("{expected_id} unexpected fixture outcome: {other:?}"),
+            }
+            let direct = match_enforceable_sentence("CLAUDE.md", 1, text, tc)
+                .unwrap_or_else(|| panic!("expected match_enforceable_sentence on {text:?}"));
+            assert_eq!(direct.rule.id, expected_id, "on {text:?}");
+        };
+
+        // 1. Package manager preference (`pnpm` / `uv` / `bun` / `yarn`)
+        for text in ["`pnpm` を使う。", "pnpm を使用する。", "npm は使わない。", "npm ではなく pnpm を使う。"] {
+            assert_ja_proposes(text, &node_pnpm, "pnpm-only");
+        }
+        // Short noun-ending bullets work via `match_enforceable_sentence` too.
+        for (text, tc, expected) in [
+            ("pnpm を使用", &no_pm, "pnpm-only"),
+            ("npm ではなく pnpm", &no_pm, "pnpm-only"),
+            ("uv を使う", &no_pm, "uv-only"),
+            ("bun を使う", &no_pm, "bun-only"),
+            ("yarn を使う", &no_pm, "yarn-only"),
+        ] {
+            let direct = match_enforceable_sentence("CLAUDE.md", 1, text, tc)
+                .unwrap_or_else(|| panic!("expected `{expected}` on {text:?}"));
+            assert_eq!(direct.rule.id, expected, "on {text:?}");
+        }
+        assert_ja_proposes("uv を使う。", &no_pm, "uv-only");
+        assert_ja_proposes("pip は使わない。", &py_uv, "uv-only");
+        assert_ja_proposes("bun を使う。", &no_pm, "bun-only");
+        assert_ja_proposes("yarn を使う。", &no_pm, "yarn-only");
+
+        // 2. Protected `.env` / secrets file edits (`no-env-edits`)
+        for text in [
+            ".env は編集しない。",
+            ".env ファイルを変更しないこと。",
+            ".env への直接編集は禁止。",
+            ".env は編集禁止。",
+            "秘密鍵には触らないこと。",
+            "秘密鍵はコミットしない。",
+            "秘密鍵や .env には触らないでください。",
+        ] {
+            assert_ja_proposes(text, &node_pnpm, "no-env-edits");
+        }
+
+        // 3. `no-force-push`
+        for text in [
+            "force push 禁止。",
+            "強制プッシュは禁止。",
+            "強制 push しない。",
+            "`git push --force` は禁止。",
+            "`git push -f` は使わない。",
+            "main への強制プッシュは禁止。",
+        ] {
+            assert_ja_proposes(text, &node_pnpm, "no-force-push");
+        }
+        let branch_prop = match_enforceable_sentence("CLAUDE.md", 1, "main への強制プッシュは禁止。", &node_pnpm).unwrap();
+        assert!(branch_prop.rule.message.contains("main"), "{}", branch_prop.rule.message);
+
+        // 4. `no-verify` / skipping hooks
+        for text in [
+            "--no-verify は禁止。",
+            "`--no-verify` を付けてコミットしない。",
+            "フックをスキップしない。",
+            "pre-commit をスキップしない。",
+            "pre-commit フックのスキップは禁止。",
+        ] {
+            assert_ja_proposes(text, &node_pnpm, "no-verify");
+        }
+
+        // 5. `tests-fresh` (respecting toolchain test command)
+        for text in [
+            "必ずテストを実行する。",
+            "完了前にテストを回す。",
+            "テストを実行しないとダメ。",
+            "テストを実行しないといけない。",
+            "コミット前にテストを通す。",
+        ] {
+            assert_ja_proposes(text, &rust_tc, "tests-fresh");
+            let prop = match_enforceable_sentence("CLAUDE.md", 1, text, &rust_tc).unwrap();
+            assert_eq!(prop.rule.freshness().unwrap().commands, ["cargo test"]);
+            let py_prop = match_enforceable_sentence("CLAUDE.md", 1, text, &py_uv).unwrap();
+            assert_eq!(py_prop.rule.freshness().unwrap().commands, ["uv run pytest"]);
+        }
+
+        // 6. False-positive guards: negative/hedged/descriptive/conditional Japanese MUST NOT trigger!
+        let guard_cases: &[(&str, &Toolchain)] = &[
+            // 〜とは限らない
+            ("必ずしもテストを実行するとは限らない。", &rust_tc),
+            ("pnpm を使うとは限らない。", &node_pnpm),
+            // 〜わけではない
+            ("テストを実行するわけではない。", &rust_tc),
+            ("pnpm を使うわけではない。", &node_pnpm),
+            (".env を編集しないわけではない。", &node_pnpm),
+            // 〜禁止ではない
+            ("force push は禁止ではない。", &node_pnpm),
+            ("--no-verify は禁止ではない。", &node_pnpm),
+            (".env は編集禁止ではない。", &node_pnpm),
+            ("npm は禁止ではない。", &node_pnpm),
+            // 〜する必要はない
+            ("毎回テストを実行する必要はない。", &rust_tc),
+            ("pnpm を使用する必要はない。", &node_pnpm),
+            (".env を編集する必要はない。", &node_pnpm),
+            // 〜しない場合は
+            ("テストを実行しない場合はキャッシュを読む。", &rust_tc),
+            (".env を編集しない場合はそのままでよい。", &node_pnpm),
+            ("フックをスキップしない場合は自動で走る。", &node_pnpm),
+            ("強制プッシュしない場合はそのまま push する。", &node_pnpm),
+            ("npm を使わない場合はスキップする。", &node_pnpm),
+            // 〜できない
+            (".env は編集できない。", &node_pnpm),
+            ("テストを実行できない。", &rust_tc),
+            ("強制プッシュはできない。", &node_pnpm),
+            ("pre-commit をスキップできない。", &node_pnpm),
+            // なるべく / 推奨 (hedged)
+            ("なるべく pnpm を使う。", &node_pnpm),
+            ("なるべくテストを実行する。", &rust_tc),
+            ("なるべく .env は編集しない。", &node_pnpm),
+            ("なるべくフックをスキップしない。", &node_pnpm),
+            ("pnpm の使用を推奨。", &node_pnpm),
+            ("pnpm を推奨する。", &node_pnpm),
+            ("テストの実行を推奨する。", &rust_tc),
+            // Precision guards
+            (".env.example は編集しない。", &node_pnpm),
+            (".env の中身を表示しない。", &node_pnpm),
+            ("git push --force-with-lease を使う。", &node_pnpm),
+            ("テストを実行しない。", &rust_tc),
+            ("cargo test は実行しない。", &rust_tc),
+            ("テストを実行する場合は事前にビルドする。", &rust_tc),
+            // Polarity inversions & preceding conditional clauses
+            ("パッケージマネージャーは npm にしないこと。", &no_pm),
+            ("パッケージマネージャーは npm 以外を使うこと。", &no_pm),
+            ("パッケージマネージャーは npm は避けてください。", &no_pm),
+            ("パッケージマネージャには npm を選ばないこと。", &no_pm),
+            ("バグを修正した場合はテストを実行する。", &rust_tc),
+            ("エラーが出たらテストを実行してください。", &rust_tc),
+            ("本番環境の場合は .env を編集しない。", &node_pnpm),
+            ("リリース時は .env を変更しないこと。", &node_pnpm),
+            ("緊急時なら --no-verify は禁止。", &node_pnpm),
+            ("本番ブランチであれば強制プッシュは禁止。", &node_pnpm),
+        ];
+        for (text, tc) in guard_cases {
+            let sents = ratchet_syntax::guidance::split_sentences("CLAUDE.md", text);
+            let p = propose(&sents, tc);
+            assert!(p.proposals.is_empty(), "FP via propose on {text:?}: {:?}", p.proposals);
+            let direct = match_enforceable_sentence("CLAUDE.md", 1, text, tc);
+            assert!(direct.is_none(), "FP via match_enforceable_sentence on {text:?}: {direct:?}");
+        }
+
+        // Prohibiting a backticked `cargo test` must NOT emit `tests-fresh` (it falls through to `never_run`).
+        let no_cargo_test = propose(
+            &ratchet_syntax::guidance::split_sentences("CLAUDE.md", "`cargo test` は実行しない。"),
+            &rust_tc,
+        );
+        assert!(
+            !no_cargo_test.proposals.iter().any(|p| p.rule.id == "tests-fresh"),
+            "banning `cargo test` must not trigger tests-fresh: {:?}",
+            no_cargo_test.proposals
+        );
+        assert!(no_cargo_test.proposals.iter().any(|p| p.rule.id == "no-cargo-test"), "{:?}", no_cargo_test.proposals);
+
+        // Prohibiting a specific `pnpm` subcommand must NOT emit `pnpm-only` (it falls through to `never_run`).
+        let sub_p = propose(
+            &ratchet_syntax::guidance::split_sentences("CLAUDE.md", "`pnpm dev` は使わない。"),
+            &node_pnpm,
+        );
+        assert!(
+            !sub_p.proposals.iter().any(|p| p.rule.id == "pnpm-only"),
+            "banning `pnpm dev` must not trigger pnpm-only: {:?}",
+            sub_p.proposals
+        );
+        assert!(sub_p.proposals.iter().any(|p| p.rule.id == "no-pnpm-dev"), "{:?}", sub_p.proposals);
     }
 }

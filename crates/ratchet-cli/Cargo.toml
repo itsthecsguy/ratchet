@@ -17,6 +17,11 @@ pkg-url = "{ repo }/releases/download/v{ version }/ratchet-v{ version }-{ target
 bin-dir = "ratchet-v{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/ratchet-v{ version }-{ target }.zip"
+bin-dir = "ratchet-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
 [dependencies]
 ratchet-core = { workspace = true }
 ratchet-shell = { workspace = true }

@@ -658,7 +658,7 @@ fn parse_tests(raw: &Value, spec: &RuleSpec, p: &mut Problems) -> Fixtures {
     }
 }
 
-const COMMON_KEYS: [&str; 11] = [
+const COMMON_KEYS: [&str; 12] = [
     "id",
     "kind",
     "from",
@@ -670,6 +670,7 @@ const COMMON_KEYS: [&str; 11] = [
     "tests",
     "on_opaque",
     "fail_closed",
+    "locked",
 ];
 
 fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
@@ -793,6 +794,10 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
         .get("fail_closed")
         .and_then(|v| boolean(v, "fail_closed", p))
         .unwrap_or(false);
+    let locked = f
+        .get("locked")
+        .and_then(|v| boolean(v, "locked", p))
+        .unwrap_or(false);
 
     let mut scope = Scope::default();
     let spec = match kind? {
@@ -838,6 +843,7 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
         max_level,
         fail_closed,
         on_opaque,
+        locked,
     })
 }
 
@@ -1183,6 +1189,9 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
     }
     if rule.fail_closed {
         line(String::from("fail_closed: true"));
+    }
+    if rule.locked {
+        line(String::from("locked: true"));
     }
     match &rule.spec {
         RuleSpec::Action(action) => {
@@ -2090,6 +2099,19 @@ checks:
         // Validation rejects invalid values/combinations.
         assert_error(&action("    on_opaque: maybe\n"), "unknown on_opaque `maybe`");
         assert_error(&action("    fail_closed: yes\n"), "`fail_closed` must be `true` or `false`");
+        assert_error(&action("    locked: yes\n"), "`locked` must be `true` or `false`");
+        assert_error(&action("    locked: \"true\"\n"), "`locked` must be `true` or `false`");
+
+        // `locked: true | false` parses and round-trips cleanly.
+        let locked_parsed = parse(&action("    locked: true\n"));
+        assert!(locked_parsed.plan.rules[0].locked);
+        let locked_rendered = render_checks(&locked_parsed.plan.rules, &[]);
+        assert!(locked_rendered.contains("locked: true\n"), "{locked_rendered}");
+        assert_eq!(parse(&locked_rendered).plan.rules, locked_parsed.plan.rules);
+
+        let unlocked_parsed = parse(&action("    locked: false\n"));
+        assert!(!unlocked_parsed.plan.rules[0].locked);
+        assert!(!render_checks(&unlocked_parsed.plan.rules, &[]).contains("locked:"));
         assert_error(
             &action("").replace("program: [npm]", "program: [npm], content_pattern: \"x\""),
             "`match.content_pattern` applies to path-write rules",

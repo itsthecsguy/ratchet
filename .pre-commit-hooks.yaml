@@ -1,0 +1,14 @@
+- id: ratchet-check
+  name: ratchet check
+  description: Evaluate Ratchet artifact and command rules against staged changes (or --ci)
+  entry: ratchet-pre-commit check
+  args: [--staged]
+  language: rust
+  pass_filenames: false
+
+- id: ratchet-lint
+  name: ratchet lint
+  description: Typecheck AI coding-agent guidance and skill files (CLAUDE.md, AGENTS.md, SKILL.md)
+  entry: ratchet-pre-commit lint
+  language: rust
+  pass_filenames: false

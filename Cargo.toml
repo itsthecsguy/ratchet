@@ -9,9 +9,29 @@ members = [
     "crates/ratchet-modeltest",
     "crates/ratchet-cli",
 ]
+default-members = ["crates/ratchet-cli"]
+
+# Thin non-published root package so `pre-commit` and `prek` (`language: rust`)
+# can install from the repository root via `cargo install --bins --path .`.
+[package]
+name = "ratchet-pre-commit"
+description = "pre-commit and prek hook entry binary for Ratchet."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ratchet-pre-commit"
+path = "src/main.rs"
+
+[dependencies]
+ratchet-cli = { path = "crates/ratchet-cli" }
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
@@ -20,12 +40,12 @@ homepage = "https://github.com/itsthecsguy/ratchet"
 publish = true
 
 [workspace.dependencies]
-ratchet-core = { package = "ratchet-rules-core", version = "0.1.3", path = "crates/ratchet-core" }
-ratchet-shell = { version = "0.1.3", path = "crates/ratchet-shell" }
-ratchet-syntax = { version = "0.1.3", path = "crates/ratchet-syntax" }
-ratchet-io = { version = "0.1.3", path = "crates/ratchet-io" }
-ratchet-hook = { version = "0.1.3", path = "crates/ratchet-hook" }
-ratchet-modeltest = { version = "0.1.3", path = "crates/ratchet-modeltest" }
+ratchet-core = { package = "ratchet-rules-core", version = "0.1.4", path = "crates/ratchet-core" }
+ratchet-shell = { version = "0.1.4", path = "crates/ratchet-shell" }
+ratchet-syntax = { version = "0.1.4", path = "crates/ratchet-syntax" }
+ratchet-io = { version = "0.1.4", path = "crates/ratchet-io" }
+ratchet-hook = { version = "0.1.4", path = "crates/ratchet-hook" }
+ratchet-modeltest = { version = "0.1.4", path = "crates/ratchet-modeltest" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

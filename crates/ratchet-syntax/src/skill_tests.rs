@@ -402,7 +402,7 @@ fn unknown_and_repeated_keys() {
     assert_eq!((d.line, d.col), (5, 1));
     assert_eq!(
         d.message,
-        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, deny, pattern, use)"
+        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, use)"
     );
     assert_eq!(d.hint.as_deref(), Some("did you mean `deny`?"));
 
@@ -1174,6 +1174,55 @@ after: crates/**/*.rs
         assert_eq!(re.rules[0].rule.spec, br.rule.spec);
         assert_eq!(re.rules[0].rule.on_opaque, br.rule.on_opaque);
         assert_eq!(re.rules[0].rule.fail_closed, br.rule.fail_closed);
+        assert_eq!(re.rules[0].rule.locked, br.rule.locked);
         assert_eq!(re.rules[0].rule.scope, br.rule.scope);
     }
+}
+
+#[test]
+fn locked_rule_blocks_parse_validate_and_round_trip() {
+    // Default is false when omitted.
+    let default_r = rule(&block("when: run\ndeny: npm *"));
+    assert!(!default_r.rule.locked);
+
+    // Explicit `locked: true` and `locked: false` in shorthand blocks.
+    let locked_r = rule(&block(
+        "when: run\nlevel: enforce\nlocked: true\ndeny: npm *\nok: pnpm i\nbad: npm i",
+    ));
+    assert!(locked_r.rule.locked);
+    let rendered = render_rule_block(&locked_r.rule, Some("r"));
+    assert!(rendered.contains("locked: true\n"), "{rendered}");
+    let re = rule(&format!("# r\n\n{rendered}"));
+    assert!(re.rule.locked);
+
+    let unlocked_r = rule(&block(
+        "when: run\nlevel: enforce\nlocked: false\ndeny: npm *\nok: pnpm i\nbad: npm i",
+    ));
+    assert!(!unlocked_r.rule.locked);
+    assert!(!render_rule_block(&unlocked_r.rule, Some("r")).contains("locked:"));
+
+    // YAML `kind:` block also supports `locked: true | false`.
+    let kind_locked = rule(&block(
+        "kind: action\nlevel: enforce\nlocked: true\nmatch: { program: [npm] }\nmessage: Use pnpm.\ntests: { match: [npm i], no_match: [pnpm i] }",
+    ));
+    assert!(kind_locked.rule.locked);
+
+    // Invalid boolean values and duplicate `locked:` produce clean E001 diagnostics.
+    assert_eq!(
+        errors(&block("when: run\nlocked: maybe\ndeny: npm *")),
+        [(5, 9, "`locked` must be `true` or `false`, found `maybe`".into())]
+    );
+    assert_eq!(
+        errors(&block("when: run\nlocked: 1\ndeny: npm *")),
+        [(5, 9, "`locked` must be `true` or `false`, found `1`".into())]
+    );
+    assert_eq!(
+        errors(&block("when: run\nlocked: true\nlocked: false\ndeny: npm *")),
+        [(6, 1, "key `locked` may appear only once".into())]
+    );
+    let kind_bad = errors(&block(
+        "kind: action\nlevel: shadow\nlocked: maybe\nmatch: { program: [npm] }\nmessage: m",
+    ));
+    assert_eq!(kind_bad.len(), 1);
+    assert!(kind_bad[0].2.contains("`locked` must be `true` or `false`"), "{kind_bad:?}");
 }

@@ -752,3 +752,206 @@ fn a_personal_read_rule_guards_the_read_tool_and_shell_readers() {
     assert!(!is_denied(&read), "{}", read.stdout);
     assert!(!is_denied(&env.bash("cat src/a.ts")));
 }
+
+/// A personal rule with `locked: true` overrides a colliding repository rule
+/// with the same id, enforces in PreToolUse, surfaces the override note in
+/// `status`, `status --json`, and once-per-session in hooks, targets the
+/// personal file on `demote`, invalidates the plan cache when toggled to
+/// `locked: false`, and stays ignored by `ratchet check --ci` and `ratchet lint`.
+#[test]
+fn a_locked_personal_rule_overrides_a_colliding_repository_rule() {
+    let env = Env::new("locked-override");
+    let repo_md = "# Project\n\n## bun-only\nWeak repo rule.\n\n```rule\nwhen: run\nlevel: shadow\ndeny: bun *\nok: npm install ms\nbad: bun add ms\n```\n";
+    let personal_locked = "# Me\n\n## bun-only\nUse Bun. Never npm or pnpm.\n\n```rule\nwhen: run\nlevel: enforce\nlocked: true\ndeny: npm *, pnpm *\nsay: Locked personal rule: use bun.\nok: bun add ms\nbad: npm install ms\n```\n\n## no-locked-marker\nNever commit locked markers.\n\n```rule\nwhen: commit\nlevel: enforce\nlocked: true\npattern: LOCKED_PERSONAL_MARKER\nok: const ok = 1;\nbad: // LOCKED_PERSONAL_MARKER\n```\n";
+    env.write("CLAUDE.md", repo_md);
+    env.write("src/app.ts", "export const x = 1;\n");
+    let git_ok = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&env.dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-qm", "base"]);
+
+    env.write_home(".agents/AGENTS.md", personal_locked);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+
+    let expected_note = "the locked personal rule at ~/.agents/AGENTS.md:6 overrides the repository rule at CLAUDE.md:6";
+    let status = env.ok(&["status"]);
+    assert!(status.contains("note:") && status.contains(expected_note), "{status}");
+    assert!(status.contains("2 enforce") && status.contains("0 shadow"), "{status}");
+
+    let status_json = env.ok(&["status", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+    let notes = doc["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|n| n.as_str().is_some_and(|s| s.contains(expected_note))), "{status_json}");
+    assert_eq!(doc["summary"]["enforce"], serde_json::json!(2), "{status_json}");
+    assert_eq!(doc["summary"]["shadow"], serde_json::json!(0), "{status_json}");
+
+    // Enforces the locked personal rule in PreToolUse and does not apply the overridden repo matcher.
+    let denied = env.bash("npm install ms");
+    assert!(is_denied(&denied), "{}", denied.stdout);
+    assert!(denied.stdout.contains("Locked personal rule: use bun."), "{}", denied.stdout);
+    assert!(denied.stdout.contains("~/.agents/AGENTS.md:6"), "{}", denied.stdout);
+    let allowed = env.tool("s1", "Bash", serde_json::json!({ "command": "bun add ms" }));
+    assert!(!is_denied(&allowed), "overridden repo rule must not fire: {}", allowed.stdout);
+
+    // Once-per-session hook notice and `personal-rule-locked` event.
+    let hook_note = "1 locked personal rule overrides a repository rule here";
+    assert!(allowed.stdout.contains(hook_note) && allowed.stdout.contains("~/.agents/AGENTS.md:6"), "{}", allowed.stdout);
+    let second = env.tool("s1", "Bash", serde_json::json!({ "command": "ls" }));
+    assert!(!second.stdout.contains(hook_note), "said once per session: {}", second.stdout);
+    let events = std::fs::read_to_string(find_events(&env.state)).unwrap();
+    assert_eq!(events.matches("personal-rule-locked").count(), 1, "{events}");
+    assert_eq!(events.matches("personal-rule-replaced").count(), 0, "{events}");
+
+    // `demote` edits the personal file, not the repository file.
+    let demote = env.ok(&["demote", "bun-only", "--reason", "temporarily using npm"]);
+    assert!(demote.contains("bun-only: enforce -> warn in ~/.agents/AGENTS.md, reason recorded."), "{demote}");
+    assert!(env.read_home(".agents/AGENTS.md").contains("level: warn\nreason: temporarily using npm\n"));
+    assert_eq!(std::fs::read_to_string(env.dir.join("CLAUDE.md")).unwrap(), repo_md);
+
+    // Restore `locked: true` + `enforce`, then verify `ratchet lint` and `ratchet check --ci` ignore personal rules.
+    env.write_home(".agents/AGENTS.md", personal_locked);
+    env.write("src/app.ts", "// LOCKED_PERSONAL_MARKER\nexport const x = 2;\n");
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-qm", "add marker"]);
+
+    let ci = env.run(&["check", "--ci", "--base", "HEAD~1", "--head", "HEAD"]);
+    assert_eq!(ci.code, 0, "CI must ignore locked personal rules\nstdout: {}\nstderr: {}", ci.stdout, ci.stderr);
+    let lint = env.run(&["lint"]);
+    assert_eq!(lint.code, 0, "lint must ignore personal rules\nstdout: {}\nstderr: {}", lint.stdout, lint.stderr);
+    assert!(!lint.stdout.contains("no-locked-marker"), "{}", lint.stdout);
+
+    // Toggling `locked: true` -> `locked: false` invalidates plan.cache.json without running `sync`.
+    env.write_home(".agents/AGENTS.md", &personal_locked.replace("locked: true", "locked: false"));
+    assert!(!is_denied(&env.bash("npm install ms")), "unlocked personal rule loses to repo rule");
+    let status_after = env.ok(&["status"]);
+    assert!(status_after.contains("is replaced by the repository rule"), "{status_after}");
+}
+
+/// Explicit `locked: false` preserves existing precedence: the repository rule wins.
+#[test]
+fn an_unlocked_personal_rule_still_loses_to_a_colliding_repository_rule() {
+    let env = Env::new("unlocked-explicit");
+    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
+    let personal_unlocked = USER_AGENTS_MD.replace("level: enforce\n", "level: enforce\nlocked: false\n");
+    env.write_home(".agents/AGENTS.md", &personal_unlocked);
+    env.opt_in("~/.agents/AGENTS.md\n");
+    env.ok(&["sync"]);
+
+    assert!(!is_denied(&env.bash("npm install ms")), "explicit locked: false loses to repo rule");
+    assert!(is_denied(&env.bash("bun add ms")), "repo rule wins");
+
+    let expected = "the personal rule at ~/.agents/AGENTS.md:6 is replaced by the repository rule";
+    let status = env.ok(&["status"]);
+    assert!(status.contains("note:") && status.contains(expected), "{status}");
+
+    let pass = env.tool("s2", "Bash", serde_json::json!({ "command": "ls" }));
+    assert!(pass.stdout.contains("1 personal rule is replaced by a repository rule here"), "{}", pass.stdout);
+    let events = std::fs::read_to_string(find_events(&env.state)).unwrap();
+    assert!(events.contains("personal-rule-replaced"), "{events}");
+    assert!(!events.contains("personal-rule-locked"), "{events}");
+}
+
+/// A `locked: true` personal rule colliding with an existing repository rule id
+/// must NEVER hide the repository rule from `init`, `setup`, `propose`, `audit`,
+/// or `add` (which would otherwise write a duplicate E002 rule into `checks.yaml`).
+#[test]
+fn locked_personal_rule_never_causes_duplicate_repo_rules_in_init_setup_propose_audit_add() {
+    let env = Env::new("locked-no-dup");
+    env.write("package.json", "{\"name\":\"x\",\"packageManager\":\"pnpm@9.0.0\"}\n");
+    env.write("pnpm-lock.yaml", "");
+    env.write("CLAUDE.md", "# Project\n\nNever use npm. Always use pnpm.\nNever force push.\n");
+
+    // First configure the repo cleanly with `pnpm-only` and `no-force-push`.
+    env.ok(&["init", "--yes"]);
+    let initial_ids = checks_ids(&env);
+    assert!(initial_ids.contains(&"pnpm-only".to_string()), "{initial_ids:?}");
+    assert!(initial_ids.contains(&"no-force-push".to_string()), "{initial_ids:?}");
+
+    // Now install a `locked: true` personal rule colliding on BOTH `pnpm-only` and `no-force-push`.
+    let personal_locked = "\
+# Me
+
+## pnpm-only
+Personal locked override.
+
+```rule
+when: run
+level: enforce
+locked: true
+deny: npm *, yarn *
+say: Personal locked pnpm rule.
+ok: pnpm install
+bad: npm install
+```
+
+## no-force-push
+Personal locked force-push override.
+
+```rule
+when: run
+level: enforce
+locked: true
+deny: git push --force *, git push -f *
+say: Personal locked force-push rule.
+ok: git push origin main
+bad: git push --force origin main
+```
+";
+    env.write_home(".agents/AGENTS.md", personal_locked);
+    env.opt_in("~/.agents/AGENTS.md\n");
+
+    // 1. `init --merge --yes` must recognize repo rules and NOT append duplicates.
+    let init_merge = env.ok(&["init", "--merge", "--yes"]);
+    assert!(init_merge.contains("No new checks found to merge"), "{init_merge}");
+    assert_eq!(checks_ids(&env), initial_ids);
+
+    // 2. `setup --yes` must NOT append duplicate `pnpm-only` or `no-force-push`.
+    let setup_out = env.ok(&["setup", "--yes"]);
+    assert_eq!(checks_ids(&env), initial_ids, "{setup_out}");
+
+    // 3. `propose --prompt` must still list `pnpm-only` and `no-force-push` as existing repo IDs.
+    let prompt = env.ok(&["propose", "--prompt"]);
+    assert!(prompt.contains("pnpm-only") && prompt.contains("no-force-push"), "{prompt}");
+
+    // 4. `propose --stdin` with colliding repo ID `pnpm-only` must reject it as duplicate.
+    let dup = "## pnpm-only\nNever use npm.\n\n```rule\nid: pnpm-only\nwhen: run\ndeny: npm *\nsay: Use pnpm.\nok: pnpm i\nbad: npm i\n```\n";
+    let mut child = env
+        .command(&["propose", "--stdin", "--no-hooks"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(dup.as_bytes()).unwrap();
+    let prop_out = child.wait_with_output().unwrap();
+    let prop_stdout = String::from_utf8_lossy(&prop_out.stdout);
+    assert!(prop_stdout.contains("duplicate rule id `pnpm-only`"), "{prop_stdout}");
+    assert_eq!(checks_ids(&env), initial_ids);
+
+    // 5. `add git-hygiene` must NOT re-add `no-force-push` as a duplicate.
+    let add_out = env.ok(&["add", "git-hygiene"]);
+    assert!(!add_out.contains("error"), "{add_out}");
+    let after_add = checks_ids(&env);
+    assert_eq!(
+        after_add.iter().filter(|id| id.as_str() == "no-force-push").count(),
+        1,
+        "duplicate no-force-push written: {after_add:?}"
+    );
+
+    // 6. `audit` and `lint` both succeed with zero duplicate-ID errors.
+    let audit = env.run(&["audit", "--no-sessions"]);
+    assert_eq!(audit.code, 0, "audit failed:\n{}\n{}", audit.stdout, audit.stderr);
+    let lint = env.run(&["lint"]);
+    assert_eq!(lint.code, 0, "lint failed:\n{}\n{}", lint.stdout, lint.stderr);
+}

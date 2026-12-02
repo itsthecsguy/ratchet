@@ -82,6 +82,9 @@ cargo install ratchet-cli
 # Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
 
+# Windows PowerShell installer (x86_64, SHA-256 verified):
+irm https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.ps1 | iex
+
 # Update anytime to the latest release (SHA-256 verified, atomic swap):
 ratchet update
 ```
@@ -173,7 +176,7 @@ allow (no rules matched) [dry-run — command not executed]
 | Command | Purpose |
 |---|---|
 | `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
-| `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes a commit-safe `.claude/settings.json` with graceful fallback when `ratchet` is not installed). |
+| `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes commit-safe hooks with graceful missing-binary fallback for Claude Code, Cursor, Codex, Windsurf, and Gemini CLI). |
 | `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E006`, `W101–W108`) including frontmatter, dead globs, stale symbols/env vars, and auto-fix. |
 | `ratchet try [--write <PATH> [--content <TEXT>] \| --read <PATH> \| --tool <NAME> [--args <JSON>]] [--json] [COMMAND]` | Instant dry-run (~2 ms) against loaded rules (including shell write targets and `on_opaque`) without executing anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |
@@ -183,7 +186,7 @@ allow (no rules matched) [dry-run — command not executed]
 | `ratchet update [--check] [--version <TAG>] [--force] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). |
 | `ratchet status` / `ratchet audit` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction rate (overall & direct retries), historical violations, events, and hook health. |
 | `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
-| `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks, GitHub Actions workflow, and anti-weakening PR verification. |
+| `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks (also exposed via `.pre-commit-hooks.yaml` for `pre-commit` & `prek`), GitHub Actions workflow, and anti-weakening PR verification. |
 
 ---
 
@@ -195,7 +198,7 @@ allow (no rules matched) [dry-run — command not executed]
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 686 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # 702 unit & integration tests
 cargo build --release                            # target/release/ratchet (~5 MB)
 bash scripts/e2e.sh target/release/ratchet       # 549 end-to-end checks across all 9 harnesses
 ```

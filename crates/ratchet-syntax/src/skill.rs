@@ -473,7 +473,7 @@ fn block_pos(block: &Block) -> Pos {
 }
 
 /// Keys that may appear once in a rule block.
-const RULE_SINGLE_KEYS: [&str; 13] = [
+const RULE_SINGLE_KEYS: [&str; 14] = [
     "id",
     "when",
     "level",
@@ -483,6 +483,7 @@ const RULE_SINGLE_KEYS: [&str; 13] = [
     "max_level",
     "on_opaque",
     "fail_closed",
+    "locked",
     "pattern",
     "command",
     "timeout",
@@ -1064,6 +1065,21 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
             }
         },
     };
+    let locked = match block.first("locked") {
+        None => false,
+        Some(entry) => match entry.value.as_str() {
+            "true" | "yes" => true,
+            "false" | "no" => false,
+            other => {
+                errors.push(e001(
+                    path,
+                    entry.value_pos,
+                    format!("`locked` must be `true` or `false`, found `{}`", clip(other, 40)),
+                ));
+                false
+            }
+        },
+    };
     let examples = examples_of(block);
 
     let shape = match when {
@@ -1119,6 +1135,7 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
         max_level,
         fail_closed,
         on_opaque,
+        locked,
     };
     // Whatever the checks above let through must still be a rule that
     // checks.yaml would accept.
@@ -1606,6 +1623,9 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
         }
         if rule.fail_closed {
             push_kv(out, "fail_closed", "true");
+        }
+        if rule.locked {
+            push_kv(out, "locked", "true");
         }
         Some(())
     };
@@ -2137,6 +2157,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: OpaquePolicy::Allow,
+            locked: false,
         };
         let rendered = render_rule_block(&run_rule, Some("pnpm-only"));
         assert!(rendered.starts_with("```rule\nwhen: run\n"), "{rendered}");
@@ -2171,6 +2192,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: OpaquePolicy::Allow,
+            locked: false,
         };
         let rendered = render_rule_block(&write_rule, Some("other-heading"));
         assert!(rendered.contains("id: no-lockfile-edits\n"), "{rendered}");
@@ -2201,6 +2223,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: OpaquePolicy::Allow,
+            locked: false,
         };
         let rendered = render_rule_block(&commit_rule, Some("no-ts-ignore"));
         assert!(rendered.contains("when: commit\n"), "{rendered}");
@@ -2243,6 +2266,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: OpaquePolicy::Allow,
+            locked: false,
         };
         let rendered = render_rule_block(&finish_rule, Some("tests-fresh"));
         assert!(rendered.contains("when: finish\n"), "{rendered}");
@@ -2287,6 +2311,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: OpaquePolicy::Allow,
+            locked: false,
         };
         let rendered = render_rule_block(&diff_rule, Some("migrations-append-only"));
         assert!(rendered.contains("kind: artifact\n"), "{rendered}");

@@ -27,6 +27,8 @@ jobs:
             target: aarch64-apple-darwin
           - os: macos-latest
             target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
 
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +47,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package tarball
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -54,11 +57,24 @@ jobs:
           cp README.md LICENSE "dist/${NAME}/"
           tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
 
+      - name: Package zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $name = "ratchet-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ratchet.exe" "dist/$name/ratchet.exe"
+          Copy-Item README.md, LICENSE "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "$name.zip" -Force
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ratchet-${{ matrix.target }}
-          path: ratchet-*.tar.gz
+          path: |
+            ratchet-*.tar.gz
+            ratchet-*.zip
 
   publish:
     name: Publish GitHub Release
@@ -77,7 +93,7 @@ jobs:
 
       - name: Generate SHA-256 checksums
         working-directory: artifacts
-        run: sha256sum ratchet-*.tar.gz > SHA256SUMS.txt
+        run: sha256sum ratchet-*.tar.gz ratchet-*.zip > SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
@@ -85,6 +101,7 @@ jobs:
         run: |
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/ratchet-*.tar.gz \
+            artifacts/ratchet-*.zip \
             artifacts/SHA256SUMS.txt \
             --title "Ratchet ${GITHUB_REF_NAME}" \
             --generate-notes

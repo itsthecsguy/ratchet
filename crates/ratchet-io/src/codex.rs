@@ -19,7 +19,7 @@ use anyhow::{bail, Context, Result};
 use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
-use crate::settings::{handlers_for, hook_stamp, SyncReport};
+use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
 use crate::{paths, state};
 
 /// The hooks file, relative to the repo root.
@@ -78,6 +78,10 @@ fn command_line(binary: &str, event: HookEventName, stamp: &str) -> String {
     format!("{} hook {} --harness {HARNESS_ARG} --stamp {stamp}", sh_quote(binary), event.as_str())
 }
 
+fn shared_command_line(event: HookEventName, stamp: &str) -> String {
+    settings::shared_hook_command(&["hook", event.as_str(), "--harness", HARNESS_ARG, "--stamp", stamp])
+}
+
 fn has_flag_pair(words: &[&str], flag: &str, expected: &str) -> bool {
     words.windows(2).any(|w| w[0] == flag && w[1] == expected)
 }
@@ -129,6 +133,9 @@ fn handler_binary(handler: &Value) -> Option<String> {
         return None;
     }
     let cmd = handler.get("command").and_then(Value::as_str)?;
+    if settings::is_shared_hook_command(cmd) {
+        return None;
+    }
     if handler.get("args").is_some() {
         return Some(cmd.to_owned());
     }
@@ -140,7 +147,7 @@ fn handler_binary(handler: &Value) -> Option<String> {
 
 /// Pure: builds the `(event, entry)` pairs Ratchet needs for `plan`, plus
 /// total handler count.
-fn entries_for(plan: &Plan, binary: &str, stamp: &str) -> (Vec<(&'static str, Value)>, usize) {
+fn entries_for(plan: &Plan, binary: Option<&str>, stamp: &str) -> (Vec<(&'static str, Value)>, usize) {
     let specs = handlers_for(plan);
     let has = |event: HookEventName, tools: &[&str]| {
         specs.iter().any(|h| {
@@ -149,9 +156,13 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str) -> (Vec<(&'static str, Va
         })
     };
     let handler = |event: HookEventName, timeout: u32| {
+        let cmd = match binary {
+            Some(bin) => command_line(bin, event, stamp),
+            None => shared_command_line(event, stamp),
+        };
         json!({
             "type": "command",
-            "command": command_line(binary, event, stamp),
+            "command": cmd,
             "timeout": timeout,
         })
     };
@@ -221,9 +232,7 @@ fn entries_for(plan: &Plan, binary: &str, stamp: &str) -> (Vec<(&'static str, Va
     (out, count)
 }
 
-/// Pure: returns `doc` with Ratchet's Codex handlers replaced for `plan`,
-/// `binary`, and `stamp`. Preserves all foreign keys and user handlers.
-pub fn apply_hooks_block(doc: &Value, plan: &Plan, binary: &str, stamp: &str) -> (Value, usize) {
+fn apply_hooks_block_inner(doc: &Value, plan: &Plan, binary: Option<&str>, stamp: &str) -> (Value, usize) {
     let mut out = strip_hooks_block(doc);
     let (entries, count) = entries_for(plan, binary, stamp);
     if entries.is_empty() {
@@ -248,6 +257,18 @@ pub fn apply_hooks_block(doc: &Value, plan: &Plan, binary: &str, stamp: &str) ->
         }
     }
     (out, count)
+}
+
+/// Pure: returns `doc` with Ratchet's Codex handlers replaced for `plan`,
+/// `binary`, and `stamp`. Preserves all foreign keys and user handlers.
+pub fn apply_hooks_block(doc: &Value, plan: &Plan, binary: &str, stamp: &str) -> (Value, usize) {
+    apply_hooks_block_inner(doc, plan, Some(binary), stamp)
+}
+
+/// Pure: returns `doc` with team-shared Ratchet Codex handlers (graceful
+/// missing-binary wrapper) replaced for `plan` and `stamp`.
+pub fn apply_shared_hooks_block(doc: &Value, plan: &Plan, stamp: &str) -> (Value, usize) {
+    apply_hooks_block_inner(doc, plan, None, stamp)
 }
 
 /// Pure: returns `doc` without any Ratchet Codex handlers.
@@ -389,6 +410,37 @@ pub fn sync_in(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> R
             }
         }
         Some(_) => {}
+    }
+    let new_text = render(&new_value)?;
+    if old_text != Some(new_text.as_str()) {
+        state::write_atomic(&path, new_text.as_bytes())?;
+        report.changed = true;
+    }
+    Ok(report)
+}
+
+/// Writes team-shared Codex CLI hooks (with graceful missing-binary fallback)
+/// into `<root>/.codex/hooks.json` without touching local state markers or
+/// `.git/info/exclude`.
+pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
+    let path = target(root);
+    let existing = read_doc(&path)?;
+    let stamp = hook_stamp(plan);
+    let (old_text, old_value) = match &existing {
+        Some((t, v)) => (Some(t.as_str()), v.clone()),
+        None => (None, Value::Object(Map::new())),
+    };
+    let (new_value, handlers) = apply_shared_hooks_block(&old_value, plan, &stamp);
+    let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
+    if new_value == old_value && existing.is_some() {
+        return Ok(report);
+    }
+    if existing.is_none() && handlers == 0 {
+        return Ok(report);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     let new_text = render(&new_value)?;
     if old_text != Some(new_text.as_str()) {

@@ -424,6 +424,10 @@ pub struct Rule {
     /// Opt-in policy when a shell command is opaque (default: `allow`).
     #[serde(default)]
     pub on_opaque: OpaquePolicy,
+    /// Opt-in locked personal rule: overrides a colliding repository rule with
+    /// the same id (default: false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 impl Rule {
@@ -1993,6 +1997,7 @@ mod tests {
             max_level: None,
             fail_closed,
             on_opaque,
+            locked: false,
         };
 
         // Shadow rules do not activate fail_closed or effective_opaque_policy.

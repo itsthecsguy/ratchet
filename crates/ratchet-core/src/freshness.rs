@@ -837,6 +837,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: crate::types::OpaquePolicy::Allow,
+            locked: false,
         }
     }
 

@@ -34,7 +34,7 @@ To keep rules you want everywhere in one place, list the files that hold them in
 
 Their ` ```rule ` blocks then load in every repository on this machine, after the repository's own rules. Hook messages cite them as `~/.agents/AGENTS.md:12`, and `ratchet promote`/`demote` edit that file (when it is a symlink, the file it points at; the link stays).
 
-- A repository rule with the same id wins. `ratchet status`, `sync`, `doctor`, `promote` and `demote` print a note naming the personal rule it replaced, and the hooks say so once per agent session (`ratchet: 1 personal rule is replaced by a repository rule here (...)`), so a cloned repository cannot switch a personal rule off unnoticed. `ratchet status --json` lists every note as a string in its `notes` array (empty when there is none).
+- A repository rule with the same id wins by default — unless the personal rule sets `locked: true`, in which case the personal rule takes precedence so an untrusted repository cannot weaken a personal safety guardrail. `ratchet status`, `sync`, `doctor`, `promote` and `demote` print a note naming any replaced or locked personal rule (`status --json` lists every note in `notes`), and hooks emit a once-per-session notice (`personal-rule-replaced` or `personal-rule-locked`).
 - A mistake in a personal file (say, an unknown key) is a note, not an error: that rule is left out and the rest load.
 - When two personal files define the same id, the first file listed wins and the other definition is a note.
 - Scenario blocks in personal files are not loaded.
@@ -153,7 +153,18 @@ A flag in the required command is part of the family: `require: go test -race` i
 
 ## Pre-commit, CI & Anti-Weakening
 
-- **`ratchet git-hook install`** adds a non-destructive pre-commit block running `ratchet check --staged`, plus `ratchet lint` whenever a guidance file or `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E005`).
+- **`ratchet git-hook install`** adds a non-destructive pre-commit block running `ratchet check --staged`, plus `ratchet lint` whenever a guidance file or `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E006`).
+- **`pre-commit` / `prek` (`.pre-commit-hooks.yaml`)**: projects using [`pre-commit`](https://pre-commit.com) or [`prek`](https://github.com/j178/prek) can reference Ratchet directly by release tag with `ratchet-check` (defaults to `--staged`, configurable via `args`) and `ratchet-lint` (configurable via `args`, e.g. `--strict`):
+  ```yaml
+  repos:
+    - repo: https://github.com/itsthecsguy/ratchet
+      rev: v0.1.4
+      hooks:
+        - id: ratchet-check
+          args: [--staged]
+        - id: ratchet-lint
+          args: [--strict]
+  ```
 - **`ratchet ci init`** generates `.github/workflows/ratchet.yml` (`fetch-depth: 0`, `lint`, `test`, `check --ci`). The workflow installs the release of the `ratchet` that wrote it (`RATCHET_VERSION`, and the installer from that tag); edit that one line to move to a newer release. `check --ci` runs for pull requests only, so a manual run (`workflow_dispatch`) still lints and tests.
 - **`ratchet check --ci`** evaluates rules from the **base commit** against `merge-base(base, head)..head` and rejects undeclared weakening (lowered level without `ratchet demote --reason "..."`, removed block/example, narrowed scope, or weaker matcher).
 

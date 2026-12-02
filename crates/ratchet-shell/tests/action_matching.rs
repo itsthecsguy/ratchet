@@ -27,6 +27,7 @@ fn rule(id: &str, m: ActionMatch) -> Rule {
         max_level: None,
         fail_closed: false,
         on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+        locked: false,
     }
 }
 
@@ -260,6 +261,7 @@ fn pipe_propagates_through_script_wrappers() {
         max_level: None,
         fail_closed: false,
         on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+        locked: false,
     };
     let plan = Plan { version: 1, rules: vec![cargo_rule], source_hash: String::new(), replaces_personal: false };
     let changes = ChangeSet {

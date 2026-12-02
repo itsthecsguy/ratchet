@@ -300,6 +300,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+            locked: false,
         }
     }
 
@@ -324,6 +325,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+            locked: false,
         }
     }
 
@@ -342,6 +344,7 @@ mod tests {
             max_level: None,
             fail_closed: false,
             on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+            locked: false,
         }
     }
 

@@ -1518,23 +1518,25 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     let checks_file = paths::checks_path(&root);
 
     // Second machine, repo already configured: skip proposals unless `--merge`.
-    // Personal rules (opt-in user-wide files) are not the repository's: they
-    // neither make it configured nor hold back a proposal with the same id
-    // (the repository rule wins over the personal one).
-    let loaded = if checks_file.exists() { Some(load(&root)?) } else { plan_io::load_plan(&root)? };
-    let repo_ids: BTreeSet<String> = loaded
+    // Load repository-only rules so personal rules (including `locked: true`
+    // personal rules with the same id) neither make the repo configured nor
+    // hide an existing repository rule id.
+    let repo_loaded = plan_io::load_repo_plan(&root)?;
+    let repo_ids: BTreeSet<String> = repo_loaded
         .as_ref()
-        .map(|l| {
-            l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id.clone()).collect()
-        })
+        .map(|l| l.plan.rules.iter().map(|r| r.id.clone()).collect())
         .unwrap_or_default();
-    let (configured, personal_only) =
-        if checks_file.exists() || !repo_ids.is_empty() { (loaded, None) } else { (None, loaded) };
-    if let Some(loaded) = configured.as_ref().filter(|_| !opts.merge) {
+    let repo_configured = checks_file.exists() || !repo_ids.is_empty();
+    if repo_configured && !opts.merge {
         let found = if checks_file.exists() {
             paths::CHECKS_FILE.to_string()
         } else {
-            let files: BTreeSet<&str> = loaded.origins.values().filter(|o| !o.is_user()).map(|o| o.file()).collect();
+            let files: BTreeSet<&str> = repo_loaded
+                .as_ref()
+                .into_iter()
+                .flat_map(|l| l.origins.values())
+                .map(|o| o.file())
+                .collect();
             format!("rule blocks in {}", files.into_iter().collect::<Vec<_>>().join(", "))
         };
         outln!("Found {} ({}); proposals skipped.", found, plural(repo_ids.len(), "check", "checks"));
@@ -1543,8 +1545,9 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
             return Ok(0);
         }
         if !opts.no_hooks {
+            let effective = load(&root)?;
             outln!("Harnesses: {}", det.describe());
-            sync_now(&root, &loaded.plan, &det.targets(), opts.bin, false)?;
+            sync_now(&root, &effective.plan, &det.targets(), opts.bin, false)?;
         }
         if opts.git_hook {
             git_hook_install(&root, false)?;
@@ -1588,7 +1591,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     }
     let left = proposed.left_as_prose;
 
-    if configured.is_some() && kept.is_empty() {
+    if repo_configured && kept.is_empty() {
         outln!(
             "No new checks found to merge ({} already configured).",
             plural(existing_ids.len(), "check", "checks")
@@ -1597,11 +1600,10 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
             outln!("Dry run: no files written.");
             return Ok(0);
         }
-        if let Some(loaded) = configured.as_ref() {
-            if !opts.no_hooks {
-                outln!("Harnesses: {}", det.describe());
-                sync_now(&root, &loaded.plan, &det.targets(), opts.bin, false)?;
-            }
+        if !opts.no_hooks {
+            let effective = load(&root)?;
+            outln!("Harnesses: {}", det.describe());
+            sync_now(&root, &effective.plan, &det.targets(), opts.bin, false)?;
         }
         if opts.git_hook {
             git_hook_install(&root, false)?;
@@ -1614,7 +1616,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
 
     // Zero-friction fallback on fresh repos with no matching prose rules.
     let mut from_starter_packs = false;
-    if configured.is_none() && kept.is_empty() {
+    if !repo_configured && kept.is_empty() {
         kept = starter_pack_fallback(&tc);
         from_starter_packs = !kept.is_empty();
     }
@@ -1665,10 +1667,12 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     out!("{}", make_screen(&selected, inline, starting_level));
     if kept.is_empty() {
         outln!(" Nothing written. Add normative sentences (\"Never run npm\") to a guidance file, or write {} by hand.", paths::CHECKS_FILE);
-        // Nothing of the repository's own, but the personal rules still need their hooks.
-        if let Some(loaded) = personal_only.as_ref().filter(|_| !opts.dry_run && !opts.no_hooks) {
-            outln!("Harnesses: {}", det.describe());
-            sync_now(&root, &loaded.plan, &det.targets(), opts.bin, false)?;
+        // Nothing of the repository's own, but any personal rules still need their hooks.
+        if !opts.dry_run && !opts.no_hooks {
+            if let Some(loaded) = plan_io::load_plan(&root)? {
+                outln!("Harnesses: {}", det.describe());
+                sync_now(&root, &loaded.plan, &det.targets(), opts.bin, false)?;
+            }
         }
         return Ok(0);
     }
@@ -1753,7 +1757,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
             outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "check", "checks"));
         }
         if !fallback_rules.is_empty() {
-            let comments = if configured.is_none() { prose_comments(&left) } else { Vec::new() };
+            let comments = if !repo_configured { prose_comments(&left) } else { Vec::new() };
             let added = write_or_merge_checks_yaml(&root, &fallback_rules, &comments)?;
             if added > 0 {
                 let fb_label = format_level_counts(&fallback_rules, starting_level);
@@ -1764,7 +1768,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
                 );
             }
         }
-    } else if configured.is_some() {
+    } else if repo_configured {
         let added = write_or_merge_checks_yaml(&root, &rules, &[])?;
         outln!(
             "Merged {} into {} ({level_label}). Commit this file.",
@@ -1809,14 +1813,13 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     let root = find_root()?;
     let det = resolve_targets(&root, opts.harness)?;
     let checks_file = paths::checks_path(&root);
-    let configured = if checks_file.exists() { Some(load(&root)?) } else { plan_io::load_plan(&root)? };
-    // As in `init`: personal rules neither make the repository configured nor
-    // hold back a proposal with the same id (the repository rule wins).
+    // Load repository-only rules so personal rules (including `locked: true`
+    // personal rules with the same id) neither make the repository configured
+    // nor hide an existing repository rule id.
+    let configured = plan_io::load_repo_plan(&root)?;
     let existing_ids: BTreeSet<String> = configured
         .as_ref()
-        .map(|l| {
-            l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id.clone()).collect()
-        })
+        .map(|l| l.plan.rules.iter().map(|r| r.id.clone()).collect())
         .unwrap_or_default();
     let repo_configured = checks_file.exists() || !existing_ids.is_empty();
 
@@ -1853,11 +1856,10 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
 
     // 3. Quick bounded audit across existing + proposed rules.
-    // The repository's rules only: a personal rule is not installed here,
-    // and a proposal with its id takes its place.
+    // The repository's rules only: personal rules are not installed into the repo.
     let mut audit_rules: Vec<Rule> = configured
         .as_ref()
-        .map(|l| l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).cloned().collect())
+        .map(|l| l.plan.rules.clone())
         .unwrap_or_default();
     audit_rules.extend(kept.iter().map(|p| p.rule.clone()));
 
@@ -1995,7 +1997,7 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
                 outln!("Wrote {} to {} ({level_label}).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
             }
         }
-    } else if configured.is_none() {
+    } else if configured.is_none() && plan_io::load_plan(&root)?.is_none() {
         outln!("No rules discovered; nothing installed.");
         return Ok(0);
     }
@@ -2085,13 +2087,10 @@ fn propose_prompt(root: &Path) -> Result<i32> {
     // Collect existing rule IDs and verbatim quotes from checks.yaml + inline blocks.
     let mut existing_ids: BTreeSet<String> = BTreeSet::new();
     let mut existing_quotes: BTreeSet<String> = BTreeSet::new();
-    // Personal rules (`RuleOrigin::User`) are not the repository's: a
-    // candidate may share their id or quote.
-    if let Ok(Some(loaded)) = plan_io::load_plan(root) {
+    // Repository rules only: personal rules (including `locked: true`) do not
+    // hide repository rule ids or quotes.
+    if let Ok(Some(loaded)) = plan_io::load_repo_plan(root) {
         for r in loaded.plan.rules {
-            if loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
-                continue;
-            }
             existing_ids.insert(r.id);
             let q = r.from.quote.trim();
             if !q.is_empty() {
@@ -2390,9 +2389,10 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     }
 
     let (candidates, mut rejections) = parse_candidate_rules(&input_label, &raw_text);
-    // A personal rule with the same id is no duplicate: the repository rule wins.
-    let mut existing_ids: BTreeSet<String> = plan_io::load_plan(&root)?
-        .map(|l| l.plan.rules.into_iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id).collect())
+    // Check duplicates against repository rules only so a `locked: true`
+    // personal rule never hides an existing repository rule id.
+    let mut existing_ids: BTreeSet<String> = plan_io::load_repo_plan(&root)?
+        .map(|l| l.plan.rules.into_iter().map(|r| r.id).collect())
         .unwrap_or_default();
 
     // Cache repo files read during verbatim quote checks and guidance search.
@@ -2917,17 +2917,13 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
     let guidance_texts = discover_audit_guidance(&root);
     let maybe_configured = paths::checks_path(&root).is_file()
         || guidance_texts.iter().any(|(_, t)| t.contains("```rule") || t.contains("~~~rule"));
-    let existing = if maybe_configured { plan_io::load_plan(&root)? } else { None };
+    let existing = if maybe_configured { plan_io::load_repo_plan(&root)? } else { None };
 
     let mut rules: Vec<Rule> = Vec::new();
     let mut existing_levels: BTreeMap<String, Level> = BTreeMap::new();
-    // The audit judges the repository's coverage: personal rules
-    // (`RuleOrigin::User`) are neither configured here nor audited.
+    // The audit judges the repository's coverage: personal rules are excluded.
     if let Some(loaded) = existing {
         for r in loaded.plan.rules {
-            if loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
-                continue;
-            }
             existing_levels.insert(r.id.clone(), r.level);
             rules.push(r);
         }
@@ -3193,12 +3189,10 @@ fn add_pack(
     };
 
     let mut existing_ids: BTreeSet<String> = existing_sidecar.iter().map(|r| r.id.clone()).collect();
-    // A personal rule (`RuleOrigin::User`) is not one the repository has.
-    if let Ok(Some(loaded)) = plan_io::load_plan(&root) {
+    // Check repository rules only so `locked: true` personal rules never hide an existing repo id.
+    if let Ok(Some(loaded)) = plan_io::load_repo_plan(&root) {
         for r in &loaded.plan.rules {
-            if !loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
-                existing_ids.insert(r.id.clone());
-            }
+            existing_ids.insert(r.id.clone());
         }
     }
 
@@ -3546,132 +3540,55 @@ fn lint_cmd(
 // sync, off, on, uninstall
 // ---------------------------------------------------------------------------
 
-const SHARED_HOOK_PREFIX: &str =
-    "sh -c 'command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }; exec ratchet \"$@\"' _ ";
-
-fn shell_quote_posix(arg: &str) -> String {
-    if !arg.is_empty()
-        && arg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'@' | b'+' | b'-'))
-    {
-        arg.to_owned()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
-
-fn is_shared_ratchet_handler(h: &serde_json::Value) -> bool {
-    h.get("type").and_then(serde_json::Value::as_str) == Some("command")
-        && h.get("command")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|c| c.starts_with(SHARED_HOOK_PREFIX) && c.contains(" --stamp "))
-}
-
-fn strip_shared_hooks(settings: &serde_json::Value) -> serde_json::Value {
-    let mut out = settings.clone();
-    let Some(hooks) = out.get_mut("hooks").and_then(serde_json::Value::as_object_mut) else { return out };
-    let mut touched = false;
-    let mut emptied = Vec::new();
-    for (event, entries) in hooks.iter_mut() {
-        let Some(entries) = entries.as_array_mut() else { continue };
-        let mut event_touched = false;
-        entries.retain_mut(|entry| {
-            let Some(list) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else { return true };
-            let before = list.len();
-            list.retain(|h| !is_shared_ratchet_handler(h));
-            if list.len() == before {
-                return true;
-            }
-            event_touched = true;
-            !list.is_empty()
-        });
-        if event_touched {
-            touched = true;
-            if entries.is_empty() {
-                emptied.push(event.clone());
-            }
-        }
-    }
-    for event in emptied {
-        hooks.remove(&event);
-    }
-    if touched && hooks.is_empty() {
-        if let Some(root) = out.as_object_mut() {
-            root.remove("hooks");
-        }
-    }
-    out
-}
-
-fn wrap_shared_handlers(doc: &mut serde_json::Value) {
-    let Some(hooks) = doc.get_mut("hooks").and_then(serde_json::Value::as_object_mut) else { return };
-    for entries in hooks.values_mut().filter_map(serde_json::Value::as_array_mut) {
-        for entry in entries {
-            let Some(list) = entry.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else { continue };
-            for handler in list {
-                let Some(obj) = handler.as_object_mut() else { continue };
-                if obj.get("type").and_then(serde_json::Value::as_str) != Some("command")
-                    || obj.get("command").and_then(serde_json::Value::as_str) != Some("ratchet")
-                {
-                    continue;
-                }
-                let Some(args) = obj.get("args").and_then(serde_json::Value::as_array) else { continue };
-                if args.first().and_then(serde_json::Value::as_str) != Some("hook") {
-                    continue;
-                }
-                let argv = args
-                    .iter()
-                    .filter_map(serde_json::Value::as_str)
-                    .map(shell_quote_posix)
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                obj.insert("command".into(), serde_json::Value::String(format!("{SHARED_HOOK_PREFIX}{argv}")));
-                obj.remove("args");
-            }
-        }
-    }
-}
-
-fn sync_shared(root: &Path, plan: &Plan, harness: Option<&str>) -> Result<i32> {
-    if let Some(spec) = harness {
-        if !spec.trim().eq_ignore_ascii_case("claude") {
-            bail!("--shared currently supports Claude Code (.claude/settings.json) only");
-        }
-    }
+fn sync_shared(root: &Path, plan: &Plan, harness_spec: Option<&str>) -> Result<i32> {
     let state_dir = paths::state_dir(root);
     if state::load_overrides(&state_dir).disabled {
         outln!("Ratchet is off on this machine; shared hooks block not written. Run `ratchet on` to restore it.");
         return Ok(1);
     }
-    let path = root.join(".claude").join("settings.json");
-    let prev_bytes = match fs::read(&path) {
-        Ok(b) => Some(b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let existing: serde_json::Value = match &prev_bytes {
-        None => serde_json::json!({}),
-        Some(b) if b.iter().all(u8::is_ascii_whitespace) => serde_json::json!({}),
-        Some(b) => serde_json::from_slice(b).with_context(|| format!("parsing {}", path.display()))?,
-    };
-    let handlers = settings::handlers_for(plan);
-    let stamp = settings::hook_stamp(plan);
-    let stripped = strip_shared_hooks(&existing);
-    let mut updated = settings::apply_hooks_block(&stripped, &handlers, "ratchet", &stamp);
-    wrap_shared_handlers(&mut updated);
-    let rendered = format!("{}\n", serde_json::to_string_pretty(&updated)?);
-    let changed = prev_bytes.as_deref() != Some(rendered.as_bytes());
-    if changed {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let det = resolve_targets(root, harness_spec)?;
+    let selected = det.targets();
+    let mut synced = 0usize;
+    let mut skipped: Vec<HarnessId> = Vec::new();
+
+    for &id in &selected {
+        let adapter = harness::adapter(id);
+        let Some(shared_path) = adapter.shared_hooks_rel_path() else {
+            skipped.push(id);
+            continue;
+        };
+        let Some(report) = adapter.sync_shared(root, plan)? else {
+            skipped.push(id);
+            continue;
+        };
+        synced += 1;
+        let verb = if report.changed { "written" } else { "unchanged" };
+        outln!(
+            "Shared {} hooks {verb}: {} in {shared_path} (commit to share with your team), stamp {}.",
+            id.display_name(),
+            plural(report.handlers, "handler", "handlers"),
+            report.stamp,
+        );
+        if let Some(note) = adapter.post_sync_note() {
+            outln!("Note: {note}");
+        } else if id == HarnessId::Codex {
+            outln!("Note: in Codex CLI, approve repo hooks via /hooks on first run.");
         }
-        state::write_atomic(&path, rendered.as_bytes())?;
     }
+
+    if !skipped.is_empty() {
+        let names = skipped.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+        if synced == 0 && harness_spec.is_some() {
+            bail!(
+                "--shared does not support {names}; supported harnesses: claude, cursor, codex, windsurf, gemini"
+            );
+        }
+        outln!(
+            "Note: skipped {names} for --shared (team-shared hooks are supported for: claude, cursor, codex, windsurf, gemini)."
+        );
+    }
+
     let _ = plan_io::warm_cache(root, &state_dir);
-    let verb = if changed { "written" } else { "unchanged" };
-    outln!(
-        "Shared Claude hooks {verb}: {} in .claude/settings.json (commit to share with your team), stamp {stamp}.",
-        plural(handlers.len(), "handler", "handlers"),
-    );
     Ok(0)
 }
 
@@ -4356,8 +4273,15 @@ fn hook_state_line(root: &Path, plan: &Plan, disabled: bool) -> String {
         } else {
             format!("{} hooks", id.as_str())
         };
+        let is_shared = adapter.has_shared_hooks(root);
         match stamp {
+            Ok(Some(s)) if s == expected && is_shared => {
+                lines.push(format!("{label}: in sync (shared, stamp {s})"))
+            }
             Ok(Some(s)) if s == expected => lines.push(format!("{label}: in sync (stamp {s})")),
+            Ok(Some(s)) if is_shared => lines.push(format!(
+                "{label}: out of date (shared, stamp {s}, rules {expected}); run `ratchet sync --shared`"
+            )),
             Ok(Some(s)) => {
                 lines.push(format!("{label}: out of date (stamp {s}, rules {expected}); run `ratchet sync`"))
             }
@@ -4988,6 +4912,9 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
 
             for &adapter in harness::all() {
                 let id = adapter.id();
+                if adapter.has_shared_hooks(&root) {
+                    continue;
+                }
                 let hooks_file = harness::hooks_path(id, &root);
                 if hooks_file.is_file() && (id == HarnessId::Claude || adapter.created_by_ratchet(&root)) {
                     if let Ok(true) = settings::ensure_exclude(&root, adapter.hooks_rel_path()) {
@@ -5016,9 +4943,17 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
                         })
                 };
                 let mut sync_targets = BTreeSet::new();
+                let mut shared_sync_targets = BTreeSet::new();
                 for &adapter in harness::all() {
                     let id = adapter.id();
-                    if !det.contains(id) {
+                    let is_shared = adapter.has_shared_hooks(&root);
+                    if !det.contains(id) && !is_shared {
+                        continue;
+                    }
+                    if is_shared {
+                        if adapter.stamp(&root).ok().flatten().as_deref() != Some(expected.as_str()) {
+                            shared_sync_targets.insert(id);
+                        }
                         continue;
                     }
                     let cmds = adapter.installed_binaries(&root);
@@ -5030,6 +4965,11 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
                 }
                 if !sync_targets.is_empty() && sync_now(&root, plan, &sync_targets, None, true).is_ok() {
                     fixes_applied.push("re-synced harness hooks".to_string());
+                }
+                for id in &shared_sync_targets {
+                    if matches!(id.sync_shared(&root, plan), Ok(Some(rep)) if rep.changed) {
+                        fixes_applied.push(format!("re-synced shared {} hooks", id.as_str()));
+                    }
                 }
             }
 
@@ -5095,14 +5035,28 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
                 } else {
                     format!("{} hooks", id.as_str())
                 };
+                let is_shared = adapter.has_shared_hooks(&root);
+                let hooks_file_label = if is_shared {
+                    adapter.shared_hooks_rel_path().unwrap_or(adapter.hooks_rel_path())
+                } else {
+                    adapter.hooks_rel_path()
+                };
                 match &stamp {
                     Ok(Some(s)) if *s == expected => {
-                        if id == HarnessId::Claude {
+                        if is_shared {
+                            record("ok", format!("{prefix} in sync (shared, stamp {s}, {hooks_file_label})"));
+                        } else if id == HarnessId::Claude {
                             record("ok", format!("hooks block in sync (stamp {s})"));
                         } else {
                             record("ok", format!("{prefix} in sync (stamp {s}, {})", adapter.hooks_rel_path()));
                         }
                     }
+                    Ok(Some(s)) if is_shared => record(
+                        "error",
+                        format!(
+                            "{prefix} out of date (shared, stamp {s}, rules {expected}); run `ratchet sync --shared` or `ratchet doctor --fix`"
+                        ),
+                    ),
                     Ok(Some(s)) => record(
                         "error",
                         format!(
