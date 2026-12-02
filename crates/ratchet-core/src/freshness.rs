@@ -222,6 +222,64 @@ fn whole_suite_operand(program: &str, arg: &str) -> bool {
     matches!(arg, "." | "./" | "./...") || (program == "vitest" && arg == "run")
 }
 
+/// A flag the family requires after its subcommand words, with the value
+/// the family gives it (`--fail-on warning`), if any.
+struct RequiredFlag<'a> {
+    name: &'a str,
+    value: Option<&'a str>,
+    seen: bool,
+}
+
+/// Splits the words of a family after the program into the words matched
+/// in order and the flags required anywhere after them. Only flags that
+/// follow a subcommand word are free of order: in `go test -race` the
+/// `-race` may stand before or after the packages, while in
+/// `python -m pytest` the `-m pytest` opens the family and stays in place.
+fn split_family<'a>(words: &[&'a str]) -> (Vec<&'a str>, Vec<RequiredFlag<'a>>) {
+    let Some(first_word) = words.iter().position(|w| !w.starts_with('-')) else {
+        return (words.to_vec(), Vec::new());
+    };
+    let Some(offset) = words[first_word..].iter().position(|w| w.starts_with('-')) else {
+        return (words.to_vec(), Vec::new());
+    };
+    let (head, tail) = words.split_at(first_word + offset);
+    let mut required: Vec<RequiredFlag<'a>> = Vec::new();
+    for word in tail {
+        match required.last_mut() {
+            Some(last) if !word.starts_with('-') && last.value.is_none() => last.value = Some(word),
+            // A second bare word after a flag has no reading as a value:
+            // keep the whole family in order, as before.
+            _ if !word.starts_with('-') => return (words.to_vec(), Vec::new()),
+            _ => required.push(RequiredFlag { name: word, value: None, seen: false }),
+        }
+    }
+    (head.to_vec(), required)
+}
+
+/// Marks the required flag at `args[i]`, if it is one; returns how many
+/// words it takes (0 when `args[i]` is not a required flag).
+fn take_required(required: &mut [RequiredFlag<'_>], args: &[String], i: usize) -> usize {
+    let arg = args[i].as_str();
+    for flag in required.iter_mut() {
+        match flag.value {
+            None if arg == flag.name => {
+                flag.seen = true;
+                return 1;
+            }
+            Some(value) if arg == flag.name && args.get(i + 1).is_some_and(|next| next == value) => {
+                flag.seen = true;
+                return 2;
+            }
+            Some(value) if arg.strip_prefix(flag.name).and_then(|rest| rest.strip_prefix('=')) == Some(value) => {
+                flag.seen = true;
+                return 1;
+            }
+            _ => {}
+        }
+    }
+    0
+}
+
 /// Whether `command` belongs to `family`; `Some(scoped)` when it does.
 /// A command that only asks for help or the version is not a run.
 fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
@@ -233,12 +291,13 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
     if command.args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
         return None;
     }
-    let mut family_words: Vec<&str> = words.collect();
+    let mut all_words: Vec<&str> = words.collect();
     // Normalise `go test ./...` to family head `go test` (`./...` is still a
     // whole-suite operand when present in the invocation).
-    if program == "go" && family_words.last() == Some(&"./...") {
-        family_words.pop();
+    if program == "go" && all_words.last() == Some(&"./...") {
+        all_words.pop();
     }
+    let (family_words, mut required) = split_family(&all_words);
     let package_manager = PACKAGE_MANAGERS.contains(&program);
     let args = &command.args;
     let mut scoped = false;
@@ -263,13 +322,17 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
         }
     }
 
-    // Everything after: filter flags and operands narrow the run.
+    // Everything after: the flags the family requires, in any position
+    // before `--`; filter flags and operands narrow the run.
+    let mut forwarded = false;
     while i < args.len() {
         let arg = args[i].as_str();
         if arg == "--" {
+            forwarded = true;
             i += 1;
         } else if arg.starts_with('-') {
-            i += consume_flag(program, args, i, &mut scoped);
+            let taken = if forwarded { 0 } else { take_required(&mut required, args, i) };
+            i += if taken > 0 { taken } else { consume_flag(program, args, i, &mut scoped) };
         } else {
             if !whole_suite_operand(program, arg) {
                 scoped = true;
@@ -277,7 +340,7 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
             i += 1;
         }
     }
-    Some(scoped)
+    required.iter().all(|flag| flag.seen).then_some(scoped)
 }
 
 /// Classifies the flag at `args[i]`; returns how many words it takes.
@@ -812,6 +875,36 @@ mod tests {
         assert!(classify("vitest run", &["vitest"]).is_some_and(|r| !r.scoped));
         assert!(classify("python -m pytest", &["python -m pytest"]).is_some_and(|r| !r.scoped));
         assert_eq!(classify("pnpm test", &["pnpm test"]).unwrap().command, "pnpm test");
+    }
+
+    #[test]
+    fn required_flags_match_after_operands() {
+        // A flag the family requires counts wherever it stands after the
+        // subcommand: `go test ./... -race` is as much a race run as
+        // `go test -race ./...`.
+        for line in ["go test -race ./...", "go test ./... -race", "go test -v -race ./...", "go test -race"] {
+            let run = classify(line, &["go test -race"]).unwrap_or_else(|| panic!("{line}"));
+            assert!(!run.scoped, "{line}");
+        }
+        assert_eq!(classify("go test ./...", &["go test -race"]), None);
+        assert!(classify("cargo test parser --all-features", &["cargo test --all-features"]).is_some_and(|r| r.scoped));
+        assert!(classify("cargo test --workspace --all-features", &["cargo test --all-features"]).is_some_and(|r| !r.scoped));
+        assert_eq!(classify("cargo test parser", &["cargo test --all-features"]), None);
+        // A required flag with a value: the value must follow it (or `=`).
+        let family = ["mylint check --fail-on warning"];
+        for line in [
+            "mylint check --fail-on warning docs/a.md",
+            "mylint check docs/a.md --fail-on warning",
+            "mylint check docs/a.md --fail-on=warning",
+        ] {
+            assert!(classify(line, &family).is_some(), "{line}");
+        }
+        for line in ["mylint check docs/a.md", "mylint check docs/a.md --fail-on error", "mylint check docs/a.md --fail-on"] {
+            assert_eq!(classify(line, &family), None, "{line}");
+        }
+        // A family that opens with a flag keeps its order: `-m pytest` is
+        // the module to run, not a flag of the script.
+        assert_eq!(classify("python tool.py -m pytest", &["python -m pytest"]), None);
     }
 
     #[test]

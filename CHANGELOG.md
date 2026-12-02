@@ -4,6 +4,9 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **A flag a `when: finish` rule requires counts wherever it stands after the subcommand.** With `require: go test -race`, `go test ./... -race` was not taken as a run of the family, because the family's words were matched in order and the package came first; `cargo test parser --all-features` against `require: cargo test --all-features` failed the same way. A required flag is now found anywhere after the subcommand words and before `--`, with its value when the family gives one (`--fail-on warning`, also as `--fail-on=warning`). A family that opens with a flag (`python -m pytest`) keeps its order.
+
 ## [0.1.2] - 2026-11-30
 
 ### Added
