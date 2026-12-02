@@ -88,3 +88,37 @@ jobs:
             artifacts/SHA256SUMS.txt \
             --title "Ratchet ${GITHUB_REF_NAME}" \
             --generate-notes
+
+      - name: Update Homebrew tap formula (when HOMEBREW_TAP_TOKEN is configured)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
+            exit 0
+          fi
+          bash scripts/render-homebrew-formula.sh "${GITHUB_REF_NAME}" artifacts/SHA256SUMS.txt > /tmp/ratchet.rb
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/itsthecsguy/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp /tmp/ratchet.rb /tmp/homebrew-tap/Formula/ratchet.rb
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/ratchet.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "ratchet ${GITHUB_REF_NAME}"
+            git push origin main
+          fi
+
+      - name: Publish workspace crates to crates.io (when CARGO_REGISTRY_TOKEN is configured)
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN not set; skipping crates.io publish."
+            exit 0
+          fi
+          for crate in ratchet-rules-core ratchet-shell ratchet-syntax ratchet-io ratchet-hook ratchet-modeltest ratchet-cli; do
+            cargo publish -p "$crate" --locked || true
+            sleep 20
+          done

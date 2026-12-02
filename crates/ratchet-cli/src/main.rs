@@ -127,8 +127,11 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
         /// Explicit path to the ratchet binary to write into harness hooks.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", conflicts_with = "shared")]
         bin: Option<PathBuf>,
+        /// Write team-shared Claude Code hooks into `.claude/settings.json` with a graceful fallback when `ratchet` is not installed.
+        #[arg(long)]
+        shared: bool,
     },
     /// Scan recent git commits and local agent sessions against rules (works before `ratchet init`).
     Audit {
@@ -233,11 +236,17 @@ enum Command {
     },
     /// Dispute a check: set it to shadow on this machine at once.
     Wrong { id: String },
-    /// Allow one blocked command or file write once without turning the rule off.
+    /// Allow one blocked command, file write/read, or tool call once without turning the rule off.
     Approve {
         /// Approve a file write path instead of a shell command.
-        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "list", "clear"])]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "read", "tool", "list", "clear"])]
         write: Option<String>,
+        /// Approve a file read path instead of a shell command.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "write", "tool", "list", "clear"])]
+        read: Option<String>,
+        /// Approve an MCP or generic tool call instead of a shell command.
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["command", "write", "read", "list", "clear"])]
+        tool: Option<String>,
         /// Scope the one-shot approval to a single rule id.
         #[arg(long, value_name = "ID", conflicts_with_all = ["list", "clear"])]
         rule: Option<String>,
@@ -248,10 +257,10 @@ enum Command {
         #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100), conflicts_with_all = ["list", "clear"])]
         uses: u32,
         /// List active one-shot approvals.
-        #[arg(long, conflicts_with_all = ["clear", "command"])]
+        #[arg(long, conflicts_with_all = ["clear", "command", "write", "read", "tool"])]
         list: bool,
         /// Revoke all pending one-shot approvals.
-        #[arg(long, conflicts_with_all = ["list", "command"])]
+        #[arg(long, conflicts_with_all = ["list", "command", "write", "read", "tool"])]
         clear: bool,
         /// Print the approval result as JSON.
         #[arg(long)]
@@ -527,12 +536,20 @@ mod tests {
             _ => panic!("not init"),
         }
         match parse(&["sync", "--harness", "all", "--bin", "/opt/bin/ratchet"]).unwrap().command {
-            Command::Sync { harness, bin } => {
+            Command::Sync { harness, bin, shared } => {
                 assert_eq!(harness.as_deref(), Some("all"));
                 assert_eq!(bin.as_deref(), Some(std::path::Path::new("/opt/bin/ratchet")));
+                assert!(!shared);
             }
             _ => panic!("not sync"),
         }
+        match parse(&["sync", "--shared"]).unwrap().command {
+            Command::Sync { harness, bin, shared } => {
+                assert!(harness.is_none() && bin.is_none() && shared);
+            }
+            _ => panic!("not sync"),
+        }
+        assert!(parse(&["sync", "--shared", "--bin", "/opt/bin/ratchet"]).is_err());
         match parse(&["audit", "--commits", "50", "--no-sessions", "--json"]).unwrap().command {
             Command::Audit { commits, no_sessions, json } => {
                 assert_eq!(commits, 50);
@@ -679,5 +696,27 @@ mod tests {
         assert!(parse(&["try", "--read", ".env", "--write", ".env"]).is_err());
         assert!(parse(&["try", "--content", "abc", "npm", "install"]).is_err());
         assert!(parse(&["try", "--args", "{}", "npm", "install"]).is_err());
+
+        match parse(&["approve", "--read", ".env", "--uses", "2", "--json"]).unwrap().command {
+            Command::Approve { write, read, tool, uses, json, command, .. } => {
+                assert!(write.is_none() && tool.is_none() && command.is_empty() && json);
+                assert_eq!(read.as_deref(), Some(".env"));
+                assert_eq!(uses, 2);
+            }
+            _ => panic!("not approve"),
+        }
+        match parse(&["approve", "--tool", "mcp__prod__sql"]).unwrap().command {
+            Command::Approve { write, read, tool, command, .. } => {
+                assert!(write.is_none() && read.is_none() && command.is_empty());
+                assert_eq!(tool.as_deref(), Some("mcp__prod__sql"));
+            }
+            _ => panic!("not approve"),
+        }
+        assert!(parse(&["approve", "--read", ".env", "--write", ".env"]).is_err());
+        assert!(parse(&["approve", "--read", ".env", "--tool", "mcp__prod__sql"]).is_err());
+        assert!(parse(&["approve", "--read", ".env", "cat", ".env"]).is_err());
+        assert!(parse(&["approve", "--tool", "mcp__prod__sql", "npm", "install"]).is_err());
+        assert!(parse(&["approve", "--read", ".env", "--list"]).is_err());
+        assert!(parse(&["approve", "--tool", "mcp__prod__sql", "--clear"]).is_err());
     }
 }

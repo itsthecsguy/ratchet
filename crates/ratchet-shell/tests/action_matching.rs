@@ -280,3 +280,84 @@ fn pipe_propagates_through_script_wrappers() {
         .expect("evidence");
     assert!(ev.inferred_from_output && ev.proves(false), "{ev:?}");
 }
+
+#[test]
+fn v013_shell_hardening_end_to_end() {
+    use ratchet_core::action::{evaluate_command_reads, evaluate_command_writes};
+
+    let npm = pnpm_only();
+    for line in [
+        "env - npm install",
+        "npm.cmd install",
+        "NPM.CMD install",
+        r#""C:\Program Files\nodejs\npm.cmd" install"#,
+        r"C:\tools\npm.cmd install",
+        r#"& "C:\tools\npm.cmd" install"#,
+        r#"cmd /c "npm install""#,
+        r#"CMD.EXE /C "npm install""#,
+        r#"powershell -Command "npm install""#,
+        r#"powershell.exe -NoProfile -Command "npm install""#,
+        r#"pwsh -c "npm install""#,
+        "wsl npm install",
+        r#"Invoke-Expression "npm install""#,
+    ] {
+        assert!(hits(&npm, line), "should match npm rule: {line}");
+    }
+
+    let git_push = rule(
+        "no-git-push",
+        ActionMatch { program: strs(&["git"]), subcommand: strs(&["push"]), ..ActionMatch::default() },
+    );
+    for line in [
+        "git -C repo push origin main",
+        "git --no-pager --git-dir=/tmp/g --work-tree=/tmp/w push origin main",
+        "git -p --bare --no-replace-objects --literal-pathspecs push origin main",
+        "git.exe -C repo push origin main",
+    ] {
+        assert!(hits(&git_push, line), "should match git push rule: {line}");
+    }
+    assert!(!hits(&git_push, "git -C repo status"));
+
+    let rm_rf = rule(
+        "no-rm-rf",
+        ActionMatch { program: strs(&["rm"]), flags: strs(&["-rf"]), ..ActionMatch::default() },
+    );
+    for line in ["rm -rf /tmp/x", "rm -fr /tmp/x", "rm -r -f /tmp/x", "rm -f -r /tmp/x", "rm --recursive --force /tmp/x"] {
+        assert!(hits(&rm_rf, line), "should match rm -rf rule: {line}");
+    }
+    for line in ["rm -r /tmp/x", "rm -f /tmp/x", "rm --recursive /tmp/x", "rm -- /tmp/x -rf"] {
+        assert!(!hits(&rm_rf, line), "should NOT match rm -rf rule: {line}");
+    }
+
+    // PowerShell write & read targets end-to-end through pwsh wrapper.
+    let write_plan = Plan {
+        version: 1,
+        rules: vec![rule("no-env-write", ActionMatch { write: strs(&["**/.env*"]), ..ActionMatch::default() })],
+        source_hash: String::new(),
+        replaces_personal: false,
+    };
+    let wfs = evaluate_command_writes(&write_plan, &parse(r#"pwsh -c "Set-Content -Path .env -Value 'x'""#), |r| {
+        vec![r.to_owned()]
+    });
+    assert_eq!(wfs.len(), 1);
+    assert_eq!(wfs[0].path.as_deref(), Some(".env"));
+
+    // cp /tmp/.env . caught without filesystem stat.
+    let cp_fs = evaluate_command_writes(&write_plan, &parse("cp /tmp/.env ."), |r| {
+        if r == "." { vec![] } else { vec![r.to_owned()] }
+    });
+    assert_eq!(cp_fs.len(), 1);
+    assert_eq!(cp_fs[0].path.as_deref(), Some(".env"));
+
+    let read_plan = Plan {
+        version: 1,
+        rules: vec![rule("no-env-read", ActionMatch { read: strs(&["**/.env*"]), ..ActionMatch::default() })],
+        source_hash: String::new(),
+        replaces_personal: false,
+    };
+    let rfs = evaluate_command_reads(&read_plan, &parse(r#"pwsh -c "Get-Content -LiteralPath .env""#), |r| {
+        vec![r.to_owned()]
+    });
+    assert_eq!(rfs.len(), 1);
+    assert_eq!(rfs[0].path.as_deref(), Some(".env"));
+}

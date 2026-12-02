@@ -105,7 +105,8 @@ pub fn resolve(source: &str) -> Option<PathBuf> {
     resolve_with(source, home_dir().as_deref())
 }
 
-fn resolve_with(source: &str, home: Option<&Path>) -> Option<PathBuf> {
+/// The file a source string names, resolving `~/` against `home`.
+pub(crate) fn resolve_with(source: &str, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(rest) = source.strip_prefix("~/") {
         return Some(home?.join(rest));
     }
@@ -192,12 +193,17 @@ fn read_limited(path: &Path) -> Option<String> {
 
 /// Reads a listed file by its source string.
 pub fn read(source: &str) -> Option<String> {
-    read_limited(&resolve(source)?)
+    read_with(source, home_dir().as_deref())
+}
+
+/// Reads a listed file by its source string, resolving `~/` against `home`.
+pub(crate) fn read_with(source: &str, home: Option<&Path>) -> Option<String> {
+    read_limited(&resolve_with(source, home)?)
 }
 
 /// The stamp of a source string's file (one `stat`, symlinks followed).
-pub(crate) fn stamp(source: &str) -> InputStamp {
-    match resolve(source).and_then(|p| std::fs::metadata(p).ok()) {
+pub(crate) fn stamp_with(source: &str, home: Option<&Path>) -> InputStamp {
+    match resolve_with(source, home).and_then(|p| std::fs::metadata(p).ok()) {
         Some(meta) => plan::stamp_from_meta(&meta),
         None => InputStamp::Absent,
     }

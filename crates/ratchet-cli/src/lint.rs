@@ -4431,7 +4431,7 @@ fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTreeMap<usize, 
 // ---------------------------------------------------------------------------
 
 fn is_skill_md_path(path: &str) -> bool {
-    path.rsplit('/').next().unwrap_or(path) == SKILL_FILE_NAME
+    path.rsplit(['/', '\\']).next().unwrap_or(path) == SKILL_FILE_NAME
 }
 
 fn is_glob_frontmatter_key(key: &str) -> bool {
@@ -8064,5 +8064,14 @@ after: src/**
             &facts,
         );
         assert_eq!(msgs, ["env var `STRIPE_WEBHOOK_KEY` is not declared in `.env.example`"]);
+    }
+
+    #[test]
+    fn is_skill_md_path_handles_posix_and_windows_separators() {
+        assert!(is_skill_md_path("SKILL.md"));
+        assert!(is_skill_md_path(".claude/skills/deploy/SKILL.md"));
+        assert!(is_skill_md_path(r".claude\skills\deploy\SKILL.md"));
+        assert!(is_skill_md_path(r"packages\app\.agent\skills\lint\SKILL.md"));
+        assert!(!is_skill_md_path(r".claude\skills\deploy\README.md"));
     }
 }

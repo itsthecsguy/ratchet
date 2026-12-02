@@ -6,9 +6,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+readme = "../../README.md"
 publish.workspace = true
 keywords = ["ai", "agents", "linter", "hooks", "cli"]
 categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/ratchet-v{ version }-{ target }.tar.gz"
+bin-dir = "ratchet-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [dependencies]
 ratchet-core = { workspace = true }

@@ -1,12 +1,17 @@
 [package]
-name = "ratchet-core"
+name = "ratchet-rules-core"
 description = "Ratchet pure logic: types, matching, evaluation, rendering. No IO."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
+
+[lib]
+name = "ratchet_core"
+path = "src/lib.rs"
 
 [dependencies]
 serde = { workspace = true }

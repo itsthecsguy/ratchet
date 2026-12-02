@@ -50,7 +50,7 @@ bad:  npm install
                   │
                   ▼  harness pauses BEFORE execution and pipes JSON to `ratchet`
   ratchet (5 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
-    • lexes the shell command deterministically (even inside `sh -c`, pipes, redirects, env prefixes)
+    • lexes the shell command deterministically (including `sh -c`, `cmd /c`, `pwsh -Command`, pipes, redirects, `git -C`, env prefixes)
     • matches against your rules -> returns `deny` + `fix: pnpm test`
                   │
                   ▼  command never executes; harness hands the error back to the model
@@ -70,17 +70,20 @@ Rules support four enforcement levels (`shadow` < `warn` < `ask` < `enforce`):
 ### Install & Update
 
 ```sh
-# Prebuilt release binary (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
+# Homebrew (macOS & Linux, prebuilt release binary):
+brew install itsthecsguy/tap/ratchet
+
+# cargo-binstall (prebuilt release binary, no compile):
+cargo binstall --git https://github.com/itsthecsguy/ratchet ratchet-cli
+
+# Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
 
 # Update anytime to the latest release (SHA-256 verified, atomic swap):
 ratchet update
 
-# Or install from source via Git (Rust 1.82+):
+# Or build from source via Git (Rust 1.82+):
 cargo install --git https://github.com/itsthecsguy/ratchet --locked ratchet-cli
-
-# Or from a local checkout:
-cargo install --path crates/ratchet-cli
 ```
 
 ### 1. Typecheck your existing skills
@@ -170,14 +173,15 @@ allow (no rules matched) [dry-run — command not executed]
 | Command | Purpose |
 |---|---|
 | `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
+| `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes a commit-safe `.claude/settings.json` with graceful fallback when `ratchet` is not installed). |
 | `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E006`, `W101–W108`) including frontmatter, dead globs, stale symbols/env vars, and auto-fix. |
 | `ratchet try [--write <PATH> [--content <TEXT>] \| --read <PATH> \| --tool <NAME> [--args <JSON>]] [--json] [COMMAND]` | Instant dry-run (~2 ms) against loaded rules (including shell write targets and `on_opaque`) without executing anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |
 | `ratchet test [--models <spec,...> --runs N --enforce]` | Run inline `ok:`/`bad:` fixtures or benchmark scenarios against real coding agents. |
 | `ratchet add --list \| <pack> [--inline] [--level ...]` | Install curated starter packs (`git-hygiene`, `package-manager`, `secrets`, `ts-hygiene`, etc.). |
-| `ratchet approve ["CMD"] [--write <PATH>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command or file write once without turning the rule off; the agent cannot run it. With no command it approves the last blocked call. Quote the command to put Ratchet's flags after it (`ratchet approve "git push origin main" --uses 2`); unquoted, every word after the first is the command. |
+| `ratchet approve ["CMD"] [--write <PATH> \| --read <PATH> \| --tool <NAME>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command, file write/read, or tool call once without turning the rule off; the agent cannot run it. With no arguments it approves the last blocked call. Quote the command to put Ratchet's flags after it (`ratchet approve "git push origin main" --uses 2`); unquoted, every word after the first is the command. |
 | `ratchet update [--check] [--version <TAG>] [--force] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). |
-| `ratchet status` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction telemetry, events, and hook health. |
+| `ratchet status` / `ratchet audit` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction rate (overall & direct retries), historical violations, events, and hook health. |
 | `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
 | `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks, GitHub Actions workflow, and anti-weakening PR verification. |
 
@@ -191,9 +195,9 @@ allow (no rules matched) [dry-run — command not executed]
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 649 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # 686 unit & integration tests
 cargo build --release                            # target/release/ratchet (~5 MB)
-bash scripts/e2e.sh target/release/ratchet       # 548 end-to-end checks across all 9 harnesses
+bash scripts/e2e.sh target/release/ratchet       # 549 end-to-end checks across all 9 harnesses
 ```
 
 ## License

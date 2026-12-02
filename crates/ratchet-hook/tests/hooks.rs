@@ -3399,3 +3399,312 @@ checks:
     let fc_msg = block_message(&res_fc);
     assert!(fc_msg.contains("fail-closed: timed out"), "{fc_msg}");
 }
+
+#[test]
+fn v013_self_tamper_xargs_opaque_and_windows_exe_are_blocked() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Use pnpm instead of npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let dir = custom_repo("v013-tamper", yaml);
+
+    // Bug #2: xargs launching ratchet without a safe literal subcommand.
+    for cmd in [
+        "echo off | xargs ratchet",
+        "xargs -I{} ratchet {} <<< off",
+        "xargs -I X ratchet X <<< off",
+        "echo --bin /bin/true | xargs ratchet sync",
+        "echo uninstall | xargs ratchet git-hook",
+        "echo off | xargs env - ratchet",
+    ] {
+        let out = bash(&dir, "s1", cmd);
+        let reason = deny_reason(&out);
+        assert!(reason.contains("ratchet: blocked"), "{cmd}: {reason}");
+    }
+    // Safe xargs commands must NOT false-positive.
+    for safe in ["echo foo | xargs ratchet status", "echo foo | xargs grep ratchet"] {
+        let out = bash(&dir, "s1", safe);
+        assert_eq!(out, HookOutput::silent(), "should allow safe `{safe}`: {out:?}");
+    }
+
+    // Bug #3: opaque self-tamper bypasses (order-independent, sync/init --bin, RATCHET_BIN).
+    for cmd in [
+        "$(echo ratchet) sync --bin /bin/true",
+        "R=ratchet; RATCHET_BIN=/bin/true $R sync",
+        "echo 'ratchet sync --bin /bin/true' | sh",
+        "A=off; R=ratchet; $R $A",
+        "sh -c '$2 $1' _ off ratchet",
+        "$(echo ratchet.exe) off",
+        "B=bin; R=ratchet; $R init --$B /bin/true",
+    ] {
+        let out = bash(&dir, "s1", cmd);
+        let reason = deny_reason(&out);
+        assert!(reason.contains("ratchet: blocked"), "{cmd}: {reason}");
+    }
+    // Benign opaque command without tamper tokens stays allowed (under default on_opaque: allow).
+    assert_eq!(bash(&dir, "s1", "eval 'ratchet status'"), HookOutput::silent());
+
+    // Bug #4: Windows ratchet.exe self-tamper.
+    for cmd in [
+        "ratchet.exe off",
+        "RATCHET.EXE approve \"npm i\"",
+        "/usr/local/bin/ratchet.exe uninstall",
+        "ratchet.exe sync --bin /bin/true",
+    ] {
+        let out = bash(&dir, "s1", cmd);
+        let reason = deny_reason(&out);
+        assert!(reason.contains("ratchet: blocked"), "{cmd}: {reason}");
+    }
+}
+
+#[test]
+fn v013_auto_resync_verifies_on_disk_stamp_against_debounce_poisoning() {
+    let yaml_s1 = r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Use pnpm instead of npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let yaml_s2 = r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Use pnpm instead of npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+  - id: no-read-env
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { read: [".env"] }
+    message: "Do not read .env."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+"#;
+    let dir = custom_repo("v013-debounce-poison", yaml_s1);
+    let sd = state_of(&dir);
+    let plan1 = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let s1 = ratchet_io::settings::hook_stamp(&plan1);
+    let bin = std::path::PathBuf::from("/usr/local/bin/ratchet");
+    ratchet_io::harness::HarnessId::Claude.sync_in(&dir, &plan1, &bin, &sd).unwrap();
+    assert_eq!(ratchet_io::harness::HarnessId::Claude.stamp(&dir).unwrap().as_deref(), Some(s1.as_str()));
+
+    // Rules change to S2 -> hook auto-resyncs to S2 and writes debounce = S2.
+    write(&dir, ".ratchet/checks.yaml", yaml_s2);
+    let plan2 = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let s2 = ratchet_io::settings::hook_stamp(&plan2);
+    assert_ne!(s1, s2);
+
+    let payload = json!({
+        "session_id": "s-resync-1",
+        "cwd": dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo ok" }
+    });
+    let out = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), Some(&s1));
+    assert!(system_message(&out).contains("hooks updated"), "{out:?}");
+    assert_eq!(ratchet_io::harness::HarnessId::Claude.stamp(&dir).unwrap().as_deref(), Some(s2.as_str()));
+
+    // Simulate manual `ratchet sync` on S1 (e.g. toggling off personal rule or switching branch)
+    // WITHOUT clearing `auto-sync-claude.stamp` (leaving poisoned debounce = S2 while disk = S1).
+    ratchet_io::harness::HarnessId::Claude.sync_in(&dir, &plan1, &bin, &sd).unwrap();
+    assert_eq!(ratchet_io::harness::HarnessId::Claude.stamp(&dir).unwrap().as_deref(), Some(s1.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(state::auto_sync_stamp_path(&sd, "claude")).unwrap().trim(),
+        s2
+    );
+
+    // Rules are still S2; next hook runs with `--stamp S1`. Even though debounce == S2,
+    // on-disk stamp is S1 != S2, so `auto_resync_hooks` MUST re-sync disk to S2!
+    let payload2 = json!({
+        "session_id": "s-resync-2",
+        "cwd": dir,
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "echo ok" }
+    });
+    let out2 = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload2).unwrap(), Some(&s1));
+    assert!(system_message(&out2).contains("hooks updated"), "{out2:?}");
+    assert_eq!(
+        ratchet_io::harness::HarnessId::Claude.stamp(&dir).unwrap().as_deref(),
+        Some(s2.as_str()),
+        "on-disk hooks file must actually be updated to S2 despite stale debounce file"
+    );
+}
+
+#[test]
+fn v013_cp_mv_into_existing_dir_without_trailing_slash_is_blocked() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-write-secrets
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { write: [".env", "secrets/**"] }
+    message: "Do not write {{file}}."
+    tests: { match: [".env", "secrets/foo.txt"], no_match: ["src/a.ts"] }
+"#;
+    let dir = custom_repo("v013-cp-mv-dir", yaml);
+    std::fs::create_dir_all(dir.join("secrets")).unwrap();
+    write(&dir, "foo.txt", "hello\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("secrets"), dir.join("cfg")).unwrap();
+
+    // `cp /tmp/.env .` and `mv /tmp/.env .` -> `.env` is blocked.
+    for cmd in ["cp /tmp/.env .", "mv /tmp/.env .", "cp foo.txt secrets", "mv foo.txt secrets"] {
+        let out = bash(&dir, "s1", cmd);
+        let reason = deny_reason(&out);
+        assert!(reason.contains("no-write-secrets"), "{cmd}: {reason}");
+    }
+    // Symlinked directory without trailing slash (`cp foo.txt cfg` where `cfg -> secrets`).
+    #[cfg(unix)]
+    {
+        let out = bash(&dir, "s1", "cp foo.txt cfg");
+        let reason = deny_reason(&out);
+        assert!(reason.contains("no-write-secrets"), "symlinked dir cp: {reason}");
+    }
+    // Copying into a non-directory path outside protected globs still passes.
+    assert_eq!(bash(&dir, "s1", "cp foo.txt src/copy.txt"), HookOutput::silent());
+}
+
+#[cfg(unix)]
+#[test]
+fn v013_symlink_alias_waiver_parity_and_dual_read_write_and_read_sorting() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-write-env
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { write: [".env"] }
+    message: "Do not write {{file}}."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+  - id: no-read-env-z
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { read: [".env"] }
+    message: "Do not read {{file}} (z)."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+  - id: no-read-env-a
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { read: [".env"] }
+    message: "Do not read {{file}} (a)."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+"#;
+    let dir = custom_repo("v013-alias-dual", yaml);
+    let sd = state_of(&dir);
+    write(&dir, ".env", "SECRET=1\n");
+    std::os::unix::fs::symlink(dir.join(".env"), dir.join("src/alias.txt")).unwrap();
+
+    // Bug #13: `ToolCall::Read` sorts findings deterministically (`no-read-env-a` before `no-read-env-z`).
+    let mut read_call = common(&dir, "s-sort", "PreToolUse");
+    read_call["tool_name"] = json!("Read");
+    read_call["tool_input"] = json!({ "file_path": dir.join("src/alias.txt") });
+    let read_deny = deny_reason(&ratchet_hook::handle(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&read_call).unwrap(),
+        None,
+    ));
+    assert!(
+        read_deny.contains("no-read-env-a"),
+        "ToolCall::Read must sort findings so `no-read-env-a` comes first: {read_deny}"
+    );
+
+    // Bug #8: approving `--write src/alias.txt` allows BOTH Write tool AND Bash `echo x > src/alias.txt`,
+    // while NEVER allowing Read tool or Bash `cat src/alias.txt`.
+    let now = state::now_secs();
+    state::add_waiver(
+        &sd,
+        ratchet_core::types::Waiver {
+            rule_id: None,
+            subject: "src/alias.txt".into(),
+            tool_kind: "write".into(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 2,
+        },
+    )
+    .unwrap();
+    // Write waiver must NOT allow Read or Bash cat.
+    assert!(deny_reason(&ratchet_hook::handle(
+        HookEventName::PreToolUse,
+        &serde_json::to_vec(&read_call).unwrap(),
+        None,
+    ))
+    .contains("no-read-env-a"));
+    assert!(deny_reason(&bash(&dir, "s-sort", "cat src/alias.txt")).contains("no-read-env-a"));
+    // Write waiver DOES allow Bash `echo x > src/alias.txt` and Write tool `src/alias.txt`.
+    let bash_write_ok = bash(&dir, "s-sort", "echo x > src/alias.txt");
+    assert!(system_message(&bash_write_ok).contains("allowed once via approval"), "{bash_write_ok:?}");
+    let mut write_call = common(&dir, "s-sort", "PreToolUse");
+    write_call["tool_name"] = json!("Write");
+    write_call["tool_input"] = json!({ "file_path": dir.join("src/alias.txt"), "content": "ok" });
+    let write_tool_ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&write_call).unwrap(), None);
+    assert!(system_message(&write_tool_ok).contains("allowed once via approval"), "{write_tool_ok:?}");
+
+    // Read waiver on `src/alias.txt` allows BOTH `Read src/alias.txt` AND `cat src/alias.txt`,
+    // while NEVER allowing `echo x > src/alias.txt`.
+    state::add_waiver(
+        &sd,
+        ratchet_core::types::Waiver {
+            rule_id: None,
+            subject: "src/alias.txt".into(),
+            tool_kind: "read".into(),
+            created_at: now,
+            expires_at: now + 120,
+            remaining: 2,
+        },
+    )
+    .unwrap();
+    assert!(deny_reason(&bash(&dir, "s-sort", "echo x > src/alias.txt")).contains("no-write-env"));
+    let read_tool_ok = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&read_call).unwrap(), None);
+    assert!(system_message(&read_tool_ok).contains("allowed once via approval"), "{read_tool_ok:?}");
+    let bash_read_ok = bash(&dir, "s-sort", "cat src/alias.txt");
+    assert!(system_message(&bash_read_ok).contains("allowed once via approval"), "{bash_read_ok:?}");
+
+    // Bug #11: `sed -i 's/a/b/' .env` triggers BOTH `when: read` and `when: write` rules in one call;
+    // `state::last_blocked_call` returns BOTH `(subject=".env", tool_kind="read")` and `(subject=".env", tool_kind="write")`.
+    let sed_deny = bash(&dir, "s-sed", "sed -i 's/a/b/' .env");
+    assert!(!deny_reason(&sed_deny).is_empty());
+    let last = state::last_blocked_call(&sd).unwrap().unwrap();
+    let kinds: Vec<&str> = last.targets.iter().map(|t| t.tool_kind.as_str()).collect();
+    assert!(kinds.contains(&"read") && kinds.contains(&"write"), "expected both read & write targets: {last:?}");
+    for t in &last.targets {
+        state::add_waiver(
+            &sd,
+            ratchet_core::types::Waiver {
+                rule_id: t.rule_id.clone(),
+                subject: t.subject.clone(),
+                tool_kind: t.tool_kind.clone(),
+                created_at: now,
+                expires_at: now + 120,
+                remaining: 1,
+            },
+        )
+        .unwrap();
+    }
+    let sed_ok = bash(&dir, "s-sed", "sed -i 's/a/b/' .env");
+    assert!(system_message(&sed_ok).contains("allowed once via approval"), "{sed_ok:?}");
+
+    // Separate adjacent calls (Write .env, then Read .env within the same second) must ONLY record `read`.
+    let _ = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&write_call).unwrap(), None);
+    let _ = ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&read_call).unwrap(), None);
+    let last_read = state::last_blocked_call(&sd).unwrap().unwrap();
+    assert_eq!(last_read.targets.len(), 1, "{last_read:?}");
+    assert_eq!(last_read.targets[0].tool_kind, "read");
+}

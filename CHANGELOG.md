@@ -4,11 +4,24 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-01
+
 ### Added
-- **Japanese guidance.** `ratchet lint` (W102), `ratchet init` and the `never_run` template now find rules written in Japanese, which the English word lists missed entirely. Sentences end at `。！？`; a sentence whose last character is kana or kanji, and which has hiragana or no English words, is read for absolutes (`必ず`, `禁止`, `〜てはいけない`), prohibitive endings (`〜しない`, `〜しないこと`, `〜するな`), `〜せず、〜する`, bold instructions and prohibitions in asides, while descriptive negatives (`できない`, `動作しない`), partial negation (`必ずしも〜とは限らない`), guesses, hearsay, the past, and negated, quoted, conditional and hedged markers are left out. `never_run` takes a negation only where the sentence ends or a prohibitive form follows, so `使わない理由` and `使わないわけにはいかない` make no rule. See "Japanese" under W102 in `docs/SKILL-FORMAT.md`.
+- **Japanese guidance support (#7)**: `ratchet lint` (W102), `ratchet init`, and the `never_run` template now detect rules written in Japanese (`ratchet-syntax/src/ja.rs`), handling Japanese sentence boundaries (`。！？`), ending-based language selection for mixed JA/EN lines, modality/scope/volition filters, and double-negative obligations.
+- **Self-correction rate in `ratchet status` and `ratchet audit`**: surfaces how often blocks lead to a clean retry (`self_correction_rate`, `direct_self_correction_rate`, `direct_self_corrected`, `blocks_evaluated`, `unresolved_blocks`) in both text (`Recovery: ...`) and `--json`, excluding human `ratchet approve` waivers from inflating or penalizing the agent's rate.
+- **Homebrew tap, `cargo binstall`, and crates.io packaging metadata**: added `[package.metadata.binstall]` to `ratchet-cli`, Homebrew tap formula automation (`brew install itsthecsguy/tap/ratchet`), and crates.io publish metadata (`ratchet-cli` / `ratchet-rules-core`) so users do not need `curl | sh`.
+- **Team-shared Claude Code hooks (`ratchet sync --shared`)**: writes portable hooks to `.claude/settings.json` wrapped in a graceful POSIX fallback (`sh -c 'command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }; exec ratchet "$@"' _ ...`) so teams can commit hooks to git without breaking teammates who do not have `ratchet` installed yet, while preserving existing settings and non-Ratchet hooks.
+- **`ratchet approve --read <PATH>` and `--tool <NAME>`**: explicit one-shot approval flags matching `ratchet try` (`--write`, `--read`, `--tool`), with clean conflict validation instead of misparsing flags as shell commands.
+- **Windows / PowerShell & CLI shell hardening**: case-insensitive `.exe`/`.cmd`/`.bat` launcher normalization (including Windows drive paths), unwrapping of `cmd /c`, `powershell`/`pwsh -Command`/`-c`, `Invoke-Expression`, and `wsl`, PowerShell write/read target extraction (`Set-Content`, `Out-File`, `Add-Content`, `Get-Content`), skipping `git` global flags (`-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`, etc.) before subcommands, and `rm` split/long flag equivalence (`rm -r -f`, `rm --recursive --force`).
 
 ### Fixed
-- `never_run` no longer panics on an empty quoted command (``Never use ` `.``).
+- **`never_run` panic on empty backticks**: guidance lines like ``Never use ` `.`` no longer panic during rule extraction.
+- **Anti-self-tamper and shell bypasses**: closed `env - <cmd>`, `xargs ratchet` / `xargs -I{} ratchet {}`, `ratchet.exe`, and order-independent / `RATCHET_BIN` / `sync --bin` opaque self-tamper bypasses.
+- **`cp`/`mv` into existing directories without a trailing `/`**: `cp /tmp/.env .`, `mv /tmp/.env .`, and `cp foo.txt secrets` (when `secrets/` exists on disk) now expand and judge `dest/basename(src)` in both `PreToolUse` and `ratchet try`.
+- **Hook auto-resync debounce poisoning**: `auto_resync_hooks` verifies the on-disk hooks stamp before trusting `auto-sync-<harness>.stamp`, and `ratchet sync` / `off` / `uninstall` update or clear the debounce stamp.
+- **Nested skill/rule and personal external-source cache invalidation**: `plan.cache.json` now records directory stamps for nested `.agent/skills`, `.claude/skills`, `.agents/skills`, and nested `rules/` directories, plus external `from.source` files in personal `kind:` blocks.
+- **Symlink alias, subdirectory, `ratchet try`, and dual `sed -i` approval parity**: `ratchet approve --write`/`--read` normalizes relative paths from `cwd`; `PreToolUse` and `ratchet try` both match symlink alias waivers across `Write`, `Read`, and `Bash` while keeping reads and writes strictly isolated; and bare `ratchet approve` after a dual read+write block (`sed -i`) waives all blocked kinds from that single call without merging separate adjacent calls.
+- **`ratchet audit --json` `configured` flag**, **`ToolCall::Read` finding sort order**, **Windows backslash paths in `is_skill_md_path`**, and **CI/CLI integration test watchdog flakes** (`RATCHET_DEADLINE_SCALE=20` in `.github/workflows/ci.yml` and all CLI test helpers).
 
 ## [0.1.2] - 2026-11-30
 

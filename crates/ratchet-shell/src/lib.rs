@@ -13,6 +13,7 @@
 //! being guessed.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
 
 pub use ratchet_core::types::{Operator, SimpleCommand};
@@ -192,9 +193,34 @@ pub fn split_words(s: &str) -> Vec<String> {
     words
 }
 
-/// Basename of a program word: the part after the last `/`.
+/// Basename of a path or program word: the part after the last `/` or `\`.
 pub fn basename(program: &str) -> &str {
-    program.rsplit('/').next().unwrap_or(program)
+    program.rsplit(['/', '\\']).next().unwrap_or(program)
+}
+
+/// Normalizes a program word to its executable name: takes the basename
+/// (after `/` or `\`) and strips a trailing `.exe`, `.cmd`, or `.bat`
+/// extension case-insensitively (when a non-empty stem precedes it),
+/// lowercasing the stem when a Windows extension was stripped.
+pub fn normalize_program(raw: &str) -> Cow<'_, str> {
+    let base = basename(raw);
+    if base.len() > 4 {
+        let split = base.len() - 4;
+        if base.is_char_boundary(split) {
+            let (stem, ext) = base.split_at(split);
+            if ext.eq_ignore_ascii_case(".exe")
+                || ext.eq_ignore_ascii_case(".cmd")
+                || ext.eq_ignore_ascii_case(".bat")
+            {
+                return if stem.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Owned(stem.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(stem)
+                };
+            }
+        }
+    }
+    Cow::Borrowed(base)
 }
 
 fn lossy(bytes: Vec<u8>) -> String {
@@ -756,14 +782,23 @@ impl<'a> Tokenizer<'a> {
                     }
                     self.toks.push(Tok::Op(Operator::Seq));
                 }
-                b'\\' => match next {
-                    Some(b'\n') => self.i += 2,
-                    Some(_) => {
-                        self.lit(self.i + 1, self.i + 2);
-                        self.i += 2;
+                b'\\' => {
+                    let in_win_drive = self.w.as_ref().is_some_and(|w| {
+                        w.bytes.len() >= 2 && w.bytes[0].is_ascii_alphabetic() && w.bytes[1] == b':'
+                    });
+                    match next {
+                        Some(b'\n') => self.i += 2,
+                        Some(n) if in_win_drive && !matches!(n, b' ' | b'\t' | b'\r' | b'\'' | b'"') => {
+                            self.word().bytes.push(b'\\');
+                            self.i += 1;
+                        }
+                        Some(_) => {
+                            self.lit(self.i + 1, self.i + 2);
+                            self.i += 2;
+                        }
+                        None => self.i += 1,
                     }
-                    None => self.i += 1,
-                },
+                }
                 b'\'' => self.single_quote(),
                 b'"' => self.double_quote(),
                 b'$' => self.dollar(false),
@@ -1449,8 +1484,9 @@ impl Frame {
             }
             emitted += 1;
             let w0 = &words[a];
-            let program = basename(&w0.text).to_owned();
-            if w0.dynamic && (program.is_empty() || w0.text.len() - program.len() < w0.last_dyn_end) {
+            let base = basename(&w0.text);
+            let program = normalize_program(&w0.text).into_owned();
+            if w0.dynamic && (base.is_empty() || w0.text.len() - base.len() < w0.last_dyn_end) {
                 opaque.insert(Opaque::DynamicProgram);
             }
             if emitted == 1 && program == "export" {
@@ -1640,7 +1676,193 @@ fn extract_positional_targets(
     }
 }
 
+fn parse_cp_mv_args(args: &[String]) -> (Option<&str>, Vec<&str>) {
+    let mut after_dd = false;
+    let mut target_dir: Option<&str> = None;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_dd {
+            if arg == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                target_dir = Some(dir);
+                i += 1;
+                continue;
+            }
+            if arg == "--target-directory" || arg == "-t" {
+                if let Some(dir) = args.get(i + 1) {
+                    target_dir = Some(dir.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += if !arg.contains('=') && arg == "--suffix" { 2 } else { 1 };
+                continue;
+            }
+            if arg.len() > 1 && arg.starts_with('-') {
+                let cluster = &arg[1..];
+                if let Some(pos) = cluster.find('t') {
+                    let rest = &cluster[pos + 1..];
+                    if rest.is_empty() {
+                        if let Some(dir) = args.get(i + 1) {
+                            target_dir = Some(dir.as_str());
+                        }
+                        i += 2;
+                    } else {
+                        target_dir = Some(rest);
+                        i += 1;
+                    }
+                    continue;
+                }
+                let takes_s = cluster.chars().position(|c| c == 'S');
+                let last = cluster.chars().count().saturating_sub(1);
+                i += if takes_s == Some(last) { 2 } else { 1 };
+                continue;
+            }
+        }
+        positionals.push(arg);
+        i += 1;
+    }
+    (target_dir, positionals)
+}
+
+fn is_explicit_dir_dest(dest: &str) -> bool {
+    dest.ends_with('/')
+        || dest.ends_with('\\')
+        || matches!(dest, "." | "..")
+        || dest.ends_with("/.")
+        || dest.ends_with("/..")
+        || dest.ends_with("\\.")
+        || dest.ends_with("\\..")
+}
+
+fn join_dir_dest(dir: &str, name: &str) -> String {
+    let prefix = dir.trim_end_matches(['/', '\\']);
+    if prefix.is_empty() {
+        if dir.starts_with('/') {
+            format!("/{name}")
+        } else {
+            name.to_owned()
+        }
+    } else if prefix == "." {
+        name.to_owned()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// Returns `(dest, src)` pairs for a `cp`/`mv` command that has a single
+/// source and an ambiguous destination (no `-t`/`--target-directory`, no
+/// trailing path separator, and not `.` or `..`). Callers with filesystem
+/// access can check whether `dest` is an existing directory and also judge
+/// `dest/basename(src)`.
+pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
+    if !matches!(cmd.program.as_str(), "cp" | "mv") {
+        return Vec::new();
+    }
+    let (target_dir, positionals) = parse_cp_mv_args(&cmd.args);
+    if target_dir.is_some() {
+        return Vec::new();
+    }
+    if let Some((&dest, sources)) = positionals.split_last() {
+        if sources.len() == 1 && !is_explicit_dir_dest(dest) {
+            return vec![(dest, sources[0])];
+        }
+    }
+    Vec::new()
+}
+
+/// Expands ambiguous single-source `cp`/`mv` destinations that resolve to an
+/// existing directory on disk (`is_dir(dest)` is true), appending
+/// `dest/basename(src)` to each matching command's `write_targets`.
+pub fn expand_copy_move_dir_targets(commands: &mut [SimpleCommand], is_dir: impl Fn(&str) -> bool) {
+    for cmd in commands {
+        let extras: Vec<String> = copy_move_pairs(cmd)
+            .into_iter()
+            .filter(|(dest, _)| is_dir(dest))
+            .filter_map(|(dest, src)| {
+                let name = basename(src);
+                (!name.is_empty()).then(|| join_dir_dest(dest, name))
+            })
+            .collect();
+        for target in extras {
+            push_write_target(&mut cmd.write_targets, target);
+        }
+    }
+}
+
+fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
+    let mut explicit_path = false;
+    let mut first_pos: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            if first_pos.is_none() {
+                first_pos = args.get(i + 1).map(String::as_str);
+            }
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            let (flag, attached) = match rest.split_once(':') {
+                Some((f, v)) => (f, Some(v)),
+                None => (rest, None),
+            };
+            if flag.eq_ignore_ascii_case("path")
+                || flag.eq_ignore_ascii_case("literalpath")
+                || flag.eq_ignore_ascii_case("filepath")
+            {
+                explicit_path = true;
+                if let Some(val) = attached {
+                    push_write_target(out, val.to_owned());
+                } else if let Some(val) = args.get(i + 1) {
+                    push_write_target(out, val.clone());
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            let takes_val = attached.is_none()
+                && (flag.eq_ignore_ascii_case("value")
+                    || flag.eq_ignore_ascii_case("encoding")
+                    || flag.eq_ignore_ascii_case("filter")
+                    || flag.eq_ignore_ascii_case("include")
+                    || flag.eq_ignore_ascii_case("exclude")
+                    || flag.eq_ignore_ascii_case("credential")
+                    || flag.eq_ignore_ascii_case("delimiter")
+                    || flag.eq_ignore_ascii_case("stream")
+                    || flag.eq_ignore_ascii_case("width")
+                    || flag.eq_ignore_ascii_case("inputobject"));
+            i += if takes_val { 2 } else { 1 };
+            continue;
+        }
+        if first_pos.is_none() {
+            first_pos = Some(arg);
+        }
+        i += 1;
+    }
+    if !explicit_path {
+        if let Some(p) = first_pos {
+            push_write_target(out, p.to_owned());
+        }
+    }
+}
+
 fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+    if program.eq_ignore_ascii_case("set-content")
+        || program.eq_ignore_ascii_case("out-file")
+        || program.eq_ignore_ascii_case("add-content")
+    {
+        extract_ps_write_targets(args, out);
+        return;
+    }
     match program {
         "tee" => extract_positional_targets(args, "", &[], out),
         "rm" | "unlink" => extract_positional_targets(args, "", &[], out),
@@ -1654,75 +1876,18 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             }
         }
         "cp" | "mv" => {
-            let mut after_dd = false;
-            let mut target_dir: Option<&str> = None;
-            let mut positionals: Vec<&str> = Vec::new();
-            let mut i = 0;
-            while i < args.len() {
-                let arg = args[i].as_str();
-                if !after_dd {
-                    if arg == "--" {
-                        after_dd = true;
-                        i += 1;
-                        continue;
-                    }
-                    if let Some(dir) = arg.strip_prefix("--target-directory=") {
-                        target_dir = Some(dir);
-                        i += 1;
-                        continue;
-                    }
-                    if arg == "--target-directory" || arg == "-t" {
-                        if let Some(dir) = args.get(i + 1) {
-                            target_dir = Some(dir.as_str());
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    if arg.starts_with("--") {
-                        i += if !arg.contains('=') && arg == "--suffix" { 2 } else { 1 };
-                        continue;
-                    }
-                    if arg.len() > 1 && arg.starts_with('-') {
-                        let cluster = &arg[1..];
-                        if let Some(pos) = cluster.find('t') {
-                            let rest = &cluster[pos + 1..];
-                            if rest.is_empty() {
-                                if let Some(dir) = args.get(i + 1) {
-                                    target_dir = Some(dir.as_str());
-                                }
-                                i += 2;
-                            } else {
-                                target_dir = Some(rest);
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        let takes_s = cluster.chars().position(|c| c == 'S');
-                        let last = cluster.chars().count().saturating_sub(1);
-                        i += if takes_s == Some(last) { 2 } else { 1 };
-                        continue;
-                    }
-                }
-                positionals.push(arg);
-                i += 1;
-            }
+            let (target_dir, positionals) = parse_cp_mv_args(args);
             if let Some(dir) = target_dir {
                 if positionals.is_empty() {
                     push_write_target(out, dir.to_owned());
                 } else {
-                    let prefix = dir.trim_end_matches('/');
                     for src in positionals {
                         if program == "mv" {
                             push_write_target(out, src.to_owned());
                         }
                         let name = basename(src);
                         if !name.is_empty() {
-                            let dest = if prefix.is_empty() || prefix == "." {
-                                name.to_owned()
-                            } else {
-                                format!("{prefix}/{name}")
-                            };
-                            push_write_target(out, dest);
+                            push_write_target(out, join_dir_dest(dir, name));
                         }
                     }
                 }
@@ -1733,17 +1898,11 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                             push_write_target(out, src.to_owned());
                         }
                     }
-                    if dest.ends_with('/') || sources.len() > 1 {
-                        let prefix = dest.trim_end_matches('/');
+                    if is_explicit_dir_dest(dest) || sources.len() > 1 {
                         for &src in sources {
                             let name = basename(src);
                             if !name.is_empty() {
-                                let target = if prefix.is_empty() || prefix == "." {
-                                    name.to_owned()
-                                } else {
-                                    format!("{prefix}/{name}")
-                                };
-                                push_write_target(out, target);
+                                push_write_target(out, join_dir_dest(dest, name));
                             }
                         }
                     }
@@ -1902,6 +2061,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("time", "fo", &["--format", "--output"], 0, false),
     launcher("timeout", "sk", &["--signal", "--kill-after"], 1, false),
     launcher("watch", "nd", &["--interval"], 0, false),
+    launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
     launcher(
         "xargs",
         "IEnPLsda",
@@ -1914,6 +2074,15 @@ const LAUNCHERS: &[Launcher] = &[
 fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     if SHELLS.contains(&program) {
         return shell_script(args);
+    }
+    if program.eq_ignore_ascii_case("cmd") {
+        return cmd_script(args);
+    }
+    if program.eq_ignore_ascii_case("powershell") || program.eq_ignore_ascii_case("pwsh") {
+        return powershell_script(args);
+    }
+    if program.eq_ignore_ascii_case("invoke-expression") {
+        return invoke_expression_script(args);
     }
     match program {
         "eval" => {
@@ -1944,7 +2113,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         }
         _ => {}
     }
-    let Some(l) = LAUNCHERS.iter().find(|l| l.name == program) else {
+    let Some(l) = LAUNCHERS.iter().find(|l| l.name == program || (l.name == "wsl" && program.eq_ignore_ascii_case("wsl"))) else {
         return Unwrap::None;
     };
     let mut env = Vec::new();
@@ -1968,6 +2137,11 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
                 return env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]);
             }
             i += if !t.contains('=') && l.val_long.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        if program == "env" && t == "-" {
+            // POSIX/GNU `env - <cmd>` is a synonym for `env -i <cmd>`.
+            i += 1;
             continue;
         }
         if t.len() > 1 && t.starts_with('-') {
@@ -1995,6 +2169,140 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         Unwrap::Wrapped(vec![(i, args.len(), env)])
     } else {
         Unwrap::None
+    }
+}
+
+/// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags).
+fn cmd_script(args: &[Word]) -> Unwrap {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k") {
+            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
+            return if rest.is_empty() {
+                Unwrap::None
+            } else {
+                Unwrap::Script { script: rest.join(" "), pipefail: false }
+            };
+        }
+        if t.starts_with('/') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Unwrap::None
+}
+
+fn is_ps_command_flag(flag: &str) -> bool {
+    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case("c")
+        || rest.eq_ignore_ascii_case("cmd")
+        || (rest.len() >= 3 && "command".starts_with(&rest.to_ascii_lowercase()))
+}
+
+fn is_ps_value_flag(flag: &str) -> bool {
+    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "executionpolicy"
+            | "ep"
+            | "windowstyle"
+            | "w"
+            | "workingdirectory"
+            | "wd"
+            | "inputformat"
+            | "if"
+            | "outputformat"
+            | "of"
+            | "configurationname"
+            | "custompipename"
+            | "settingsfile"
+            | "version"
+            | "v"
+            | "psconsolefile"
+    )
+}
+
+/// `powershell -Command <script>` / `pwsh -c <script>` (case-insensitive).
+fn powershell_script(args: &[Word]) -> Unwrap {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            break;
+        }
+        if let Some((flag, attached)) = t.split_once(':') {
+            if is_ps_command_flag(flag) {
+                let mut parts: Vec<&str> = Vec::new();
+                if !attached.is_empty() {
+                    parts.push(attached);
+                }
+                parts.extend(args[i + 1..].iter().map(|w| w.text.as_str()));
+                return if parts.is_empty() {
+                    Unwrap::None
+                } else {
+                    Unwrap::Script { script: parts.join(" "), pipefail: false }
+                };
+            }
+            i += 1;
+            continue;
+        }
+        if is_ps_command_flag(t) {
+            let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
+            if rest.as_slice() == ["-"] {
+                return Unwrap::Stdin { pipefail: false };
+            }
+            return if rest.is_empty() {
+                Unwrap::None
+            } else {
+                Unwrap::Script { script: rest.join(" "), pipefail: false }
+            };
+        }
+        if t.starts_with('-') || t.starts_with('/') {
+            let lower = t[1..].to_ascii_lowercase();
+            if matches!(lower.as_str(), "file" | "f") {
+                return Unwrap::None;
+            }
+            i += if is_ps_value_flag(t) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    Unwrap::None
+}
+
+/// `Invoke-Expression <script>` / `Invoke-Expression -Command <script>`.
+fn invoke_expression_script(args: &[Word]) -> Unwrap {
+    let mut i = 0;
+    if let Some(first) = args.first() {
+        if let Some((flag, attached)) = first.text.split_once(':') {
+            if is_ps_command_flag(flag) {
+                let mut parts: Vec<&str> = Vec::new();
+                if !attached.is_empty() {
+                    parts.push(attached);
+                }
+                parts.extend(args[1..].iter().map(|w| w.text.as_str()));
+                return if parts.is_empty() {
+                    Unwrap::None
+                } else {
+                    Unwrap::Script { script: parts.join(" "), pipefail: false }
+                };
+            }
+        } else if is_ps_command_flag(&first.text) {
+            i = 1;
+        }
+    }
+    let rest: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
+    if rest.is_empty() {
+        Unwrap::None
+    } else {
+        Unwrap::Script { script: rest.join(" "), pipefail: false }
     }
 }
 

@@ -2242,6 +2242,22 @@ mod tests {
     }
 
     #[test]
+    fn never_run_ignores_empty_backticks_without_panicking() {
+        let tc = pnpm();
+        let p = propose(
+            &[
+                sentence(1, "Never use ` `."),
+                sentence(2, "Never run `   ` or `\t`."),
+                sentence(3, "Never `   `."),
+                sentence(4, "Never run ` ` or `git reset --hard`."),
+            ],
+            &tc,
+        );
+        let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
+        assert_eq!(ids, ["no-git-reset-hard"]);
+    }
+
+    #[test]
     fn false_positive_guards() {
         let tc = pnpm();
         // Positive polarity "Prefer focused tests" must not trigger no-skipped-tests.

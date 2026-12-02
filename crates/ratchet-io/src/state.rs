@@ -26,10 +26,12 @@ use ratchet_core::types::{
     BREAKER_DISABLE_SESSIONS, BREAKER_THRESHOLD, MAX_APPEND_BYTES,
 };
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 const EVENTS_FILE: &str = "events.jsonl";
 const EVENTS_ROTATED_FILE: &str = "events.jsonl.1";
 const OVERRIDES_FILE: &str = "overrides.json";
+const LAST_BLOCKED_FILE: &str = "last-blocked.json";
 const DISABLED_FILE: &str = "disabled";
 const SESSIONS_DIR: &str = "sessions";
 /// Log files larger than this are not read (they are append-only and tiny
@@ -257,8 +259,27 @@ pub fn clear_pending_deny_if_empty(state_dir: &Path, session_id: &str, session: 
 /// Loads and folds a session file (`SessionState::from_entries`). A missing
 /// file gives the default state (no record).
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState> {
+    load_session_since(state_dir, session_id, None)
+}
+
+/// Loads and folds a session file, optionally filtering recovery entries
+/// (`Deny`, `SelfCorrected`, `Approved`) to `ts >= min_ts`.
+pub fn load_session_since(
+    state_dir: &Path,
+    session_id: &str,
+    min_ts: Option<u64>,
+) -> Result<SessionState> {
     let entries: Vec<SessionEntry> = read_lines(&session_file(state_dir, session_id, "jsonl"))?;
-    Ok(SessionState::from_entries(entries))
+    let Some(cutoff) = min_ts else {
+        return Ok(SessionState::from_entries(entries));
+    };
+    let filtered = entries.into_iter().filter(|e| match e {
+        SessionEntry::Deny { ts, .. }
+        | SessionEntry::SelfCorrected { ts, .. }
+        | SessionEntry::Approved { ts, .. } => *ts >= cutoff,
+        _ => true,
+    });
+    Ok(SessionState::from_entries(filtered))
 }
 
 /// Records one PreToolUse enforce deny in `sessions/<session-id>.jsonl` and
@@ -747,6 +768,128 @@ pub fn consume_waiver_batch(
     .unwrap_or(false)
 }
 
+/// One distinct `(subject, tool_kind)` target blocked by a single `PreToolUse`
+/// call (e.g. both `(".env", "read")` and `(".env", "write")` for `sed -i`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedTarget {
+    /// Specific rule id when only one rule blocked this `(subject, tool_kind)`,
+    /// or `None` when multiple rules blocked it in the same call.
+    pub rule_id: Option<String>,
+    /// Normalized blocked subject (command text or repo-relative path).
+    pub subject: String,
+    /// Approval kind (`"bash"`, `"write"`, `"read"`, `"tool"`), or `""` when unknown.
+    pub tool_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct LastBlockedRecord {
+    ts: u64,
+    session_id: String,
+    #[serde(default)]
+    tool_use_id: Option<String>,
+    #[serde(default)]
+    last_rule: Option<String>,
+    last_detail: String,
+    rules: Vec<String>,
+    targets: Vec<BlockedTarget>,
+}
+
+/// Records the exact `(rule_id, subject, tool_kind)` tuples blocked by a single
+/// `PreToolUse` call so bare `ratchet approve` waives every kind that fired on
+/// that call (such as both `read` and `write` for `sed -i 's/a/b/' .env`)
+/// without ever bleeding into a separate adjacent call of another kind.
+///
+/// When `tool_use_id` matches an existing record for the same session (sibling
+/// filtered handlers for one tool call), new items are merged into it.
+pub fn record_last_blocked(
+    state_dir: &Path,
+    session_id: &str,
+    tool_use_id: Option<&str>,
+    ts: u64,
+    last_rule: Option<&str>,
+    last_detail: &str,
+    items: &[(&str, &str, &str)],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let tid = tool_use_id.filter(|s| !s.is_empty()).map(str::to_owned);
+    let path = state_dir.join(LAST_BLOCKED_FILE);
+
+    let mut rules: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // `(subject, tool_kind, rule_ids, already_multiple)` in first-seen order.
+    let mut grouped: Vec<(String, String, std::collections::BTreeSet<String>, bool)> = Vec::new();
+
+    if let Some(ref cur_tid) = tid {
+        if let Ok(bytes) = fs::read(&path) {
+            if let Ok(prev) = serde_json::from_slice::<LastBlockedRecord>(&bytes) {
+                if prev.session_id == session_id && prev.tool_use_id.as_deref() == Some(cur_tid.as_str()) {
+                    for r in prev.rules {
+                        rules.insert(r);
+                    }
+                    for t in prev.targets {
+                        let mut set = std::collections::BTreeSet::new();
+                        let multi = match t.rule_id {
+                            Some(r) => {
+                                set.insert(r);
+                                false
+                            }
+                            None => true,
+                        };
+                        grouped.push((t.subject, t.tool_kind, set, multi));
+                    }
+                }
+            }
+        }
+    }
+
+    for &(rule_id, subject, tool_kind) in items {
+        let norm = normalize_deny_subject(subject);
+        if norm.is_empty() {
+            continue;
+        }
+        if !rule_id.is_empty() {
+            rules.insert(rule_id.to_owned());
+        }
+        if let Some((_, _, set, _)) = grouped.iter_mut().find(|(s, k, _, _)| s == &norm && k == tool_kind) {
+            if !rule_id.is_empty() {
+                set.insert(rule_id.to_owned());
+            }
+        } else {
+            let mut set = std::collections::BTreeSet::new();
+            if !rule_id.is_empty() {
+                set.insert(rule_id.to_owned());
+            }
+            grouped.push((norm, tool_kind.to_owned(), set, false));
+        }
+    }
+
+    if grouped.is_empty() {
+        return Ok(());
+    }
+
+    let targets: Vec<BlockedTarget> = grouped
+        .into_iter()
+        .map(|(subject, tool_kind, set, multi)| BlockedTarget {
+            rule_id: if multi || set.len() > 1 { None } else { set.into_iter().next() },
+            subject,
+            tool_kind,
+        })
+        .collect();
+
+    let rec = LastBlockedRecord {
+        ts,
+        session_id: session_id.to_owned(),
+        tool_use_id: tid,
+        last_rule: last_rule.map(str::to_owned),
+        last_detail: last_detail.to_owned(),
+        rules: rules.into_iter().collect(),
+        targets,
+    };
+    let bytes = serde_json::to_vec(&rec)?;
+    write_atomic(&path, &bytes)
+}
+
 /// Returns `(rule_id, detail)` of the most recent blocked or approval-required
 /// `PreToolUse` event in `events.jsonl`. When multiple rules blocked the exact
 /// same `(session_id, detail)` at the same time (within 1s), returns `rule_id: None`
@@ -768,10 +911,15 @@ pub struct LastBlocked {
     /// same subject within the same second (a write, then a read of one
     /// file) adds its rules to `rules`; this one says which call came last.
     pub last_rule: Option<String>,
+    /// Distinct `(subject, tool_kind)` targets blocked on that exact single
+    /// `PreToolUse` call (e.g. both `read` and `write` for `sed -i`), populated
+    /// from `last-blocked.json` when it matches the latest event. Empty on
+    /// legacy `events.jsonl`-only fallback.
+    pub targets: Vec<BlockedTarget>,
 }
 
-/// The most recent `PreToolUse` violation or ask, with every rule that
-/// blocked the same subject in the same call.
+/// The most recent `PreToolUse` violation or ask, with every rule (and exact
+/// per-call `(subject, tool_kind)` targets when recorded) that blocked it.
 pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
     let events = read_events(state_dir)?;
     let Some(last) = events.iter().rev().find(|e| {
@@ -782,6 +930,30 @@ pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
         return Ok(None);
     };
     let last_norm = normalize_deny_subject(&last.detail);
+    if let Ok(bytes) = fs::read(state_dir.join(LAST_BLOCKED_FILE)) {
+        if let Ok(rec) = serde_json::from_slice::<LastBlockedRecord>(&bytes) {
+            if !rec.targets.is_empty()
+                && rec.session_id == last.session_id
+                && rec.last_rule == last.rule_id
+                && normalize_deny_subject(&rec.last_detail) == last_norm
+                && last.ts.abs_diff(rec.ts) <= 1
+            {
+                let rule_id = if rec.rules.len() > 1 {
+                    None
+                } else {
+                    rec.rules.first().cloned().or_else(|| last.rule_id.clone())
+                };
+                let detail = rec.targets.first().map(|t| t.subject.clone()).unwrap_or_else(|| last.detail.clone());
+                return Ok(Some(LastBlocked {
+                    rule_id,
+                    detail,
+                    rules: rec.rules,
+                    last_rule: rec.last_rule.or_else(|| last.rule_id.clone()),
+                    targets: rec.targets,
+                }));
+            }
+        }
+    }
     let distinct_rules: std::collections::BTreeSet<&str> = events
         .iter()
         .rev()
@@ -800,7 +972,23 @@ pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
         detail: last.detail.clone(),
         rules: distinct_rules.into_iter().map(str::to_owned).collect(),
         last_rule: last.rule_id.clone(),
+        targets: Vec::new(),
     }))
+}
+
+/// Path to the per-harness hook auto-resync debounce stamp file.
+pub fn auto_sync_stamp_path(state_dir: &Path, harness: &str) -> PathBuf {
+    state_dir.join(format!("auto-sync-{harness}.stamp"))
+}
+
+/// Updates the per-harness auto-resync debounce stamp (best effort).
+pub fn set_auto_sync_stamp(state_dir: &Path, harness: &str, stamp: &str) {
+    let _ = write_atomic(&auto_sync_stamp_path(state_dir, harness), stamp.as_bytes());
+}
+
+/// Removes the per-harness auto-resync debounce stamp (best effort).
+pub fn clear_auto_sync_stamp(state_dir: &Path, harness: &str) {
+    let _ = fs::remove_file(auto_sync_stamp_path(state_dir, harness));
 }
 
 /// Removes the whole state directory (`ratchet uninstall`).
@@ -1122,5 +1310,128 @@ mod tests {
         assert!(has_pending_deny(&dir, "s-read"));
         assert_eq!(record_self_correction_if_pending(&dir, "s-read", "read").unwrap(), 1);
         assert!(!has_pending_deny(&dir, "s-read"));
+    }
+
+    #[test]
+    fn last_blocked_call_tracks_dual_read_write_and_isolates_adjacent_calls() {
+        let dir = temp_dir("state-last-blocked").join("state");
+        let ts = 1_700_000_000;
+
+        // Single call (`sed -i 's/a/b/' .env`) triggers BOTH read and write rules.
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-read-env".into()),
+                detail: ".env".into(),
+            },
+        )
+        .unwrap();
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-write-env".into()),
+                detail: ".env".into(),
+            },
+        )
+        .unwrap();
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-sed"),
+            ts,
+            Some("no-write-env"),
+            ".env",
+            &[("no-read-env", ".env", "read"), ("no-write-env", ".env", "write")],
+        )
+        .unwrap();
+
+        let last = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(last.rule_id, None);
+        assert_eq!(last.detail, ".env");
+        assert_eq!(last.rules, vec!["no-read-env".to_string(), "no-write-env".to_string()]);
+        assert_eq!(
+            last.targets,
+            vec![
+                BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() },
+                BlockedTarget { rule_id: Some("no-write-env".into()), subject: ".env".into(), tool_kind: "write".into() },
+            ]
+        );
+
+        // Parallel sibling handler for the SAME `tool_use_id` merges its rule in.
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-sed"),
+            ts,
+            Some("no-write-env"),
+            ".env",
+            &[("no-write-env-2", ".env", "write")],
+        )
+        .unwrap();
+        let merged = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(
+            merged.targets,
+            vec![
+                BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() },
+                BlockedTarget { rule_id: None, subject: ".env".into(), tool_kind: "write".into() },
+            ]
+        );
+
+        // A separate adjacent call within the SAME second (Read .env after Write .env)
+        // overwrites `last-blocked.json` so read and write never bleed together.
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-read-env".into()),
+                detail: ".env".into(),
+            },
+        )
+        .unwrap();
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-read-only"),
+            ts,
+            Some("no-read-env"),
+            ".env",
+            &[("no-read-env", ".env", "read")],
+        )
+        .unwrap();
+        let only_read = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(only_read.rule_id.as_deref(), Some("no-read-env"));
+        assert_eq!(
+            only_read.targets,
+            vec![BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() }]
+        );
+
+        // Legacy fallback when a newer violation is appended directly to `events.jsonl`.
+        append_event(
+            &dir,
+            &Event {
+                ts: ts + 5,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("pnpm-only".into()),
+                detail: "npm install".into(),
+            },
+        )
+        .unwrap();
+        let legacy = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(legacy.rule_id.as_deref(), Some("pnpm-only"));
+        assert_eq!(legacy.detail, "npm install");
+        assert!(legacy.targets.is_empty());
     }
 }

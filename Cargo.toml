@@ -11,20 +11,21 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
 repository = "https://github.com/itsthecsguy/ratchet"
-publish = false
+homepage = "https://github.com/itsthecsguy/ratchet"
+publish = true
 
 [workspace.dependencies]
-ratchet-core = { path = "crates/ratchet-core" }
-ratchet-shell = { path = "crates/ratchet-shell" }
-ratchet-syntax = { path = "crates/ratchet-syntax" }
-ratchet-io = { path = "crates/ratchet-io" }
-ratchet-hook = { path = "crates/ratchet-hook" }
-ratchet-modeltest = { path = "crates/ratchet-modeltest" }
+ratchet-core = { package = "ratchet-rules-core", version = "0.1.3", path = "crates/ratchet-core" }
+ratchet-shell = { version = "0.1.3", path = "crates/ratchet-shell" }
+ratchet-syntax = { version = "0.1.3", path = "crates/ratchet-syntax" }
+ratchet-io = { version = "0.1.3", path = "crates/ratchet-io" }
+ratchet-hook = { version = "0.1.3", path = "crates/ratchet-hook" }
+ratchet-modeltest = { version = "0.1.3", path = "crates/ratchet-modeltest" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
@@ -45,17 +46,17 @@ strip = true
 panic = "unwind"
 debug = false
 
-[profile.release.package.ratchet-core]
-opt-level = 3
-
-[profile.release.package.ratchet-shell]
-opt-level = 3
-
-[profile.release.package.ratchet-hook]
+[profile.release.package.ratchet-rules-core]
 opt-level = "s"
 
+[profile.release.package.ratchet-shell]
+opt-level = "s"
+
+[profile.release.package.ratchet-hook]
+opt-level = "z"
+
 [profile.release.package.serde_json]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.memchr]
 opt-level = 3

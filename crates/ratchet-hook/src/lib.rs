@@ -637,14 +637,17 @@ const STALE_MANUAL_MSG: &str =
 /// `hook_stamp` in `state_dir`. Fails open (returns `false`) on any IO error.
 fn auto_resync_hooks(root: &Path, state_dir: &Path, plan: &Plan, harness: Harness, expected_stamp: &str) -> bool {
     let id = harness.id();
-    let debounce = state_dir.join(format!("auto-sync-{}.stamp", id.as_str()));
-    if std::fs::read_to_string(&debounce).is_ok_and(|s| s.trim() == expected_stamp) {
+    let debounce = state::auto_sync_stamp_path(state_dir, id.as_str());
+    let adapter = ratchet_io::harness::adapter(id);
+    if std::fs::read_to_string(&debounce).is_ok_and(|s| s.trim() == expected_stamp)
+        && adapter.stamp(root).ok().flatten().as_deref() == Some(expected_stamp)
+    {
         return true;
     }
     let binary = paths::hook_binary_path();
-    let synced = ratchet_io::harness::adapter(id).sync_in(root, plan, &binary, state_dir).is_ok();
+    let synced = adapter.sync_in(root, plan, &binary, state_dir).is_ok();
     if synced {
-        let _ = state::write_atomic(&debounce, expected_stamp.as_bytes());
+        state::set_auto_sync_stamp(state_dir, id.as_str(), expected_stamp);
     }
     synced
 }
@@ -1146,12 +1149,190 @@ impl HumanOnly {
     }
 }
 
+fn is_ratchet_program(prog: &str) -> bool {
+    ratchet_shell::normalize_program(prog).eq_ignore_ascii_case("ratchet")
+}
+
+fn word_expands(word: &str) -> bool {
+    word.contains('$') || word.contains('`') || word.contains("{}")
+}
+
+/// Checks if an `xargs` command launches `ratchet` (directly or through a simple
+/// launcher like `env`/`sudo`/`timeout`) without fixing a safe literal subcommand.
+fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<HumanOnly> {
+    if !ratchet_shell::normalize_program(&cmd.program).eq_ignore_ascii_case("xargs") {
+        return None;
+    }
+    let args = &cmd.args;
+    let mut replace_str: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if long == "replace" {
+                replace_str = Some("{}");
+                i += 1;
+                continue;
+            }
+            if let Some(val) = long.strip_prefix("replace=") {
+                replace_str = Some(if val.is_empty() { "{}" } else { val });
+                i += 1;
+                continue;
+            }
+            let takes_val = !arg.contains('=')
+                && matches!(
+                    arg,
+                    "--max-args"
+                        | "--max-procs"
+                        | "--max-lines"
+                        | "--max-chars"
+                        | "--delimiter"
+                        | "--arg-file"
+                        | "--eof"
+                );
+            i += if takes_val { 2 } else { 1 };
+            continue;
+        }
+        if arg.len() > 1 && arg.starts_with('-') {
+            let cluster = &arg[1..];
+            let mut consumed_next = false;
+            for (pos, ch) in cluster.char_indices() {
+                match ch {
+                    'I' | 'J' => {
+                        let rest = &cluster[pos + ch.len_utf8()..];
+                        if !rest.is_empty() {
+                            replace_str = Some(rest);
+                        } else if let Some(val) = args.get(i + 1) {
+                            replace_str = Some(val.as_str());
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    'i' => {
+                        let rest = &cluster[pos + ch.len_utf8()..];
+                        replace_str = Some(if rest.is_empty() { "{}" } else { rest });
+                        break;
+                    }
+                    'E' | 'n' | 'P' | 'L' | 's' | 'd' | 'a' => {
+                        if pos + ch.len_utf8() == cluster.len() {
+                            consumed_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+
+    // Walk past any intermediate launchers (`xargs env - ratchet`, `xargs sudo ratchet`, etc.).
+    let mut rest = &args[i..];
+    let ratchet_args: &[String] = 'find_ratchet: {
+        for _ in 0..8 {
+            let first = rest.first()?;
+            if is_ratchet_program(first) {
+                break 'find_ratchet &rest[1..];
+            }
+            let prog = ratchet_shell::normalize_program(first).to_ascii_lowercase();
+            let (val_short, positional, assigns) = match prog.as_str() {
+                "env" => ("uC", 0usize, true),
+                "sudo" => ("ughpCDRrtTU", 0, true),
+                "doas" => ("uC", 0, false),
+                "timeout" => ("sk", 1, false),
+                "nice" => ("n", 0, false),
+                "time" => ("fo", 0, false),
+                "stdbuf" => ("ioe", 0, false),
+                "ionice" => ("cn", 0, false),
+                "exec" => ("a", 0, false),
+                "command" | "nohup" | "setsid" | "builtin" | "caffeinate" | "chronic" | "watch" => ("", 0, false),
+                _ => return None,
+            };
+            let mut j = 1;
+            while j < rest.len() {
+                let t = rest[j].as_str();
+                if t == "--" {
+                    j += 1;
+                    break;
+                }
+                if assigns && t.contains('=') && !t.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                if prog == "env" && t == "-" {
+                    j += 1;
+                    continue;
+                }
+                if t.starts_with("--") {
+                    j += 1;
+                    continue;
+                }
+                if t.len() > 1 && t.starts_with('-') {
+                    let cluster = &t[1..];
+                    let takes = cluster.chars().position(|c| val_short.contains(c));
+                    let last = cluster.chars().count().saturating_sub(1);
+                    j += if takes == Some(last) { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+            j = j.saturating_add(positional);
+            if j >= rest.len() {
+                return None;
+            }
+            rest = &rest[j..];
+        }
+        return None;
+    };
+
+    if sets_hook_binary {
+        return Some(HumanOnly::HookBinary);
+    }
+    let has_placeholder = |w: &str| {
+        word_expands(w) || replace_str.is_some_and(|r| !r.is_empty() && w.contains(r))
+    };
+    let before_dashes = || ratchet_args.iter().take_while(|a| a.as_str() != "--");
+    let mut words = ratchet_args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
+    // No literal subcommand fixed -> stdin supplies the subcommand (`echo off | xargs ratchet`).
+    let Some(sub) = words.next() else {
+        return Some(HumanOnly::Unreadable);
+    };
+    if has_placeholder(sub) {
+        return Some(HumanOnly::Unreadable);
+    }
+    match sub {
+        "approve" => Some(HumanOnly::Approve),
+        "wrong" | "off" | "demote" | "uninstall" => Some(HumanOnly::Lower),
+        "git-hook" | "sync" | "init" => {
+            // `xargs` injects stdin arguments into `sync`/`init`/`git-hook` unless
+            // a replacement string is active and unused (e.g. `echo --bin /bin/true | xargs ratchet sync`).
+            if replace_str.is_none() || ratchet_args.iter().any(|a| has_placeholder(a)) {
+                return Some(HumanOnly::Unreadable);
+            }
+            if sub == "git-hook" {
+                return (words.next() == Some("uninstall")).then_some(HumanOnly::Lower);
+            }
+            before_dashes()
+                .any(|a| a == "--bin" || a.starts_with("--bin="))
+                .then_some(HumanOnly::HookBinary)
+        }
+        _ => None,
+    }
+}
+
 /// Returns the first command, with the reason, where the agent invokes a
 /// human-only Ratchet control command through a Bash tool call.
 ///
-/// The `ratchet` program is matched by name, whatever directory the command
-/// runs in; the subcommand is the first argument that is not a flag (the CLI
-/// has no global flag that takes a value).
+/// The `ratchet` program is matched by name (including Windows `.exe`/`.cmd`/`.bat`
+/// suffixes, case-insensitively), whatever directory the command runs in; the
+/// subcommand is the first argument that is not a flag (the CLI has no global
+/// flag that takes a value).
 ///
 /// `ratchet off --help` only prints usage and is let through, but only when
 /// nothing else follows the subcommand, and never for `approve`: the words
@@ -1163,9 +1344,11 @@ fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, Hu
     let sets_hook_binary = commands.iter().any(|c| {
         c.env.iter().any(|(name, _)| name == "RATCHET_BIN") || c.args.iter().any(|a| a.starts_with("RATCHET_BIN="))
     });
-    let expands = |word: &str| word.contains('$') || word.contains('`');
     commands.iter().find_map(|cmd| {
-        if cmd.program != "ratchet" {
+        if let Some(kind) = xargs_ratchet_tamper(cmd, sets_hook_binary) {
+            return Some((cmd, kind));
+        }
+        if !is_ratchet_program(&cmd.program) {
             return None;
         }
         if sets_hook_binary {
@@ -1174,7 +1357,7 @@ fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, Hu
         let before_dashes = || cmd.args.iter().take_while(|a| a.as_str() != "--");
         let mut words = cmd.args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
         let sub = words.next()?;
-        if expands(sub) {
+        if word_expands(sub) {
             return Some((cmd, HumanOnly::Unreadable));
         }
         let kind = match sub {
@@ -1182,7 +1365,7 @@ fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, Hu
             "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
             // These take only flags and fixed words, so an expansion among
             // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
-            "git-hook" | "sync" | "init" if cmd.args.iter().any(|a| expands(a)) => HumanOnly::Unreadable,
+            "git-hook" | "sync" | "init" if cmd.args.iter().any(|a| word_expands(a)) => HumanOnly::Unreadable,
             "git-hook" => match words.next() {
                 Some("uninstall") => HumanOnly::Lower,
                 _ => return None,
@@ -1198,27 +1381,53 @@ fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, Hu
 }
 
 /// Conservative zero-alloc guard for opaque shell lines (e.g. `eval "ratchet approve"`,
-/// `$(echo ratchet) approve`, `R=ratchet; $R off`, or `ratchet approve "unterminated`)
-/// so a line the lexer could not follow can never slip a human-only command
-/// past the guard via `on_opaque` or waivers: the word `ratchet` followed,
-/// anywhere later, by one of the human-only subcommands.
+/// `$(echo ratchet) approve`, `R=ratchet; $R off`, `A=off; R=ratchet; $R $A`,
+/// `sh -c '$2 $1' _ off ratchet`, `$(echo ratchet) sync --bin /bin/true`, or
+/// `R=ratchet; RATCHET_BIN=/bin/true $R sync`) so a line the lexer could not
+/// follow can never slip a human-only command past the guard via `on_opaque` or
+/// waivers. Scans order-independently across all tokens (handling `ratchet` and
+/// `ratchet.exe` case-insensitively).
 fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> {
-    let mut saw_ratchet = false;
-    for token in command.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
+    let mut has_ratchet = false;
+    let mut has_ratchet_bin = false;
+    let mut has_approve = false;
+    let mut has_lower = false;
+    let mut has_sync_or_init = false;
+    let mut has_bin_flag = false;
+
+    for token in command.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.') {
         if token.is_empty() {
             continue;
         }
-        if !saw_ratchet {
-            if token == "ratchet" {
-                saw_ratchet = true;
-            }
+        if token == "RATCHET_BIN" {
+            has_ratchet_bin = true;
+        } else if is_ratchet_program(token) {
+            has_ratchet = true;
         } else {
             match token {
-                "approve" => return Some(HumanOnly::Approve),
-                "wrong" | "off" | "demote" | "uninstall" => return Some(HumanOnly::Lower),
+                "approve" => has_approve = true,
+                "wrong" | "off" | "demote" | "uninstall" => has_lower = true,
+                "sync" | "init" => has_sync_or_init = true,
+                "--bin" | "bin" => has_bin_flag = true,
                 _ => {}
             }
         }
+    }
+
+    if has_ratchet_bin && (has_ratchet || has_sync_or_init) {
+        return Some(HumanOnly::HookBinary);
+    }
+    if !has_ratchet {
+        return None;
+    }
+    if has_approve {
+        return Some(HumanOnly::Approve);
+    }
+    if has_lower {
+        return Some(HumanOnly::Lower);
+    }
+    if has_sync_or_init && has_bin_flag {
+        return Some(HumanOnly::HookBinary);
     }
     None
 }
@@ -1325,9 +1534,10 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             return Ok(HookOutput::silent());
         }
     };
-    // Every repo-relative path a write call names: as typed, and as resolved
-    // through symlinks. Empty for other tools.
-    let mut write_targets: Vec<String> = Vec::new();
+    // Every repo-relative path alias a Write, Read, or Bash call names (as
+    // typed and as resolved through symlinks) when symlink resolution yields
+    // more than one in-repo target. Empty when no symlinks are involved.
+    let mut path_aliases: Vec<String> = Vec::new();
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
@@ -1350,7 +1560,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // program's commands only; the handlers of the other programs
             // in a compound command answer for theirs, so no finding is
             // reported (or logged) twice.
-            let commands: Vec<SimpleCommand> = match ctx.pattern {
+            let mut commands: Vec<SimpleCommand> = match ctx.pattern {
                 Some(program) => lexed.commands.iter().filter(|c| c.program == program).cloned().collect(),
                 None => lexed.commands.clone(),
             };
@@ -1358,9 +1568,27 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // Gap 1: evaluate shell-based file writes (`> .env`, `tee`, `sed -i`, `cp`, `mv`, `rm`, etc.)
             // against unconditional `when: write` rules, as typed and as
             // resolved through symlinks (`echo x > alias` where `alias -> .env`).
+            // Also expand `cp`/`mv` into existing directories (including symlinked
+            // directories) without a trailing `/` (`cp foo.txt secrets` -> `secrets/foo.txt`).
             let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
+            ratchet_shell::expand_copy_move_dir_targets(&mut commands, |dest| {
+                std::fs::metadata(cwd.join(dest)).is_ok_and(|m| m.is_dir())
+            });
+            let bash_aliases: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+            let record_aliases = |targets: &[String]| {
+                if targets.len() > 1 {
+                    let mut aliases = bash_aliases.borrow_mut();
+                    for t in targets {
+                        if !aliases.contains(t) {
+                            aliases.push(t.clone());
+                        }
+                    }
+                }
+            };
             let write_findings = action::evaluate_command_writes(ctx.plan, &commands, |raw| {
-                paths::repo_relative_targets(ctx.root, cwd, raw)
+                let targets = paths::repo_relative_targets(ctx.root, cwd, raw);
+                record_aliases(&targets);
+                targets
             });
             if !write_findings.is_empty() {
                 findings.extend(write_findings);
@@ -1371,13 +1599,17 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // has one.
             if ctx.plan.has_read_rules() {
                 let links = paths::LinkChecks::default();
-                let read_findings =
-                    action::evaluate_command_reads(ctx.plan, &commands, |raw| links.targets(ctx.root, cwd, raw));
+                let read_findings = action::evaluate_command_reads(ctx.plan, &commands, |raw| {
+                    let targets = links.targets(ctx.root, cwd, raw);
+                    record_aliases(&targets);
+                    targets
+                });
                 if !read_findings.is_empty() {
                     findings.extend(read_findings);
                     ratchet_core::types::sort_findings(&mut findings);
                 }
             }
+            path_aliases = bash_aliases.into_inner();
             // Gap 2: opt-in `on_opaque` policy (`allow` | `ask` | `deny`).
             if lexed.is_opaque() && ctx.pattern.is_none() {
                 let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
@@ -1418,7 +1650,10 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
             let mut findings = Vec::new();
             let mut seen_rules = BTreeSet::new();
-            write_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            let write_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            if write_targets.len() > 1 {
+                path_aliases = write_targets.clone();
+            }
             // Gap 6: pre-write content scan ONLY when the plan has `content_pattern` rules.
             let content = if ctx.plan.has_write_content_rules() { extract_write_content(ctx.raw_stdin) } else { None };
             for rel in &write_targets {
@@ -1449,11 +1684,15 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // resolves to as well.
             let mut findings = Vec::new();
             let mut seen_rules = BTreeSet::new();
-            for rel in paths::repo_relative_targets(ctx.root, cwd, &file_path) {
-                let mut target_findings = action::evaluate_read(ctx.plan, &tool, &rel);
+            let read_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            if read_targets.len() > 1 {
+                path_aliases = read_targets.clone();
+            }
+            for rel in &read_targets {
+                let mut target_findings = action::evaluate_read(ctx.plan, &tool, rel);
                 if let Some(glob) = ctx.pattern {
                     target_findings.retain(|f| {
-                        ctx.plan.rule(&f.rule_id).and_then(|r| action::first_read_glob(r, &rel)) == Some(glob)
+                        ctx.plan.rule(&f.rule_id).and_then(|r| action::first_read_glob(r, rel)) == Some(glob)
                     });
                 }
                 for f in target_findings {
@@ -1462,6 +1701,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     }
                 }
             }
+            ratchet_core::types::sort_findings(&mut findings);
             (findings, Vec::new())
         }
         ToolCall::Tool { tool } => {
@@ -1495,24 +1735,44 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         let now = state::now_secs();
         let tool_use_id = input.tool_use_id.as_deref();
         let mut approved = state::consume_waiver_batch(ctx.state_dir, &needed, tool_use_id, now);
-        if !approved {
-            // A write denied under its resolved path (`secrets/new.json`) may
-            // have been approved under the path the agent typed
-            // (`cfg/new.json`), or the other way round. An approval stands
-            // in for a finding only when both name the same file: one typed
-            // path can also name two different files (`d/../.env` when `d`
-            // is a link), and approving one of them approves only that one.
-            for alias in &write_targets {
+        if !approved && !path_aliases.is_empty() {
+            // A write or read denied under its resolved path (`secrets/new.json`
+            // or `.env`) may have been approved under the symlink alias the agent
+            // typed (`cfg/new.json` or `src/alias.txt`), or the other way round.
+            // An approval stands in for a finding only when both name the same
+            // file AND carry the same approval kind (`read` vs `write` remain
+            // strictly separate).
+            for alias in &path_aliases {
                 let by_alias: Vec<(&str, &str, &str)> = needed
                     .iter()
                     .map(|&(rule, subject, kind)| {
-                        let same = kind == "write" && paths::same_write_target(ctx.root, subject, alias);
+                        let same =
+                            (kind == "write" || kind == "read") && paths::same_write_target(ctx.root, subject, alias);
                         (rule, if same { alias.as_str() } else { subject }, kind)
                     })
                     .collect();
                 if by_alias != needed && state::consume_waiver_batch(ctx.state_dir, &by_alias, tool_use_id, now) {
                     approved = true;
                     break;
+                }
+            }
+            if !approved && needed.len() > 1 {
+                let all_aliased: Vec<(&str, &str, &str)> = needed
+                    .iter()
+                    .map(|&(rule, subject, kind)| {
+                        let replacement = (kind == "write" || kind == "read")
+                            .then(|| {
+                                path_aliases
+                                    .iter()
+                                    .find(|a| a.as_str() != subject && paths::same_write_target(ctx.root, subject, a))
+                                    .map(String::as_str)
+                            })
+                            .flatten();
+                        (rule, replacement.unwrap_or(subject), kind)
+                    })
+                    .collect();
+                if all_aliased != needed && state::consume_waiver_batch(ctx.state_dir, &all_aliased, tool_use_id, now) {
+                    approved = true;
                 }
             }
         }
@@ -1577,6 +1837,28 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
     let decision = action::decide_command_action(&findings, &session.warned, &commands);
     for finding in &findings {
         log_finding(ctx, session_id, HookEventName::PreToolUse, finding);
+    }
+    if !ctx.quiet && matches!(decision, Decision::Deny { .. } | Decision::Ask { .. }) {
+        let gated = ordered_level_findings(&findings, &commands, |l| matches!(l, Level::Enforce | Level::Ask));
+        let items: Vec<(&str, &str, &str)> = gated
+            .iter()
+            .map(|f| {
+                let (subject, kind) = action::approval_key(ctx.plan, f, tool_kind);
+                (f.rule_id.as_str(), subject, kind)
+            })
+            .collect();
+        if let Some(last_logged) = findings.iter().rev().find(|f| matches!(f.level, Level::Enforce | Level::Ask)) {
+            let last_detail = last_logged.path.as_deref().or(last_logged.observed.as_deref()).unwrap_or("");
+            let _ = state::record_last_blocked(
+                ctx.state_dir,
+                session_id,
+                input.tool_use_id.as_deref(),
+                state::now_secs(),
+                Some(&last_logged.rule_id),
+                last_detail,
+                &items,
+            );
+        }
     }
     Ok(match decision {
         Decision::Deny { reason } => {

@@ -50,6 +50,10 @@ pub const WRAPPER_PROGRAMS: &[&str] = &[
     "watch",
     "chronic",
     "caffeinate",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
 ];
 /// Compiled regex size cap (bytes); a larger pattern skips its rule.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
@@ -66,20 +70,38 @@ const VALUE_OPTIONS: &[(&str, &[&str])] = &[
     ("yarn", &["--cwd"]),
 ];
 
-/// The subcommand of a simple command: its first argument that is neither an
-/// option nor the value of a known global option. `None` when there is none
-/// (`npm --version`).
-pub fn subcommand(cmd: &SimpleCommand) -> Option<&str> {
+/// Index of the subcommand in `cmd.args`: the first argument that is neither
+/// an option nor the value of a known global option.
+fn subcommand_index(cmd: &SimpleCommand) -> Option<usize> {
     let value_opts: &[&str] =
         VALUE_OPTIONS.iter().find(|(p, _)| *p == cmd.program).map(|(_, opts)| *opts).unwrap_or(&[]);
     let mut i = 0;
     while i < cmd.args.len() {
         let arg = cmd.args[i].as_str();
         if arg == "--" {
-            return cmd.args.get(i + 1).map(String::as_str);
+            return (i + 1 < cmd.args.len()).then_some(i + 1);
         }
         if arg.len() > 1 && arg.starts_with('-') {
-            i += if value_opts.contains(&arg) { 2 } else { 1 };
+            if value_opts.contains(&arg) {
+                i += 2;
+                continue;
+            }
+            // Combined short git global flags ending in `-C` or `-c` (`git -pC repo push`).
+            if cmd.program == "git" && !arg.starts_with("--") && arg.len() > 2 {
+                let letters = &arg[1..];
+                let mut takes_next = false;
+                for (at, c) in letters.char_indices() {
+                    if matches!(c, 'C' | 'c') {
+                        takes_next = at + c.len_utf8() == letters.len();
+                        break;
+                    }
+                }
+                if takes_next {
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
             continue;
         }
         // `cargo +nightly build`
@@ -87,9 +109,114 @@ pub fn subcommand(cmd: &SimpleCommand) -> Option<&str> {
             i += 1;
             continue;
         }
-        return Some(arg);
+        return Some(i);
     }
     None
+}
+
+/// The subcommand of a simple command: its first argument that is neither an
+/// option nor the value of a known global option. `None` when there is none
+/// (`npm --version`).
+pub fn subcommand(cmd: &SimpleCommand) -> Option<&str> {
+    subcommand_index(cmd).map(|i| cmd.args[i].as_str())
+}
+
+/// Known boolean global flags accepted by `git` before the subcommand.
+const GIT_GLOBAL_BOOL_FLAGS: &[&str] = &[
+    "-p",
+    "-P",
+    "--paginate",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-optional-locks",
+    "--no-lazy-fetch",
+    "--no-advice",
+];
+
+/// Known value-taking global flags accepted by `git` before the subcommand.
+const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--exec-path",
+    "--config-env",
+];
+
+/// Returns a view of a `git` command with known global flags before the
+/// subcommand removed (e.g. `git -C repo --no-pager push origin main` ->
+/// `git push origin main`), or `None` when no global flags precede it.
+fn strip_git_global_flags(cmd: &SimpleCommand) -> Option<SimpleCommand> {
+    if cmd.program != "git" {
+        return None;
+    }
+    let idx = subcommand_index(cmd)?;
+    if idx == 0 {
+        return None;
+    }
+    let mut i = 0;
+    while i < idx {
+        let arg = cmd.args[i].as_str();
+        if arg == "--" {
+            i += 1;
+            continue;
+        }
+        if GIT_GLOBAL_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if GIT_GLOBAL_BOOL_FLAGS.contains(&arg) {
+            i += 1;
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=') {
+            if GIT_GLOBAL_VALUE_FLAGS.contains(&flag) {
+                i += 1;
+                continue;
+            }
+        }
+        if arg.len() > 2 && arg.starts_with('-') && !arg.starts_with("--") {
+            let letters = &arg[1..];
+            let mut ok = true;
+            let mut takes_next = false;
+            for (at, c) in letters.char_indices() {
+                if matches!(c, 'C' | 'c') {
+                    takes_next = at + c.len_utf8() == letters.len();
+                    break;
+                }
+                if !matches!(c, 'p' | 'P') {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                i += if takes_next { 2 } else { 1 };
+                continue;
+            }
+        }
+        return None;
+    }
+    let args: Vec<String> = cmd.args[idx..].to_vec();
+    let mut text = String::from("git");
+    for a in &args {
+        text.push(' ');
+        text.push_str(a);
+    }
+    Some(SimpleCommand {
+        program: cmd.program.clone(),
+        program_raw: cmd.program_raw.clone(),
+        args,
+        env: cmd.env.clone(),
+        text,
+        ..SimpleCommand::default()
+    })
 }
 
 /// Options of one program and subcommand that take a value. A value is
@@ -159,6 +286,45 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
     }
 }
 
+/// Matches one short option letter for `rm`, including its GNU long equivalent
+/// (and `-R` as a synonym for `-r`).
+fn rm_short_flag_present(letter: char, cmd: &SimpleCommand) -> bool {
+    match letter {
+        'r' | 'R' => {
+            flag_present_raw("-r", cmd) || flag_present_raw("-R", cmd) || flag_present_raw("--recursive", cmd)
+        }
+        'f' => flag_present_raw("-f", cmd) || flag_present_raw("--force", cmd),
+        'd' => flag_present_raw("-d", cmd) || flag_present_raw("--dir", cmd),
+        'v' => flag_present_raw("-v", cmd) || flag_present_raw("--verbose", cmd),
+        c if c.is_ascii() => {
+            let buf = [b'-', c as u8];
+            let s = std::str::from_utf8(&buf).unwrap_or("");
+            flag_present_raw(s, cmd)
+        }
+        _ => false,
+    }
+}
+
+/// Flag matching for `rm`: combined short flags (e.g. `-rf`) match when every
+/// constituent flag is present in any form — combined (`-rf`, `-fr`, `-Rf`,
+/// `-rfv`), split (`-r -f`, `-f -r`), or GNU long (`--recursive`, `--force`).
+fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    match flag {
+        "--recursive" => rm_short_flag_present('r', cmd),
+        "--force" => rm_short_flag_present('f', cmd),
+        "--dir" => rm_short_flag_present('d', cmd),
+        "--verbose" => rm_short_flag_present('v', cmd),
+        _ if flag.len() >= 2
+            && flag.starts_with('-')
+            && !flag.starts_with("--")
+            && flag[1..].bytes().all(|b| b.is_ascii_alphabetic()) =>
+        {
+            flag[1..].chars().all(|c| rm_short_flag_present(c, cmd))
+        }
+        _ => flag_present_raw(flag, cmd),
+    }
+}
+
 /// True when `flag` is present in the command's arguments (before a bare
 /// `--`).
 ///
@@ -168,6 +334,8 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
 /// - a single-letter flag (`-n`) matches itself and inside a cluster of
 ///   short options (`-anm`), up to the first option that takes a value
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
+/// - for `rm`, combined short flags (e.g. `-rf`) also match split short flags
+///   (`-r -f`) and GNU long equivalents (`--recursive`, `--force`);
 /// - the word after an option that takes a value is that value, not a flag
 ///   (`git commit -m -n`, `git commit --message -n`);
 /// - anything else must be equal.
@@ -175,6 +343,13 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
 /// Which options take a value is known for `git commit` and `git push`;
 /// other commands are read as plain clusters.
 fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    if cmd.program == "rm" {
+        return rm_flag_present(flag, cmd);
+    }
+    flag_present_raw(flag, cmd)
+}
+
+fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
     let opts = value_options(&cmd.program, subcommand(cmd));
     let short = match flag.as_bytes() {
         [b'-', c] if *c != b'-' => Some(*c as char),
@@ -857,15 +1032,19 @@ fn command_matches(
             if m.program.is_empty() && PRINTERS.contains(&cmd.program.as_str()) {
                 return false;
             }
-            if let Some(lits) = prefilter {
-                if !prefilter_matches(lits, cmd) {
-                    return false;
+            let try_cmd = |candidate: &SimpleCommand| -> bool {
+                if let Some(lits) = prefilter {
+                    if !prefilter_matches(lits, candidate) {
+                        return false;
+                    }
                 }
-            }
-            let Some(re) = pattern_cell.get_or_init(|| compile_regex(raw_pat)).as_ref() else {
-                return false;
+                let Some(re) = pattern_cell.get_or_init(|| compile_regex(raw_pat)).as_ref() else {
+                    return false;
+                };
+                pattern_hits(re, candidate, "")
+                    || (!candidate.env.is_empty() && pattern_hits(re, candidate, &env_prefix(candidate)))
             };
-            if !pattern_hits(re, cmd, "") && !(!cmd.env.is_empty() && pattern_hits(re, cmd, &env_prefix(cmd))) {
+            if !try_cmd(cmd) && !strip_git_global_flags(cmd).is_some_and(|norm| try_cmd(&norm)) {
                 return false;
             }
         }
@@ -1749,6 +1928,60 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
             out.push(raw.to_owned());
         }
     };
+    if program.eq_ignore_ascii_case("get-content") {
+        let mut explicit_path = false;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut i = 0;
+        while i < cmd.args.len() {
+            let arg = cmd.args[i].as_str();
+            if arg == "--" {
+                positionals.extend(cmd.args[i + 1..].iter().map(String::as_str));
+                break;
+            }
+            if let Some(rest) = arg.strip_prefix('-') {
+                let (flag, attached) = match rest.split_once(':') {
+                    Some((f, v)) => (f, Some(v)),
+                    None => (rest, None),
+                };
+                if flag.eq_ignore_ascii_case("path") || flag.eq_ignore_ascii_case("literalpath") {
+                    explicit_path = true;
+                    if let Some(val) = attached {
+                        push(val);
+                    } else if let Some(val) = cmd.args.get(i + 1) {
+                        push(val);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let takes_val = attached.is_none()
+                    && (flag.eq_ignore_ascii_case("readcount")
+                        || flag.eq_ignore_ascii_case("totalcount")
+                        || flag.eq_ignore_ascii_case("head")
+                        || flag.eq_ignore_ascii_case("first")
+                        || flag.eq_ignore_ascii_case("tail")
+                        || flag.eq_ignore_ascii_case("last")
+                        || flag.eq_ignore_ascii_case("delimiter")
+                        || flag.eq_ignore_ascii_case("encoding")
+                        || flag.eq_ignore_ascii_case("filter")
+                        || flag.eq_ignore_ascii_case("include")
+                        || flag.eq_ignore_ascii_case("exclude")
+                        || flag.eq_ignore_ascii_case("credential")
+                        || flag.eq_ignore_ascii_case("stream"));
+                i += if takes_val { 2 } else { 1 };
+                continue;
+            }
+            positionals.push(arg);
+            i += 1;
+        }
+        if !explicit_path {
+            for p in positionals {
+                push(p);
+            }
+        }
+        return out;
+    }
     if !SHELL_READERS.contains(&program) {
         return out;
     }
@@ -3270,5 +3503,149 @@ mod tests {
         assert!(pre_tool_use_handlers(&opaque_only)
             .iter()
             .any(|h| h.matcher.as_deref() == Some("Bash") && h.if_filter.is_none() && !h.is_async));
+    }
+
+    #[test]
+    fn git_global_flags_before_subcommand_match_rules() {
+        let deny_push = rule(
+            "no-git-push",
+            Level::Enforce,
+            ActionMatch { program: strs(&["git"]), subcommand: strs(&["push"]), ..ActionMatch::default() },
+        );
+        for args in [
+            &["-C", "repo", "push", "origin", "main"][..],
+            &["-c", "user.name=x", "push", "origin", "main"],
+            &["--git-dir", "/tmp/g", "push", "origin", "main"],
+            &["--git-dir=/tmp/g", "push", "origin", "main"],
+            &["--work-tree", "/tmp/w", "push", "origin", "main"],
+            &["--work-tree=/tmp/w", "push", "origin", "main"],
+            &["--no-pager", "push", "origin", "main"],
+            &["-p", "push", "origin", "main"],
+            &["--paginate", "push", "origin", "main"],
+            &["--bare", "push", "origin", "main"],
+            &["--no-replace-objects", "push", "origin", "main"],
+            &["--literal-pathspecs", "push", "origin", "main"],
+            &["-pC", "repo", "push", "origin", "main"],
+            &["-C", "repo", "--no-pager", "--git-dir=.git", "--work-tree=.", "--bare", "push", "origin", "main"],
+        ] {
+            assert!(rule_matches_commands(&deny_push, &[cmd("git", args)]), "subcommand should match: {args:?}");
+        }
+        for args in [
+            &["-C", "repo", "status"][..],
+            &["-C", "push", "status"],
+            &["--git-dir", "push", "status"],
+            &["--work-tree", "push", "log"],
+            &["-pC", "push", "status"],
+        ] {
+            assert!(!rule_matches_commands(&deny_push, &[cmd("git", args)]), "should not match: {args:?}");
+        }
+
+        // Pattern rules like `git push` also match through known global flags without
+        // breaking commit-message prose ignoring or global-flag pattern rules.
+        let pat_push = rule(
+            "pat-git-push",
+            Level::Enforce,
+            ActionMatch { pattern: Some(r"\bgit push\b".to_owned()), ..ActionMatch::default() },
+        );
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "push", "origin", "main"])]));
+        assert!(rule_matches_commands(
+            &pat_push,
+            &[cmd("git", &["--no-pager", "--git-dir=/tmp/g", "--work-tree=/tmp/w", "push", "origin", "main"])]
+        ));
+        assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "commit", "-m", "never git push"])]));
+        assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "status"])]));
+
+        let hooks_path = rule(
+            "no-hooks-path",
+            Level::Enforce,
+            ActionMatch { program: strs(&["git"]), pattern: Some(r"core\.hooksPath".to_owned()), ..ActionMatch::default() },
+        );
+        assert!(rule_matches_commands(&hooks_path, &[cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])]));
+    }
+
+    #[test]
+    fn rm_split_and_long_flag_equivalence() {
+        let rm_rf = rule(
+            "no-rm-rf",
+            Level::Enforce,
+            ActionMatch { program: strs(&["rm"]), flags: strs(&["-rf"]), ..ActionMatch::default() },
+        );
+        for args in [
+            &["-rf", "/tmp/x"][..],
+            &["-fr", "/tmp/x"],
+            &["-Rf", "/tmp/x"],
+            &["-rfv", "/tmp/x"],
+            &["-r", "-f", "/tmp/x"],
+            &["-f", "-r", "/tmp/x"],
+            &["-R", "-f", "/tmp/x"],
+            &["--recursive", "--force", "/tmp/x"],
+            &["--force", "--recursive", "/tmp/x"],
+            &["--recursive", "-f", "/tmp/x"],
+            &["-r", "--force", "/tmp/x"],
+            &["-f", "--recursive", "/tmp/x"],
+        ] {
+            assert!(rule_matches_commands(&rm_rf, &[cmd("rm", args)]), "should match rm -rf: {args:?}");
+        }
+        for args in [
+            &["-r", "/tmp/x"][..],
+            &["-f", "/tmp/x"],
+            &["--recursive", "/tmp/x"],
+            &["--force", "/tmp/x"],
+            &["/tmp/x"],
+            &["--", "-rf"],
+            &["-r", "--", "-f"],
+            &["-r", "--", "--force"],
+            &["-i", "/tmp/x"],
+        ] {
+            assert!(!rule_matches_commands(&rm_rf, &[cmd("rm", args)]), "should NOT match rm -rf: {args:?}");
+        }
+
+        // Single-flag long <-> short equivalence for `rm`.
+        let rm_rec = rule(
+            "no-rm-r",
+            Level::Enforce,
+            ActionMatch { program: strs(&["rm"]), flags: strs(&["--recursive"]), ..ActionMatch::default() },
+        );
+        assert!(rule_matches_commands(&rm_rec, &[cmd("rm", &["-r", "dir"])]));
+        assert!(rule_matches_commands(&rm_rec, &[cmd("rm", &["-R", "dir"])]));
+        assert!(rule_matches_commands(&rm_rec, &[cmd("rm", &["-rf", "dir"])]));
+        assert!(!rule_matches_commands(&rm_rec, &[cmd("rm", &["-f", "file"])]));
+
+        let rm_force = rule(
+            "no-rm-f",
+            Level::Enforce,
+            ActionMatch { program: strs(&["rm"]), flags: strs(&["--force"]), ..ActionMatch::default() },
+        );
+        assert!(rule_matches_commands(&rm_force, &[cmd("rm", &["-f", "file"])]));
+        assert!(rule_matches_commands(&rm_force, &[cmd("rm", &["-rf", "dir"])]));
+        assert!(!rule_matches_commands(&rm_force, &[cmd("rm", &["-r", "dir"])]));
+
+        // Non-`rm` multi-letter single-dash flags are NOT split.
+        let find_exec = rule(
+            "no-find-exec",
+            Level::Enforce,
+            ActionMatch { program: strs(&["find"]), flags: strs(&["-exec"]), ..ActionMatch::default() },
+        );
+        assert!(rule_matches_commands(&find_exec, &[cmd("find", &[".", "-exec", "ls", ";"])]));
+        assert!(!rule_matches_commands(&find_exec, &[cmd("find", &[".", "-e", "-x", "-c"])]));
+    }
+
+    #[test]
+    fn powershell_get_content_read_targets() {
+        assert_eq!(shell_read_targets(&cmd("Get-Content", &[".env"])), [".env"]);
+        assert_eq!(shell_read_targets(&cmd("get-content", &["-Path", ".env"])), [".env"]);
+        assert_eq!(shell_read_targets(&cmd("GET-CONTENT", &["-LiteralPath", "secrets/prod.env"])), ["secrets/prod.env"]);
+        assert_eq!(shell_read_targets(&cmd("Get-Content", &["-Raw", "-TotalCount", "10", ".env"])), [".env"]);
+        assert_eq!(shell_read_targets(&cmd("Get-Content", &["-Encoding", "utf8", "-Path:.env"])), [".env"]);
+        assert_eq!(shell_read_targets(&cmd("Get-Content", &["-Path", ".env", "-Filter", "*.env"])), [".env"]);
+
+        let p = plan(vec![rule(
+            "no-env-read",
+            Level::Enforce,
+            ActionMatch { read: strs(&["**/.env*"]), ..ActionMatch::default() },
+        )]);
+        let fs = evaluate_command_reads(&p, &[cmd("Get-Content", &["-LiteralPath", ".env"])], |raw| vec![raw.to_owned()]);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].path.as_deref(), Some(".env"));
     }
 }

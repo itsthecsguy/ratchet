@@ -463,6 +463,7 @@ fn never_panics_on_junk() {
         "", "\\", "'", "\"", "`", "$", "$(", "${", "$((", "<(", "<<", "<<<", "<<-", "&>", ">&", "|&", ";;", "(", ")",
         "{", "}", "!", "#", "=", "+=", "a=(", "$'\\x", "$'\\", "\n", "é", "日本語 'ü", "sh -c", "env -S", "find -exec",
         "eval", "xargs", "timeout", "[[", "]]", "case", "for", "function", "2>", "<<EOF\n", "\\\n", "\u{0}", "a\u{0}b",
+        "npm.cmd", "cmd /c", "powershell -Command", "env -", "C:\\tools\\npm.exe",
     ];
     // Every pair of seeds, with and without a space: a cheap deterministic fuzz.
     for a in seeds {
@@ -471,7 +472,7 @@ fn never_panics_on_junk() {
                 let s = format!("{a}{sep}{b}");
                 let l = lex(&s);
                 for c in &l.commands {
-                    assert_eq!(c.program, basename(&c.program_raw));
+                    assert_eq!(c.program, normalize_program(&c.program_raw));
                     assert!(c.text.starts_with(&c.program));
                 }
                 let _ = split_words(&s);
@@ -719,4 +720,129 @@ fn a_redirect_after_a_group_does_not_change_how_its_commands_are_classified() {
     let test = lex("[[ a > .env ]]").commands;
     assert!(test.iter().all(|c| c.write_targets.is_empty()), "{test:?}");
     assert_eq!(lex("[[ -f x ]] > out.txt").commands[0].write_targets, ["out.txt"]);
+}
+
+#[test]
+fn env_dash_unwraps_cleanly() {
+    assert_eq!(programs("env - ratchet off"), ["env", "ratchet"]);
+    assert_eq!(texts("env - ratchet off"), ["env - ratchet off", "ratchet off"]);
+    assert_eq!(programs("env - npm install"), ["env", "npm"]);
+    assert!(!lex("env - ratchet off").is_opaque());
+    let cmds = parse("env - FOO=1 -u HOME npm install");
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[1].program, "npm");
+    assert_eq!(cmds[1].env, [("FOO".to_owned(), "1".to_owned())]);
+    // Bare `env -` with no command after does not panic or emit a bogus `-` command.
+    assert_eq!(programs("env -"), ["env"]);
+    // After `--`, `-` is the command, not an option.
+    assert_eq!(programs("env -- -"), ["env", "-"]);
+}
+
+#[test]
+fn cp_mv_dir_targets_and_pairs() {
+    // Explicit directory targets (`.`, `..`, trailing `/` or `\`) expand directly.
+    assert_eq!(parse("cp /tmp/.env .")[0].write_targets, [".env", "."]);
+    assert_eq!(parse("mv /tmp/.env .")[0].write_targets, ["/tmp/.env", ".env", "."]);
+    assert_eq!(parse("cp /tmp/.env ..")[0].write_targets, ["../.env", ".."]);
+    assert_eq!(parse("cp /tmp/.env ./")[0].write_targets, [".env", "./"]);
+    assert_eq!(parse("cp /tmp/.env sub/.")[0].write_targets, ["sub/./.env", "sub/."]);
+    assert_eq!(parse("cp /tmp/.env /")[0].write_targets, ["/.env", "/"]);
+
+    // Ambiguous single-source destination emits `(dest, src)` via `copy_move_pairs`.
+    let mut cmds = parse("cp foo.txt secrets");
+    assert_eq!(cmds[0].write_targets, ["secrets"]);
+    assert_eq!(copy_move_pairs(&cmds[0]), [("secrets", "foo.txt")]);
+    expand_copy_move_dir_targets(&mut cmds, |d| d == "secrets");
+    assert_eq!(cmds[0].write_targets, ["secrets", "secrets/foo.txt"]);
+
+    let mut mv_cmds = parse("mv foo.txt secrets");
+    assert_eq!(copy_move_pairs(&mv_cmds[0]), [("secrets", "foo.txt")]);
+    expand_copy_move_dir_targets(&mut mv_cmds, |d| d == "secrets");
+    assert_eq!(mv_cmds[0].write_targets, ["foo.txt", "secrets", "secrets/foo.txt"]);
+
+    // Non-directory destination is left unchanged.
+    let mut file_cmds = parse("cp foo.txt bar.txt");
+    expand_copy_move_dir_targets(&mut file_cmds, |_| false);
+    assert_eq!(file_cmds[0].write_targets, ["bar.txt"]);
+
+    // Already-expanded forms return no ambiguous pairs.
+    assert!(copy_move_pairs(&parse("cp /tmp/.env .")[0]).is_empty());
+    assert!(copy_move_pairs(&parse("cp foo.txt secrets/")[0]).is_empty());
+    assert!(copy_move_pairs(&parse("cp a b secrets")[0]).is_empty());
+    assert!(copy_move_pairs(&parse("cp -t secrets foo.txt")[0]).is_empty());
+    assert!(copy_move_pairs(&parse("echo a b")[0]).is_empty());
+}
+
+#[test]
+fn windows_launcher_normalization_and_wrappers() {
+    // Suffix stripping (.exe / .cmd / .bat, case-insensitive) and backslash basename.
+    assert_eq!(normalize_program("npm.cmd"), "npm");
+    assert_eq!(normalize_program("NPM.CMD"), "npm");
+    assert_eq!(normalize_program("git.exe"), "git");
+    assert_eq!(normalize_program("Git.EXE"), "git");
+    assert_eq!(normalize_program("tool.BAT"), "tool");
+    assert_eq!(normalize_program("ratchet.exe"), "ratchet");
+    assert_eq!(normalize_program("RATCHET.EXE"), "ratchet");
+    assert_eq!(normalize_program(r"C:\Program Files\nodejs\npm.cmd"), "npm");
+    assert_eq!(normalize_program(".exe"), ".exe");
+    // POSIX case-sensitivity is preserved when no Windows extension is present.
+    assert_eq!(normalize_program("NPM"), "NPM");
+
+    assert_eq!(programs("npm.cmd install"), ["npm"]);
+    assert_eq!(programs("NPM.CMD install"), ["npm"]);
+    assert_eq!(programs("ratchet.exe off"), ["ratchet"]);
+    assert_eq!(programs(r#""C:\Program Files\nodejs\npm.cmd" install"#), ["npm"]);
+    assert_eq!(programs(r"'C:\tools\npm.cmd' install"), ["npm"]);
+    assert_eq!(programs(r"C:\tools\npm.cmd install"), ["npm"]);
+    assert_eq!(programs(r#"& "C:\tools\npm.cmd" install"#), ["npm"]);
+
+    // Dynamic program detection with Windows suffix.
+    assert!(!lex("$HOME/bin/npm.exe ci").is_opaque());
+    assert!(lex("npm$X.exe ci").opaque.contains(&Opaque::DynamicProgram));
+
+    // cmd /c and /k (case-insensitive)
+    assert_eq!(programs(r#"cmd /c "npm install""#), ["cmd", "npm"]);
+    assert_eq!(programs(r#"CMD.EXE /C "npm install && git push""#), ["cmd", "npm", "git"]);
+    assert_eq!(programs("cmd /d /s /c npm install"), ["cmd", "npm"]);
+    assert_eq!(programs(r#"cmd /k "yarn test""#), ["cmd", "yarn"]);
+    assert_eq!(programs("cmd /c"), ["cmd"]);
+
+    // powershell / pwsh -Command and -c (case-insensitive)
+    assert_eq!(programs(r#"powershell -Command "npm install""#), ["powershell", "npm"]);
+    assert_eq!(
+        programs(r#"powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "npm install""#),
+        ["powershell", "npm"]
+    );
+    assert_eq!(programs(r#"PowerShell -c "git push --force""#), ["PowerShell", "git"]);
+    assert_eq!(programs("pwsh -Command npm install"), ["pwsh", "npm"]);
+    assert_eq!(programs(r#"pwsh -c "npm i""#), ["pwsh", "npm"]);
+    assert_eq!(programs(r#"pwsh -Command:"npm i""#), ["pwsh", "npm"]);
+    assert_eq!(programs("pwsh -NoProfile -File script.ps1"), ["pwsh"]);
+    assert!(lex("echo hi | pwsh -c -").opaque.contains(&Opaque::StdinScript));
+
+    // wsl and Invoke-Expression
+    assert_eq!(programs("wsl npm install"), ["wsl", "npm"]);
+    assert_eq!(programs("wsl -d Ubuntu -u root npm install"), ["wsl", "npm"]);
+    assert_eq!(programs(r#"Invoke-Expression "npm install""#), ["Invoke-Expression", "npm"]);
+    assert_eq!(programs(r#"invoke-expression -Command "yarn add x""#), ["invoke-expression", "yarn"]);
+}
+
+#[test]
+fn powershell_write_targets() {
+    assert_eq!(parse(r#"Set-Content .env "SECRET=1""#)[0].write_targets, [".env"]);
+    assert_eq!(parse(r#"set-content -Path .env -Value "x""#)[0].write_targets, [".env"]);
+    assert_eq!(parse(r#"SET-CONTENT -LiteralPath secrets/prod.env "x""#)[0].write_targets, ["secrets/prod.env"]);
+    assert_eq!(parse(r#"Set-Content -Value "x" -Path .env"#)[0].write_targets, [".env"]);
+    assert_eq!(parse(r#"Set-Content -Value "x" .env"#)[0].write_targets, [".env"]);
+    assert_eq!(parse(r#"Set-Content -Encoding utf8 -Force .env "x""#)[0].write_targets, [".env"]);
+    assert_eq!(find(&parse("echo hi | Out-File .env"), "Out-File").write_targets, [".env"]);
+    assert_eq!(
+        find(&parse("echo hi | Out-File -FilePath .env -Append"), "Out-File").write_targets,
+        [".env"]
+    );
+    assert_eq!(find(&parse("echo hi | out-file -Path:.env"), "out-file").write_targets, [".env"]);
+    assert_eq!(parse(r#"Add-Content .env "MORE=1""#)[0].write_targets, [".env"]);
+    assert_eq!(parse(r#"add-content -LiteralPath .env -Value "MORE=1""#)[0].write_targets, [".env"]);
+    let nested = parse(r#"pwsh -Command "Set-Content -Path .env -Value 'x'""#);
+    assert_eq!(find(&nested, "Set-Content").write_targets, [".env"]);
 }
