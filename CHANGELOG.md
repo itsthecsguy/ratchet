@@ -4,6 +4,9 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Claude Code's `PowerShell` tool is checked like `Bash`**: on Windows, Claude Code sends shell commands through a `PowerShell` tool as well as `Bash`. The hooks block registered its shell handlers for `Bash` only and the hook read only `Bash` as a shell call, so `PowerShell("npm install")` passed a `when: run` / `deny: npm *` rule at `level: enforce`, shell reads and writes of protected files went unchecked, a test run was not recorded as `when: finish` evidence, and the human-only guard did not see `ratchet approve` sent that way. Every unfiltered `Bash` handler (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`; local and `--shared`) is now also written under a `PowerShell` entry, `ToolCall` reads both tools as a shell call, and `ratchet audit` reads `PowerShell` calls from Claude Code transcripts. The command goes through the same lexer as a Bash command. A `when: tool` rule that names `PowerShell` still fires. Run `ratchet sync` once to rewrite an existing hooks block: the stamp is unchanged.
+
 ## [0.1.5] - 2026-12-02
 
 ### Added

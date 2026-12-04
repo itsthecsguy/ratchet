@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use ratchet_core::types::{ArtifactCheck, HandlerSpec, HookEventName, Kind, Level, Plan};
+use ratchet_core::types::{ArtifactCheck, HandlerSpec, HookEventName, Kind, Level, Plan, POWERSHELL_TOOL};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -319,6 +319,25 @@ fn shared_handler_json(spec: &HandlerSpec, stamp: &str) -> Value {
     Value::Object(h)
 }
 
+/// True when the handler is also written under the `PowerShell` tool: an
+/// unfiltered `Bash` handler. On Windows Claude Code sends shell commands
+/// through either tool and starts a handler only when the entry's `matcher`
+/// names the tool, so a handler registered for `Bash` alone never sees a
+/// `PowerShell` call. A handler that still carries a `Bash(...)` `if` filter
+/// can only pass a `Bash` call and gets no second entry.
+fn also_for_powershell(spec: &HandlerSpec) -> bool {
+    spec.matcher.as_deref() == Some("Bash") && spec.if_filter.is_none()
+}
+
+/// `(handlers, handlers the harness waits for)` as written to the file: a
+/// handler that is also registered for `PowerShell` counts once per entry.
+fn written_counts(handlers: &[HandlerSpec]) -> (usize, usize) {
+    let entries = |h: &HandlerSpec| if also_for_powershell(h) { 2 } else { 1 };
+    let total = handlers.iter().map(entries).sum();
+    let sync_count = handlers.iter().filter(|h| !h.is_async).map(entries).sum();
+    (total, sync_count)
+}
+
 fn apply_hooks_with(
     mut out: Value,
     handlers: &[HandlerSpec],
@@ -334,6 +353,9 @@ fn apply_hooks_with(
     let mut groups: BTreeMap<(HookEventName, Option<&str>), Vec<&HandlerSpec>> = BTreeMap::new();
     for spec in handlers {
         groups.entry((spec.event, spec.matcher.as_deref())).or_default().push(spec);
+        if also_for_powershell(spec) {
+            groups.entry((spec.event, Some(POWERSHELL_TOOL))).or_default().push(spec);
+        }
     }
     let Some(root) = out.as_object_mut() else { return out };
     let hooks = root.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
@@ -440,8 +462,7 @@ fn sync_handlers_in(
     state_dir: &Path,
 ) -> Result<SyncReport> {
     let bin = binary.to_string_lossy();
-    let total = handlers.len();
-    let sync_count = handlers.iter().filter(|h| !h.is_async).count();
+    let (total, sync_count) = written_counts(handlers);
     sync_json_file(
         root,
         paths::SETTINGS_LOCAL_FILE,
@@ -492,8 +513,7 @@ pub fn sync_for_sandbox(root: &Path, plan: &Plan, binary: &Path, state_dir: &Pat
 pub fn sync_shared_in(root: &Path, plan: &Plan) -> Result<SyncReport> {
     let handlers = handlers_for(plan);
     let stamp = hook_stamp(plan);
-    let total = handlers.len();
-    let sync_count = handlers.iter().filter(|h| !h.is_async).count();
+    let (total, sync_count) = written_counts(&handlers);
     sync_shared_json_file(root, SETTINGS_SHARED_FILE, stamp.clone(), |old| {
         (apply_shared_hooks_block(old, &handlers, &stamp), total, sync_count)
     })
@@ -641,6 +661,36 @@ mod tests {
             })
         );
         assert_eq!(find_stamp(&v).as_deref(), Some("0123456789abcdef"));
+    }
+
+    #[test]
+    fn an_unfiltered_bash_handler_is_also_registered_for_the_powershell_tool() {
+        let handlers = vec![
+            spec(HookEventName::PreToolUse, Some("Bash"), None, false, 1),
+            spec(HookEventName::PreToolUse, Some("Edit"), None, false, 1),
+            spec(HookEventName::PostToolUse, Some("Bash"), None, true, 2),
+        ];
+        let v = apply_hooks_block(&json!({}), &handlers, "/abs/ratchet", "0123456789abcdef");
+        let pre: Vec<&str> =
+            v["hooks"]["PreToolUse"].as_array().unwrap().iter().map(|e| e["matcher"].as_str().unwrap()).collect();
+        assert_eq!(pre, ["Bash", "Edit", "PowerShell"]);
+        // The same handler under both names.
+        assert_eq!(v["hooks"]["PreToolUse"][0]["hooks"], v["hooks"]["PreToolUse"][2]["hooks"]);
+        assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "Bash");
+        assert_eq!(v["hooks"]["PostToolUse"][1]["matcher"], "PowerShell");
+        assert_eq!(v["hooks"]["PostToolUse"][0]["hooks"], v["hooks"]["PostToolUse"][1]["hooks"]);
+        assert_eq!(written_counts(&handlers), (5, 3));
+
+        let shared = apply_shared_hooks_block(&json!({}), &handlers, "0123456789abcdef");
+        assert_eq!(shared["hooks"]["PreToolUse"][2]["matcher"], "PowerShell");
+
+        // A `Bash(...)` filter can only pass a Bash call: no second entry.
+        let filtered = apply_hooks_block(&json!({}), &sample(), "/abs/ratchet", "0123456789abcdef");
+        assert!(!filtered.to_string().contains("PowerShell"), "{filtered}");
+        assert_eq!(written_counts(&sample()), (5, 4));
+
+        // Removing the block removes both entries.
+        assert_eq!(strip_hooks_block(&v), json!({}));
     }
 
     #[test]

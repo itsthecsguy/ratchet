@@ -1185,6 +1185,7 @@ fn classify_tool_all(name: &str, input: &Value, raw_input: &Value) -> Vec<Transc
 fn classify_tool(name: &str, input: &Value) -> Option<TranscriptActionKind> {
     match name {
         "Bash"
+        | "PowerShell"
         | "bash"
         | "run_command"
         | "shell"
@@ -1417,6 +1418,14 @@ mod tests {
         assert!(scan.actions.iter().any(|a| a.kind == TranscriptActionKind::Write { tool: "Edit".into(), file_path: "/repo/c.ts".into() }));
         // Unrelated repo_b rollout must not leak.
         assert!(!scan.actions.iter().any(|a| matches!(&a.kind, TranscriptActionKind::Bash { command } if command == "yarn add x")));
+    }
+
+    #[test]
+    fn claude_powershell_tool_calls_are_shell_actions() {
+        assert_eq!(
+            classify_tool("PowerShell", &serde_json::json!({ "command": "npm install" })),
+            Some(TranscriptActionKind::Bash { command: "npm install".into() })
+        );
     }
 
     #[test]

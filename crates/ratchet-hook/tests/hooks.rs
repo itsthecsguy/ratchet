@@ -187,6 +187,16 @@ fn bash(dir: &Path, session: &str, command: &str) -> HookOutput {
     ratchet_hook::handle(HookEventName::PreToolUse, &bash_payload(dir, session, command), None)
 }
 
+/// The same call sent through Claude Code's `PowerShell` tool (Windows).
+fn powershell(dir: &Path, session: &str, command: &str) -> HookOutput {
+    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let payload = with(
+        common(dir, session, "PreToolUse"),
+        json!({ "tool_name": "PowerShell", "tool_input": { "command": command }, "tool_use_id": id }),
+    );
+    ratchet_hook::handle(HookEventName::PreToolUse, &payload, None)
+}
+
 /// A Bash call as one handler of the hooks block sees it: `--pattern` from
 /// its `if` filter, `--async` when it serves shadow rules only.
 fn bash_as(dir: &Path, session: &str, command: &str, pattern: Option<&str>, quiet: bool) -> HookOutput {
@@ -321,6 +331,88 @@ fn enforce_action_rule_denies_with_the_contract_message() {
     assert_eq!(events.len(), 5);
     assert!(events.iter().all(|e| e.kind == EventKind::Violation && e.rule_id.as_deref() == Some("pnpm-only")));
     assert_eq!(events[0].surface, "PreToolUse");
+}
+
+#[test]
+fn claude_powershell_tool_calls_are_checked_like_bash() {
+    let dir = repo("deny-powershell", &ENFORCE);
+    let reason = deny_reason(&powershell(&dir, "s1", "npm install lodash"));
+    assert!(reason.starts_with("ratchet: blocked `npm install lodash`"), "{reason}");
+    assert!(reason.contains("pnpm-only"), "{reason}");
+    for command in ["cd src; npm i", "npm.cmd ci", "pwsh -Command \"npm run build\""] {
+        deny_reason(&powershell(&dir, "s1", command));
+    }
+    // The human-only guard holds through this tool as well.
+    let self_approve = deny_reason(&powershell(&dir, "s1", "ratchet approve"));
+    assert!(self_approve.contains("Only the human can approve"), "{self_approve}");
+    // A pass stays silent, and an unknown shape is allowed.
+    assert_eq!(powershell(&dir, "s1", "pnpm install"), HookOutput::silent());
+    let odd = with(common(&dir, "s1", "PreToolUse"), json!({ "tool_name": "PowerShell", "tool_input": { "cmd": 3 } }));
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, &odd, None), HookOutput::silent());
+}
+
+/// A `when: tool` rule that names `PowerShell` (to turn the tool off) is
+/// still answered by the wildcard handler; the shell handler reads the command.
+#[test]
+fn a_tool_rule_that_names_powershell_still_fires() {
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-powershell-tool
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    match: { tool: ["PowerShell"] }
+    message: "The {{tool}} tool is off in this repo."
+    tests: { match: ["PowerShell"], no_match: ["mcp__dev__sql"] }
+
+  - id: pnpm-only
+    kind: action
+    from: { source: AGENTS.md, quote: "Always use pnpm, never npm." }
+    level: enforce
+    match: { program: [npm] }
+    message: "Use pnpm."
+    tests: { match: ["npm i"], no_match: ["pnpm i"] }
+"#;
+    let dir = custom_repo("powershell-tool-rule", yaml);
+    let payload = |command: &str| {
+        with(
+            common(&dir, "s1", "PreToolUse"),
+            json!({ "tool_name": "PowerShell", "tool_input": { "command": command } }),
+        )
+    };
+    let wildcard = ratchet_hook::Options { pattern: Some("@tool".into()), ..Default::default() };
+    let off = deny_reason(&ratchet_hook::handle_with(HookEventName::PreToolUse, &payload("pnpm i"), &wildcard));
+    assert!(off.contains("blocked tool `PowerShell`") && off.contains("no-powershell-tool"), "{off}");
+    // The shell handler answers for command rules only, so no rule is reported twice.
+    let shell = deny_reason(&ratchet_hook::handle(HookEventName::PreToolUse, &payload("npm i"), None));
+    assert!(shell.contains("pnpm-only") && !shell.contains("no-powershell-tool"), "{shell}");
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, &payload("pnpm i"), None), HookOutput::silent());
+}
+
+#[test]
+fn a_test_run_through_the_powershell_tool_is_freshness_evidence() {
+    let dir = repo("fresh-powershell", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;
+");
+    let ran = with(
+        common(&dir, "s1", "PostToolUse"),
+        json!({ "tool_name": "PowerShell", "tool_input": { "command": "pnpm test" },
+                "tool_response": { "stdout": "ok", "stderr": "", "interrupted": false, "isImage": false } }),
+    );
+    assert_eq!(ratchet_hook::handle(HookEventName::PostToolUse, &ran, None), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "the run is evidence, so nothing is stale");
+
+    // A failed run is recorded too, and proves nothing.
+    write(&dir, "src/a.ts", "export const a = 3;
+");
+    let failed = with(
+        common(&dir, "s1", "PostToolUseFailure"),
+        json!({ "tool_name": "PowerShell", "tool_input": { "command": "pnpm test" }, "error": "Exit code 1
+FAIL", "is_interrupt": false }),
+    );
+    assert_eq!(ratchet_hook::handle(HookEventName::PostToolUseFailure, &failed, None), HookOutput::silent());
+    assert!(block_message(&stop(&dir, "s1")).contains("[tests-fresh]"));
 }
 
 #[test]
