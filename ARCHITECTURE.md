@@ -40,7 +40,7 @@ Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTr
 
 `ratchet-core/src/stop.rs`
 ```rust
-pub struct StopContext<'a> { stop_hook_active, digest, blocked_keys, warned, last_assistant_message }
+pub struct StopContext<'a> { stop_hook_active, repeat_freshness, digest, rule_digests, blocked_keys, warned, last_assistant_message }
 pub fn ends_with_question(last_assistant_message: Option<&str>) -> bool;
 pub fn block_keys(enforce_findings: &[Finding], rule_digests: &BTreeMap<String, String>, fallback: &str) -> Vec<String>; // one "<rule>@<digest of the rule's in-scope changes>" per rule
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision;

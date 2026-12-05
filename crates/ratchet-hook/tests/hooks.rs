@@ -1357,7 +1357,7 @@ fn antigravity_fails_open_on_garbage_and_internal_errors() {
 }
 
 #[test]
-fn antigravity_stop_blocks_with_continue_and_honours_execution_num() {
+fn antigravity_enforces_freshness_during_continuations() {
     let dir = repo("agy-stop", &ENFORCE);
     assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &with(agy_common(&dir, "c1", "SessionStart"), json!({})), &AGY), HookOutput::silent());
     assert_eq!(agy_stop(&dir, "c1", 0), HookOutput::silent(), "nothing changed");
@@ -1365,11 +1365,11 @@ fn antigravity_stop_blocks_with_continue_and_honours_execution_num() {
     let reason = agy_decision(&agy_stop(&dir, "c1", 0), "continue");
     assert!(reason.contains("tests-fresh") && reason.len() <= STOP_MAX_BYTES, "{reason}");
 
-    // `executionNum > 0`: Ratchet already blocked in this turn. A second
-    // conversation with the same open finding is let through.
-    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &with(agy_common(&dir, "c2", "SessionStart"), json!({})), &AGY), HookOutput::silent());
-    write(&dir, "src/a.ts", "export const a = 3;\n");
-    assert_eq!(agy_stop(&dir, "c2", 1), HookOutput::silent());
+    // A continuation alone cannot satisfy enforced freshness.
+    let reason = agy_decision(&agy_stop(&dir, "c1", 1), "continue");
+    assert!(reason.contains("tests-fresh"), "{reason}");
+    assert_eq!(agy_ran(&dir, "c1", 5, "pnpm test", Some(&output_txt(0, "12 passed"))), HookOutput::silent());
+    assert_eq!(agy_stop(&dir, "c1", 2), HookOutput::silent());
 }
 
 #[test]

@@ -49,6 +49,10 @@ pub struct TestEvidence {
     pub family: String,
     /// Exit status was success (`PostToolUse` fired, not `...Failure`).
     pub success: bool,
+    /// Present on Codex evidence written by the adapter that verifies exit status.
+    /// Old Codex success records without this field cannot establish a test pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_exit_verified: Option<bool>,
     /// A narrowed run (filter flag or path operand).
     pub scoped: bool,
     /// The exit status of the command line does not prove this run passed
