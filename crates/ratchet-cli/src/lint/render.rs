@@ -91,6 +91,14 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
         );
         out.push_str(&style::dim(&line));
         out.push('\n');
+        if report.baselined_enforceable > 0 {
+            out.push_str(&format!(
+                "{} {} can become {}: run `ratchet lint --fix --rules --dry-run`.\n",
+                style::cyan("Next:"),
+                count(report.baselined_enforceable, "of them", "of them"),
+                if report.baselined_enforceable == 1 { "a rule" } else { "rules" },
+            ));
+        }
     }
     if !report.unused_baseline.is_empty() {
         let fixed: usize = report.unused_baseline.iter().map(|e| e.count).sum();

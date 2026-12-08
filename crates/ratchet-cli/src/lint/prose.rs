@@ -621,16 +621,20 @@ fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagn
         return None;
     }
     // A skill's working files (`assets/manifest.json`, which its script
-    // writes when it runs) are named in the skill's own code.
-    if base == own && rel.rsplit('/').next() == Some(SKILL_FILE_NAME) {
-        let needles = if token.ends_with('/') {
-            vec![format!("\"{leaf}\""), format!("'{leaf}'"), format!("{leaf}/")]
-        } else {
-            vec![leaf.to_owned()]
-        };
-        if facts.named_in_code(root, own, &needles) {
-            return None;
-        }
+    // writes when it runs) are named in the skill's own code. Not so a
+    // script or a page missing from a directory that is there: one script
+    // naming another, or a page in a comment, is a second reference to a
+    // file that is gone. (`assets/transcripts/transcript.txt`, whose
+    // directory is missing too, is still something a run creates.)
+    let extension = leaf.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let kept_in_the_repository = SOURCE_EXTENSIONS.contains(&extension.as_str()) || super::facts::PROSE_EXTENSIONS.contains(&extension.as_str());
+    let written_at_run_time = !kept_in_the_repository || depth < lead.len() - 1;
+    if written_at_run_time
+        && base == own
+        && rel.rsplit('/').next() == Some(SKILL_FILE_NAME)
+        && cached.named_in_code(root, own, leaf, token.ends_with('/'))
+    {
+        return None;
     }
     if !token.starts_with("../") && facts.exists_somewhere(root, token.trim_end_matches('/')) {
         return None;

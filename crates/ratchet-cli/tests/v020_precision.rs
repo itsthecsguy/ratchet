@@ -114,6 +114,42 @@ fn a_file_the_skills_own_script_writes_is_not_stale() {
 }
 
 #[test]
+fn a_script_naming_a_missing_script_or_page_does_not_vouch_for_it() {
+    let dir = Dir::repo("skill-own-files");
+    dir.write("references/layout.md", "");
+    dir.write(
+        "scripts/build.py",
+        "# See charts.md for the rules.\nimport subprocess\nsubprocess.run([\"python\", \"scripts/verify.py\"])\n\
+         open(\"work/notes/summary.md\", \"w\")\n",
+    );
+    dir.write(
+        "SKILL.md",
+        "---\nname: deck\ndescription: Builds a slide deck from an outline.\n---\n\n# Deck\n\n\
+         - Read `references/charts.md` first.\n\
+         - Then run `scripts/verify.py`.\n\
+         - The run leaves `work/notes/summary.md` behind.\n",
+    );
+    // `references/` and `scripts/` are there and the files are not: stale.
+    // `work/notes/` is not there either: the script makes it.
+    assert_eq!(dir.stale(), ["`references/charts.md` does not exist", "`scripts/verify.py` does not exist"]);
+}
+
+#[test]
+fn a_longer_name_in_the_script_does_not_vouch_for_a_shorter_one() {
+    let dir = Dir::repo("skill-output-names");
+    dir.write("assets/logo.png", "");
+    // `tsconfig.json` ends in `config.json`; `old-reports/` ends in `reports/`.
+    dir.write("scripts/build.py", "cfg = root / \"tsconfig.json\"\nout = \"assets/old-reports/\"\n");
+    dir.write(
+        "SKILL.md",
+        "---\nname: deck\ndescription: Builds a slide deck from an outline.\n---\n\n# Deck\n\n\
+         - Settings are read from `assets/config.json`.\n\
+         - Reports land in `assets/reports/`.\n",
+    );
+    assert_eq!(dir.stale(), ["`assets/config.json` does not exist", "`assets/reports/` does not exist"]);
+}
+
+#[test]
 fn a_variable_the_build_files_set_is_not_an_env_var() {
     let dir = Dir::repo("build-var");
     dir.write(".env.example", "ACME_API_KEY=\nACME_BASE_URL=\n");

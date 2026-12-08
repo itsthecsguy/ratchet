@@ -237,3 +237,48 @@ fn check_ci_reports_a_baseline_that_grew() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!out.stdout.contains("no-weaken"), "{}", out.stdout);
 }
+
+#[test]
+fn a_recorded_claim_can_still_become_a_rule() {
+    let dir = repo("fix");
+    assert_eq!(dir.ratchet(&["baseline"]).code, 0);
+
+    // The claim is held back from the report, and the way to a rule is not.
+    let quiet = dir.ratchet(&["lint"]);
+    assert!(quiet.stdout.contains("3 known warnings in .ratchet/lint-baseline.json not shown"), "{}", quiet.stdout);
+    assert!(quiet.stdout.contains("1 of them can become a rule: run `ratchet lint --fix --rules --dry-run`."), "{}", quiet.stdout);
+    assert!(!quiet.stdout.contains("Never force push"), "{}", quiet.stdout);
+
+    let preview = dir.ratchet(&["lint", "--fix", "--rules", "--dry-run"]);
+    assert!(preview.stdout.contains("AGENTS.md:3: inserted rule `no-force-push`"), "{}", preview.stdout);
+    assert!(!dir.read("AGENTS.md").contains("```rule"));
+
+    let fixed = dir.ratchet(&["lint", "--fix", "--rules"]);
+    assert_eq!(fixed.code, 0, "{}{}", fixed.stdout, fixed.stderr);
+    assert!(dir.read("AGENTS.md").contains("```rule"), "{}", fixed.stdout);
+    // The report after the fix is the one `ratchet lint` prints. The section
+    // has a rule now, so neither of its two claims is unchecked; the stale
+    // path is still recorded.
+    assert!(fixed.stdout.contains("1 known warning in .ratchet/lint-baseline.json not shown"), "{}", fixed.stdout);
+    assert!(fixed.stdout.contains("Fixed: 2 warnings in .ratchet/lint-baseline.json no longer fire"), "{}", fixed.stdout);
+}
+
+#[test]
+fn fewer_repeated_paragraphs_is_not_a_new_warning() {
+    let dir = Dir::repo("duplicates");
+    let first = "Run the whole test suite before you say a task is finished, and read the output.";
+    let second = "Keep every change small enough that one person can review it in one sitting.";
+    dir.write("AGENTS.md", &format!("# Working here\n\n{first}\n\n{second}\n"));
+    dir.write("CLAUDE.md", &format!("# Working here\n\n{first}\n\n{second}\n"));
+    let before = dir.ratchet(&["lint", "--strict"]);
+    assert_eq!(before.code, 1, "{}", before.stdout);
+    assert!(before.stdout.contains("2 instruction paragraphs repeat AGENTS.md"), "{}", before.stdout);
+    assert_eq!(dir.ratchet(&["baseline"]).code, 0);
+    assert!(dir.read(BASELINE).contains("\"code\":\"W107\",\"message\":\"repeats AGENTS.md\""), "{}", dir.read(BASELINE));
+
+    // One of the two copies goes: the message changes shape, the entry holds.
+    dir.write("CLAUDE.md", &format!("# Working here\n\n{first}\n"));
+    let after = dir.ratchet(&["lint", "--strict"]);
+    assert_eq!(after.code, 0, "{}", after.stdout);
+    assert!(!after.stdout.contains("Fixed:"), "{}", after.stdout);
+}

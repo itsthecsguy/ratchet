@@ -186,7 +186,10 @@ pub(crate) fn lint_cmd(
     if !fix && !rules {
         return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, json, strict, root, show_all_prose: all, no_baseline });
     }
-    let base = crate::lint::LintOptions { paths, json, strict, root, no_baseline };
+    let shown = crate::lint::LintOptions { paths, json, strict, root, no_baseline };
+    // A fix is for every finding, recorded as known or not: the baseline
+    // holds a warning back from the report, not from being fixed.
+    let base = crate::lint::LintOptions { no_baseline: true, ..shown.clone() };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
@@ -201,12 +204,8 @@ pub(crate) fn lint_cmd(
     } else {
         crate::lint::LintFixResult::default()
     };
-    let final_report = if !dry_run && rule_result.fixes_applied > 0 {
-        let refreshed = crate::lint::collect(&base)?;
-        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
-    } else {
-        mid_report
-    };
+    // What is printed is what `ratchet lint` would print now.
+    let final_report = crate::lint::lint(&crate::lint::collect(&shown)?, &crate::lint::DiskFacts, strict);
 
     if json {
         let mut combined_details = safe_result.details.clone();

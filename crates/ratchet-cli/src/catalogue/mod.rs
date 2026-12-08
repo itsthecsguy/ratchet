@@ -1351,6 +1351,11 @@ mod tests {
         // What is removed is the assertions, not the tests.
         assert_eq!(ids("NEVER weaken or remove assertions to make tests pass", &bare(Language::Java)), none);
         assert_eq!(ids("Never remove or skip failing tests.", &bare(Language::Java)), ["no-skipped-tests"]);
+        assert_eq!(ids("Do not delete tests so the build goes green.", &bare(Language::Java)), ["no-skipped-tests"]);
+        // A preposition does not end the object of the verb.
+        let db = Toolchain { migration_dirs: vec!["db/migrations".into()], ..bare(Language::Node) };
+        assert_eq!(ids("Do not make changes to existing migrations.", &db), ["migrations-append-only"]);
+        assert_eq!(ids("Never edit files in `db/migrations/`; add a migration instead.", &db), ["migrations-append-only"]);
 
         // One registry command of a manager is not the manager.
         let p = propose(&[sentence(1, "Do not run `npm publish` or push `v*` tags.")], &yarn);

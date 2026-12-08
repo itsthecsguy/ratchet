@@ -59,9 +59,30 @@ pub struct Baseline {
     entries: BTreeMap<Key, (usize, Option<String>)>,
 }
 
-/// A message as it is recorded: without the line (and column) that follows
-/// a file name, so "also in AGENTS.md:12" still matches after AGENTS.md
-/// gains a line above it.
+/// What a diagnostic is recorded as. For W107 that is the file it repeats,
+/// whatever the number of paragraphs: three shared paragraphs cut to two
+/// is the same known warning getting better, not a new one. For every other
+/// code it is the message without positions.
+pub fn recorded_message(d: &Diagnostic) -> String {
+    let message = fingerprint(&d.message);
+    if d.code != Code::W107 {
+        return message;
+    }
+    // "duplicate instruction paragraph (also in F)" and
+    // "N instruction paragraphs repeat F (the first is at F)".
+    let other = message
+        .rsplit_once("(also in ")
+        .or_else(|| message.rsplit_once("(the first is at "))
+        .map(|(_, rest)| rest.trim_end_matches(')'));
+    match other {
+        Some(file) => format!("repeats {file}"),
+        None => message,
+    }
+}
+
+/// A message without the line (and column) that follows a file name, so
+/// "also in AGENTS.md:12" still matches after AGENTS.md gains a line above
+/// it.
 pub fn fingerprint(message: &str) -> String {
     let bytes = message.as_bytes();
     let mut out = String::with_capacity(message.len());
@@ -174,7 +195,7 @@ impl Baseline {
         let mut baseline = Baseline::default();
         for d in report.diagnostics.iter().filter(|d| d.severity() == Severity::Warning) {
             if let Some(file) = file_of(d) {
-                baseline.add(Entry { file, code: d.code.as_str().to_owned(), message: fingerprint(&d.message), count: 1, reason: None });
+                baseline.add(Entry { file, code: d.code.as_str().to_owned(), message: recorded_message(d), count: 1, reason: None });
             }
         }
         baseline
@@ -233,6 +254,8 @@ impl Baseline {
 pub struct Applied {
     /// Warnings taken out of the report because the baseline records them.
     pub suppressed: usize,
+    /// How many of those are claims lint can turn into a rule.
+    pub enforceable: usize,
     /// Entries (with the count left over) that no warning matched, in a
     /// file this run linted: fixed, and ready to be pruned.
     pub unused: Vec<Entry>,
@@ -266,11 +289,12 @@ pub fn apply(
         .collect();
 
     let mut suppressed = 0usize;
+    let mut enforceable = 0usize;
     let mut kept = Vec::with_capacity(report.diagnostics.len());
     for d in std::mem::take(&mut report.diagnostics) {
         let recorded = d.severity() == Severity::Warning
             && place.get(d.file.as_str()).is_some_and(|(root, rel)| {
-                let key = ((*rel).to_owned(), d.code.as_str().to_owned(), fingerprint(&d.message));
+                let key = ((*rel).to_owned(), d.code.as_str().to_owned(), recorded_message(&d));
                 match left.get_mut(root).and_then(|entries| entries.get_mut(&key)) {
                     Some(count) if *count > 0 => {
                         *count -= 1;
@@ -290,6 +314,7 @@ pub fn apply(
             Code::W102 => {
                 summary.unchecked_claims = summary.unchecked_claims.saturating_sub(1);
                 if report.enforceable_w102.remove(&(d.file.clone(), d.line, d.col)) {
+                    enforceable += 1;
                     summary.enforceable_claims = summary.enforceable_claims.saturating_sub(1);
                 } else {
                     summary.prose_claims = summary.prose_claims.saturating_sub(1);
@@ -316,7 +341,7 @@ pub fn apply(
             }
         }
     }
-    Applied { suppressed, unused }
+    Applied { suppressed, enforceable, unused }
 }
 
 #[cfg(test)]
@@ -333,6 +358,17 @@ mod tests {
             b.add(e.clone());
         }
         b
+    }
+
+    #[test]
+    fn duplicate_paragraphs_are_recorded_by_the_file_they_repeat() {
+        let w107 = |message: &str| recorded_message(&Diagnostic::new(Code::W107, "CLAUDE.md", ratchet_core::skill::Pos::new(3, 1), message.to_owned()));
+        let three = w107("3 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:3)");
+        assert_eq!(three, "repeats AGENTS.md");
+        // Fewer shared paragraphs, down to one, is the same entry.
+        assert_eq!(w107("2 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:9)"), three);
+        assert_eq!(w107("duplicate instruction paragraph (also in AGENTS.md:14)"), three);
+        assert_ne!(w107("duplicate instruction paragraph (also in .cursor/rules/a.mdc:2)"), three);
     }
 
     #[test]

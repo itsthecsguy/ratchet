@@ -69,9 +69,10 @@ pub trait RepoFacts: Sync {
         false
     }
     /// `is_ignored` for several paths at once, in their order. One child
-    /// process on disk, however many paths.
-    fn ignored_among(&self, root: &Path, rels: &[String]) -> Vec<bool> {
-        rels.iter().map(|rel| self.is_ignored(root, rel)).collect()
+    /// process on disk, however many paths. `None` when git could not
+    /// answer this time.
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
+        Some(rels.iter().map(|rel| self.is_ignored(root, rel)).collect())
     }
     /// Does some directory of the repository hold this relative path? A
     /// guidance file sometimes writes a path relative to a directory it
@@ -93,12 +94,11 @@ pub trait RepoFacts: Sync {
     fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
         None
     }
-    /// Does a file under `dir` that is not prose (a script, a config, a
-    /// test) contain one of `needles`? A skill names the files its own
-    /// scripts write at run time; those are absent from a clean checkout
-    /// without being stale. Too many files to read counts as yes.
-    fn named_in_code(&self, _root: &Path, _dir: &str, _needles: &[String]) -> bool {
-        false
+    /// The text of every file under `dir` that is not prose (a script, a
+    /// config, a test), for asking whether a skill's own code names a path.
+    /// `None` when there is more than a lint run should read.
+    fn code_under(&self, _root: &Path, _dir: &str) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
     /// Environment variable names declared in `.env.example`, `.env.sample`,
     /// or `.env.template` at `root`, paired with the primary template name.
@@ -144,9 +144,11 @@ pub(super) const REPO_INDEX_SKIP_DIRS: [&str; 17] = [
 const WALK_SKIP_DIRS: [&str; 3] = ["node_modules", "target", ".git"];
 /// Files read, at most, to see whether a skill's own code names a path.
 const MAX_CODE_SEARCH_FILES: usize = 400;
+/// And their size together.
+const MAX_CODE_SEARCH_BYTES: usize = 8 * 1024 * 1024;
 /// Extensions of prose: a path named there is a reference like the one
 /// being checked, not evidence that some code writes the file.
-const PROSE_EXTENSIONS: [&str; 6] = ["md", "mdx", "mdc", "markdown", "rst", "txt"];
+pub(super) const PROSE_EXTENSIONS: [&str; 6] = ["md", "mdx", "mdc", "markdown", "rst", "txt"];
 /// Directories pruned when scanning workspace `package.json` files (non-workspace
 /// test fixtures, examples, build outputs). Note: `docs` is intentionally NOT
 /// pruned because monorepos often have workspace apps like `apps/docs/package.json`.
@@ -352,16 +354,13 @@ impl RepoFacts for DiskFacts {
         ratchet_io::git::is_ignored(root, rel, deadline).unwrap_or(true)
     }
 
-    fn ignored_among(&self, root: &Path, rels: &[String]) -> Vec<bool> {
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
         if root.join(".git").symlink_metadata().is_err() {
-            return vec![false; rels.len()];
+            return Some(vec![false; rels.len()]);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        match ratchet_io::git::ignored_among(root, rels, deadline) {
-            Ok(ignored) => rels.iter().map(|rel| ignored.contains(rel)).collect(),
-            // Quiet when in doubt, as in `is_ignored`.
-            Err(_) => vec![true; rels.len()],
-        }
+        let ignored = ratchet_io::git::ignored_among(root, rels, deadline).ok()?;
+        Some(rels.iter().map(|rel| ignored.contains(rel)).collect())
     }
 
     fn exists_somewhere(&self, root: &Path, rel: &str) -> bool {
@@ -419,11 +418,11 @@ impl RepoFacts for DiskFacts {
         std::fs::read_to_string(path).ok()
     }
 
-    fn named_in_code(&self, root: &Path, dir: &str, needles: &[String]) -> bool {
-        let Some(start) = under_root(root, dir) else { return true };
-        let mut stack = vec![start];
-        let mut read = 0usize;
-        while let Some(dir) = stack.pop() {
+    fn code_under(&self, root: &Path, dir: &str) -> Option<Vec<String>> {
+        let mut dirs = std::collections::VecDeque::from([under_root(root, dir)?]);
+        let mut texts = Vec::new();
+        let (mut read, mut bytes) = (0usize, 0usize);
+        while let Some(dir) = dirs.pop_front() {
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for entry in entries.flatten() {
                 let Ok(kind) = entry.file_type() else { continue };
@@ -431,7 +430,7 @@ impl RepoFacts for DiskFacts {
                 let name = name.to_string_lossy();
                 if kind.is_dir() {
                     if !WALK_SKIP_DIRS.contains(&name.as_ref()) {
-                        stack.push(entry.path());
+                        dirs.push_back(entry.path());
                     }
                     continue;
                 }
@@ -441,16 +440,18 @@ impl RepoFacts for DiskFacts {
                 }
                 read += 1;
                 if read > MAX_CODE_SEARCH_FILES {
-                    return true;
+                    return None;
                 }
                 // A file that is not UTF-8 (an image, an archive) names nothing.
                 let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-                if needles.iter().any(|needle| text.contains(needle.as_str())) {
-                    return true;
+                bytes += text.len();
+                if bytes > MAX_CODE_SEARCH_BYTES {
+                    return None;
                 }
+                texts.push(text);
             }
         }
-        false
+        Some(texts)
     }
 
     fn env_example_vars(&self, root: &Path) -> Option<(String, BTreeSet<String>)> {
@@ -470,6 +471,25 @@ impl RepoFacts for DiskFacts {
         }
         primary.map(|name| (name, vars))
     }
+}
+
+/// Is `leaf` in `text` as a whole path component? What stands before it is
+/// not part of a name; what follows a directory is its slash or the quote
+/// that closes it, and what follows a file is not more of the name.
+fn names_path(text: &str, leaf: &str, is_dir: bool) -> bool {
+    let part_of_a_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.match_indices(leaf).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + leaf.len()..].chars().next();
+        if before.is_some_and(part_of_a_name) {
+            return false;
+        }
+        if is_dir {
+            matches!(after, Some('/' | '"' | '\'' | '`'))
+        } else {
+            !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        }
+    })
 }
 
 /// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
@@ -595,6 +615,9 @@ fn is_guidance_or_meta_file(rel: &str) -> bool {
         || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
 }
 
+/// The code under a directory of a root, or `None` for too much to read.
+type CodeCache = BTreeMap<(PathBuf, String), Option<Arc<Vec<String>>>>;
+
 /// `RepoFacts` answers kept for the run: a guidance file asks the same
 /// questions about its repository many times. Thread-safe so per-file checks
 /// can run in parallel via `std::thread::scope`.
@@ -610,6 +633,7 @@ pub(super) struct Cached<'a> {
     env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
     ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
     dirs: Mutex<DirCache>,
+    code: Mutex<CodeCache>,
 }
 
 impl<'a> Cached<'a> {
@@ -626,6 +650,30 @@ impl<'a> Cached<'a> {
             env_examples: Mutex::default(),
             ignored: Mutex::default(),
             dirs: Mutex::default(),
+            code: Mutex::default(),
+        }
+    }
+
+    /// Does a file under `dir` that is not prose name `leaf`, as a whole
+    /// file name (`manifest.json`, not the end of `old-manifest.json`) or,
+    /// for a directory, as `leaf/` or a quoted `leaf`? A skill names the
+    /// files its own scripts write at run time; those are absent from a
+    /// clean checkout without being stale. More code than a run should read
+    /// counts as yes: the check stays quiet when it cannot tell.
+    pub(super) fn named_in_code(&self, root: &Path, dir: &str, leaf: &str, is_dir: bool) -> bool {
+        let key = (root.to_path_buf(), dir.to_owned());
+        let cached = self.code.lock().unwrap().get(&key).cloned();
+        let texts = match cached {
+            Some(texts) => texts,
+            None => {
+                let texts = self.inner.code_under(root, dir).map(Arc::new);
+                self.code.lock().unwrap().insert(key, texts.clone());
+                texts
+            }
+        };
+        match texts {
+            Some(texts) => texts.iter().any(|text| names_path(text, leaf, is_dir)),
+            None => true,
         }
     }
 
@@ -647,7 +695,10 @@ impl<'a> Cached<'a> {
                 return false;
             }
         }
-        let answers = self.inner.ignored_among(root, &asks);
+        // Git could not answer (a timeout, say): the path counts as
+        // ignored, quiet when in doubt, but only this once. Remembering
+        // it would silence every path under the same directories.
+        let Some(answers) = self.inner.ignored_among(root, &asks) else { return true };
         let mut memo = self.ignored.lock().unwrap();
         for (ask, answer) in asks.iter().zip(&answers) {
             memo.insert(key(ask), *answer);
@@ -780,3 +831,22 @@ impl<'a> Cached<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::names_path;
+
+    #[test]
+    fn a_path_is_named_as_a_whole_component() {
+        assert!(names_path("out = work / \"manifest.json\"", "manifest.json", false));
+        assert!(names_path("cp build/manifest.json dist/", "manifest.json", false));
+        assert!(!names_path("write(\"old-manifest.json\")", "manifest.json", false));
+        assert!(!names_path("read tsconfig.json", "config.json", false));
+        assert!(!names_path("read config.json5", "config.json", false));
+        assert!(names_path("mkdir -p assets/comments/", "comments", true));
+        assert!(names_path("out = work / 'comments'", "comments", true));
+        assert!(!names_path("mkdir old-comments/", "comments", true));
+        // The word alone, in a sentence or a variable, is not the directory.
+        assert!(!names_path("# strip comments from the source", "comments", true));
+    }
+}

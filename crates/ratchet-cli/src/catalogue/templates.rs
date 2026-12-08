@@ -222,14 +222,19 @@ fn ja_secrets_match(text: &str, has_real_dotenv: bool) -> bool {
     false
 }
 
-/// Words that end a verb's object: what follows says why, when or where
-/// ("remove assertions *to* make tests pass"), not what the verb acts on.
-const OBJECT_ENDS: &[&str] =
-    &["to", "so", "until", "unless", "when", "while", "because", "if", "for", "from", "in", "on", "with", "by", "after", "before"];
+/// Words that end a verb's object: what follows says why or when ("remove
+/// assertions *so* the tests pass"), not what the verb acts on. A
+/// preposition does not end it: "make changes *to* existing migrations",
+/// "edit files *in* `db/migrations/`".
+const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "because", "if"];
+/// After "to", the verbs that make it "in order to": "remove assertions to
+/// *make* tests pass".
+const PURPOSE_VERBS: &[&str] =
+    &["make", "get", "let", "keep", "force", "fix", "pass", "satisfy", "silence", "hide", "avoid", "unblock", "appease", "turn", "speed"];
 
 /// True when `NEG` appears before a verb match in the same clause (no `.`, `;`, `:`, `(`, `)`)
 /// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause,
-/// before any word that ends the verb's object (`OBJECT_ENDS`).
+/// before any word that ends the verb's object (`OBJECT_ENDS`, or "to" and a `PURPOSE_VERBS` word).
 fn neg_verb_then_target(
     text: &str,
     neg_re: &BytesRegex,
@@ -251,15 +256,15 @@ fn neg_verb_then_target(
         let clause_end = after.find(['.', ';', ':', '(', ')']).unwrap_or(after.len());
         let tail = &after[..clause_end];
         let mut count = 0usize;
-        for raw in tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
-            if raw.is_empty() {
-                continue;
-            }
+        let mut words = tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').filter(|w| !w.is_empty()).peekable();
+        while let Some(raw) = words.next() {
             if is_target(raw) {
                 return true;
             }
             count += 1;
-            if count > max_words || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+            let purpose = raw.eq_ignore_ascii_case("to")
+                && words.peek().is_some_and(|next| PURPOSE_VERBS.iter().any(|v| next.eq_ignore_ascii_case(v)));
+            if count > max_words || purpose || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
                 break;
             }
         }

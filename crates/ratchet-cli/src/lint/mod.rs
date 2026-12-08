@@ -207,6 +207,8 @@ pub struct LintReport {
     pub enforceable_w102: BTreeSet<(String, u32, u32)>,
     /// Baseline entries no warning matched any more.
     pub unused_baseline: Vec<baseline::Entry>,
+    /// Claims the baseline holds back that lint can turn into a rule.
+    pub baselined_enforceable: usize,
 }
 
 impl LintReport {
@@ -675,8 +677,10 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
             _ => {}
         }
     }
-    let mut report = LintReport { diagnostics, summary, enforceable_w102, unused_baseline: Vec::new() };
-    report.unused_baseline = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict).unused;
+    let mut report = LintReport { diagnostics, summary, enforceable_w102, ..LintReport::default() };
+    let applied = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict);
+    report.unused_baseline = applied.unused;
+    report.baselined_enforceable = applied.enforceable;
     report
 }
 
@@ -752,12 +756,9 @@ mod tests {
         fn read_source_file(&self, _root: &Path, rel: &str) -> Option<String> {
             self.contents.get(rel).cloned()
         }
-        fn named_in_code(&self, _root: &Path, dir: &str, needles: &[String]) -> bool {
+        fn code_under(&self, _root: &Path, dir: &str) -> Option<Vec<String>> {
             let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-            self.contents
-                .iter()
-                .filter(|(rel, _)| rel.starts_with(&prefix) && !rel.ends_with(".md"))
-                .any(|(_, text)| needles.iter().any(|needle| text.contains(needle.as_str())))
+            Some(self.contents.iter().filter(|(rel, _)| rel.starts_with(&prefix) && !rel.ends_with(".md")).map(|(_, text)| text.clone()).collect())
         }
         fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
             let mut primary: Option<String> = None;

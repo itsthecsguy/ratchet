@@ -7,6 +7,14 @@
 #   scripts/corpus.sh check <ratchet>    run, and fail when the counts differ from
 #                                        tests/corpus/snapshot.tsv
 #   scripts/corpus.sh update <ratchet>   run, and rewrite the snapshot
+#   scripts/corpus.sh recall <ratchet>   print each reference `recall` missed
+#
+# Two things are counted for each repository. Precision: what `ratchet lint
+# --all .` reports, per code, with the claims it offers a rule for counted
+# apart as `W102+rule` (a wrong rule costs more than a wrong warning).
+# Recall: every file a guidance file names in backticks, and that exists, is
+# moved aside; `recall` is how many of those references lint then reports as
+# stale, out of how many there are. The files are moved back afterwards.
 #
 # The repositories are kept in $RATCHET_CORPUS_DIR (default
 # ${XDG_CACHE_HOME:-~/.cache}/ratchet-corpus) and are never committed here: only
@@ -55,22 +63,107 @@ fetch() {
 counts() {
   local ratchet="$1"
   mkdir -p "$corpus/results"
+  restore_moved
   while IFS=$'\t' read -r repo _; do
     local dir="$corpus/repos/${repo//\//__}"
     [ -d "$dir" ] || { echo "missing $repo: run \`scripts/corpus.sh fetch\`" >&2; return 1; }
     local out="$corpus/results/${repo//\//__}.txt"
     # No state, no personal rules, no colour: the output depends on the
     # repository and the binary alone.
-    (cd "$dir" && RATCHET_STATE_DIR="$corpus/state" RATCHET_CONFIG_DIR="$corpus/no-config" NO_COLOR=1 \
-      "$ratchet" lint . > "$out" 2>&1 < /dev/null) || true
+    lint_repo "$ratchet" "$dir" > "$out"
     { grep -oE '^[^ ]+: (error|warning)\[[EW][0-9]+\]' "$out" || true; } | sed -E 's/.*\[([EW][0-9]+)\]$/\1/' | sort | uniq -c \
       | while read -r count code; do printf '%s\t%s\t%s\n' "$repo" "$code" "$count"; done || true
+    local rules
+    rules="$(grep -c '^  hint: enforceable as ' "$out" || true)"
+    [ "$rules" -eq 0 ] || printf '%s\t%s\t%s\n' "$repo" "W102+rule" "$rules"
+    recall_of "$ratchet" "$repo" "$dir"
   done < <(entries) | LC_ALL=C sort
 }
 
+# No state, no personal rules, no colour: the output depends on the
+# repository and the binary alone.
+lint_repo() {
+  (cd "$2" && RATCHET_STATE_DIR="$corpus/state" RATCHET_CONFIG_DIR="$corpus/no-config" NO_COLOR=1 \
+    "$1" lint --all . 2>&1 < /dev/null) || true
+}
+
+guidance='(^|/)(AGENTS|CLAUDE|GEMINI|SKILL)\.md$|\.mdc$|(^|/)copilot-instructions\.md$'
+
+# Prints "guidance file<TAB>token<TAB>the file it names" for every backticked
+# path in a tracked guidance file of the repository in the current directory.
+references() {
+  git ls-files | { grep -E "$guidance" || true; } | while IFS= read -r file; do
+    local base
+    base="$(dirname "$file")"
+    { grep -oE '`[A-Za-z0-9_.@/-]+`' "$file" || true; } | tr -d '`' | LC_ALL=C sort -u | while IFS= read -r token; do
+      case "$token" in /* | *..* | */) continue ;; esac
+      case "$token" in */* | *.*) ;; *) continue ;; esac
+      local target
+      for target in "$base/$token" "$token"; do
+        target="${target#./}"
+        if [ -f "$target" ] && ! printf '%s\n' "$target" | grep -qE "$guidance"; then
+          printf '%s\t%s\t%s\n' "$file" "$token" "$target"
+          break
+        fi
+      done
+    done
+  done
+}
+
+# Files are moved out of the repository, to $corpus/moved/, and not renamed
+# in place: a renamed file is still there for lint to read. The repository
+# they came from is named in $corpus/moving, so a run that was killed
+# half-way is put right by the next one.
+restore_moved() {
+  local dir
+  [ -f "$corpus/moving" ] || return 0
+  dir="$(cat "$corpus/moving")"
+  if [ -d "$dir" ] && [ -d "$corpus/moved" ]; then
+    (cd "$corpus/moved" && find . -type f | while IFS= read -r path; do
+      mv "$path" "$dir/$path"
+    done)
+  fi
+  rm -rf "$corpus/moved" "$corpus/moving"
+}
+
+# Prints "repository<TAB>recall<TAB>found/of" and leaves the references that
+# were not reported in results/<repository>.missed.txt.
+recall_of() {
+  local ratchet="$1" repo="$2" dir="$3"
+  local refs="$corpus/results/${repo//\//__}.refs.tsv"
+  local out="$corpus/results/${repo//\//__}.recall.txt"
+  local missed="$corpus/results/${repo//\//__}.missed.txt"
+  (cd "$dir" && references) > "$refs"
+  : > "$missed"
+  local of
+  of="$(wc -l < "$refs" | tr -d ' ')"
+  [ "$of" -gt 0 ] || return 0
+  printf '%s\n' "$dir" > "$corpus/moving"
+  cut -f3 "$refs" | LC_ALL=C sort -u | while IFS= read -r target; do
+    mkdir -p "$corpus/moved/$(dirname "$target")"
+    mv "$dir/$target" "$corpus/moved/$target"
+  done
+  lint_repo "$ratchet" "$dir" > "$out"
+  restore_moved
+  local found=0 file token target
+  while IFS=$'\t' read -r file token target; do
+    if grep -F "warning[W103]: \`$token\` does not exist" "$out" | grep -qE "^(\./)?$(printf '%s' "$file" | sed 's/[][\.*^$+?(){}|]/\\&/g'):[0-9]"; then
+      found=$((found + 1))
+    else
+      printf '%s\t%s\t%s\n' "$file" "$token" "$target" >> "$missed"
+    fi
+  done < "$refs"
+  printf '%s\t%s\t%s\n' "$repo" "recall" "$found/$of"
+}
+
 totals() {
-  awk -F'\t' '{ n[$2] += $3; r[$2]++ } END { for (c in n) printf "%s\t%d findings in %d repositories\n", c, n[c], r[c] }' \
-    | LC_ALL=C sort
+  awk -F'\t' '
+    $2 == "recall" { split($3, part, "/"); found += part[1]; of += part[2]; repos++; next }
+    { n[$2] += $3; r[$2]++ }
+    END {
+      for (c in n) printf "%s\t%d findings in %d repositories\n", c, n[c], r[c]
+      if (of) printf "recall\t%d of %d moved files reported stale (%.0f%%) in %d repositories\n", found, of, 100 * found / of, repos
+    }' | LC_ALL=C sort
 }
 
 ratchet_arg() {
@@ -78,10 +171,16 @@ ratchet_arg() {
   case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac
 }
 
+trap restore_moved EXIT
+
 cmd="${1:-}"
 shift || true
 case "$cmd" in
   fetch) fetch ;;
+  recall)
+    counts "$(ratchet_arg "$@")" | totals | grep '^recall'
+    cat "$corpus"/results/*.missed.txt
+    ;;
   run) counts "$(ratchet_arg "$@")" | totals ;;
   update)
     counts "$(ratchet_arg "$@")" > "$snapshot"
@@ -89,7 +188,7 @@ case "$cmd" in
     ;;
   check)
     actual="$(mktemp)"
-    trap 'rm -f "$actual"' EXIT
+    trap 'restore_moved; rm -f "$actual"' EXIT
     counts "$(ratchet_arg "$@")" > "$actual"
     if diff -u "$snapshot" "$actual"; then
       echo "corpus: counts match tests/corpus/snapshot.tsv"
