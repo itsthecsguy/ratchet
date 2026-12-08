@@ -701,3 +701,81 @@ fn an_argument_error_in_actions_holds_no_workflow_command() {
         assert!(!ran.stdout.is_empty() && ran.stderr.is_empty(), "{args:?}: {}", ran.stderr);
     }
 }
+
+// ---- a denied command behind a program the lexer does not follow ----
+
+const STRICT_NPM: &str = "deny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n";
+const LOOSE_NPM: &str = "deny: npm *\nok: pnpm install\nbad: npm install\n";
+
+#[test]
+fn a_strict_rule_stops_its_command_behind_a_program_ratchet_does_not_know() {
+    let dir = Dir::repo("behind-unknown");
+    dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", STRICT_NPM));
+
+    // Words that may be a command: the program in front could run them.
+    for line in [
+        "mytool run npm install",
+        "git bisect run npm test",
+        "tmux new-window npm install",
+        "mytool ./node_modules/.bin/npm ci",
+        "brew install npm",
+        // A search program, asked to run something.
+        "rg --pre npm pattern",
+        "fd -x npm install",
+    ] {
+        let reason = dir.hook(line).denied().unwrap_or_else(|| panic!("{line} was allowed"));
+        assert!(reason.contains("no-npm"), "{line}: {reason}");
+        assert!(reason.contains("may run `npm") && reason.contains("on_opaque: deny"), "{line}: {reason}");
+    }
+
+    // Words that are only words, a launcher that is read as before, and a
+    // question about the program.
+    for line in [
+        "which npm",
+        "type npm",
+        "grep npm package.json",
+        "echo npm install",
+        "ls node_modules/.bin/npm",
+        "cat docs/npm",
+        "mytool npm --version",
+        "mytool --registry=npm install",
+        "git commit -m 'npm install is gone'",
+        "git commit -m npm",
+        "git grep npm",
+        "git -C sub checkout npm",
+        "rg npm",
+        "rg -n npm src/",
+        "fd npm",
+        "pnpm install",
+    ] {
+        assert_eq!(dir.hook(line).denied(), None, "{line}");
+    }
+    // Behind a launcher Ratchet knows, the rule itself answers, as before.
+    let direct = dir.hook("sudo npm install").denied().unwrap();
+    assert!(!direct.contains("may run"), "{direct}");
+}
+
+#[test]
+fn only_the_rule_that_asks_is_strict_about_an_unknown_program() {
+    // The npm rule does not ask; another rule does.
+    let dir = Dir::repo("behind-unknown-scope");
+    let other = "\n## no-yarn\n\nNever yarn.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\non_opaque: deny\nok: pnpm install\nbad: yarn install\n```\n";
+    dir.write("AGENTS.md", &format!("{}{other}", run_rule("no-npm", "Use pnpm, never npm.", LOOSE_NPM)));
+    assert_eq!(dir.hook("mytool run npm install").denied(), None);
+    assert!(dir.hook("mytool run yarn install").denied().is_some());
+
+    // `on_opaque: ask` asks.
+    let dir = Dir::repo("behind-unknown-ask");
+    dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", &STRICT_NPM.replace("on_opaque: deny", "on_opaque: ask")));
+    let ran = dir.hook("mytool run npm install");
+    let v: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap_or_else(|e| panic!("{e}: {}", ran.stdout));
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask", "{}", ran.stdout);
+
+    // `ratchet try` says what the hook does.
+    let dir = Dir::repo("behind-unknown-try");
+    dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", STRICT_NPM));
+    let tried = dir.run(&["try", "mytool", "run", "npm", "install"]);
+    assert_eq!(tried.code, Some(1), "{}{}", tried.stdout, tried.stderr);
+    assert!(tried.stdout.contains("no-npm"), "{}", tried.stdout);
+    assert_eq!(dir.run(&["try", "which", "npm"]).code, Some(0));
+}

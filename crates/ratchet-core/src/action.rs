@@ -1488,6 +1488,154 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
     }
 }
 
+/// Programs that are given words and do not run them. A rule's program
+/// after one of these is a word, not a command: `which npm`, `ls
+/// node_modules/.bin/npm`, `grep npm package.json`.
+///
+/// Only programs with no option that names a command to run are here
+/// (`rg --pre`, `sort --compress-program` and `man -P` keep those out).
+const NOT_LAUNCHERS: [&str; 34] = [
+    "[", "basename", "cat", "cd", "chmod", "chown", "cp", "cut", "dirname", "du", "echo", "egrep", "fgrep", "file",
+    "grep", "head", "ln", "ls", "mkdir", "mv", "printf", "pwd", "readlink", "realpath", "rm", "rmdir", "stat", "tail",
+    "test", "touch", "type", "wc", "whereis", "which",
+];
+
+/// Search programs that run a command only when asked to with one of
+/// these options: without it, `rg npm src/` and `fd npm` are searches.
+const WORDS_UNLESS: [(&str, &[&str]); 3] = [
+    ("fd", &["-x", "--exec", "-X", "--exec-batch"]),
+    ("fdfind", &["-x", "--exec", "-X", "--exec-batch"]),
+    ("rg", &["--pre", "--hostname-bin"]),
+];
+
+/// `git` subcommands whose words are paths, revisions and patterns. The
+/// ones that start a command (`bisect run`, `rebase --exec`, `submodule
+/// foreach`, an alias) are not here.
+const GIT_WORD_SUBCOMMANDS: [&str; 16] = [
+    "add", "blame", "branch", "checkout", "commit", "diff", "grep", "log", "ls-files", "mv", "restore", "rm", "show",
+    "status", "switch", "tag",
+];
+
+/// Whether `cmd` is a program that is given words and does not run them.
+fn only_takes_words(cmd: &SimpleCommand) -> bool {
+    let program = cmd.program.as_str();
+    if NOT_LAUNCHERS.contains(&program) {
+        return true;
+    }
+    if let Some((_, options)) = WORDS_UNLESS.iter().find(|(name, _)| *name == program) {
+        return !cmd.args.iter().any(|arg| options.contains(&arg.as_str()));
+    }
+    program == "git" && subcommand(cmd).is_some_and(|sub| GIT_WORD_SUBCOMMANDS.contains(&sub))
+}
+
+/// How many words of one command are read as the possible start of another.
+const BEHIND_WORDS: usize = 256;
+
+/// What a rule with `on_opaque: ask` or `deny` may be missing behind a
+/// program Ratchet does not read through: `mytool run npm install`, for a
+/// rule that denies `npm *`.
+///
+/// The list of launchers the lexer follows is finite. For a rule that asks
+/// to be strict about what cannot be read, a command counts as unread when
+/// its words, from one of them on, are a command the rule matches, and the
+/// program in front is neither one the lexer follows (`reads_through`) nor
+/// one that only takes words (`only_takes_words`). `program_of` gives the
+/// program a word names
+/// (`ratchet_shell::normalize_program`).
+///
+/// Only the rule's own `on_opaque` counts here, not the strictest of the
+/// plan: one strict rule does not make every other rule's program name a
+/// reason to stop. A rule with no program (a bare `pattern:`) is matched
+/// against the whole text of a command already. Words inside a quoted
+/// script (`tmux new 'npm install'`) are not read.
+///
+/// One finding per rule and command, at `ask` or `enforce` by the rule's
+/// `on_opaque`. A plan with no such rule costs one pass over its rules.
+pub fn evaluate_behind_unknown(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    reads_through: &dyn Fn(&str) -> bool,
+    program_of: &dyn Fn(&str) -> String,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let strict: Vec<(&Rule, &ActionSpec, CommandMatcher<'_>)> = plan
+        .rules_of(Kind::Action)
+        .filter(|r| r.is_supported() && r.level > Level::Shadow && r.on_opaque != crate::types::OpaquePolicy::Allow)
+        .filter_map(|r| {
+            let spec = r.action()?;
+            if spec.matcher.program.is_empty() {
+                return None;
+            }
+            Some((r, spec, CommandMatcher::new(&spec.matcher)?))
+        })
+        .collect();
+    if strict.is_empty() {
+        return findings;
+    }
+    for cmd in commands {
+        if only_takes_words(cmd) || reads_through(&cmd.program) {
+            continue;
+        }
+        for (rule, spec, matcher) in &strict {
+            // The rule reads this command itself.
+            if spec.matcher.program.contains(&cmd.program) {
+                continue;
+            }
+            for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+                let program = program_of(word);
+                if !spec.matcher.program.contains(&program) {
+                    continue;
+                }
+                let args = cmd.args[i + 1..].to_vec();
+                let mut text = program.clone();
+                for arg in &args {
+                    text.push(' ');
+                    text.push_str(arg);
+                }
+                let inner = SimpleCommand {
+                    program,
+                    program_raw: word.clone(),
+                    args,
+                    env: cmd.env.clone(),
+                    text,
+                    depth: cmd.depth,
+                    ..SimpleCommand::default()
+                };
+                if matcher.matches(&inner) {
+                    findings.push(behind_unknown_finding(rule, cmd, &inner));
+                    break;
+                }
+            }
+        }
+    }
+    crate::types::sort_findings(&mut findings);
+    findings
+}
+
+fn behind_unknown_finding(rule: &Rule, outer: &SimpleCommand, inner: &SimpleCommand) -> Finding {
+    let (level, policy) = match rule.on_opaque {
+        crate::types::OpaquePolicy::Deny => (Level::Enforce, "deny"),
+        _ => (Level::Ask, "ask"),
+    };
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Action,
+        level,
+        message: format!(
+            "`{}` may run `{}`, which this rule is about. Ratchet does not read through `{}`, and the rule sets `on_opaque: {policy}`.",
+            outer.text, inner.text, outer.program
+        ),
+        fix: None,
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: Some(format!("opaque:{}", outer.text)),
+        heuristic: false,
+    }
+}
+
 /// Evaluates every supported action command rule (all levels, shadow
 /// included) against the simple commands of one Bash call.
 ///

@@ -2441,6 +2441,17 @@ pub fn is_launcher(program: &str) -> bool {
     LAUNCHERS.iter().any(|l| l.name == program)
 }
 
+/// Whether the lexer reads the command `program` starts: a launcher, a
+/// shell, or one of the programs it follows in a way of its own. The
+/// command inside is in `Lexed::commands` (or the line is marked opaque),
+/// so the words after `program` need no second reading.
+pub fn reads_through(program: &str) -> bool {
+    is_launcher(program)
+        || SHELLS.contains(&program)
+        || matches!(program, "eval" | "find" | "parallel" | "runuser" | "script" | "su" | "trap")
+        || ["cmd", "invoke-expression", "powershell", "pwsh", "wsl"].iter().any(|p| program.eq_ignore_ascii_case(p))
+}
+
 fn is_number(word: &Word) -> bool {
     !word.text.is_empty() && word.text.bytes().all(|b| b.is_ascii_digit())
 }
