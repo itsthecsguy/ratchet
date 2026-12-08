@@ -555,6 +555,12 @@ impl LineSense {
         LineSense { lower, another_repo, no_reference }
     }
 
+    /// The whole line is an aside ("for example", "in the website repo"):
+    /// what it names is not this repository's, or not meant literally.
+    pub(super) fn is_aside(&self) -> bool {
+        self.no_reference
+    }
+
     /// Is the path at byte `at` mentioned as something other than a file
     /// the reader is told exists?
     pub(super) fn illustrative(&self, at: usize) -> bool {

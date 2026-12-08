@@ -16,6 +16,7 @@ mod fix;
 mod frontmatter;
 mod prose;
 mod render;
+mod skillcheck;
 mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,6 +160,10 @@ pub struct LintFile {
     pub raw_bytes: usize,
     /// Validated frontmatter errors (`E006`) and extracted glob patterns (`W108`).
     pub(super) frontmatter: FrontmatterData,
+    /// The frontmatter's `name:` and its line, when it is a plain value.
+    pub(super) skill_name: Option<(String, u32)>,
+    /// The commands in the file's shell fences, with their lines.
+    pub(super) shell_lines: Vec<(u32, String)>,
 }
 
 impl LintFile {
@@ -169,7 +174,9 @@ impl LintFile {
         let tree_names = tree_names(&file, text);
         let raw_bytes = text.len();
         let frontmatter = parse_frontmatter(path, text);
-        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter }
+        let skill_name = skillcheck::frontmatter_name(&file, text);
+        let shell_lines = skillcheck::shell_lines(&file, text);
+        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines }
     }
 }
 
@@ -533,6 +540,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     };
     diagnostics.extend(file.compiled.diagnostics.iter().cloned());
     diagnostics.extend(file.frontmatter.errors.iter().cloned());
+    diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
@@ -674,6 +682,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
     for group in groups(input) {
         diagnostics.extend(check_cross_file_contradictions(&group, facts, &stances_by_ptr));
         diagnostics.extend(check_duplicate_paragraphs(&group, &paras_by_ptr));
+        diagnostics.extend(skillcheck::check_blocked_instructions(&group.files, group.sidecar));
     }
 
     for d in &mut diagnostics {

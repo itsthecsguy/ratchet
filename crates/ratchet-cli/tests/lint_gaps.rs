@@ -178,7 +178,7 @@ fn e006_false_positive_guards() {
     dir.write(".claude/skills/bare/SKILL.md", "# Bare Skill\n\nUse clean helpers.\n");
     // Valid SKILL.md with block scalar description, nested metadata, and URL with `:`.
     dir.write(
-        ".claude/skills/valid/SKILL.md",
+        ".claude/skills/pdf-tools/SKILL.md",
         "---\nname: pdf-tools\ndescription: >-\n  Extract and merge PDF files safely.\nhomepage: https://example.com/docs\nmetadata:\n  author: acme\n  version: \"1.2\"\n---\n# PDF Tools\n",
     );
     // Non-SKILL.md files with frontmatter do NOT require `name` or `description`.

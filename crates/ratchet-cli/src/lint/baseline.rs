@@ -65,6 +65,15 @@ pub struct Baseline {
 /// code it is the message without positions.
 pub fn recorded_message(d: &Diagnostic) -> String {
     let message = fingerprint(&d.message);
+    // "`cmd` is denied by rule `id`" and "N commands are denied by rule
+    // `id` (the first is `cmd`)": the file's disagreement with the rule,
+    // however many lines of it are left.
+    if d.code == Code::W110 {
+        return match message.split_once("denied by rule `").and_then(|(_, rest)| rest.split_once('`')) {
+            Some((id, _)) => format!("commands denied by rule `{id}`"),
+            None => message,
+        };
+    }
     if d.code != Code::W107 {
         return message;
     }
@@ -369,6 +378,15 @@ mod tests {
         assert_eq!(w107("2 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:9)"), three);
         assert_eq!(w107("duplicate instruction paragraph (also in AGENTS.md:14)"), three);
         assert_ne!(w107("duplicate instruction paragraph (also in .cursor/rules/a.mdc:2)"), three);
+    }
+
+    #[test]
+    fn denied_commands_are_recorded_by_the_rule_that_denies_them() {
+        let w110 = |message: &str| recorded_message(&Diagnostic::new(Code::W110, "SKILL.md", ratchet_core::skill::Pos::new(3, 1), message.to_owned()));
+        let many = w110("18 commands are denied by rule `pnpm-only` (the first is `npx shadcn@latest info`)");
+        assert_eq!(many, "commands denied by rule `pnpm-only`");
+        assert_eq!(w110("`npx shadcn@latest add button` is denied by rule `pnpm-only`"), many);
+        assert_ne!(w110("`npm publish` is denied by rule `no-npm-publish`"), many);
     }
 
     #[test]

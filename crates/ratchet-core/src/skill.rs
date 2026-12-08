@@ -448,10 +448,14 @@ pub enum Code {
     W107,
     /// Dead frontmatter or rule scope glob matching zero files in the repo.
     W108,
+    /// A skill's `name` is not a valid skill name, or is not its directory's.
+    W109,
+    /// The guidance tells the agent to run a command one of its own rules denies.
+    W110,
 }
 
 impl Code {
-    pub const ALL: [Code; 14] = [
+    pub const ALL: [Code; 16] = [
         Code::E001,
         Code::E002,
         Code::E003,
@@ -466,6 +470,8 @@ impl Code {
         Code::W106,
         Code::W107,
         Code::W108,
+        Code::W109,
+        Code::W110,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -484,6 +490,8 @@ impl Code {
             Code::W106 => "W106",
             Code::W107 => "W107",
             Code::W108 => "W108",
+            Code::W109 => "W109",
+            Code::W110 => "W110",
         }
     }
 
@@ -491,9 +499,16 @@ impl Code {
     pub fn severity(self) -> Severity {
         match self {
             Code::E001 | Code::E002 | Code::E003 | Code::E004 | Code::E005 | Code::E006 => Severity::Error,
-            Code::W101 | Code::W102 | Code::W103 | Code::W104 | Code::W105 | Code::W106 | Code::W107 | Code::W108 => {
-                Severity::Warning
-            }
+            Code::W101
+            | Code::W102
+            | Code::W103
+            | Code::W104
+            | Code::W105
+            | Code::W106
+            | Code::W107
+            | Code::W108
+            | Code::W109
+            | Code::W110 => Severity::Warning,
         }
     }
 }

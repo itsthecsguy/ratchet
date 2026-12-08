@@ -192,6 +192,8 @@ pub fn code_summary(code: Code) -> &'static str {
         Code::W106 => "Two guidance files, or a file and the repository, disagree.",
         Code::W107 => "The same instruction paragraph is in two guidance files.",
         Code::W108 => "A glob in frontmatter or in a rule matches no file.",
+        Code::W109 => "A skill's name is not a valid skill name, or is not the name of its directory.",
+        Code::W110 => "The guidance tells the agent to run a command that one of its own rules denies.",
     }
 }
 
@@ -360,6 +362,8 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::W106 => "reconcile the conflicting guidance so every file agrees",
         Code::W107 => "keep these instructions in one file and refer to it from the other; copies drift apart",
         Code::W108 => "update the glob pattern to match existing files, or remove the dead rule",
+        Code::W109 => "a skill name is lowercase letters, digits and single hyphens, at most 64 characters, and the name of its directory",
+        Code::W110 => "change the instruction, or narrow the rule so it allows the command",
     }
 }
 
