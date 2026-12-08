@@ -49,7 +49,7 @@ jobs:
           fi
 
       - name: Lint guidance files
-        run: ratchet lint
+        run: ratchet lint --format github
 
       - name: Verify rule examples
         run: ratchet test
@@ -174,7 +174,7 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lint_cmd(
     paths: Vec<PathBuf>,
-    json: bool,
+    format: crate::lint::Format,
     strict: bool,
     all: bool,
     fix: bool,
@@ -184,8 +184,17 @@ pub(crate) fn lint_cmd(
     no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, json, strict, root, show_all_prose: all, no_baseline });
+        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, format, strict, root, show_all_prose: all, no_baseline });
     }
+    // A fix prints what it changed before the report; a SARIF document or
+    // a run of annotations has no place for that.
+    let json = match format {
+        crate::lint::Format::Text => false,
+        crate::lint::Format::Json => true,
+        crate::lint::Format::Sarif | crate::lint::Format::Github => {
+            anyhow::bail!("--fix prints text or JSON: run it without --format, then `ratchet lint --format ...` on the result")
+        }
+    };
     let shown = crate::lint::LintOptions { paths, json, strict, root, no_baseline };
     // A fix is for every finding, recorded as known or not: the baseline
     // holds a warning back from the report, not from being fixed.

@@ -168,6 +168,170 @@ pub fn render_json(report: &LintReport) -> String {
     text
 }
 
+/// The diagnostics a person is shown: every one, less the claims no rule
+/// can check unless `--all` asks for them. SARIF and the annotations carry
+/// these and no more, so a pull request is not buried under judgment calls.
+fn shown(report: &LintReport, show_all_prose: bool) -> impl Iterator<Item = &Diagnostic> {
+    report.diagnostics.iter().filter(move |d| show_all_prose || d.code != Code::W102 || report.is_enforceable_w102(d))
+}
+
+/// What a code checks, in a sentence: the rule description in SARIF.
+pub fn code_summary(code: Code) -> &'static str {
+    match code {
+        Code::E001 => "A rule or scenario block does not parse, or has a key Ratchet does not know.",
+        Code::E002 => "Two rules have the same id.",
+        Code::E003 => "A `bad` example is not caught by its rule.",
+        Code::E004 => "An `ok` example is caught by its rule.",
+        Code::E005 => "An `ok` example of one rule is caught by another rule.",
+        Code::E006 => "The frontmatter of a skill or rule file is malformed or lacks a required field.",
+        Code::W101 => "A rule has no examples.",
+        Code::W102 => "An instruction says always, never or must, and no rule checks it.",
+        Code::W103 => "The guidance names a path, script, symbol or variable that does not exist.",
+        Code::W104 => "A rule has no scenario.",
+        Code::W105 => "A link or an `@file` include points at a file that does not exist.",
+        Code::W106 => "Two guidance files, or a file and the repository, disagree.",
+        Code::W107 => "The same instruction paragraph is in two guidance files.",
+        Code::W108 => "A glob in frontmatter or in a rule matches no file.",
+    }
+}
+
+/// A path as the URI reference SARIF wants: forward slashes, and the few
+/// characters a URI reserves escaped.
+fn sarif_uri(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.strip_prefix("./").unwrap_or(path).chars() {
+        match c {
+            '\\' => out.push('/'),
+            ' ' => out.push_str("%20"),
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The `--format sarif` output: one SARIF 2.1.0 run. Every code is a rule,
+/// so `ruleIndex` does not depend on what fired. Columns count characters
+/// (`columnKind: unicodeCodePoints`), as `Diagnostic::col` does. A result's
+/// fingerprint is the file, the code and the message without positions
+/// (what the lint baseline records), so an alert survives the lines above
+/// it changing.
+pub fn render_sarif(report: &LintReport, show_all_prose: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let rules: Vec<serde_json::Value> = Code::ALL
+        .iter()
+        .map(|code| {
+            let level = if code.as_str().starts_with('E') { "error" } else { "warning" };
+            serde_json::json!({
+                "id": code.as_str(),
+                "shortDescription": { "text": code_summary(*code) },
+                "help": { "text": default_hint(*code) },
+                "defaultConfiguration": { "level": level },
+            })
+        })
+        .collect();
+    let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let results: Vec<serde_json::Value> = shown(report, show_all_prose)
+        .map(|d| {
+            let text = match &d.hint {
+                Some(hint) => format!("{}\nhint: {hint}", d.message),
+                None => d.message.clone(),
+            };
+            // The same finding twice in a file is two alerts, not one.
+            let key = format!("{}\0{}\0{}", d.file, d.code.as_str(), super::baseline::recorded_message(d));
+            let nth = seen.entry(key.clone()).or_insert(0);
+            *nth += 1;
+            let digest = Sha256::digest(format!("{key}\0{nth}").as_bytes());
+            let fingerprint: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+            serde_json::json!({
+                "ruleId": d.code.as_str(),
+                "ruleIndex": Code::ALL.iter().position(|code| *code == d.code).unwrap_or(0),
+                "level": d.severity().as_str(),
+                "message": { "text": text },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": sarif_uri(&d.file), "uriBaseId": "%SRCROOT%" },
+                        "region": { "startLine": d.line.max(1), "startColumn": d.col.max(1) },
+                    }
+                }],
+                "partialFingerprints": { "ratchetFinding/v1": fingerprint },
+            })
+        })
+        .collect();
+    let value = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "ratchet",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://github.com/itsthecsguy/ratchet",
+                    "rules": rules,
+                }
+            },
+            "columnKind": "unicodeCodePoints",
+            "results": results,
+        }],
+    });
+    let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
+    text.push('\n');
+    text
+}
+
+/// A step of a GitHub Actions job shows ten annotations of each level and
+/// drops the rest without saying so.
+const ANNOTATIONS_PER_LEVEL: usize = 10;
+
+/// A value in a workflow command: `%`, CR and LF always, and in a property
+/// (`file=`, `title=`) the two characters that end one.
+pub fn gh_escape(s: &str, property: bool) -> String {
+    let mut out = s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
+    if property {
+        out = out.replace(':', "%3A").replace(',', "%2C");
+    }
+    out
+}
+
+/// The `--format github` output: the text report, for the log, and after
+/// it one `::error` or `::warning` workflow command per diagnostic, which
+/// GitHub shows on that line of the pull request. Past ten of a level the
+/// tenth says how many more are in the log, since GitHub would show ten
+/// and hide the others.
+pub fn render_github(report: &LintReport, show_all_prose: bool) -> String {
+    let mut out = render_text_with_options(report, show_all_prose);
+    for severity in [Severity::Error, Severity::Warning] {
+        let level: Vec<&Diagnostic> = shown(report, show_all_prose).filter(|d| d.severity() == severity).collect();
+        let whole = if level.len() > ANNOTATIONS_PER_LEVEL { ANNOTATIONS_PER_LEVEL - 1 } else { level.len() };
+        for d in &level[..whole] {
+            let message = match &d.hint {
+                Some(hint) => format!("{}\nhint: {hint}", d.message),
+                None => d.message.clone(),
+            };
+            out.push_str(&format!(
+                "::{} file={},line={},col={},title={}::{}\n",
+                severity.as_str(),
+                gh_escape(&d.file.replace('\\', "/"), true),
+                d.line.max(1),
+                d.col.max(1),
+                gh_escape(&format!("ratchet {}", d.code.as_str()), true),
+                gh_escape(&message, false),
+            ));
+        }
+        if level.len() > whole {
+            let rest = level.len() - whole;
+            out.push_str(&format!(
+                "::{} title=ratchet lint::{} more are in the log of this step; GitHub shows ten annotations of a level.\n",
+                severity.as_str(),
+                count(rest, severity.as_str(), &format!("{}s", severity.as_str())),
+            ));
+        }
+    }
+    out
+}
+
 /// `EXIT_PROBLEMS` when there is an error, or a warning with `--strict`.
 pub fn exit_status(report: &LintReport, strict: bool) -> i32 {
     let failing = report.summary.errors > 0 || (strict && report.summary.warnings > 0);

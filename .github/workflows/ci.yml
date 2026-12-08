@@ -53,4 +53,4 @@ jobs:
 
       - name: Typecheck this repository's own guidance (Unix)
         if: runner.os != 'Windows'
-        run: ./target/release/ratchet lint AGENTS.md
+        run: ./target/release/ratchet lint --format github AGENTS.md

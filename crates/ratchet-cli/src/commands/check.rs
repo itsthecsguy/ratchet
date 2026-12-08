@@ -14,6 +14,7 @@ use ratchet_syntax::weaken;
 use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
 use crate::commands::shared::{common_git_dir, find_root, load, plural};
 use crate::lint::baseline::{Baseline, BASELINE_FILE};
+use crate::lint::gh_escape;
 use crate::style::{self, outln};
 
 const EXIT_CLEAN: i32 = 0;
@@ -68,14 +69,6 @@ fn short_rev(rev: &str) -> &str {
     } else {
         rev
     }
-}
-
-fn gh_escape(s: &str, property: bool) -> String {
-    let mut out = s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
-    if property {
-        out = out.replace(':', "%3A").replace(',', "%2C");
-    }
-    out
 }
 
 fn finding_to_json(f: &Finding) -> serde_json::Value {

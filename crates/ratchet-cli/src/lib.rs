@@ -63,6 +63,15 @@ pub(crate) enum CiAction {
     },
 }
 
+/// `ratchet lint --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LintFormat {
+    Text,
+    Json,
+    Sarif,
+    Github,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Detect guidance and toolchain, propose checks (enforced by default; use --level ask|warn|shadow to downgrade), and install hooks.
@@ -355,6 +364,10 @@ enum Command {
         /// Print the diagnostics and the summary as JSON.
         #[arg(long)]
         json: bool,
+        /// How to print: text, json (as --json), sarif (for code scanning), or
+        /// github (text, then annotations a pull request shows on its lines).
+        #[arg(long, value_enum, value_name = "FORMAT", conflicts_with = "json")]
+        format: Option<LintFormat>,
         /// Warnings fail too (exit 1), and W104 is always raised.
         #[arg(long)]
         strict: bool,
@@ -541,13 +554,14 @@ mod tests {
     #[test]
     fn lint_flags() {
         match parse(&["lint"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline } => {
+            Command::Lint { paths, json, format, strict, all, fix, rules, dry_run, root, no_baseline } => {
                 assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none() && !no_baseline);
+                assert_eq!(format, None);
             }
             _ => panic!("not lint"),
         }
         match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", "..", "--no-baseline"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline } => {
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline, .. } => {
                 assert_eq!(paths.len(), 2);
                 assert!(json && strict && all && fix && rules && dry_run && no_baseline);
                 assert_eq!(root, Some(PathBuf::from("..")));
@@ -555,6 +569,14 @@ mod tests {
             _ => panic!("not lint"),
         }
         assert!(parse(&["lint", "--dry-run"]).is_err());
+        for (name, want) in [("text", LintFormat::Text), ("json", LintFormat::Json), ("sarif", LintFormat::Sarif), ("github", LintFormat::Github)] {
+            match parse(&["lint", "--format", name]).unwrap().command {
+                Command::Lint { format, .. } => assert_eq!(format, Some(want)),
+                _ => panic!("not lint"),
+            }
+        }
+        assert!(parse(&["lint", "--format", "xml"]).is_err());
+        assert!(parse(&["lint", "--format", "sarif", "--json"]).is_err());
         assert!(parse(&["lint", "--rules"]).is_err());
         match parse(&["baseline", "--reason", "vendored", "--json"]).unwrap().command {
             Command::Baseline { prune, reason, json } => assert!(!prune && json && reason.as_deref() == Some("vendored")),

@@ -37,7 +37,7 @@ use crate::detect::{Language, Toolchain, LOCKFILES};
 pub use collect::collect;
 pub use facts::{DiskFacts, Makefile, RepoFacts};
 pub use fix::{apply_rule_fixes, apply_safe_fixes, LintFixResult};
-pub use render::{default_hint, exit_status, render_json, render_text_with_options};
+pub use render::{default_hint, exit_status, gh_escape, render_json, render_text_with_options};
 
 use collect::tree_names;
 use contradictions::{
@@ -82,7 +82,7 @@ pub struct LintOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LintRunOptions {
     pub paths: Vec<PathBuf>,
-    pub json: bool,
+    pub format: Format,
     pub strict: bool,
     /// See `LintOptions::root`.
     pub root: Option<PathBuf>,
@@ -91,6 +91,29 @@ pub struct LintRunOptions {
     pub show_all_prose: bool,
     /// See `LintOptions::no_baseline`.
     pub no_baseline: bool,
+}
+
+/// How `ratchet lint` prints its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// One line per diagnostic, a hint under it, and a summary.
+    #[default]
+    Text,
+    /// `render_json`: every diagnostic and the summary.
+    Json,
+    /// SARIF 2.1.0, for code scanning.
+    Sarif,
+    /// The text, then GitHub Actions workflow commands that put each
+    /// diagnostic on its line of the pull request.
+    Github,
+}
+
+impl Format {
+    /// A document another program reads: nothing else goes to stdout, and
+    /// notes for a person are not printed.
+    fn is_document(self) -> bool {
+        matches!(self, Format::Json | Format::Sarif)
+    }
 }
 
 /// A glob pattern declared in YAML frontmatter (`globs:`, `paths:`, `applyTo:`).
@@ -233,23 +256,24 @@ fn write_stdout(text: &str) {
 pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
     let base = LintOptions {
         paths: options.paths.clone(),
-        json: options.json,
+        json: options.format.is_document(),
         strict: options.strict,
         root: options.root.clone(),
         no_baseline: options.no_baseline,
     };
     let input = collect(&base)?;
-    if input.files.is_empty() && !options.json {
+    if input.files.is_empty() && !options.format.is_document() {
         eprintln!(
             "ratchet lint: no guidance files found ({}, {SKILL_FILE_NAME}, .claude/rules/*.md, or .cursor/rules/*.mdc)\n  hint: run `ratchet setup` to configure rules or `ratchet add --list` to browse starter packs",
             ROOT_FILES.join(", ")
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
-    write_stdout(&if options.json {
-        render_json(&report)
-    } else {
-        render_text_with_options(&report, options.show_all_prose)
+    write_stdout(&match options.format {
+        Format::Text => render_text_with_options(&report, options.show_all_prose),
+        Format::Json => render_json(&report),
+        Format::Sarif => render::render_sarif(&report, options.show_all_prose),
+        Format::Github => render::render_github(&report, options.show_all_prose),
     });
     Ok(exit_status(&report, options.strict))
 }
