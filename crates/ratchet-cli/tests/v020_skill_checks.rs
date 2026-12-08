@@ -262,3 +262,22 @@ fn rules_in_the_checks_file_are_counted_and_the_file_is_not_guidance() {
     let (_, json, _) = lint(&["--json"]);
     assert!(!json.contains("checks_file_rules"), "{json}");
 }
+
+#[test]
+fn a_named_rules_directory_is_linted_as_the_rule_files_it_holds() {
+    let dir = Dir::repo("named-rules-dir");
+    dir.write("src/a.ts", "export const a = 1;\n");
+    dir.write(".claude/rules/ruby.md", "---\npaths: [\"lib/**/*.rb\"]\n---\n# Ruby\n\nKeep methods short.\n");
+    dir.write(".claude/rules/notes/draft.txt", "not guidance\n");
+    dir.write(".cursor/rules/ts.mdc", "---\nglobs: [\"app/**/*.tsx\"]\n---\n# TS\n\nKeep components small.\n");
+    let ruby = ".claude/rules/ruby.md:2:8: frontmatter `paths` pattern `lib/**/*.rb` matches 0 files in this repository".to_owned();
+    let ts = ".cursor/rules/ts.mdc:2:8: frontmatter `globs` pattern `app/**/*.tsx` matches 0 files in this repository".to_owned();
+    let messages = |args: &[&str]| dir.found("W108", args).into_iter().map(|(message, _)| message).collect::<Vec<_>>();
+    assert_eq!(messages(&[]), [ruby.as_str(), ts.as_str()]);
+    // `ruby.md` is a rule file because of where it is: naming that place
+    // used to find "no guidance files".
+    assert_eq!(messages(&[".claude/rules"]), [ruby.as_str()]);
+    assert_eq!(messages(&[".claude"]), [ruby.as_str()]);
+    assert_eq!(messages(&[".cursor/rules"]), [ts.as_str()]);
+    assert_eq!(messages(&[".claude/rules/ruby.md"]), [ruby.as_str()]);
+}

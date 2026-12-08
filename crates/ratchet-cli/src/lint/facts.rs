@@ -90,6 +90,15 @@ pub trait RepoFacts: Sync {
     fn repo_files(&self, _root: &Path) -> Option<Vec<String>> {
         None
     }
+    /// Looks below `dir` (repo-relative, `""` for the root) for a file
+    /// `wanted` accepts, among the files `repo_files` would list there, and
+    /// reads at most `limit` file names doing so. `Some(true)` at the first
+    /// one; `Some(false)` when every file below `dir` was seen and none
+    /// was; `None` when the limit ran out or it cannot tell. W108 asks this
+    /// before it pays for a list of every file in the repository.
+    fn probe_files(&self, _root: &Path, _dir: &str, _limit: &mut usize, _wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        None
+    }
     /// Reads a local source file (capped at 256 KiB) for W103 symbol checks.
     fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
         None
@@ -409,6 +418,30 @@ impl RepoFacts for DiskFacts {
         Some(out)
     }
 
+    fn probe_files(&self, root: &Path, dir: &str, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let dir = dir.trim_matches('/');
+        let mut path = root.to_path_buf();
+        let mut rel = String::new();
+        if !dir.is_empty() {
+            under_root(root, dir)?;
+            // The index lists nothing below a directory it skips, and
+            // nothing below one that is not there under this very name.
+            if dir.split('/').any(|seg| REPO_INDEX_SKIP_DIRS.contains(&seg)) || !path_exists_exact(root, dir) {
+                return Some(false);
+            }
+            // Below a symlink it lists nothing either, but a file of this
+            // name is one it lists: leave both to the index.
+            for seg in dir.split('/') {
+                path.push(seg);
+                if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                    return None;
+                }
+            }
+            rel.push_str(dir);
+        }
+        probe_files_dfs(&mut path, &mut rel, limit, wanted)
+    }
+
     fn read_source_file(&self, root: &Path, rel: &str) -> Option<String> {
         let path = under_root(root, rel)?;
         let meta = std::fs::metadata(&path).ok()?;
@@ -490,6 +523,46 @@ fn names_path(text: &str, leaf: &str, is_dir: bool) -> bool {
             !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
         }
     })
+}
+
+/// `walk_repo_files_dfs` that stops at the first file `wanted` accepts
+/// (`Some(true)`), or when it has read `limit` file names (`None`).
+fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let Ok(entries) = std::fs::read_dir(&*path) else { return Some(false) };
+    let mut subdirs: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            if !REPO_INDEX_SKIP_DIRS.contains(&name.as_str()) {
+                subdirs.push(name);
+            }
+        } else if kind.is_file() {
+            if *limit == 0 {
+                return None;
+            }
+            *limit -= 1;
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if wanted(&child) {
+                return Some(true);
+            }
+        }
+    }
+    for name in subdirs {
+        path.push(&name);
+        let prev_len = rel.len();
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        let found = probe_files_dfs(path, rel, limit, wanted);
+        rel.truncate(prev_len);
+        path.pop();
+        if found != Some(false) {
+            return found;
+        }
+    }
+    Some(false)
 }
 
 /// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
@@ -614,6 +687,10 @@ fn is_guidance_or_meta_file(rel: &str) -> bool {
         || rel.starts_with(".ratchet/")
         || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
 }
+
+/// File names `Cached::some_file` reads before it has the whole repository
+/// listed instead.
+const PROBE_FILES: usize = 512;
 
 /// Paths in one `git check-ignore`, at most, and their length together.
 const MAX_IGNORE_ASKS: usize = 200;
@@ -774,6 +851,50 @@ impl<'a> Cached<'a> {
         guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
     }
 
+    /// Is there a file in the repository that `wanted` accepts? Every such
+    /// file is below one of `below` (repo-relative directories; none means
+    /// anywhere). `None` when the repository is too large to say.
+    ///
+    /// The answer is that of the file index. A glob that matches is usually
+    /// matched by one of the first files below its directory, so a short
+    /// look there comes first, and the index of the whole repository is
+    /// built only when that look runs out: on a repository of 35,000 files
+    /// the index is most of what `ratchet lint` spends.
+    pub(super) fn some_file(&self, root: &Path, below: &[String], wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let indexed = self.repo_files.lock().unwrap().get(root).cloned();
+        if let Some(Some(index)) = indexed {
+            return Some(index.files.iter().any(|f| wanted(f)));
+        }
+        let whole = [String::new()];
+        let dirs = if below.is_empty() { &whole[..] } else { below };
+        let mut limit = PROBE_FILES;
+        let mut seen_all = true;
+        for dir in dirs {
+            match self.inner.probe_files(root, dir, &mut limit, wanted) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => {
+                    seen_all = false;
+                    break;
+                }
+            }
+        }
+        if seen_all {
+            return Some(false);
+        }
+        let index = self.repo_files(root)?;
+        Some(index.files.iter().any(|f| wanted(f)))
+    }
+
+    /// Does the repository hold a file that is not guidance or metadata?
+    pub(super) fn has_source_files(&self, root: &Path) -> Option<bool> {
+        let indexed = self.repo_files.lock().unwrap().get(root).cloned();
+        if let Some(Some(index)) = indexed {
+            return Some(index.has_source_files);
+        }
+        self.some_file(root, &[], &|f| !is_guidance_or_meta_file(f))
+    }
+
     pub(super) fn source_file(&self, root: &Path, rel: &str) -> Option<Arc<String>> {
         let key = (root.to_path_buf(), rel.to_owned());
         {
@@ -877,7 +998,76 @@ impl<'a> Cached<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::names_path;
+    use super::{names_path, Cached, DiskFacts, RepoFacts, PROBE_FILES};
+
+    fn tree(name: &str, files: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("ratchet-lint-facts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x\n").unwrap();
+        }
+        root
+    }
+
+    /// The look that comes before the index gives the index's answer, and
+    /// says when it cannot.
+    #[test]
+    fn a_probe_answers_as_the_file_index_would() {
+        let root = tree("probe", &["src/a.ts", "src/deep/b.ts", "src/node_modules/x/c.ts", "docs/guide.md", "dist/out.js", "README.md", "legacy"]);
+        let facts = DiskFacts;
+        let index = facts.repo_files(&root).unwrap();
+        let ends = |suffix: &'static str| move |f: &str| f.ends_with(suffix);
+        let cases: [(&str, &'static str); 9] = [
+            ("", ".ts"),
+            ("", ".rb"),
+            ("src", ".ts"),
+            ("src/deep", "b.ts"),
+            ("src", "c.ts"),              // only below a directory the index skips
+            ("docs", ".ts"),
+            ("lib", ".ts"),               // no such directory
+            ("dist", ".js"),              // a directory the index skips
+            ("src/node_modules/x", ".ts"),
+        ];
+        for (dir, suffix) in cases {
+            let wanted = ends(suffix);
+            let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+            let indexed = index.iter().any(|f| f.starts_with(&prefix) && wanted(f));
+            assert_eq!(facts.probe_files(&root, dir, &mut 100, &wanted), Some(indexed), "{dir} {suffix}");
+        }
+        // A file where a directory was expected is the index's to judge:
+        // `legacy/**` matches a file named `legacy`.
+        assert_eq!(facts.probe_files(&root, "legacy", &mut 100, &|_| true), None);
+        // Out of file names before the end: no answer, and not "none".
+        assert_eq!(facts.probe_files(&root, "", &mut 1, &ends(".rb")), None);
+        let mut limit = 100;
+        assert_eq!(facts.probe_files(&root, "docs", &mut limit, &ends(".rb")), Some(false));
+        assert_eq!(limit, 99);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_glob_that_matches_early_does_not_list_the_repository() {
+        let mut files: Vec<String> = (0..PROBE_FILES + 40).map(|n| format!("packages/p{:03}/src/m{n}.ts", n / 50)).collect();
+        files.push("README.md".to_owned());
+        let root = tree("probe-index", &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        let listed = |cached: &Cached<'_>| cached.repo_files.lock().unwrap().contains_key(&root);
+        let packages = ["packages".to_owned()];
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".ts")), Some(true));
+        assert_eq!(cached.some_file(&root, &["lib".to_owned()], &|f| f.ends_with(".rb")), Some(false));
+        assert_eq!(cached.has_source_files(&root), Some(true));
+        assert!(!listed(&cached), "none of these needs every file of the repository");
+        // A glob nothing matches in a large directory does, and the answer
+        // is the same from then on.
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".rb")), Some(false));
+        assert!(listed(&cached));
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".ts")), Some(true));
+        assert_eq!(cached.some_file(&root, &[], &|f| f == "README.md"), Some(true));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_path_is_named_as_a_whole_component() {

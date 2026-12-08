@@ -368,7 +368,20 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                         !ignore.excludes(dir) && ignore.excludes(&from_root)
                     })
                 };
-                for rel in walk_guidance(&abs).into_iter().filter(|rel| !left_out(rel)) {
+                let mut rels = walk_guidance(&abs);
+                // A file is guidance by where it is in its repository:
+                // `ts.md` is nothing, `.claude/rules/ts.md` is a rule file.
+                // The walk above names files from the directory it was
+                // given, so below the root it is asked again from the root.
+                if let Some((_, dir)) = below_root.as_ref().filter(|(_, dir)| !dir.is_empty()) {
+                    let mut from_root = Vec::new();
+                    walk_guidance_dfs(&mut abs.clone(), &mut dir.clone(), 0, &mut from_root);
+                    let prefix = format!("{dir}/");
+                    rels.extend(from_root.into_iter().filter_map(|rel| rel.strip_prefix(&prefix).map(str::to_owned)));
+                    rels.sort_unstable();
+                    rels.dedup();
+                }
+                for rel in rels.into_iter().filter(|rel| !left_out(rel)) {
                     found.push((abs.join(&rel), shown(&arg.join(&rel)), false, dir_root.clone()));
                 }
             } else {
