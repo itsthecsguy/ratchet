@@ -186,6 +186,8 @@ fn lint(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .current_dir(cwd)
         .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
         .env("NO_COLOR", "1")
+        // A report is the same wherever the tests run.
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .unwrap();
     (
