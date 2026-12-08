@@ -162,14 +162,19 @@ pub fn level_padded(level: Level, width: usize) -> String {
 // What reaches the terminal and the log
 // ---------------------------------------------------------------------------
 
-/// `text` with its control characters made visible (`\u{1b}`), so that a
+/// `text` with its control characters made visible (`\u001b`), so that a
 /// file name, a quoted line or a rule message cannot move the cursor, clear
 /// the screen or rewrite a line that was already printed.
 ///
 /// A line feed, a tab and the carriage return of a CR LF pair are kept.
 /// With `keep_color`, so is a colour sequence (`ESC [ digits m`): that is
-/// what the helpers above write. Nothing is changed in the value itself;
-/// `--json` and SARIF carry the text as it is, escaped by JSON.
+/// what the helpers above write.
+///
+/// The visible form is the JSON escape of the character, four hex digits.
+/// A `--json` document printed through here keeps its meaning: JSON has
+/// already escaped U+0000 to U+001F, and the few controls it leaves raw
+/// (U+007F, U+0080 to U+009F) stand only inside its strings, where the
+/// escape reads back as the same character.
 pub(crate) fn printable(text: &str, keep_color: bool) -> Cow<'_, str> {
     if !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
         return Cow::Borrowed(text);
@@ -191,7 +196,8 @@ pub(crate) fn printable(text: &str, keep_color: bool) -> Cow<'_, str> {
                 continue;
             }
         }
-        out.extend(c.escape_default());
+        // Every control character is below U+00A0: one UTF-16 unit.
+        out.push_str(&format!("\\u{:04x}", u32::from(c)));
         rest = after;
     }
     Cow::Owned(out)
@@ -411,16 +417,23 @@ mod tests {
     fn control_characters_are_made_visible_and_plain_text_is_not_copied() {
         assert!(matches!(printable("plain text\n\twith a tab\n", false), Cow::Borrowed(_)));
         assert!(matches!(printable("naïve ✓ 日本語\n", false), Cow::Borrowed(_)));
-        assert_eq!(printable("a\x1b[2Jb", false), "a\\u{1b}[2Jb");
-        assert_eq!(printable("a\x1b]0;title\x07b", true), "a\\u{1b}]0;title\\u{7}b");
-        assert_eq!(printable("line\rover", false), "line\\rover");
+        assert_eq!(printable("a\x1b[2Jb", false), "a\\u001b[2Jb");
+        assert_eq!(printable("a\x1b]0;title\x07b", true), "a\\u001b]0;title\\u0007b");
+        assert_eq!(printable("line\rover", false), "line\\u000dover");
         assert_eq!(printable("dos\r\nline\r\n", false), "dos\r\nline\r\n");
-        assert_eq!(printable("del\x7f nul\0 c1\u{9b}", false), "del\\u{7f} nul\\u{0} c1\\u{9b}");
+        assert_eq!(printable("del\x7f nul\0 c1\u{9b}", false), "del\\u007f nul\\u0000 c1\\u009b");
         // A colour sequence is kept only where colour is on; nothing else
         // that starts with ESC is.
         assert_eq!(printable("\x1b[1;31mred\x1b[0m", true), "\x1b[1;31mred\x1b[0m");
-        assert_eq!(printable("\x1b[1;31mred\x1b[0m", false), "\\u{1b}[1;31mred\\u{1b}[0m");
-        assert_eq!(printable("\x1b[2J \x1b[1;1H \x1b[", true), "\\u{1b}[2J \\u{1b}[1;1H \\u{1b}[");
+        assert_eq!(printable("\x1b[1;31mred\x1b[0m", false), "\\u001b[1;31mred\\u001b[0m");
+        assert_eq!(printable("\x1b[2J \x1b[1;1H \x1b[", true), "\\u001b[2J \\u001b[1;1H \\u001b[");
+        // What JSON leaves raw inside a string reads back as itself.
+        let doc = serde_json::json!({ "path": "a\u{7f}b\u{85}c\u{1b}d" }).to_string();
+        assert!(doc.contains('\u{7f}') && doc.contains('\u{85}'), "{doc}");
+        let printed = printable(&doc, false);
+        assert!(!printed.chars().any(char::is_control), "{printed}");
+        let back: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(back["path"], "a\u{7f}b\u{85}c\u{1b}d");
     }
 
     #[test]

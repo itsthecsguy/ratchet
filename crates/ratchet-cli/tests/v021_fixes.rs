@@ -54,6 +54,7 @@ impl Dir {
         std::fs::write(path, text).unwrap();
     }
 
+    #[cfg(unix)]
     fn read(&self, rel: &str) -> String {
         std::fs::read_to_string(self.path.join(rel)).unwrap()
     }
@@ -184,6 +185,7 @@ fn a_pattern_too_large_for_the_hook_is_an_error_that_says_so() {
     );
 }
 
+#[cfg(unix)]
 const NPM_RULE: &str = "deny: npm *\nok: pnpm install\nbad: npm install\n";
 
 #[cfg(unix)]
@@ -350,10 +352,10 @@ fn a_report_shows_control_characters_and_a_document_keeps_them() {
     let text = dir.run(&["lint", "--all"]);
     assert_eq!(text.code, Some(0), "{}", text.stderr);
     assert!(!text.stdout.contains('\u{1b}') && !text.stdout.contains('\u{7}'), "{:?}", text.stdout);
-    assert!(text.stdout.contains("Never commit \\u{1b}[2J\\u{1b}[1;1Hsecrets \\u{1b}]0;title\\u{7}here."), "{}", text.stdout);
+    assert!(text.stdout.contains("Never commit \\u001b[2J\\u001b[1;1Hsecrets \\u001b]0;title\\u0007here."), "{}", text.stdout);
     // Colour is still colour, and the quoted text still is not.
     let colour = dir.run(&["--color", "always", "lint", "--all"]);
-    assert!(colour.stdout.contains("\u{1b}[1m") && colour.stdout.contains("\\u{1b}[2J"), "{:?}", colour.stdout);
+    assert!(colour.stdout.contains("\u{1b}[1m") && colour.stdout.contains("\\u001b[2J"), "{:?}", colour.stdout);
     assert!(!colour.stdout.contains("\u{1b}[2J") && !colour.stdout.contains("\u{1b}]0;"), "{:?}", colour.stdout);
     // JSON says what the file says.
     let json = dir.run(&["lint", "--format", "json", "--all"]);
@@ -403,7 +405,7 @@ fn a_check_report_in_actions_is_kept_apart_from_workflow_commands() {
     dir.write("src/a.rs", "fn a() {}\n");
     dir.commit("base");
     // The name of a changed file is the author's to choose.
-    let name = if cfg!(windows) { "src/b.rs" } else { "src/##[error]forged.rs" };
+    let name = if cfg!(windows) { "src/b.rs" } else { "src/##[error]forged\u{7f}.rs" };
     dir.write(name, "// TODO later\n");
     dir.commit("change");
 
@@ -422,7 +424,11 @@ fn a_check_report_in_actions_is_kept_apart_from_workflow_commands() {
     let json = Ran::of(
         dir.command(&["check", "--ci", "--base", "HEAD~1", "--json"]).env("GITHUB_ACTIONS", "true").output().unwrap(),
     );
-    assert!(serde_json::from_str::<serde_json::Value>(&json.stdout).is_ok(), "{}", json.stdout);
+    let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {}", json.stdout));
+    // A control character JSON leaves raw is printed as its escape, and
+    // reads back as the character.
+    assert_eq!(doc["findings"][0]["path"], name, "{}", json.stdout);
+    assert!(!json.stdout.contains('\u{7f}'), "{:?}", json.stdout);
 }
 
 const NO_TODO: &str = "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n";
