@@ -36,6 +36,7 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
     let added: usize = next.added_since(&before).iter().map(|e| e.count).sum();
     let removed: usize = before.added_since(&next).iter().map(|e| e.count).sum();
 
+    paths::refuse_link_out(&root, BASELINE_FILE)?;
     let path = root.join(BASELINE_FILE);
     let wrote = if next.is_empty() {
         if old.is_some() {

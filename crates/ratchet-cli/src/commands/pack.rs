@@ -172,6 +172,7 @@ pub(crate) fn add_pack(
             let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
             bail!("internal error: generated checks.yaml does not validate ({}); nothing written", list.join("; "));
         }
+        paths::refuse_link_out(&root, paths::CHECKS_FILE)?;
         if let Some(dir) = checks_file.parent() {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }

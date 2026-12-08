@@ -183,3 +183,136 @@ fn a_pattern_too_large_for_the_hook_is_an_error_that_says_so() {
         lint.stdout
     );
 }
+
+const NPM_RULE: &str = "deny: npm *\nok: pnpm install\nbad: npm install\n";
+
+#[cfg(unix)]
+mod links {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A directory beside the repository, with `file` in it.
+    fn outside(dir: &Dir, file: &str, text: &str) -> PathBuf {
+        let out = dir.base.join("outside");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(file), text).unwrap();
+        out
+    }
+
+    #[test]
+    fn hooks_are_not_written_through_a_link_out_of_the_repository() {
+        let dir = Dir::repo("link-hooks");
+        dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", NPM_RULE));
+        let out = outside(&dir, "settings.json", "{\"model\":\"theirs\"}\n");
+        std::fs::create_dir_all(dir.path.join(".claude")).unwrap();
+        symlink(out.join("settings.json"), dir.path.join(".claude/settings.local.json")).unwrap();
+        // Amp replaces its plugin file whole.
+        std::fs::create_dir_all(dir.path.join(".amp/plugins")).unwrap();
+        std::fs::write(out.join("keys"), "keep\n").unwrap();
+        symlink(out.join("keys"), dir.path.join(".amp/plugins/ratchet.ts")).unwrap();
+        dir.commit("rules");
+
+        for harness in ["claude", "amp"] {
+            let sync = dir.run(&["sync", "--harness", harness]);
+            assert_ne!(sync.code, Some(0), "{harness}: {}{}", sync.stdout, sync.stderr);
+            assert!(
+                sync.stderr.contains("is reached through a symbolic link out of this repository"),
+                "{harness}: {}",
+                sync.stderr
+            );
+        }
+        assert_eq!(std::fs::read_to_string(out.join("settings.json")).unwrap(), "{\"model\":\"theirs\"}\n");
+        assert_eq!(std::fs::read_to_string(out.join("keys")).unwrap(), "keep\n");
+        // Nothing is read through it either: no hooks are reported.
+        let status = dir.run(&["status"]);
+        assert!(status.stdout.contains("hooks: not installed"), "{}", status.stdout);
+    }
+
+    #[test]
+    fn hooks_are_still_written_through_a_link_to_a_file_of_the_repository() {
+        let dir = Dir::repo("link-inside");
+        dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", NPM_RULE));
+        dir.write("config/claude.json", "{\"model\":\"mine\"}\n");
+        std::fs::create_dir_all(dir.path.join(".claude")).unwrap();
+        symlink("../config/claude.json", dir.path.join(".claude/settings.local.json")).unwrap();
+        dir.commit("rules");
+        let sync = dir.run(&["sync", "--harness", "claude"]);
+        assert_eq!(sync.code, Some(0), "{}{}", sync.stdout, sync.stderr);
+        let merged = dir.read("config/claude.json");
+        assert!(merged.contains("\"model\": \"mine\"") && merged.contains("PreToolUse"), "{merged}");
+        assert!(dir.path.join(".claude/settings.local.json").symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn guidance_behind_a_link_out_of_the_repository_is_not_read_or_fixed() {
+        let dir = Dir::repo("link-guidance");
+        dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", NPM_RULE));
+        let out = outside(&dir, "unused", "");
+        std::fs::create_dir_all(out.join("rules")).unwrap();
+        // An indented fence is what `lint --fix` rewrites.
+        let theirs = "# Theirs\n\n## no-foo\n\nNever run foo.\n\n    ```rule\n    when: run\n    deny: foo\n    ```\n";
+        std::fs::write(out.join("rules/private.md"), theirs).unwrap();
+        symlink(&out, dir.path.join(".claude")).unwrap();
+        dir.commit("rules");
+
+        let lint = dir.run(&["lint", "--all"]);
+        assert!(!lint.stdout.contains("private.md") && !lint.stdout.contains("no-foo"), "{}", lint.stdout);
+        assert!(lint.stdout.contains("1 rule, 2 examples run"), "{}", lint.stdout);
+        dir.run(&["lint", "--fix"]);
+        assert_eq!(std::fs::read_to_string(out.join("rules/private.md")).unwrap(), theirs);
+
+        // The same directory inside the repository is read through the link.
+        let dir = Dir::repo("link-guidance-inside");
+        dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", NPM_RULE));
+        dir.write("shared/rules/yarn.md", &run_rule("no-yarn", "Do not use yarn.", "deny: yarn *\nok: pnpm add x\nbad: yarn add x\n"));
+        symlink("shared", dir.path.join(".claude")).unwrap();
+        dir.commit("rules");
+        let lint = dir.run(&["lint"]);
+        assert!(lint.stdout.contains("2 rules, 4 examples run"), "{}{}", lint.stdout, lint.stderr);
+    }
+
+    #[test]
+    fn the_ratchet_directory_is_not_followed_out_of_the_repository() {
+        let dir = Dir::repo("link-ratchet");
+        dir.write("AGENTS.md", "# Rules\n\nNever skip the review.\n");
+        let out = outside(&dir, "checks.yaml", "access_token: secret-value\n");
+        symlink(&out, dir.path.join(".ratchet")).unwrap();
+        dir.commit("rules");
+
+        let baseline = dir.run(&["baseline", "--reason", "adopting"]);
+        assert_ne!(baseline.code, Some(0), "{}", baseline.stdout);
+        assert!(baseline.stderr.contains(".ratchet/lint-baseline.json is reached through a symbolic link out"), "{}", baseline.stderr);
+        assert!(!exists(&out.join("lint-baseline.json")));
+        // The linked file is not parsed: none of its keys is named.
+        for args in [&["lint"][..], &["status"], &["check"]] {
+            let ran = dir.run(args);
+            let all = format!("{}{}", ran.stdout, ran.stderr);
+            assert!(!all.contains("access_token") && !all.contains("secret-value"), "{args:?}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_temporary_file_name_that_is_taken_is_not_written_through() {
+        let dir = Dir::repo("link-tmp");
+        let indented = "# Rules\n\n    ```rule\n    when: run\n    deny: foo\n    ```\n";
+        dir.write("AGENTS.md", indented);
+        dir.commit("rules");
+        let out = outside(&dir, "profile", "theirs\n");
+        // The names the write would use first. The process id is not known
+        // before the spawn, so a shell plants them and then execs the
+        // binary, which keeps the shell's pid.
+        let script = format!(
+            "for q in 0 1 2 3; do ln -s '{}' \".AGENTS.md.$$.$q.tmp\"; done; exec \"$0\" lint --fix",
+            out.join("profile").display()
+        );
+        let mut sh = Command::new("sh");
+        sh.arg("-c").arg(&script).arg(env!("CARGO_BIN_EXE_ratchet"));
+        sh.current_dir(&dir.path).env("RATCHET_STATE_DIR", dir.base.join("state")).env("HOME", dir.base.join("home")).env("NO_COLOR", "1");
+        let ran = Ran::of(sh.output().unwrap());
+        assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
+        assert_eq!(std::fs::read_to_string(out.join("profile")).unwrap(), "theirs\n");
+        let fixed = dir.read("AGENTS.md");
+        assert!(fixed.contains("\n```rule\n"), "the fix was applied: {fixed}");
+        assert!(!dir.path.join("AGENTS.md").symlink_metadata().unwrap().file_type().is_symlink());
+    }
+}

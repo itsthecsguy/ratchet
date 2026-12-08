@@ -70,6 +70,7 @@ fn sidecar_origins(plan: &Plan) -> Origins {
 /// Reads the checks file, at most one byte past the size limit (so the
 /// parser can report "too large" without the whole file in memory).
 fn read_checks(root: &Path) -> Result<Option<Vec<u8>>> {
+    paths::refuse_link_out(root, paths::CHECKS_FILE)?;
     let path = paths::checks_path(root);
     let file = match std::fs::File::open(&path) {
         Ok(f) => f,
@@ -92,6 +93,9 @@ fn inside_repo(rel: &str) -> bool {
 /// refused.
 fn read_source(root: &Path, rel: &str) -> Option<String> {
     if !inside_repo(rel) {
+        return None;
+    }
+    if paths::leaves_root(root, rel).is_some() {
         return None;
     }
     let path = root.join(rel);
@@ -954,6 +958,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
             Ok(file)
         }
         None => {
+            paths::refuse_link_out(root, paths::CHECKS_FILE)?;
             let path = paths::checks_path(root);
             if origin.is_none() && !path.exists() {
                 bail!("no check named `{id}`");

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::{Code, Diagnostic, Severity};
 use ratchet_io::paths::CHECKS_FILE;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,10 @@ use super::{LintInput, LintReport};
 
 /// The baseline of a repository, relative to its root.
 pub const BASELINE_FILE: &str = ".ratchet/lint-baseline.json";
+
+/// The most a baseline is read: every warning of a large repository is a few
+/// megabytes.
+const MAX_BASELINE_BYTES: u64 = 32 << 20;
 
 const VERSION: u32 = 1;
 
@@ -189,12 +193,23 @@ impl Baseline {
 
     /// The baseline of the repository at `root`; `None` when it has none.
     pub fn load(root: &Path) -> Result<Option<Baseline>> {
+        use std::io::Read;
+        ratchet_io::paths::refuse_link_out(root, BASELINE_FILE)?;
         let path = root.join(BASELINE_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(anyhow!(e).context(format!("cannot read {}", path.display()))),
         };
+        // One byte past the limit, so a file that is not a baseline at all
+        // (a device, a log) is refused instead of read to the end.
+        let mut text = String::new();
+        file.take(MAX_BASELINE_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| anyhow!(e).context(format!("cannot read {}", path.display())))?;
+        if text.len() as u64 > MAX_BASELINE_BYTES {
+            bail!("cannot read {}: it is larger than {} MiB", path.display(), MAX_BASELINE_BYTES >> 20);
+        }
         Baseline::parse(&text).with_context(|| format!("cannot read {}", path.display())).map(Some)
     }
 

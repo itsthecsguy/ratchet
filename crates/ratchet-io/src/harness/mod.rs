@@ -341,15 +341,100 @@ struct CopilotAdapter;
 struct OpenCodeAdapter;
 struct WindsurfAdapter;
 
-static CLAUDE_ADAPTER: ClaudeAdapter = ClaudeAdapter;
-static ANTIGRAVITY_ADAPTER: AntigravityAdapter = AntigravityAdapter;
-static CODEX_ADAPTER: CodexAdapter = CodexAdapter;
-static CURSOR_ADAPTER: CursorAdapter = CursorAdapter;
-static GEMINI_ADAPTER: GeminiAdapter = GeminiAdapter;
-static AMP_ADAPTER: AmpAdapter = AmpAdapter;
-static COPILOT_ADAPTER: CopilotAdapter = CopilotAdapter;
-static OPENCODE_ADAPTER: OpenCodeAdapter = OpenCodeAdapter;
-static WINDSURF_ADAPTER: WindsurfAdapter = WindsurfAdapter;
+/// An adapter that leaves a hooks file alone when a symbolic link takes it
+/// out of the repository (`paths::leaves_root`).
+///
+/// Each harness keeps its hooks in a file under the root, and a link there
+/// to another file of the repository is followed: the block is merged into
+/// the file it names. A link out of the repository is content a clone can
+/// bring with it, and following that one would merge the block into, or
+/// read handlers from, a file that belongs to something else. Writing is an
+/// error that names the link; reading finds no hooks.
+struct Guarded<A>(A);
+
+impl<A: HarnessAdapter> Guarded<A> {
+    fn refuse(&self, root: &Path, rel: &str) -> Result<()> {
+        paths::refuse_link_out(root, rel)
+    }
+
+    fn local(&self, root: &Path) -> Result<()> {
+        self.refuse(root, self.0.hooks_rel_path())
+    }
+
+    fn shared(&self, root: &Path) -> Result<()> {
+        self.0.shared_hooks_rel_path().map_or(Ok(()), |rel| self.refuse(root, rel))
+    }
+}
+
+impl<A: HarnessAdapter> HarnessAdapter for Guarded<A> {
+    fn id(&self) -> HarnessId { self.0.id() }
+    fn hooks_rel_path(&self) -> &'static str { self.0.hooks_rel_path() }
+    fn repo_markers(&self) -> &'static [&'static str] { self.0.repo_markers() }
+    fn path_binaries(&self) -> &'static [&'static str] { self.0.path_binaries() }
+    fn capabilities(&self) -> HarnessCapabilities { self.0.capabilities() }
+    fn detect_in_repo(&self, root: &Path) -> Vec<&'static str> { self.0.detect_in_repo(root) }
+    fn sync_in(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
+        self.local(root)?;
+        self.0.sync_in(root, plan, bin, state_dir)
+    }
+    fn sync_for_sandbox(&self, root: &Path, plan: &Plan, bin: &Path, state_dir: &Path) -> Result<SyncReport> {
+        self.local(root)?;
+        self.0.sync_for_sandbox(root, plan, bin, state_dir)
+    }
+    fn remove_in(&self, root: &Path, state_dir: &Path) -> Result<bool> {
+        self.local(root)?;
+        self.0.remove_in(root, state_dir)
+    }
+    fn stamp(&self, root: &Path) -> Result<Option<String>> {
+        if self.local(root).is_err() {
+            return Ok(None);
+        }
+        self.0.stamp(root)
+    }
+    fn installed_binaries(&self, root: &Path) -> Vec<String> {
+        if self.local(root).is_err() {
+            return Vec::new();
+        }
+        self.0.installed_binaries(root)
+    }
+    fn created_by_ratchet(&self, root: &Path) -> bool { self.0.created_by_ratchet(root) }
+    fn post_sync_note(&self) -> Option<&'static str> { self.0.post_sync_note() }
+    fn shared_hooks_rel_path(&self) -> Option<&'static str> { self.0.shared_hooks_rel_path() }
+    fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
+        self.shared(root)?;
+        self.0.sync_shared(root, plan)
+    }
+    fn has_shared_hooks(&self, root: &Path) -> bool {
+        self.shared(root).is_ok() && self.0.has_shared_hooks(root)
+    }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        self.shared(root)?;
+        self.0.shared_hooks_differ(root, plan)
+    }
+    fn resync_preserving_mode(
+        &self,
+        root: &Path,
+        plan: &Plan,
+        bin: &Path,
+        state_dir: &Path,
+    ) -> Result<Option<SyncReport>> {
+        if self.has_shared_hooks(root) {
+            self.sync_shared(root, plan)
+        } else {
+            self.sync_in(root, plan, bin, state_dir).map(Some)
+        }
+    }
+}
+
+static CLAUDE_ADAPTER: Guarded<ClaudeAdapter> = Guarded(ClaudeAdapter);
+static ANTIGRAVITY_ADAPTER: Guarded<AntigravityAdapter> = Guarded(AntigravityAdapter);
+static CODEX_ADAPTER: Guarded<CodexAdapter> = Guarded(CodexAdapter);
+static CURSOR_ADAPTER: Guarded<CursorAdapter> = Guarded(CursorAdapter);
+static GEMINI_ADAPTER: Guarded<GeminiAdapter> = Guarded(GeminiAdapter);
+static AMP_ADAPTER: Guarded<AmpAdapter> = Guarded(AmpAdapter);
+static COPILOT_ADAPTER: Guarded<CopilotAdapter> = Guarded(CopilotAdapter);
+static OPENCODE_ADAPTER: Guarded<OpenCodeAdapter> = Guarded(OpenCodeAdapter);
+static WINDSURF_ADAPTER: Guarded<WindsurfAdapter> = Guarded(WindsurfAdapter);
 
 static ALL_ADAPTERS: [&'static dyn HarnessAdapter; 9] = [
     &CLAUDE_ADAPTER,

@@ -18,6 +18,9 @@ pub(super) const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// How many temporary names `write_atomic` tries before giving up.
+const TMP_ATTEMPTS: usize = 16;
+
 /// Milliseconds since the Unix epoch.
 pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
@@ -106,10 +109,23 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let parent = path.parent().context("path has no parent directory")?;
     fs::create_dir_all(parent)?;
     let name = path.file_name().context("path has no file name")?.to_string_lossy();
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    // The temporary file is made, never opened: a file or a link someone
+    // left under the name is not written through, the next name is tried.
+    let (tmp, mut file) = (|| -> Result<(PathBuf, fs::File)> {
+        let mut last = None;
+        for _ in 0..TMP_ATTEMPTS {
+            let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => return Ok((tmp, file)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => last = Some(e),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last.map_or_else(|| anyhow::anyhow!("no temporary file name is free"), Into::into))
+    })()
+    .with_context(|| format!("writing {}", path.display()))?;
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         if sync {
             file.sync_all()?;
