@@ -1,0 +1,153 @@
+//! Shell command and tool-call types (produced by `ratchet-shell`, consumed by core).
+
+use serde::{Deserialize, Serialize};
+
+/// Control operator that follows a simple command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Operator {
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `;` or newline
+    Seq,
+    /// `|` or `|&`
+    Pipe,
+    /// `&`
+    Background,
+}
+
+/// One simple command found in a command line, after unwrapping.
+///
+/// `ratchet_shell::parse` returns these in source order. `sh -c '...'`,
+/// `bash -c`, and known launchers (`env`, `sudo`, `nohup`, `time`, `xargs`,
+/// `command`, `exec`, `timeout N`) contribute the commands they wrap; the
+/// wrapper itself is also listed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SimpleCommand {
+    /// Basename of the program word (`/usr/bin/npm` -> `npm`).
+    pub program: String,
+    /// The program word as written, unquoted.
+    pub program_raw: String,
+    /// Words after the program, unquoted, redirections removed.
+    pub args: Vec<String>,
+    /// Leading `VAR=value` assignments.
+    pub env: Vec<(String, String)>,
+    /// `program` and `args` joined by single spaces (the normalised text that
+    /// `ActionMatch::pattern` and messages use).
+    pub text: String,
+    /// 0 at top level; +1 for each `sh -c` / subshell / substitution level.
+    pub depth: u8,
+    /// True when the command is a member of a pipeline with more than one
+    /// command (its output is piped or it reads a pipe).
+    pub piped: bool,
+    /// True when this command's failure would not necessarily fail the whole
+    /// command line: followed by `||` (unless what follows is `exit N` or
+    /// `return N` with a non-zero status), by `;`/newline and another command,
+    /// by `&`, negated with `!`, a non-last pipeline member (unless
+    /// `set -o pipefail` came before it in the same script), or nested in a
+    /// substitution. A command joined to the end only by `&&` is not masked.
+    pub status_masked: bool,
+    /// Operator directly after this command, if any.
+    pub operator_after: Option<Operator>,
+    /// True when the command line can exit 0 without this command having
+    /// run: it is on the right of `||`, inside an `if`/`while`/`for`/`case`
+    /// body or a function definition, or started by `xargs`, `watch` or
+    /// `find -exec`.
+    #[serde(default)]
+    pub conditional: bool,
+    /// Output redirection target paths and known file-mutating command
+    /// destinations extracted by `ratchet-shell`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_targets: Vec<String>,
+    /// Input redirection source paths (`cmd < file`) extracted by
+    /// `ratchet-shell`. Files a command names as arguments are derived from
+    /// `program` and `args` on demand (`action::shell_read_targets`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_files: Vec<String>,
+}
+
+/// A tool call reduced to what action rules look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolCall {
+    /// `Bash`: `tool_input.command`.
+    Bash { command: String },
+    /// `Write`, `Edit`, `MultiEdit` (`tool_input.file_path`) or
+    /// `NotebookEdit` (`tool_input.notebook_path`). `file_path` is as given
+    /// by the harness (usually absolute); the hook makes it repo-relative
+    /// before matching.
+    Write { tool: String, file_path: String },
+    /// `Read`, `View`, `read_file`, `view_file` (`tool_input.file_path` or `path`).
+    Read { tool: String, file_path: String },
+    /// Non-built-in / MCP tool call matched by `when: tool` rules.
+    Tool { tool: String },
+    /// An empty tool name or a built-in tool with an unrecognised payload shape.
+    Other { tool: String },
+}
+
+/// Tools treated as writes to a path.
+pub const WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
+/// Tools treated as reads of a path.
+pub const READ_TOOLS: [&str; 4] = ["Read", "View", "read_file", "view_file"];
+
+/// Minimal typed view of `tool_input` on `PreToolUse`, `PostToolUse`, and
+/// `PostToolUseFailure` payloads. Serde skips large fields such as `Write`
+/// `content` or `Edit` `old_string`/`new_string` without allocating.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HookToolInput {
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub notebook_path: Option<String>,
+    #[serde(default)]
+    pub run_in_background: Option<bool>,
+}
+
+impl ToolCall {
+    /// Classifies a `tool_name` / `tool_input` pair from a JSON `Value`.
+    pub fn from_payload(tool_name: &str, tool_input: &serde_json::Value) -> ToolCall {
+        let field = |k: &str| tool_input.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+        match tool_name {
+            "Bash" => match field("command") {
+                Some(command) => ToolCall::Bash { command },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            t if WRITE_TOOLS.contains(&t) => match field("file_path").or_else(|| field("notebook_path")) {
+                Some(file_path) => ToolCall::Write { tool: t.to_owned(), file_path },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            t if READ_TOOLS.contains(&t) => match field("file_path").or_else(|| field("path")) {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            "" => ToolCall::Other { tool: String::new() },
+            other => ToolCall::Tool { tool: other.to_owned() },
+        }
+    }
+
+    /// Classifies a `tool_name` / typed `HookToolInput` pair from a hook payload.
+    pub fn from_hook_input(tool_name: &str, tool_input: &HookToolInput) -> ToolCall {
+        match tool_name {
+            "Bash" => match &tool_input.command {
+                Some(command) => ToolCall::Bash { command: command.clone() },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            t if WRITE_TOOLS.contains(&t) => {
+                match tool_input.file_path.as_ref().or(tool_input.notebook_path.as_ref()) {
+                    Some(file_path) => ToolCall::Write { tool: t.to_owned(), file_path: file_path.clone() },
+                    None => ToolCall::Other { tool: tool_name.to_owned() },
+                }
+            }
+            t if READ_TOOLS.contains(&t) => match tool_input.file_path.as_ref().or(tool_input.path.as_ref()) {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path: file_path.clone() },
+                None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            "" => ToolCall::Other { tool: String::new() },
+            other => ToolCall::Tool { tool: other.to_owned() },
+        }
+    }
+}

@@ -46,20 +46,32 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use ratchet_core::types::{ArtifactCheck, HandlerSpec, HookEventName, Kind, Level, Plan};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use crate::harness::json_store::{
+    find_nested_binaries, find_nested_stamp, read_json_object, remove_json_file,
+    strip_nested_handlers, sync_json_file, sync_shared_json_file, target_path, FileMarkers,
+};
 use crate::{git, paths, state};
 
 /// Marker in the state directory: Ratchet created the settings file, so
 /// removing the block may delete it.
-const CREATED_MARKER: &str = "settings-created";
+pub(crate) const CREATED_MARKER: &str = "settings-created";
 /// Marker: Ratchet also created the `.claude/` directory.
 const DIR_CREATED_MARKER: &str = "settings-dir-created";
 /// The user's settings file as it was before Ratchet first wrote to it.
 const BACKUP_FILE: &str = "settings.orig";
+
+const MARKERS: FileMarkers = FileMarkers {
+    created: CREATED_MARKER,
+    dir_created: DIR_CREATED_MARKER,
+    ancestor_dir: None,
+    backup: BACKUP_FILE,
+    strip_added_version_1: false,
+};
 
 /// Repo-relative path of the team-shared Claude Code settings file.
 pub const SETTINGS_SHARED_FILE: &str = ".claude/settings.json";
@@ -163,7 +175,7 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
             timeout_secs: 2,
         });
     }
-    handlers.sort();
+    handlers.sort_unstable();
     handlers.dedup();
     handlers
 }
@@ -331,7 +343,7 @@ fn apply_hooks_with(
     }
     let Some(hooks) = hooks.as_object_mut() else { return out };
     for ((event, matcher), mut specs) in groups {
-        specs.sort();
+        specs.sort_unstable();
         specs.dedup();
         let mut entry = Map::new();
         if let Some(m) = matcher {
@@ -351,39 +363,7 @@ fn apply_hooks_with(
 }
 
 fn strip_hooks_with(settings: &Value, predicate: impl Fn(&Value) -> bool) -> Value {
-    let mut out = settings.clone();
-    let Some(hooks) = out.get_mut("hooks").and_then(Value::as_object_mut) else { return out };
-    let mut touched = false;
-    let mut emptied_events = Vec::new();
-    for (event, entries) in hooks.iter_mut() {
-        let Some(entries) = entries.as_array_mut() else { continue };
-        let mut event_touched = false;
-        entries.retain_mut(|entry| {
-            let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
-            let before = list.len();
-            list.retain(|h| !predicate(h));
-            if list.len() == before {
-                return true;
-            }
-            event_touched = true;
-            !list.is_empty()
-        });
-        if event_touched {
-            touched = true;
-            if entries.is_empty() {
-                emptied_events.push(event.clone());
-            }
-        }
-    }
-    for event in emptied_events {
-        hooks.remove(&event);
-    }
-    if touched && hooks.is_empty() {
-        if let Some(root) = out.as_object_mut() {
-            root.remove("hooks");
-        }
-    }
-    out
+    strip_nested_handlers(settings, predicate)
 }
 
 /// Pure: returns `settings` (the parsed file, or `{}`) with Ratchet's
@@ -422,46 +402,26 @@ pub fn strip_shared_hooks_block(settings: &serde_json::Value) -> serde_json::Val
 
 /// Pure: the stamp of the first Ratchet handler found, if any.
 pub fn find_stamp(settings: &serde_json::Value) -> Option<String> {
-    let hooks = settings.get("hooks")?.as_object()?;
-    hooks
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .filter_map(|entry| entry.get("hooks")?.as_array())
-        .flatten()
-        .find_map(handler_stamp)
+    find_nested_stamp(settings, handler_stamp)
+}
+
+/// Binary paths named by installed local Ratchet handlers in `.claude/settings.local.json`.
+pub(crate) fn installed_binaries(root: &Path) -> Vec<String> {
+    let Ok(Some((_, doc))) = read_json_object(&settings_target(root)) else {
+        return Vec::new();
+    };
+    find_nested_binaries(&doc, |h| {
+        if is_ratchet_handler(h) {
+            h.get("command")?.as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    })
 }
 
 /// The file to read and replace: a symlinked settings file is followed.
 fn settings_target(root: &Path) -> PathBuf {
-    let path = paths::settings_local_path(root);
-    path.canonicalize().unwrap_or(path)
-}
-
-/// The file's text and parsed value. `None` when it does not exist; an
-/// empty file counts as `{}`.
-fn read_settings(path: &Path) -> Result<Option<(String, Value)>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let value = if text.trim().is_empty() {
-        Value::Object(Map::new())
-    } else {
-        serde_json::from_str(&text)
-            .with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?
-    };
-    if !value.is_object() {
-        bail!("{} is not a JSON object; fix or remove it", path.display());
-    }
-    Ok(Some((text, value)))
-}
-
-fn render(value: &Value) -> Result<String> {
-    let mut text = serde_json::to_string_pretty(value)?;
-    text.push('\n');
-    Ok(text)
+    target_path(paths::settings_local_path(root))
 }
 
 /// Writes the hooks block for `plan` into `<root>/.claude/settings.local.json`
@@ -472,56 +432,57 @@ pub fn sync_hooks(root: &Path, plan: &Plan, binary: &Path) -> Result<SyncReport>
     sync_hooks_in(root, plan, binary, &paths::state_dir(root))
 }
 
+fn sync_handlers_in(
+    root: &Path,
+    handlers: &[HandlerSpec],
+    stamp: String,
+    binary: &Path,
+    state_dir: &Path,
+) -> Result<SyncReport> {
+    let bin = binary.to_string_lossy();
+    let total = handlers.len();
+    let sync_count = handlers.iter().filter(|h| !h.is_async).count();
+    sync_json_file(
+        root,
+        paths::SETTINGS_LOCAL_FILE,
+        state_dir,
+        &MARKERS,
+        stamp.clone(),
+        |old| (apply_hooks_block(old, handlers, &bin, &stamp), total, sync_count),
+        |v| strip_hooks_block(v) == *v,
+    )
+}
+
 /// [`sync_hooks`] with the state directory given by the caller instead of
 /// taken from the environment (the model-test sandbox keeps its markers
 /// inside the sandbox).
 pub fn sync_hooks_in(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) -> Result<SyncReport> {
-    let path = settings_target(root);
-    let existing = read_settings(&path)?;
     let handlers = handlers_for(plan);
     let stamp = hook_stamp(plan);
-    let (old_text, old_value) = match &existing {
-        Some((t, v)) => (Some(t.as_str()), v.clone()),
-        None => (None, Value::Object(Map::new())),
-    };
-    let new_value = apply_hooks_block(&old_value, &handlers, &binary.to_string_lossy(), &stamp);
-    let new_text = render(&new_value)?;
-    let mut report = SyncReport {
-        changed: false,
-        handlers: handlers.len(),
-        sync_handlers: handlers.iter().filter(|h| !h.is_async).count(),
-        stamp,
-    };
-    if old_text == Some(new_text.as_str()) {
-        return Ok(report);
+    sync_handlers_in(root, &handlers, stamp, binary, state_dir)
+}
+
+/// [`sync_hooks_in`] guaranteeing a synchronous `SessionStart` hook (for
+/// model-test sandbox verification).
+pub fn sync_for_sandbox(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) -> Result<SyncReport> {
+    let mut handlers = handlers_for(plan);
+    let already_sync_start = handlers
+        .iter()
+        .any(|h| h.event == HookEventName::SessionStart && !h.is_async);
+    if !already_sync_start {
+        handlers.retain(|h| h.event != HookEventName::SessionStart);
+        handlers.push(HandlerSpec {
+            event: HookEventName::SessionStart,
+            matcher: None,
+            if_filter: None,
+            is_async: false,
+            timeout_secs: 2,
+        });
+        handlers.sort_unstable();
+        handlers.dedup();
     }
-    let dir = state_dir.to_path_buf();
-    match &existing {
-        None => {
-            if handlers.is_empty() {
-                return Ok(report);
-            }
-            // Remember that the file (and its directory) is ours to delete.
-            // Best effort.
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(CREATED_MARKER), b"");
-                if path.parent().is_some_and(|p| !p.exists()) {
-                    let _ = std::fs::write(dir.join(DIR_CREATED_MARKER), b"");
-                }
-            }
-        }
-        // The file holds no Ratchet handler yet: these are the user's own
-        // bytes. Keep them so that removing the block can put them back.
-        Some((text, value)) if strip_hooks_block(value) == *value => {
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(BACKUP_FILE), text.as_bytes());
-            }
-        }
-        Some(_) => {}
-    }
-    state::write_atomic(&path, new_text.as_bytes())?;
-    report.changed = true;
-    Ok(report)
+    let stamp = hook_stamp(plan);
+    sync_handlers_in(root, &handlers, stamp, binary, state_dir)
 }
 
 /// Writes team-shared Claude Code hooks for `plan` into
@@ -529,102 +490,41 @@ pub fn sync_hooks_in(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) 
 /// without `ratchet` on `PATH` silently pass through. Never touches
 /// `.git/info/exclude` or local state markers.
 pub fn sync_shared_in(root: &Path, plan: &Plan) -> Result<SyncReport> {
-    let path = root.join(SETTINGS_SHARED_FILE);
-    let path = path.canonicalize().unwrap_or(path);
-    let existing = read_settings(&path)?;
     let handlers = handlers_for(plan);
     let stamp = hook_stamp(plan);
-    let (old_text, old_value) = match &existing {
-        Some((t, v)) => (Some(t.as_str()), v.clone()),
-        None => (None, Value::Object(Map::new())),
-    };
-    let new_value = apply_shared_hooks_block(&old_value, &handlers, &stamp);
-    let new_text = render(&new_value)?;
-    let mut report = SyncReport {
-        changed: false,
-        handlers: handlers.len(),
-        sync_handlers: handlers.iter().filter(|h| !h.is_async).count(),
-        stamp,
-    };
-    if old_text == Some(new_text.as_str()) {
-        return Ok(report);
-    }
-    if existing.is_none() && handlers.is_empty() {
-        return Ok(report);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    state::write_atomic(&path, new_text.as_bytes())?;
-    report.changed = true;
-    Ok(report)
+    let total = handlers.len();
+    let sync_count = handlers.iter().filter(|h| !h.is_async).count();
+    sync_shared_json_file(root, SETTINGS_SHARED_FILE, stamp.clone(), |old| {
+        (apply_shared_hooks_block(old, &handlers, &stamp), total, sync_count)
+    })
 }
 
 /// Removes the hooks block (`ratchet off`, `uninstall`). Deletes the file
 /// when nothing else is left in it and Ratchet created it. Returns whether
 /// anything changed.
 pub fn remove_hooks(root: &Path) -> Result<bool> {
-    let path = settings_target(root);
-    let Some((old_text, old_value)) = read_settings(&path)? else { return Ok(false) };
-    let new_value = strip_hooks_block(&old_value);
-    if new_value == old_value {
-        return Ok(false);
-    }
-    let dir = paths::state_dir(root);
-    let marker = dir.join(CREATED_MARKER);
-    let empty = new_value.as_object().is_some_and(Map::is_empty);
-    if empty && marker.exists() {
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        let _ = std::fs::remove_file(&marker);
-        let dir_marker = dir.join(DIR_CREATED_MARKER);
-        if dir_marker.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent); // only when empty
-            }
-            let _ = std::fs::remove_file(&dir_marker);
-        }
-        return Ok(true);
-    }
-    // The file without the block is what the user had: put the original
-    // bytes back (key order, indentation, trailing newline).
-    let backup = dir.join(BACKUP_FILE);
-    if let Ok(original) = std::fs::read_to_string(&backup) {
-        let original_value = if original.trim().is_empty() {
-            Some(Value::Object(Map::new()))
-        } else {
-            serde_json::from_str::<Value>(&original).ok()
-        };
-        if original_value.as_ref() == Some(&new_value) {
-            if original != old_text {
-                state::write_atomic(&path, original.as_bytes())?;
-            }
-            let _ = std::fs::remove_file(&backup);
-            return Ok(true);
-        }
-    }
-    let new_text = render(&new_value)?;
-    if new_text != old_text {
-        state::write_atomic(&path, new_text.as_bytes())?;
-    }
-    Ok(true)
+    remove_hooks_in(root, &paths::state_dir(root))
+}
+
+/// [`remove_hooks`] with an explicit state directory.
+pub fn remove_hooks_in(root: &Path, state_dir: &Path) -> Result<bool> {
+    remove_json_file(root, paths::SETTINGS_LOCAL_FILE, state_dir, &MARKERS, strip_hooks_block)
 }
 
 /// The stamp currently in `.claude/settings.local.json`, falling back to
 /// team-shared hooks in `.claude/settings.json`.
 pub fn installed_stamp(root: &Path) -> Result<Option<String>> {
-    if let Some(stamp) = read_settings(&settings_target(root))?.and_then(|(_, v)| find_stamp(&v)) {
+    if let Some(stamp) = read_json_object(&settings_target(root))?.and_then(|(_, v)| find_stamp(&v)) {
         return Ok(Some(stamp));
     }
-    let shared_path = root.join(SETTINGS_SHARED_FILE);
-    let shared_target = shared_path.canonicalize().unwrap_or(shared_path);
-    Ok(read_settings(&shared_target)?.and_then(|(_, v)| find_stamp(&v)))
+    let shared_target = target_path(root.join(SETTINGS_SHARED_FILE));
+    Ok(read_json_object(&shared_target)?.and_then(|(_, v)| find_stamp(&v)))
 }
 
 /// True when Claude Code uses committed shared hooks (`.claude/settings.json`)
 /// without a local `.claude/settings.local.json` Ratchet hooks block.
 pub fn has_shared_hooks(root: &Path) -> bool {
-    let has_local = read_settings(&settings_target(root))
+    let has_local = read_json_object(&settings_target(root))
         .ok()
         .flatten()
         .and_then(|(_, v)| find_stamp(&v))
@@ -632,9 +532,8 @@ pub fn has_shared_hooks(root: &Path) -> bool {
     if has_local {
         return false;
     }
-    let shared_path = root.join(SETTINGS_SHARED_FILE);
-    let shared_target = shared_path.canonicalize().unwrap_or(shared_path);
-    read_settings(&shared_target)
+    let shared_target = target_path(root.join(SETTINGS_SHARED_FILE));
+    read_json_object(&shared_target)
         .ok()
         .flatten()
         .and_then(|(_, v)| find_stamp(&v))
@@ -787,8 +686,8 @@ mod tests {
         // `sync_hooks` needs other owners' handler lists; the file layer is
         // tested through the pure functions.
         let path = settings_target(root);
-        let old = read_settings(&path).unwrap().map(|(_, v)| v).unwrap_or_else(|| json!({}));
-        let text = render(&apply_hooks_block(&old, handlers, "/abs/ratchet", stamp)).unwrap();
+        let old = read_json_object(&path).unwrap().map(|(_, v)| v).unwrap_or_else(|| json!({}));
+        let text = crate::harness::json_store::render_json(&apply_hooks_block(&old, handlers, "/abs/ratchet", stamp)).unwrap();
         state::write_atomic(&path, text.as_bytes()).unwrap();
     }
 
@@ -820,7 +719,7 @@ mod tests {
             write(&root, SETTINGS, bad);
             assert!(installed_stamp(&root).is_err());
             assert!(remove_hooks(&root).is_err());
-            assert!(sync_hooks(&root, &Plan::default(), Path::new("/abs/ratchet")).is_err() || cfg!(any()));
+            assert!(sync_hooks(&root, &Plan::default(), Path::new("/abs/ratchet")).is_err());
             assert_eq!(std::fs::read_to_string(root.join(SETTINGS)).unwrap(), bad);
         }
         write(&root, SETTINGS, "  \n");

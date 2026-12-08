@@ -10,9 +10,12 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
+
+use crate::paths;
 
 /// Total byte cap across all scanned transcript files (64 MiB).
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
@@ -142,15 +145,30 @@ fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
 /// match transcripts to a specific target repository `root`.
 fn repo_path_needles(root: &Path) -> Vec<Vec<u8>> {
     let mut needles: Vec<Vec<u8>> = Vec::new();
-    let mut push = |p: &Path| {
-        let s = p.to_string_lossy();
-        let trimmed = s.trim_end_matches(['/', '\\']);
-        if trimmed.len() >= 2 {
-            let bytes = trimmed.as_bytes().to_vec();
+    let mut push_str = |raw: &str| {
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.len() < 2 {
+            return;
+        }
+        let mut add = |s: &str| {
+            let bytes = s.as_bytes().to_vec();
             if !needles.contains(&bytes) {
                 needles.push(bytes);
             }
+        };
+        add(trimmed);
+        if trimmed.contains('\\') {
+            // JSONL transcripts escape backslashes (`C:\\repo`) or normalize to `/` (`C:/repo`).
+            add(&trimmed.replace('\\', "\\\\"));
+            add(&trimmed.replace('\\', "/"));
         }
+    };
+    let mut push = |p: &Path| {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            push_str(stripped);
+        }
+        push_str(&s);
     };
     if let Ok(canon) = root.canonicalize() {
         push(&canon);
@@ -266,7 +284,7 @@ fn collect_antigravity_brain_dirs(
             convs.push((mtime, logs));
         }
     }
-    convs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    convs.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, logs) in convs.into_iter().take(limit) {
         if !out.contains(&logs) && antigravity_logs_matches_repo(&logs, needles) {
             out.push(logs);
@@ -320,7 +338,7 @@ fn discover_codex_files_in_home(home: &Path, root: &Path, out: &mut Vec<PathBuf>
     collect_matching_files_recursive(&sessions_root, 0, 4, &mut candidates, &|name| {
         name.starts_with("rollout-") && name.ends_with(".jsonl")
     });
-    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path) in candidates.into_iter().take(MAX_HARNESS_SESSIONS) {
         if !out.contains(&path) && file_matches_repo(&path, &needles) {
             out.push(path);
@@ -361,7 +379,7 @@ fn discover_cursor_files_in_home(home: &Path, root: &Path, out: &mut Vec<PathBuf
             candidates.push((mtime, path, slug_match));
         }
     }
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1)));
     for (_, path, slug_match) in candidates.into_iter().take(MAX_HARNESS_SESSIONS) {
         if !out.contains(&path) && (slug_match || file_matches_repo(&path, &needles)) {
             out.push(path);
@@ -389,7 +407,7 @@ fn discover_copilot_files_in_home(home: &Path, root: &Path, out: &mut Vec<PathBu
             sessions.push((file_mtime(&events), entry.path()));
         }
     }
-    sessions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    sessions.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, session_dir) in sessions.into_iter().take(MAX_HARNESS_SESSIONS) {
         let events = session_dir.join("events.jsonl");
         let ws = session_dir.join("workspace.yaml");
@@ -437,7 +455,7 @@ fn discover_gemini_files_in_home(home: &Path, root: &Path, out: &mut Vec<PathBuf
             }
         }
     }
-    candidates.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1)));
+    candidates.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.cmp(&a.0)).then_with(|| a.1.cmp(&b.1)));
     for (_, path, marker_match) in candidates.into_iter().take(MAX_HARNESS_SESSIONS) {
         if !out.contains(&path) && (marker_match || file_matches_repo(&path, &needles)) {
             out.push(path);
@@ -481,7 +499,7 @@ pub fn default_transcript_dirs(root: &Path) -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(dir).join("projects").join(&slug));
     }
-    let home = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let home = paths::home_dir();
     if let Some(ref h) = home {
         candidates.push(h.join(".claude").join("projects").join(&slug));
     }
@@ -559,17 +577,70 @@ pub fn scan_dirs(dirs: &[PathBuf], max_bytes: u64) -> TranscriptScan {
             collect_transcript_files_in_dir(entry, &mut files, 0);
         }
     }
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     files.dedup_by(|a, b| a.1 == b.1);
 
-    let mut scan = TranscriptScan::default();
+    // Pre-assign deterministic per-file byte budgets in newest-first order so
+    // parallel workers preserve exact `max_bytes` truncation and action order.
+    let mut planned: Vec<(PathBuf, u64)> = Vec::with_capacity(files.len());
+    let mut assigned: u64 = 0;
+    let mut truncated = false;
     for (_, path) in files {
-        if scan.bytes_read >= max_bytes {
-            scan.truncated = true;
+        if assigned >= max_bytes {
+            truncated = true;
             break;
         }
-        let remaining = max_bytes - scan.bytes_read;
-        scan_file(&path, remaining, &mut scan);
+        let remaining = max_bytes - assigned;
+        let file_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let is_json = path.extension().and_then(|e| e.to_str()) == Some("json");
+        let cap = if is_json { remaining.min(MAX_LINE_BYTES as u64) } else { remaining };
+        planned.push((path, remaining));
+        assigned = assigned.saturating_add(file_len.min(cap));
+    }
+
+    let mut scan = TranscriptScan { truncated, ..TranscriptScan::default() };
+    if planned.len() <= 1 {
+        for (path, budget) in planned {
+            scan_file(&path, budget, &mut scan);
+        }
+        return scan;
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(planned.len());
+    let next_idx = AtomicUsize::new(0);
+    let mut chunks: Vec<(usize, TranscriptScan)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, budget)) = planned.get(idx) else { break };
+                    let mut one = TranscriptScan::default();
+                    scan_file(path, *budget, &mut one);
+                    local.push((idx, one));
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(planned.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                all.extend(part);
+            }
+        }
+        all
+    });
+    chunks.sort_unstable_by_key(|(idx, _)| *idx);
+    for (_, part) in chunks {
+        scan.sessions_scanned += part.sessions_scanned;
+        scan.bytes_read = scan.bytes_read.saturating_add(part.bytes_read);
+        scan.truncated |= part.truncated;
+        scan.actions.extend(part.actions);
     }
     scan
 }
@@ -678,22 +749,43 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn matches_at(line: &[u8], anchor_idx: usize, anchor_offset: usize, needle: &[u8]) -> bool {
+    let Some(start) = anchor_idx.checked_sub(anchor_offset) else { return false };
+    let end = start + needle.len();
+    end <= line.len() && &line[start..end] == needle
+}
+
+/// Single-pass anchor-byte prefilter used to reject lines without tool calls
+/// before running `serde_json::from_slice`. Every supported tool-call token
+/// (including inside JSON-string-escaped wrapper `{"line": "..."}` payloads,
+/// since all tokens are plain ASCII `[A-Za-z._]`) contains either `b'_'` or
+/// `b'C'`, so one scan over `line` checks all 12 tokens without matching noisy
+/// `"line"` fields in code/diff/result payloads.
 fn may_contain_tool_call(line: &[u8]) -> bool {
-    // Note: `b"tool_call"` is a prefix of `"tool_calls"`, covering both.
-    contains_bytes(line, b"tool_use")
-        || contains_bytes(line, b"tool_call")
-        || contains_bytes(line, b"step_update")
-        || contains_bytes(line, b"\"line\"")
-        || contains_bytes(line, b"function_call")
-        || contains_bytes(line, b"custom_tool_call")
-        || contains_bytes(line, b"local_shell_call")
-        || contains_bytes(line, b"command_execution")
-        || contains_bytes(line, b"exec_command")
-        || contains_bytes(line, b"file_change")
-        || contains_bytes(line, b"functionCall")
-        || contains_bytes(line, b"toolCalls")
-        || contains_bytes(line, b"tool.execution_start")
-        || contains_bytes(line, b"apply_patch")
+    // Note: `b"tool_call"` also matches `"tool_calls"` and `"custom_tool_call"`.
+    for (i, &b) in line.iter().enumerate() {
+        if b == b'_' {
+            if matches_at(line, i, 4, b"tool_use")
+                || matches_at(line, i, 4, b"tool_call")
+                || matches_at(line, i, 4, b"step_update")
+                || matches_at(line, i, 8, b"function_call")
+                || matches_at(line, i, 5, b"local_shell_call")
+                || matches_at(line, i, 7, b"command_execution")
+                || matches_at(line, i, 4, b"exec_command")
+                || matches_at(line, i, 4, b"file_change")
+                || matches_at(line, i, 5, b"apply_patch")
+                || matches_at(line, i, 14, b"tool.execution_start")
+            {
+                return true;
+            }
+        } else if b == b'C'
+            && (matches_at(line, i, 8, b"functionCall") || matches_at(line, i, 4, b"toolCalls"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses one JSONL transcript line and appends any extracted actions.
@@ -1265,22 +1357,22 @@ mod tests {
         let repo_b = temp_dir("transcript-multi-b");
 
         // Codex rollout for repo_a & unrelated repo_b
+        let repo_a_json = serde_json::to_string(&repo_a.to_string_lossy().as_ref()).unwrap();
+        let repo_b_json = serde_json::to_string(&repo_b.to_string_lossy().as_ref()).unwrap();
         write(
             &home,
             ".codex/sessions/2026/11/27/rollout-a.jsonl",
             &format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n\
-                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"npm i\\\"}}\"}}}}\n",
-                repo_a.display()
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{repo_a_json}}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"npm i\\\"}}\"}}}}\n"
             ),
         );
         write(
             &home,
             ".codex/sessions/2026/11/27/rollout-b.jsonl",
             &format!(
-                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":\"{}\"}}}}\n\
-                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"yarn add x\\\"}}\"}}}}\n",
-                repo_b.display()
+                "{{\"type\":\"session_meta\",\"payload\":{{\"cwd\":{repo_b_json}}}}}\n\
+                 {{\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call\",\"name\":\"shell_command\",\"arguments\":\"{{\\\"command\\\":\\\"yarn add x\\\"}}\"}}}}\n"
             ),
         );
 
@@ -1376,44 +1468,43 @@ mod tests {
         let repo_a_prefix = PathBuf::from(format!("{}-other", repo_a.display()));
         let _ = std::fs::create_dir_all(&repo_a_prefix);
 
+        let repo_a_fwd = repo_a.to_string_lossy().replace('\\', "/");
+        let repo_b_fwd = repo_b.to_string_lossy().replace('\\', "/");
+        let repo_a_prefix_fwd = repo_a_prefix.to_string_lossy().replace('\\', "/");
+
         write(
             &home,
             ".gemini/antigravity/brain/conv-aaaa-1111/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && npm i\\\"\"}}}}]}}\n",
-                repo_a.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_a_fwd} && npm i\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-aaaa-1111/.system_generated/logs/transcript_full.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && npm i\\\"\"}}}}]}}\n",
-                repo_a.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_a_fwd} && npm i\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".t3/userdata/providers/antigravity/hash1/antigravity-acp/brain/conv-bbbb-2222/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{}/a.txt\"}}}}\n",
-                repo_a.display()
+                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{repo_a_fwd}/a.txt\"}}}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-cccc-3333/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {} && yarn add x\\\"\"}}}}]}}\n",
-                repo_b.display()
+                "{{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{{\"name\":\"run_command\",\"args\":{{\"CommandLine\":\"\\\"cd {repo_b_fwd} && yarn add x\\\"\"}}}}]}}\n"
             ),
         );
         write(
             &home,
             ".gemini/antigravity/brain/conv-dddd-4444/.system_generated/logs/transcript.jsonl",
             &format!(
-                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{}/b.txt\"}}}}\n",
-                repo_a_prefix.display()
+                "{{\"type\":\"tool_call\",\"name\":\"write_to_file\",\"args\":{{\"AbsolutePath\":\"{repo_a_prefix_fwd}/b.txt\"}}}}\n"
             ),
         );
 
@@ -1434,5 +1525,53 @@ mod tests {
         assert!(dirs_fresh.is_empty());
 
         let _ = std::fs::remove_dir_all(&repo_a_prefix);
+    }
+
+    #[test]
+    fn may_contain_tool_call_matches_all_tokens_and_rejects_plain_line_fields() {
+        for token in [
+            "tool_use",
+            "tool_call",
+            "tool_calls",
+            "custom_tool_call",
+            "step_update",
+            "function_call",
+            "local_shell_call",
+            "command_execution",
+            "exec_command",
+            "file_change",
+            "apply_patch",
+            "tool.execution_start",
+            "functionCall",
+            "toolCalls",
+        ] {
+            let line = format!("{{\"type\":\"{token}\"}}");
+            assert!(may_contain_tool_call(line.as_bytes()), "expected match for {token}");
+            // Also matches inside a JSON-escaped benchmark wrapper `{"t":1,"line":"..."}`.
+            let wrapped = format!("{{\"t\":1,\"line\":\"{{\\\"type\\\":\\\"{token}\\\"}}\"}}");
+            assert!(may_contain_tool_call(wrapped.as_bytes()), "expected wrapper match for {token}");
+        }
+        // Plain code/diff/result payloads mentioning `"line"` without any tool-call token must NOT trigger DOM parse.
+        assert!(!may_contain_tool_call(br#"{"line":42,"content":"let x = 1;","file":"src/main.rs"}"#));
+        assert!(!may_contain_tool_call(br#"{"t":1,"line":"{\"type\":\"assistant\",\"text\":\"hello\"}"}"#));
+    }
+
+    #[test]
+    fn parallel_scan_dirs_preserves_deterministic_order_across_many_files() {
+        let dir = temp_dir("transcript-parallel");
+        for i in 0..16u32 {
+            let name = format!("sess-{i:02}.jsonl");
+            let body = format!(
+                "{{\"type\":\"assistant\",\"sessionId\":\"s{i:02}\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{{\"command\":\"echo {i}\"}}}}]}}}}\n"
+            );
+            write(&dir, &name, &body);
+        }
+        let first = scan_dirs(std::slice::from_ref(&dir), MAX_TOTAL_BYTES);
+        let second = scan_dirs(std::slice::from_ref(&dir), MAX_TOTAL_BYTES);
+        assert_eq!(first.sessions_scanned, 16);
+        assert_eq!(first.actions.len(), 16);
+        assert_eq!(first.actions, second.actions, "parallel scan must be deterministic");
+        assert_eq!(first.bytes_read, second.bytes_read);
+        assert!(!first.truncated);
     }
 }

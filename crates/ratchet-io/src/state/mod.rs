@@ -1,0 +1,553 @@
+//! The state directory: event log, session records, overrides, breaker.
+//!
+//! Layout under `paths::state_dir(root)`:
+//!
+//! ```text
+//! events.jsonl                 one `Event` per line
+//! overrides.json               one `Overrides` object
+//! sessions/<session-id>.jsonl  `SessionEntry` lines: base, evidence, stop, warned
+//! sessions/<session-id>.fail   one byte appended per internal error (breaker)
+//! sessions/<session-id>.open   one line per fail-open not yet labelled
+//! manifest.json                what `init`/`sync` wrote, for `uninstall`
+//! ```
+//!
+//! Appends are single `O_APPEND` writes of at most `MAX_APPEND_BYTES`; no
+//! locks; a torn or unparseable line is ignored when reading. Session ids
+//! are sanitised to `[A-Za-z0-9_-]` for file names.
+
+mod breaker;
+mod events;
+mod io;
+mod overrides;
+mod session;
+
+pub use breaker::{
+    breaker_tripped, mark_config_shown, mark_replaced_shown, note_config_problem, note_healthy,
+    note_replaced_rules, record_fail_open, take_label,
+};
+pub use events::{
+    append_event, last_blocked_call, last_blocked_pre_tool_use, read_events, record_last_blocked,
+    record_slow_hook, BlockedTarget, LastBlocked,
+};
+pub use io::{
+    auto_sync_stamp_path, clear_auto_sync_stamp, now_millis, now_secs, remove_state,
+    set_auto_sync_stamp, write_atomic, write_atomic_nosync,
+};
+pub use overrides::{
+    active_waivers, add_waiver, clear_waivers, consume_waiver_batch, disabled, load_overrides,
+    save_overrides, update_overrides,
+};
+pub use session::{
+    append_session, clear_pending_deny_if_empty, has_pending_deny, list_sessions, load_session,
+    load_session_since, mark_session_notice_shown, note_session_notice_once,
+    note_session_notice_with_warned, prune_sessions, record_self_correction_if_pending,
+    record_session_deny, session_exists, SessionNoticeKind,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use ratchet_core::types::{
+        Event, EventKind, Overrides, SessionEntry, SessionRecord, SessionState, StopRecord,
+        TestEvidence, Waiver, MAX_APPEND_BYTES, MAX_RECENT_DENIES,
+    };
+
+    use super::events::{maybe_rotate_events, EVENTS_FILE};
+    use super::io::session_file;
+    use super::overrides::OVERRIDES_FILE;
+    use super::*;
+    use crate::testutil::temp_dir;
+
+    fn event(detail: &str) -> Event {
+        Event {
+            ts: 1,
+            kind: EventKind::Violation,
+            session_id: "s".into(),
+            surface: "PreToolUse".into(),
+            rule_id: Some("pnpm-only".into()),
+            detail: detail.into(),
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn events_round_trip_and_survive_a_torn_line() {
+        let dir = temp_dir("state-events").join("nested/state");
+        assert!(read_events(&dir).unwrap().is_empty());
+        append_event(&dir, &event("npm i")).unwrap();
+        append_event(&dir, &event("npm ci")).unwrap();
+        // A torn last line and a foreign line in the middle.
+        let path = dir.join(EVENTS_FILE);
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("not json\n{\"ts\":3,\"kind\":\"viol");
+        fs::write(&path, text).unwrap();
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events, vec![event("npm i"), event("npm ci")]);
+        // The next append starts on the torn line; later ones are intact.
+        append_event(&dir, &event("a")).unwrap();
+        append_event(&dir, &event("b")).unwrap();
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2], event("b"));
+    }
+
+    #[test]
+    fn long_details_are_cut_to_the_append_limit() {
+        let dir = temp_dir("state-long");
+        append_event(&dir, &event(&"é\"\\".repeat(20_000))).unwrap();
+        let text = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(text.len() <= MAX_APPEND_BYTES);
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].detail.is_empty());
+    }
+
+    #[test]
+    fn session_file_folds_and_ids_are_sanitised() {
+        let dir = temp_dir("state-session");
+        let id = "../../etc/x y";
+        assert_eq!(load_session(&dir, id).unwrap(), SessionState::default());
+        let record = SessionRecord { session_id: id.into(), base: "abc".into(), started_at: 5, started_at_ms: 0, late: false };
+        append_session(&dir, id, &SessionEntry::Base(record.clone())).unwrap();
+        append_session(&dir, id, &SessionEntry::Base(SessionRecord { base: "zzz".into(), ..record.clone() })).unwrap();
+        let evidence = TestEvidence { ts: 6, command: "pnpm test".into(), family: "pnpm test".into(), success: true, ..Default::default() };
+        append_session(&dir, id, &SessionEntry::Evidence(evidence.clone())).unwrap();
+        append_session(&dir, id, &SessionEntry::Warned { key: "r1".into() }).unwrap();
+        append_session(
+            &dir,
+            id,
+            &SessionEntry::Stop(StopRecord { ts: 7, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec![] }),
+        )
+        .unwrap();
+        let state = load_session(&dir, id).unwrap();
+        assert_eq!(state.record, Some(record));
+        assert_eq!(state.evidence, vec![evidence]);
+        assert!(state.warned.contains("r1") && state.blocked_keys.contains("k"));
+        assert_eq!(list_sessions(&dir).unwrap(), vec!["______etc_x_y".to_owned()]);
+        assert!(dir.join("sessions/______etc_x_y.jsonl").is_file());
+
+        // Corrupt content is skipped, not an error.
+        fs::write(session_file(&dir, "bad", "jsonl"), b"\xff\xfe\n{}\n[1,2]\n{\"type\":\"nope\"}\n").unwrap();
+        assert_eq!(load_session(&dir, "bad").unwrap(), SessionState::default());
+
+        // An oversized evidence command is cut, not dropped.
+        let long = TestEvidence { command: "x".repeat(10_000), ..Default::default() };
+        append_session(&dir, "long", &SessionEntry::Evidence(long)).unwrap();
+        assert_eq!(load_session(&dir, "long").unwrap().evidence[0].command.len(), 512);
+    }
+
+    #[test]
+    fn prune_removes_only_old_files() {
+        let dir = temp_dir("state-prune");
+        append_session(&dir, "s1", &SessionEntry::Warned { key: "a".into() }).unwrap();
+        assert_eq!(prune_sessions(&dir, 14).unwrap(), 0);
+        assert_eq!(list_sessions(&dir).unwrap().len(), 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(prune_sessions(&dir, 0).unwrap(), 1);
+        assert!(list_sessions(&dir).unwrap().is_empty());
+        assert_eq!(prune_sessions(&temp_dir("state-prune-missing"), 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn overrides_round_trip_and_tolerate_corruption() {
+        let dir = temp_dir("state-overrides");
+        assert_eq!(load_overrides(&dir), Overrides::default());
+        let mut o = Overrides::default();
+        o.wrong.insert("pnpm-only".into());
+        o.disabled = true;
+        save_overrides(&dir, &o).unwrap();
+        assert_eq!(load_overrides(&dir), o);
+        assert!(disabled(&dir));
+        o.disabled = false;
+        save_overrides(&dir, &o).unwrap();
+        assert!(!disabled(&dir));
+        fs::write(dir.join(OVERRIDES_FILE), b"{ not json").unwrap();
+        assert_eq!(load_overrides(&dir), Overrides::default());
+    }
+
+    #[test]
+    fn breaker_trips_at_three_and_disables_after_three_sessions() {
+        let dir = temp_dir("state-breaker");
+        assert!(!breaker_tripped(&dir, "s1"));
+        record_fail_open(&dir, "s1", "Stop", "git: deadline\nexceeded", None);
+        record_fail_open(&dir, "s1", "Stop", "again", None);
+        assert!(!breaker_tripped(&dir, "s1"));
+        record_fail_open(&dir, "s1", "PreToolUse", "third", None);
+        assert!(breaker_tripped(&dir, "s1"));
+        assert!(!breaker_tripped(&dir, "s2"));
+        assert_eq!(load_overrides(&dir).tripped_sessions, 1);
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|e| e.kind == EventKind::FailOpen));
+        assert_eq!(events[0].detail, "git: deadline exceeded");
+
+        // The label is taken once per session.
+        assert_eq!(take_label(&dir, "s1"), Some(3));
+        assert_eq!(take_label(&dir, "s1"), None);
+        record_fail_open(&dir, "s1", "Stop", "fourth", None);
+        assert_eq!(take_label(&dir, "s1"), None);
+        assert_eq!(take_label(&dir, "clean"), None);
+
+        // A healthy session resets the run; three in a row disable.
+        note_healthy(&dir, &load_overrides(&dir));
+        assert_eq!(load_overrides(&dir).tripped_sessions, 0);
+        for s in ["a", "b", "c"] {
+            assert!(!disabled(&dir));
+            for _ in 0..3 {
+                record_fail_open(&dir, s, "Stop", "x", None);
+            }
+        }
+        assert!(disabled(&dir) && load_overrides(&dir).disabled);
+
+        remove_state(&dir).unwrap();
+        remove_state(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
+    /// Review finding: two handlers failing on one tool call counted twice
+    /// toward the breaker; an invalid checks.yaml counted at all.
+    #[test]
+    fn one_call_counts_once_and_config_problems_never_trip() {
+        let dir = temp_dir("state-dedup");
+        record_fail_open(&dir, "s", "PreToolUse", "x", Some("toolu_1"));
+        record_fail_open(&dir, "s", "PreToolUse", "x", Some("toolu_1"));
+        record_fail_open(&dir, "s", "PreToolUse", "x", Some("toolu_2"));
+        assert!(!breaker_tripped(&dir, "s"));
+        assert_eq!(read_events(&dir).unwrap().len(), 2);
+        record_fail_open(&dir, "s", "PreToolUse", "x", Some("toolu_3"));
+        assert!(breaker_tripped(&dir, "s"));
+
+        let dir = temp_dir("state-config");
+        // The line stays due until a handler that can show it marks it.
+        for _ in 0..10 {
+            assert!(note_config_problem(&dir, "c", "PreToolUse", "invalid YAML"));
+        }
+        assert!(mark_config_shown(&dir, "c"));
+        assert!(!note_config_problem(&dir, "c", "Stop", "invalid YAML"));
+        assert!(note_config_problem(&dir, "c2", "Stop", "invalid YAML"));
+        assert!(!breaker_tripped(&dir, "c") && !disabled(&dir));
+        assert_eq!(load_overrides(&dir), Overrides::default());
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|e| e.kind == EventKind::Deferral && e.detail == "rules: invalid YAML"));
+    }
+
+    #[test]
+    fn session_notice_once_covers_all_notice_kinds_without_relogging() {
+        let dir = temp_dir("state-notices");
+        for (kind, prefix) in [
+            (SessionNoticeKind::Config, "rules: "),
+            (SessionNoticeKind::PersonalReplaced, "personal-rule-replaced: "),
+            (SessionNoticeKind::PersonalLocked, "personal-rule-locked: "),
+            (SessionNoticeKind::StaleHooks, "stale-hooks: "),
+        ] {
+            assert!(note_session_notice_once(&dir, "s1", "PreToolUse", kind, "detail line"));
+            assert!(note_session_notice_once(&dir, "s1", "PreToolUse", kind, "detail line"));
+            assert!(mark_session_notice_shown(&dir, "s1", kind));
+            assert!(!note_session_notice_once(&dir, "s1", "Stop", kind, "detail line"));
+            let events = read_events(&dir).unwrap();
+            assert_eq!(
+                events.iter().filter(|e| e.detail == format!("{prefix}detail line")).count(),
+                1,
+                "kind {kind:?} must log once"
+            );
+        }
+    }
+
+    #[test]
+    fn write_atomic_nosync_replaces_atomically_without_leaving_temp_files() {
+        let dir = temp_dir("state-nosync");
+        let path = dir.join("ephemeral.json");
+        write_atomic_nosync(&path, b"{\"v\":1}\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"v\":1}\n");
+        write_atomic_nosync(&path, b"{\"v\":2}\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"v\":2}\n");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn events_rotate_when_approaching_limit() {
+        let dir = temp_dir("state-rotate");
+        for i in 0..30 {
+            let mut ev = event(&format!("detail-{i:03}-{}", "x".repeat(40)));
+            ev.ts = i as u64 + 1;
+            append_event(&dir, &ev).unwrap();
+        }
+        let before = read_events(&dir).unwrap();
+        assert_eq!(before.len(), 30);
+        let size_before = fs::metadata(dir.join(EVENTS_FILE)).unwrap().len();
+        assert!(size_before > 1024);
+
+        // Prune oldest half when over threshold.
+        maybe_rotate_events(&dir, 1024);
+        let after = read_events(&dir).unwrap();
+        let size_after = fs::metadata(dir.join(EVENTS_FILE)).unwrap().len();
+        assert!(size_after < size_before, "size should shrink: {size_after} < {size_before}");
+        assert!(!after.is_empty() && after.len() < before.len(), "kept newest half: {}", after.len());
+        // The newest event is preserved intact.
+        assert_eq!(after.last(), before.last());
+        // Monotonic timestamps preserved.
+        assert!(after.windows(2).all(|w| w[0].ts < w[1].ts));
+    }
+
+    #[test]
+    fn unwritable_state_never_panics() {
+        // A file where the directory should be.
+        let base = temp_dir("state-unwritable");
+        let dir = base.join("file");
+        fs::write(&dir, b"x").unwrap();
+        record_fail_open(&dir, "s", "Stop", "x", None);
+        assert!(append_event(&dir, &event("x")).is_err());
+        assert!(!breaker_tripped(&dir, "s"));
+        assert_eq!(take_label(&dir, "s"), None);
+        assert_eq!(load_overrides(&dir), Overrides::default());
+    }
+
+    #[test]
+    fn session_deny_repeat_cap_and_self_correction() {
+        let dir = temp_dir("state-antiloop").join("state");
+        // Clean pass on nonexistent session: 0 self-corrections and no state created.
+        assert!(!session_exists(&dir, "s1"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 0);
+        assert!(!dir.exists(), "clean pass must not create state dir");
+
+        // 1st deny: attempt #1, repeat_blocks = 0.
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm   install  lodash", "bash").unwrap(), 1);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.repeat_blocks, 0);
+        assert_eq!(s.self_corrected, 0);
+        assert_eq!(s.recent_denies.len(), 1);
+        assert_eq!(s.recent_denies[0].subject, "npm install lodash");
+        assert_eq!(s.deny_count("pnpm-only", "npm install lodash"), 1);
+
+        // 2nd & 3rd identical deny (whitespace-normalized): attempt #2/#3, repeat_blocks increments.
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm install lodash", "bash").unwrap(), 2);
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm  install lodash", "bash").unwrap(), 3);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.repeat_blocks, 2);
+        assert_eq!(s.deny_count("pnpm-only", "npm install lodash"), 3);
+
+        // Different tool kind ("write") must NOT self-correct a pending "bash" deny.
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "write").unwrap(), 0);
+        assert_eq!(load_session(&dir, "s1").unwrap().self_corrected, 0);
+
+        // Allowed "bash" call self-corrects pending "bash" rule ONCE.
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 1);
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 0);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.self_corrected, 1);
+        assert_eq!(s.repeat_blocks, 2);
+        assert!(!s.has_pending_correction("bash"));
+
+        // Old/minimal SessionState JSON without new fields deserializes cleanly via #[serde(default)].
+        let legacy: SessionState = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.repeat_blocks, 0);
+        assert_eq!(legacy.self_corrected, 0);
+        assert!(legacy.recent_denies.is_empty());
+
+        // recent_denies is strictly capped at MAX_RECENT_DENIES (32).
+        for i in 0..(MAX_RECENT_DENIES + 10) {
+            record_session_deny(&dir, "cap", "pnpm-only", &format!("npm install pkg-{i}"), "bash").unwrap();
+        }
+        let capped = load_session(&dir, "cap").unwrap();
+        assert_eq!(capped.recent_denies.len(), MAX_RECENT_DENIES);
+        assert_eq!(capped.deny_count("pnpm-only", "npm install pkg-0"), 0, "oldest evicted");
+        assert_eq!(
+            capped.deny_count("pnpm-only", &format!("npm install pkg-{}", MAX_RECENT_DENIES + 9)),
+            1
+        );
+    }
+
+    #[test]
+    fn waiver_batch_matches_opaque_and_tool_prefixes_and_clears_read_pending() {
+        let dir = temp_dir("state-opaque-waiver").join("state");
+        let now = now_secs();
+        add_waiver(
+            &dir,
+            Waiver {
+                rule_id: None,
+                subject: "eval \"$CMD\"".into(),
+                tool_kind: "bash".into(),
+                created_at: now,
+                expires_at: now + 120,
+                remaining: 1,
+            },
+        )
+        .unwrap();
+        assert!(consume_waiver_batch(
+            &dir,
+            &[("opaque-command", "opaque:eval \"$CMD\"", "bash")],
+            Some("tu-opaque-1"),
+            now
+        ));
+        assert!(!consume_waiver_batch(
+            &dir,
+            &[("opaque-command", "opaque:eval \"$CMD\"", "bash")],
+            Some("tu-opaque-2"),
+            now
+        ));
+
+        // Read pending deny clears only when a read call succeeds.
+        assert_eq!(record_session_deny(&dir, "s-read", "no-read-env", ".env", "read").unwrap(), 1);
+        assert!(has_pending_deny(&dir, "s-read"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s-read", "bash").unwrap(), 0);
+        assert!(has_pending_deny(&dir, "s-read"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s-read", "read").unwrap(), 1);
+        assert!(!has_pending_deny(&dir, "s-read"));
+    }
+
+    #[test]
+    fn last_blocked_call_tracks_dual_read_write_and_isolates_adjacent_calls() {
+        let dir = temp_dir("state-last-blocked").join("state");
+        let ts = 1_700_000_000;
+
+        // Single call (`sed -i 's/a/b/' .env`) triggers BOTH read and write rules.
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-read-env".into()),
+                detail: ".env".into(),
+                duration_ms: None,
+            },
+        )
+        .unwrap();
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-write-env".into()),
+                detail: ".env".into(),
+                duration_ms: None,
+            },
+        )
+        .unwrap();
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-sed"),
+            ts,
+            Some("no-write-env"),
+            ".env",
+            &[("no-read-env", ".env", "read"), ("no-write-env", ".env", "write")],
+        )
+        .unwrap();
+
+        let last = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(last.rule_id, None);
+        assert_eq!(last.detail, ".env");
+        assert_eq!(last.rules, vec!["no-read-env".to_string(), "no-write-env".to_string()]);
+        assert_eq!(
+            last.targets,
+            vec![
+                BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() },
+                BlockedTarget { rule_id: Some("no-write-env".into()), subject: ".env".into(), tool_kind: "write".into() },
+            ]
+        );
+
+        // Parallel sibling handler for the SAME `tool_use_id` merges its rule in.
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-sed"),
+            ts,
+            Some("no-write-env"),
+            ".env",
+            &[("no-write-env-2", ".env", "write")],
+        )
+        .unwrap();
+        let merged = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(
+            merged.targets,
+            vec![
+                BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() },
+                BlockedTarget { rule_id: None, subject: ".env".into(), tool_kind: "write".into() },
+            ]
+        );
+
+        // A separate adjacent call within the SAME second (Read .env after Write .env)
+        // overwrites `last-blocked.json` so read and write never bleed together.
+        append_event(
+            &dir,
+            &Event {
+                ts,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("no-read-env".into()),
+                detail: ".env".into(),
+                duration_ms: None,
+            },
+        )
+        .unwrap();
+        record_last_blocked(
+            &dir,
+            "s1",
+            Some("tu-read-only"),
+            ts,
+            Some("no-read-env"),
+            ".env",
+            &[("no-read-env", ".env", "read")],
+        )
+        .unwrap();
+        let only_read = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(only_read.rule_id.as_deref(), Some("no-read-env"));
+        assert_eq!(
+            only_read.targets,
+            vec![BlockedTarget { rule_id: Some("no-read-env".into()), subject: ".env".into(), tool_kind: "read".into() }]
+        );
+
+        // Legacy fallback when a newer violation is appended directly to `events.jsonl`.
+        append_event(
+            &dir,
+            &Event {
+                ts: ts + 5,
+                kind: EventKind::Violation,
+                session_id: "s1".into(),
+                surface: "PreToolUse".into(),
+                rule_id: Some("pnpm-only".into()),
+                detail: "npm install".into(),
+                duration_ms: None,
+            },
+        )
+        .unwrap();
+        let legacy = last_blocked_call(&dir).unwrap().unwrap();
+        assert_eq!(legacy.rule_id.as_deref(), Some("pnpm-only"));
+        assert_eq!(legacy.detail, "npm install");
+        assert!(legacy.targets.is_empty());
+    }
+
+    #[test]
+    fn slow_hook_events_round_trip_with_optional_duration_ms() {
+        let dir = temp_dir("state-slow-hook");
+        // Standard events omit `duration_ms` on the wire.
+        append_event(&dir, &event("npm i")).unwrap();
+        let raw_before = fs::read_to_string(dir.join(EVENTS_FILE)).unwrap();
+        assert!(!raw_before.contains("duration_ms"), "non-slow event should omit duration_ms: {raw_before}");
+
+        // Slow-hook events carry `kind: "slow_hook"` and structured `duration_ms`.
+        record_slow_hook(&dir, "s1", "PreToolUse", None, 73, "73 ms (budget 100 ms, threshold 50 ms)");
+        record_slow_hook(&dir, "s1", "Stop", Some("slow-cmd"), 1420, "command check took 1420 ms");
+
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].duration_ms, None);
+        assert_eq!(events[1].kind, EventKind::SlowHook);
+        assert_eq!(events[1].surface, "PreToolUse");
+        assert_eq!(events[1].rule_id, None);
+        assert_eq!(events[1].duration_ms, Some(73));
+        assert_eq!(events[2].kind, EventKind::SlowHook);
+        assert_eq!(events[2].surface, "Stop");
+        assert_eq!(events[2].rule_id.as_deref(), Some("slow-cmd"));
+        assert_eq!(events[2].duration_ms, Some(1420));
+    }
+}

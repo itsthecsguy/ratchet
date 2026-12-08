@@ -156,12 +156,12 @@ fn env_path(name: &str) -> Option<PathBuf> {
 }
 
 /// `$XDG_CONFIG_HOME/ratchet/models.yaml` (when `XDG_CONFIG_HOME` is absolute),
-/// else `$HOME/.config/ratchet/models.yaml`.
+/// else `<home>/.config/ratchet/models.yaml` (`$HOME`, `%USERPROFILE%`, or `%HOMEDRIVE%%HOMEPATH%`).
 pub fn user_models_path() -> Option<PathBuf> {
     if let Some(dir) = env_path("XDG_CONFIG_HOME").filter(|d| d.is_absolute()) {
         return Some(dir.join("ratchet").join("models.yaml"));
     }
-    let home = env_path("HOME")?;
+    let home = ratchet_io::paths::home_dir()?;
     Some(home.join(".config").join("ratchet").join("models.yaml"))
 }
 

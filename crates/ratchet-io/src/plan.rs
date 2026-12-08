@@ -20,7 +20,10 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::{self as skill_types, BlockKind, Code, Origins, Pos, RuleOrigin, Scenario};
-use ratchet_core::types::{Fixtures, Level, Plan, Rule, MAX_CHECKS_BYTES, SCHEMA_VERSION};
+use ratchet_core::types::{
+    Fixtures, Kind, Level, OpaquePolicy, Plan, Provenance, Rule, RuleSpec, Scope, MAX_CHECKS_BYTES,
+    SCHEMA_VERSION,
+};
 use ratchet_syntax::checks::{self, Diagnostic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -260,7 +263,7 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
     // Before the personal rules: a repository scenario must not depend on
     // a rule that only this machine has.
     problems.extend(ratchet_syntax::skill::unknown_scenario_rules(&scenarios, &|id| origins.contains_key(id)));
-    problems.sort();
+    problems.sort_unstable();
 
     let mut user_problems: Vec<skill_types::Diagnostic> =
         user.set.diagnostics.iter().filter(|d| !in_scenario_block(&user.set, d)).cloned().collect();
@@ -300,7 +303,7 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
             }
         }
     }
-    user_problems.sort();
+    user_problems.sort_unstable();
     let source_hash = source_hash(sidecar_hash.as_deref(), set, hashes, user);
     let replaces_personal = !replaced.is_empty() || !locked_overrides.is_empty();
     Combined {
@@ -497,7 +500,7 @@ fn lenient(
     if !user_unlined.is_empty() {
         fill_block_quote_lines(&mut plan, &origins, &|_| None, read_user);
     }
-    CachedPlan::Ready { plan, skipped, origins, replaced, locked_overrides }
+    CachedPlan::Ready { plan, skipped, replaced, locked_overrides }
 }
 
 // ---------------------------------------------------------------------------
@@ -615,9 +618,13 @@ impl Gathered {
     }
 
     fn into_cache(self, mut result: CachedPlan) -> PlanCache {
-        if let CachedPlan::Ready { ref mut plan, .. } = result {
-            strip_fixtures(plan);
-        }
+        let hook_stamp = match &mut result {
+            CachedPlan::Ready { plan, .. } => {
+                strip_fixtures(plan);
+                crate::settings::hook_stamp(plan)
+            }
+            CachedPlan::Missing | CachedPlan::Invalid { .. } => String::new(),
+        };
         let repo = self.inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, user: false, stamp });
         let user = self.user_inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, user: true, stamp });
         let inputs = repo.chain(user).collect();
@@ -626,10 +633,68 @@ impl Gathered {
             binary: binary_id().to_owned(),
             user_list: self.user_list,
             user_home: self.user_home,
+            hook_stamp,
             inputs,
             result,
         }
     }
+}
+
+/// Which rule layers [`load_with`] includes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanScope {
+    /// Only the repository's own rules (`checks.yaml` + repo guidance blocks).
+    RepoOnly,
+    /// Repository rules merged with opt-in user-wide guidance (`user-guidance`).
+    Effective,
+}
+
+/// Unified strict loader covering both [`PlanScope::RepoOnly`] and
+/// [`PlanScope::Effective`]. In `Effective` scope, refreshes an existing
+/// `plan.cache.json` only when the on-disk cache is missing or stale.
+pub fn load_with(root: &Path, scope: PlanScope) -> Result<Option<Loaded>> {
+    let gathered = match scope {
+        PlanScope::RepoOnly => gather_with(root, &UserGuidance::default())?,
+        PlanScope::Effective => gather(root)?,
+    };
+    let loaded = strict(
+        gathered.checks.as_deref(),
+        &gathered.set,
+        &gathered.hashes,
+        &gathered.user,
+        &|rel| gathered.read_source(root, rel),
+        &|src| gathered.read_user_source(src),
+    )?;
+    if scope == PlanScope::Effective {
+        let state_dir = paths::state_dir(root);
+        if state_dir.is_dir() {
+            let result = match &loaded {
+                Some(l) => CachedPlan::Ready {
+                    plan: l.plan.clone(),
+                    // The personal rules left out: a hook served from this
+                    // cache still has to say so.
+                    skipped: l.skipped.clone(),
+                    replaced: l.replaced.clone(),
+                    locked_overrides: l.locked_overrides.clone(),
+                },
+                None => CachedPlan::Missing,
+            };
+            let next = gathered.into_cache(result);
+            // Skip redundant rewrite when the cache on disk is already fresh and identical.
+            let already_fresh = read_cache_with(
+                root,
+                &state_dir,
+                next.user_list.as_deref(),
+                next.user_home.as_deref(),
+            )
+            .is_some_and(|existing| existing == next);
+            if !already_fresh {
+                // Best effort: a cache that cannot be written is rebuilt by a hook.
+                let _ = write_cache(&state_dir, &next);
+            }
+        }
+    }
+    Ok(loaded)
 }
 
 /// The strict loader of the CLI: `<root>/.ratchet/checks.yaml` (when it
@@ -641,35 +706,9 @@ impl Gathered {
 /// as `file:line:col: error[E001]: message`. Overrides are NOT applied.
 ///
 /// On success the plan cache is refreshed when this repository already has
-/// a state directory, so the next hook call does not have to compile.
+/// a state directory and the on-disk cache is missing or stale.
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
-    let gathered = gather(root)?;
-    let loaded = strict(
-        gathered.checks.as_deref(),
-        &gathered.set,
-        &gathered.hashes,
-        &gathered.user,
-        &|rel| gathered.read_source(root, rel),
-        &|src| gathered.read_user_source(src),
-    )?;
-    let state_dir = paths::state_dir(root);
-    if state_dir.is_dir() {
-        let result = match &loaded {
-            Some(l) => CachedPlan::Ready {
-                plan: l.plan.clone(),
-                // The personal rules left out: a hook served from this
-                // cache still has to say so.
-                skipped: l.skipped.clone(),
-                origins: l.origins.clone(),
-                replaced: l.replaced.clone(),
-                locked_overrides: l.locked_overrides.clone(),
-            },
-            None => CachedPlan::Missing,
-        };
-        // Best effort: a cache that cannot be written is rebuilt by a hook.
-        let _ = write_cache(&state_dir, &gathered.into_cache(result));
-    }
-    Ok(loaded)
+    load_with(root, PlanScope::Effective)
 }
 
 /// Loads ONLY the repository's own rules (`checks.yaml` + repo guidance
@@ -677,15 +716,7 @@ pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
 /// `setup`, `propose`, `audit`, and `add` so a `locked: true` personal rule
 /// cannot hide a colliding repository rule and trigger duplicate `E002` writes.
 pub fn load_repo_plan(root: &Path) -> Result<Option<Loaded>> {
-    let gathered = gather_with(root, &UserGuidance::default())?;
-    strict(
-        gathered.checks.as_deref(),
-        &gathered.set,
-        &gathered.hashes,
-        &gathered.user,
-        &|rel| gathered.read_source(root, rel),
-        &|src| gathered.read_user_source(src),
-    )
+    load_with(root, PlanScope::RepoOnly)
 }
 
 /// The rules of `.ratchet/checks.yaml` alone, strict, without the rule
@@ -713,6 +744,86 @@ pub enum SessionPlan {
     Ready { plan: Plan, skipped: Vec<String>, replaced: Vec<String>, locked_overrides: Vec<String> },
 }
 
+/// Result of [`load_effective_session`]: the effective [`SessionPlan`] with
+/// per-machine overrides applied, plus the precomputed `hook_stamp` (when
+/// available from cache) and whether any waivers are currently recorded.
+#[derive(Debug, Clone)]
+pub struct LoadedSessionPlan {
+    pub session_plan: SessionPlan,
+    /// Precomputed structural hook stamp of the un-overridden cached plan
+    /// (`None` for `Missing`/`Invalid`).
+    pub hook_stamp: Option<String>,
+    /// True when `overrides.json` contains active/pending waivers or recent
+    /// waiver calls (so hooks can skip waiver checking when false).
+    pub has_waivers: bool,
+}
+
+/// Loads the effective session plan, reusing a `preloaded` warm [`PlanCache`]
+/// when available and invoking `on_miss` just before compiling on a cache miss
+/// (e.g. so hooks can defer arming the watchdog thread until needed).
+pub fn load_effective_session(
+    root: &Path,
+    state_dir: &Path,
+    preloaded: Option<PlanCache>,
+    on_miss: impl FnOnce(),
+) -> Result<LoadedSessionPlan> {
+    let cached = match preloaded.or_else(|| read_cache(root, state_dir)) {
+        Some(cache) => cache,
+        None => {
+            on_miss();
+            let cache = build_cache(root)?;
+            // A hook that has nothing to say creates no state: the cache
+            // is written only into a state directory that exists (`ratchet
+            // sync` makes it, see `warm_cache`). Best effort.
+            if state_dir.is_dir() {
+                let _ = write_cache(state_dir, &cache);
+            }
+            cache
+        }
+    };
+    let cached_stamp = cached.cached_hook_stamp().map(str::to_owned);
+    let (plan, skipped, replaced, locked_overrides) = match cached.result {
+        CachedPlan::Missing => {
+            return Ok(LoadedSessionPlan {
+                session_plan: SessionPlan::Missing,
+                hook_stamp: None,
+                has_waivers: false,
+            });
+        }
+        CachedPlan::Invalid { why } => {
+            return Ok(LoadedSessionPlan {
+                session_plan: SessionPlan::Invalid(why),
+                hook_stamp: None,
+                has_waivers: false,
+            });
+        }
+        CachedPlan::Ready { plan, skipped, replaced, locked_overrides } => {
+            (plan, skipped, replaced, locked_overrides)
+        }
+    };
+    let overrides = state::load_overrides(state_dir);
+    let has_waivers = !overrides.waivers.is_empty() || !overrides.recent_waiver_calls.is_empty();
+    let has_overrides = !overrides.wrong.is_empty() || overrides.force_level.is_some();
+    let mut plan = plan.with_overrides(&overrides.wrong);
+    // The model-test sandbox switch (docs/SKILL-FORMAT.md section 8.3):
+    // it is how `ratchet test --models` observes without blocking.
+    if let Some(level) = overrides.force_level {
+        plan = plan.with_forced_level(level);
+    }
+    // When no per-machine level overrides apply (the common hot path), reuse
+    // the cached structural hook stamp instead of recomputing SHA-256.
+    let hook_stamp = if has_overrides {
+        Some(crate::settings::hook_stamp(&plan))
+    } else {
+        cached_stamp.or_else(|| Some(crate::settings::hook_stamp(&plan)))
+    };
+    Ok(LoadedSessionPlan {
+        session_plan: SessionPlan::Ready { plan, skipped, replaced, locked_overrides },
+        hook_stamp,
+        has_waivers,
+    })
+}
+
 /// The lenient loader of the hooks. HOT PATH: PreToolUse p50 <= 5 ms.
 ///
 /// Served from the plan cache (`read_cache`: one small JSON file and one
@@ -728,34 +839,7 @@ pub enum SessionPlan {
 /// per machine and change without any input changing. `Err` only when the
 /// checks file exists and cannot be read.
 pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
-    let cached = match read_cache(root, state_dir) {
-        Some(cache) => cache,
-        None => {
-            let cache = build_cache(root)?;
-            // A hook that has nothing to say creates no state: the cache
-            // is written only into a state directory that exists (`ratchet
-            // sync` makes it, see `warm_cache`). Best effort.
-            if state_dir.is_dir() {
-                let _ = write_cache(state_dir, &cache);
-            }
-            cache
-        }
-    };
-    let (plan, skipped, replaced, locked_overrides) = match cached.result {
-        CachedPlan::Missing => return Ok(SessionPlan::Missing),
-        CachedPlan::Invalid { why } => return Ok(SessionPlan::Invalid(why)),
-        CachedPlan::Ready { plan, skipped, replaced, locked_overrides, .. } => {
-            (plan, skipped, replaced, locked_overrides)
-        }
-    };
-    let overrides = state::load_overrides(state_dir);
-    let mut plan = plan.with_overrides(&overrides.wrong);
-    // The model-test sandbox switch (docs/SKILL-FORMAT.md section 8.3):
-    // it is how `ratchet test --models` observes without blocking.
-    if let Some(level) = overrides.force_level {
-        plan = plan.with_forced_level(level);
-    }
-    Ok(SessionPlan::Ready { plan, skipped, replaced, locked_overrides })
+    Ok(load_effective_session(root, state_dir, None, || {})?.session_plan)
 }
 
 /// Parses rules from bytes read elsewhere (the base commit in CI), filling
@@ -877,11 +961,163 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
 pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 /// Bumped whenever `PlanCache` or the meaning of a field changes; a cache
 /// with another number is ignored and rebuilt.
-pub const PLAN_CACHE_VERSION: u32 = 3;
+///
+/// v4: externally-tagged `InputStamp` / `CachedPlan` (no `#[serde(tag)]` or
+/// `#[serde(flatten)]` ContentDeserializer bloat), dropped unused `origins`
+/// and `Fixtures` from the cache wire format, added cached `hook_stamp`.
+pub const PLAN_CACHE_VERSION: u32 = 4;
+
+/// Slim serde representation of `Plan` inside `PlanCache` that omits
+/// `Rule::tests` (`Fixtures` is always `Fixtures::None` in the hook cache)
+/// so `Fixtures` never enters `plan.cache.json` or its serde monomorphizations.
+mod cached_plan_wire {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize)]
+    struct RuleRef<'a> {
+        id: &'a str,
+        kind: Kind,
+        level: Level,
+        from: &'a Provenance,
+        scope: &'a Scope,
+        message: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fix: Option<&'a str>,
+        spec: &'a RuleSpec,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        demote_reason: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_level: Option<Level>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        fail_closed: bool,
+        on_opaque: OpaquePolicy,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        locked: bool,
+    }
+
+    #[derive(Serialize)]
+    struct PlanRef<'a> {
+        version: u32,
+        rules: Vec<RuleRef<'a>>,
+        source_hash: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        replaces_personal: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct RuleOwned {
+        id: String,
+        kind: Kind,
+        level: Level,
+        from: Provenance,
+        #[serde(default)]
+        scope: Scope,
+        message: String,
+        #[serde(default)]
+        fix: Option<String>,
+        spec: RuleSpec,
+        #[serde(default)]
+        demote_reason: Option<String>,
+        #[serde(default)]
+        max_level: Option<Level>,
+        #[serde(default)]
+        fail_closed: bool,
+        #[serde(default)]
+        on_opaque: OpaquePolicy,
+        #[serde(default)]
+        locked: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct PlanOwned {
+        version: u32,
+        rules: Vec<RuleOwned>,
+        source_hash: String,
+        #[serde(default)]
+        replaces_personal: bool,
+    }
+
+    pub fn serialize<S: Serializer>(plan: &Plan, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let Plan { version, rules, source_hash, replaces_personal } = plan;
+        let rules = rules
+            .iter()
+            .map(|r| {
+                let Rule {
+                    id,
+                    kind,
+                    level,
+                    from,
+                    scope,
+                    message,
+                    fix,
+                    spec,
+                    tests: _,
+                    demote_reason,
+                    max_level,
+                    fail_closed,
+                    on_opaque,
+                    locked,
+                } = r;
+                RuleRef {
+                    id,
+                    kind: *kind,
+                    level: *level,
+                    from,
+                    scope,
+                    message,
+                    fix: fix.as_deref(),
+                    spec,
+                    demote_reason: demote_reason.as_deref(),
+                    max_level: *max_level,
+                    fail_closed: *fail_closed,
+                    on_opaque: *on_opaque,
+                    locked: *locked,
+                }
+            })
+            .collect();
+        PlanRef {
+            version: *version,
+            rules,
+            source_hash,
+            replaces_personal: *replaces_personal,
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Plan, D::Error> {
+        let owned = PlanOwned::deserialize(d)?;
+        let rules = owned
+            .rules
+            .into_iter()
+            .map(|r| Rule {
+                id: r.id,
+                kind: r.kind,
+                level: r.level,
+                from: r.from,
+                scope: r.scope,
+                message: r.message,
+                fix: r.fix,
+                spec: r.spec,
+                tests: Fixtures::None,
+                demote_reason: r.demote_reason,
+                max_level: r.max_level,
+                fail_closed: r.fail_closed,
+                on_opaque: r.on_opaque,
+                locked: r.locked,
+            })
+            .collect();
+        Ok(Plan {
+            version: owned.version,
+            rules,
+            source_hash: owned.source_hash,
+            replaces_personal: owned.replaces_personal,
+        })
+    }
+}
 
 /// What a cached input looked like when the cache was built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "lowercase")]
 pub enum InputStamp {
     /// A regular file: checks.yaml, a guidance file, a `from.source`.
     /// `mtime_ns` is nanoseconds since the Unix epoch.
@@ -903,25 +1139,23 @@ pub struct CacheInput {
     /// from the path: a repository may hold a directory named `~`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user: bool,
-    #[serde(flatten)]
     pub stamp: InputStamp,
 }
 
 /// What the hooks need, compiled once. Overrides are not part of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "lowercase")]
 pub enum CachedPlan {
     /// No checks file and no rule block.
     Missing,
     /// checks.yaml cannot be used at all.
     Invalid { why: String },
-    /// The usable rules (quote lines already filled) and one line per
-    /// skipped rule or block. `replaced`: `Loaded::replaced`.
+    /// The usable rules (quote lines already filled, fixtures omitted) and one
+    /// line per skipped rule or block. `replaced`: `Loaded::replaced`.
     /// `locked_overrides`: `Loaded::locked_overrides`.
     Ready {
+        #[serde(with = "cached_plan_wire")]
         plan: Plan,
         skipped: Vec<String>,
-        origins: Origins,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         replaced: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -948,6 +1182,10 @@ pub struct PlanCache {
     /// then names other files.
     #[serde(default)]
     pub user_home: Option<PathBuf>,
+    /// Precomputed structural `settings::hook_stamp(&plan)` for `Ready` caches
+    /// so warm hook calls avoid recomputing SHA-256 + sorting handlers.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hook_stamp: String,
     /// Repository inputs sorted by path, then the `user` inputs sorted by
     /// path. Covers: `.ratchet/checks.yaml`; every entry of
     /// `Discovery::{files, dirs, absent, skipped}`; every `from.source`
@@ -955,6 +1193,13 @@ pub struct PlanCache {
     /// each file it names (`user: true`, see `user_guidance`).
     pub inputs: Vec<CacheInput>,
     pub result: CachedPlan,
+}
+
+impl PlanCache {
+    /// Returns the precomputed structural hook stamp for a `Ready` cached plan.
+    pub fn cached_hook_stamp(&self) -> Option<&str> {
+        (!self.hook_stamp.is_empty()).then_some(self.hook_stamp.as_str())
+    }
 }
 
 /// `<state_dir>/plan.cache.json`.
@@ -1073,18 +1318,21 @@ pub fn build_cache(root: &Path) -> Result<PlanCache> {
     Ok(gathered.into_cache(result))
 }
 
-/// Compiles the plan of the working tree and writes the cache, creating
-/// the state directory. Called by `ratchet sync` (every command that
-/// installs hooks), so hooks find a warm cache from their first call.
+/// Compiles the plan of the working tree and writes the cache if missing or
+/// stale, creating the state directory. Called by `ratchet sync` (every command
+/// that installs hooks), so hooks find a warm cache from their first call.
 pub fn warm_cache(root: &Path, state_dir: &Path) -> Result<()> {
+    if read_cache(root, state_dir).is_some() {
+        return Ok(());
+    }
     write_cache(state_dir, &build_cache(root)?)
 }
 
-/// Writes the cache atomically (`state::write_atomic`), creating the state
-/// directory when needed.
+/// Writes the cache atomically (`state::write_atomic_nosync`), creating the
+/// state directory when needed. Ephemeral: rebuilt automatically if lost.
 pub fn write_cache(state_dir: &Path, cache: &PlanCache) -> Result<()> {
     let bytes = serde_json::to_vec(cache)?;
-    state::write_atomic(&cache_path(state_dir), &bytes)
+    state::write_atomic_nosync(&cache_path(state_dir), &bytes)
 }
 
 #[cfg(test)]
@@ -1719,13 +1967,21 @@ bad: yarn add ms
         std::fs::create_dir_all(&state_dir).unwrap();
         let loaded = load_plan(&root).unwrap().unwrap();
         let cache = read_cache(&root, &state_dir).expect("fresh after a CLI load");
-        let CachedPlan::Ready { plan, skipped, origins, .. } = cache.result else { panic!() };
+        assert_eq!(cache.v, PLAN_CACHE_VERSION);
+        assert_eq!(cache.cached_hook_stamp(), Some(crate::settings::hook_stamp(&loaded.plan).as_str()));
+        let CachedPlan::Ready { plan, skipped, .. } = cache.result else { panic!() };
         let mut expected = loaded.plan.clone();
         strip_fixtures(&mut expected);
         assert_eq!(plan, expected);
         assert_ne!(loaded.plan.rules[0].tests, Fixtures::None);
         assert!(skipped.is_empty());
-        assert_eq!(origins, loaded.origins);
+
+        // Calling `load_plan` again when the cache is already fresh must NOT rewrite `plan.cache.json`.
+        let before_meta = std::fs::metadata(cache_path(&state_dir)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = load_plan(&root).unwrap().unwrap();
+        let after_meta = std::fs::metadata(cache_path(&state_dir)).unwrap();
+        assert_eq!(before_meta.modified().ok(), after_meta.modified().ok(), "fresh cache should not be rewritten");
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 

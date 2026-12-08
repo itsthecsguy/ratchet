@@ -236,12 +236,12 @@ fn test_list_models_and_custom_models_yaml() {
   local-qwen: ollama-agent:qwen3-coder:32b
 drivers:
   ollama-agent:
-    program: "{}"
+    program: '{}'
     args: ["--model", "{{model}}", "--prompt", "{{task}}"]
     hook_target: none
     stream_format: jsonl
 "#,
-            fake_bin.display()
+            fake_bin.display().to_string().replace('\'', "''")
         ),
     );
 

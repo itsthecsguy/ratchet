@@ -1,207 +1,20 @@
 //! Integration tests for all v0.1.3 security, parity, cache, and UX fixes.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+mod common;
 
+use std::fs;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+use common::{is_deny, TestRepo};
+#[cfg(unix)]
+use common::BIN;
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-    xdg_config: PathBuf,
-}
-
-impl Repo {
-    fn new(tag: &str) -> Self {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let id = N.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!("ratchet-v013-{}-{id}-{tag}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let dir = base.join("repo");
-        let state = base.join("state");
-        let xdg_config = base.join("xdg-config");
-        fs::create_dir_all(&dir).unwrap();
-        fs::create_dir_all(&state).unwrap();
-        fs::create_dir_all(&xdg_config).unwrap();
-        let repo = Self { dir, state, xdg_config };
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let p = self.dir.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(p, text).unwrap();
-    }
-
-    fn write_user(&self, rel: &str, text: &str) {
-        let p = self.xdg_config.join("ratchet").join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(&p, text).unwrap();
-        let opt_in = self.xdg_config.join("ratchet").join("user-guidance");
-        fs::write(opt_in, format!("{}\n", p.display())).unwrap();
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn cmd_in(&self, cwd: &Path, args: &[&str]) -> Command {
-        let mut cmd = Command::new(BIN);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", BIN)
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env("XDG_CONFIG_HOME", &self.xdg_config)
-            .env_remove("RATCHET_CONFIG_DIR")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS");
-        cmd
-    }
-
-    fn run_in(&self, cwd: &Path, args: &[&str]) -> Out {
-        let out = self.cmd_in(cwd, args).output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        self.run_in(&self.dir, args)
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?} failed:\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-
-    fn hook(&self, event: &str, extra_args: &[&str], payload: &Value) -> Out {
-        let mut args = vec!["hook", event];
-        args.extend_from_slice(extra_args);
-        let mut child = self
-            .cmd_in(&self.dir, &args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn pre_bash(&self, cmd: &str, tool_use_id: &str) -> Out {
-        self.hook(
-            "PreToolUse",
-            &[],
-            &json!({
-                "session_id": "s1",
-                "cwd": self.dir,
-                "hook_event_name": "PreToolUse",
-                "tool_name": "Bash",
-                "tool_use_id": tool_use_id,
-                "tool_input": { "command": cmd }
-            }),
-        )
-    }
-
-    fn pre_write(&self, file_path: &Path, tool_use_id: &str) -> Out {
-        self.hook(
-            "PreToolUse",
-            &[],
-            &json!({
-                "session_id": "s1",
-                "cwd": self.dir,
-                "hook_event_name": "PreToolUse",
-                "tool_name": "Write",
-                "tool_use_id": tool_use_id,
-                "tool_input": { "file_path": file_path, "content": "x\n" }
-            }),
-        )
-    }
-
-    fn pre_read(&self, file_path: &Path, tool_use_id: &str) -> Out {
-        self.hook(
-            "PreToolUse",
-            &[],
-            &json!({
-                "session_id": "s1",
-                "cwd": self.dir,
-                "hook_event_name": "PreToolUse",
-                "tool_name": "Read",
-                "tool_use_id": tool_use_id,
-                "tool_input": { "file_path": file_path }
-            }),
-        )
-    }
-
-    fn pre_tool(&self, tool_name: &str, tool_input: Value, tool_use_id: &str) -> Out {
-        self.hook(
-            "PreToolUse",
-            &["--pattern", "@tool"],
-            &json!({
-                "session_id": "s1",
-                "cwd": self.dir,
-                "hook_event_name": "PreToolUse",
-                "tool_name": tool_name,
-                "tool_use_id": tool_use_id,
-                "tool_input": tool_input
-            }),
-        )
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = fs::remove_dir_all(base);
-        }
-    }
-}
-
-fn is_deny(out: &Out) -> bool {
-    if out.stdout.trim().is_empty() {
-        return false;
-    }
-    serde_json::from_str::<Value>(&out.stdout)
-        .ok()
-        .and_then(|v| v["hookSpecificOutput"]["permissionDecision"].as_str().map(|s| s == "deny"))
-        .unwrap_or(false)
+fn new_repo(tag: &str) -> TestRepo {
+    TestRepo::new("v013", tag)
 }
 
 const RULES_FULL: &str = r#"# Rules
@@ -277,7 +90,7 @@ bad: mcp__prod__sql
 
 #[test]
 fn empty_backtick_in_guidance_never_panics() {
-    let repo = Repo::new("empty-backtick");
+    let repo = new_repo("empty-backtick");
     repo.write("CLAUDE.md", "# Rules\n\nNever use ` `.\nNever run `   ` or `git reset --hard`.\n");
     repo.commit("init");
     let out = repo.run(&["init", "--dry-run", "--yes"]);
@@ -289,7 +102,7 @@ fn empty_backtick_in_guidance_never_panics() {
 
 #[test]
 fn self_tamper_and_env_dash_bypasses_are_all_blocked() {
-    let repo = Repo::new("tamper-env-dash");
+    let repo = new_repo("tamper-env-dash");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.commit("init");
     repo.ok(&["sync", "--harness", "claude"]);
@@ -316,7 +129,7 @@ fn self_tamper_and_env_dash_bypasses_are_all_blocked() {
 
 #[test]
 fn auto_resync_debounce_is_not_poisoned_by_manual_sync() {
-    let repo = Repo::new("debounce-poison");
+    let repo = new_repo("debounce-poison");
     repo.write(
         "CLAUDE.md",
         "# Rules\n\n## no-npm\nNever use npm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\nok: pnpm i\nbad: npm i\n```\n",
@@ -374,7 +187,7 @@ fn auto_resync_debounce_is_not_poisoned_by_manual_sync() {
 
 #[test]
 fn cp_mv_into_existing_directory_without_trailing_slash_blocked_in_hook_and_try() {
-    let repo = Repo::new("cp-mv-dir");
+    let repo = new_repo("cp-mv-dir");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.write("foo.txt", "hello\n");
     fs::create_dir_all(repo.dir.join("secrets")).unwrap();
@@ -400,7 +213,7 @@ fn cp_mv_into_existing_directory_without_trailing_slash_blocked_in_hook_and_try(
 
 #[test]
 fn nested_agent_skill_invalidates_warm_plan_cache() {
-    let repo = Repo::new("nested-skill-cache");
+    let repo = new_repo("nested-skill-cache");
     repo.write("packages/app/.agent/skills/s1/SKILL.md", "---\nname: s1\ndescription: s1\n---\n# s1\n");
     repo.write(
         "CLAUDE.md",
@@ -425,7 +238,7 @@ fn nested_agent_skill_invalidates_warm_plan_cache() {
 fn symlink_alias_approval_parity_across_write_bash_read_and_try() {
     use std::os::unix::fs::symlink;
 
-    let repo = Repo::new("symlink-parity");
+    let repo = new_repo("symlink-parity");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.write(".env", "SECRET=1\n");
     fs::create_dir_all(repo.dir.join("src")).unwrap();
@@ -454,7 +267,7 @@ fn symlink_alias_approval_parity_across_write_bash_read_and_try() {
 
 #[test]
 fn approve_from_subdir_normalizes_relative_paths() {
-    let repo = Repo::new("subdir-approve");
+    let repo = new_repo("subdir-approve");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.write("packages/app/.env", "SECRET=1\n");
     repo.commit("init");
@@ -474,7 +287,7 @@ fn approve_from_subdir_normalizes_relative_paths() {
 
 #[test]
 fn try_waiver_parity_and_approve_read_tool_and_sed_i_dual_block() {
-    let repo = Repo::new("approve-read-tool-sed");
+    let repo = new_repo("approve-read-tool-sed");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.write(".env", "A=1\n");
     repo.commit("init");
@@ -538,7 +351,7 @@ fn try_waiver_parity_and_approve_read_tool_and_sed_i_dual_block() {
 
 #[test]
 fn audit_json_configured_is_false_for_prose_fence_mention_and_personal_rules() {
-    let repo = Repo::new("audit-configured");
+    let repo = new_repo("audit-configured");
     repo.write("CLAUDE.md", "# Guide\n\nMentioning ```rule in prose without a real block.\n");
     repo.write_user(
         "rules.md",
@@ -553,7 +366,7 @@ fn audit_json_configured_is_false_for_prose_fence_mention_and_personal_rules() {
 
 #[test]
 fn windows_git_global_flags_and_rm_split_flags_enforced() {
-    let repo = Repo::new("shell-hardening");
+    let repo = new_repo("shell-hardening");
     repo.write("CLAUDE.md", RULES_FULL);
     repo.commit("init");
     repo.ok(&["sync", "--harness", "claude"]);
@@ -586,7 +399,7 @@ fn windows_git_global_flags_and_rm_split_flags_enforced() {
 fn sync_shared_writes_graceful_claude_settings_json() {
     use std::os::unix::fs::symlink;
 
-    let repo = Repo::new("sync-shared");
+    let repo = new_repo("sync-shared");
     repo.write("CLAUDE.md", RULES_FULL);
     // Pre-existing team settings & foreign hook must be preserved.
     repo.write(
@@ -684,7 +497,7 @@ fn sync_shared_writes_graceful_claude_settings_json() {
 
 #[test]
 fn self_correction_rate_in_status_and_audit() {
-    let repo = Repo::new("self-correction-rate");
+    let repo = new_repo("self-correction-rate");
     repo.write(
         "CLAUDE.md",
         "# Rules\n\n```rule\nid: no-npm\nwhen: run\nlevel: enforce\ndeny: npm *\nuse: pnpm\nsay: Use pnpm.\nok: pnpm add zod\nbad: npm install zod\n```\n\n```rule\nid: protect-env\nwhen: write\nlevel: enforce\ndeny: **/.env*\nsay: Never edit .env.\nok: src/app.ts\nbad: .env\n```\n",

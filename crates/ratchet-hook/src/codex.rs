@@ -7,7 +7,8 @@
 //! For `apply_patch` / `ApplyPatch`, `tool_input.command` contains a patch body
 //! with `*** Update File: ...`, `*** Add File: ...`, `*** Delete File: ...`,
 //! and `*** Move to: ...` headers; every target path is evaluated against write
-//! rules so any matching path denies the call.
+//! rules in a single batched pass against one loaded plan so any matching path
+//! denies the call.
 //!
 //! Out (always exit 0 for structured JSON decisions):
 //! - `PreToolUse` Deny -> exit 0 + `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}`;
@@ -15,13 +16,18 @@
 //! - `Warn` / user notices -> exit 0 + `{"systemMessage":"..."}`;
 //! - `Allow` / `PostToolUse` / errors -> empty stdout/stderr + exit 0.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
-use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
+use crate::translate::{
+    extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
+    json_output, non_empty_error, non_empty_str, parse_claude_pre_tool_output, run_adapter_entry,
+    take_post_response, translate_input_bytes, EventMeta, HookTranslator, NormalizedTool,
+    PreToolDecision, TranslatedEvent, Translation,
+};
+use crate::{Harness, Options};
 
 pub use ratchet_io::codex::HARNESS_ARG;
 
@@ -29,6 +35,9 @@ const SHELL_TOOLS: [&str; 4] = ["Bash", "shell", "shell_command", "exec_command"
 const EXTRA_WRITE_TOOLS: [&str; 2] = ["write_file", "edit_file"];
 const EXTRA_READ_TOOLS: [&str; 2] = ["read", "view"];
 const APPLY_PATCH_TOOLS: [&str; 2] = ["apply_patch", "ApplyPatch"];
+const WRITE_PATH_KEYS: [&str; 4] = ["file_path", "notebook_path", "path", "target_file"];
+
+struct CodexTranslator;
 
 /// Parses a Codex / Ratchet hook event name (`SessionStart`, `PreToolUse`,
 /// `PostToolUse`, `PostToolUseFailure`, `Stop`).
@@ -77,67 +86,7 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    if serde_json::from_slice::<Value>(stdin).ok().is_none_or(|v| !v.is_object()) {
-        if let Some(out) = fail_closed_on_corrupt(event, Harness::Codex, stdin, "corrupt hook payload") {
-            return out;
-        }
-        return HookOutput::silent();
-    }
-    let translated = catch_unwind(AssertUnwindSafe(|| translate_inputs(event, stdin)))
-        .ok()
-        .unwrap_or_default();
-    if translated.is_empty() {
-        return HookOutput::silent();
-    }
-    let inner = Options {
-        stamp: options.stamp.clone(),
-        pattern: None,
-        quiet: options.quiet,
-        harness: Harness::Codex,
-    };
-    if translated.len() == 1 {
-        let (inner_event, payload) = &translated[0];
-        let output = handle_claude_entry(*inner_event, payload, &inner, arm_watchdog, started);
-        return catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_default();
-    }
-
-    // Multi-file `apply_patch`: evaluate EVERY target path; deny if ANY path
-    // matches an enforce write rule, otherwise collect unique warn messages.
-    let mut warnings: Vec<String> = Vec::new();
-    for (inner_event, payload) in &translated {
-        let output = handle_claude_entry(*inner_event, payload, &inner, arm_watchdog, started);
-        let out = catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_default();
-        if is_pre_tool_deny(&out) {
-            return out;
-        }
-        if let Some(msg) = extract_system_message(&out) {
-            if !warnings.iter().any(|w| w == &msg) {
-                warnings.push(msg);
-            }
-        }
-    }
-    if warnings.is_empty() {
-        HookOutput::silent()
-    } else {
-        HookOutput {
-            exit_code: 0,
-            stdout: json!({ "systemMessage": warnings.join("\n") }).to_string(),
-            stderr: String::new(),
-        }
-    }
-}
-
-fn is_pre_tool_deny(output: &HookOutput) -> bool {
-    if output.stdout.is_empty() {
-        return false;
-    }
-    serde_json::from_str::<Value>(&output.stdout)
-        .ok()
-        .is_some_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
-}
-
-fn non_empty_str(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    run_adapter_entry(&CodexTranslator, event, stdin, options, arm_watchdog, started)
 }
 
 fn extract_shell_command(tool_input: &Value) -> Option<String> {
@@ -161,37 +110,28 @@ fn extract_shell_command(tool_input: &Value) -> Option<String> {
     None
 }
 
-fn extract_write_path(tool_input: &Value) -> Option<String> {
-    ["file_path", "notebook_path", "path", "target_file"]
-        .iter()
-        .find_map(|k| non_empty_str(tool_input, k))
-}
-
-fn extract_apply_patch_targets(tool_input: &Value) -> Vec<String> {
-    let patch_text = match tool_input {
+fn patch_text_of(tool_input: &Value) -> Option<&str> {
+    match tool_input {
         Value::String(s) if !s.is_empty() => Some(s.as_str()),
         Value::Object(_) => ["command", "patch", "input"]
             .iter()
             .find_map(|k| tool_input.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())),
         _ => None,
-    };
-    if let Some(text) = patch_text {
+    }
+}
+
+fn extract_apply_patch_targets(tool_input: &Value) -> Vec<String> {
+    if let Some(text) = patch_text_of(tool_input) {
         let paths = extract_apply_patch_paths(text);
         if !paths.is_empty() {
             return paths;
         }
     }
-    extract_write_path(tool_input).into_iter().collect()
+    extract_write_path(tool_input, &WRITE_PATH_KEYS).into_iter().collect()
 }
 
 fn extract_apply_patch_added_content(tool_input: &Value) -> Option<String> {
-    let patch_text = match tool_input {
-        Value::String(s) if !s.is_empty() => Some(s.as_str()),
-        Value::Object(_) => ["command", "patch", "input"]
-            .iter()
-            .find_map(|k| tool_input.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())),
-        _ => None,
-    }?;
+    let patch_text = patch_text_of(tool_input)?;
     let added: Vec<&str> = patch_text
         .lines()
         .filter_map(|line| {
@@ -202,197 +142,91 @@ fn extract_apply_patch_added_content(tool_input: &Value) -> Option<String> {
             }
         })
         .collect();
-    if added.is_empty() {
-        None
-    } else {
-        Some(added.join("\n"))
-    }
+    (!added.is_empty()).then(|| added.join("\n"))
 }
 
-fn normalize_tools(tool_name: &str, tool_input: &Value) -> Vec<(String, Value)> {
+fn normalize_codex_single(tool_name: &str, tool_input: Value) -> Option<NormalizedTool> {
     if SHELL_TOOLS.contains(&tool_name) {
-        let Some(command) = extract_shell_command(tool_input) else { return Vec::new() };
-        let mut input = json!({ "command": command });
-        if let Some(bg) = tool_input.get("run_in_background").and_then(Value::as_bool) {
-            input["run_in_background"] = json!(bg);
-        }
-        return vec![("Bash".to_owned(), input)];
-    }
-    if APPLY_PATCH_TOOLS.contains(&tool_name) {
-        let added = extract_apply_patch_added_content(tool_input);
-        return extract_apply_patch_targets(tool_input)
-            .into_iter()
-            .map(|file_path| {
-                let mut input = json!({ "file_path": file_path });
-                if let Some(ref c) = added {
-                    input["content"] = json!(c);
-                }
-                ("Write".to_owned(), input)
-            })
-            .collect();
+        let command = extract_shell_command(&tool_input)?;
+        let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
+        return Some(NormalizedTool::bash(command, bg));
     }
     if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-        return extract_write_path(tool_input)
-            .map(|file_path| {
-                let mut input = json!({ "file_path": file_path });
-                copy_write_content(&mut input, tool_input);
-                vec![(canonical.to_owned(), input)]
-            })
-            .unwrap_or_default();
+        return Some(NormalizedTool::write(canonical, extract_write_path(&tool_input, &WRITE_PATH_KEYS)?, Some(tool_input)));
     }
     if EXTRA_WRITE_TOOLS.contains(&tool_name) {
-        return extract_write_path(tool_input)
-            .map(|file_path| {
-                let mut input = json!({ "file_path": file_path });
-                copy_write_content(&mut input, tool_input);
-                vec![("Write".to_owned(), input)]
-            })
-            .unwrap_or_default();
+        return Some(NormalizedTool::write("Write", extract_write_path(&tool_input, &WRITE_PATH_KEYS)?, Some(tool_input)));
     }
     if READ_TOOLS.contains(&tool_name) || EXTRA_READ_TOOLS.contains(&tool_name) {
-        return extract_write_path(tool_input)
-            .map(|file_path| vec![("Read".to_owned(), json!({ "file_path": file_path }))])
-            .unwrap_or_default();
+        return Some(NormalizedTool::read(extract_write_path(&tool_input, &WRITE_PATH_KEYS)?));
     }
-    if !tool_name.is_empty() {
-        let input = if tool_input.is_object() { tool_input.clone() } else { json!({}) };
-        return vec![(tool_name.to_owned(), input)];
-    }
-    Vec::new()
+    (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
 }
 
-fn non_empty_error(value: &Value) -> Option<String> {
-    match value {
-        Value::Null | Value::Bool(false) => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Object(m) if m.is_empty() => None,
-        other => Some(other.to_string()),
+impl HookTranslator for CodexTranslator {
+    fn harness(&self) -> Harness {
+        Harness::Codex
     }
-}
 
-fn response_exit_code(payload: &Value) -> Option<i64> {
-    payload
-        .get("exit_code")
-        .or_else(|| payload.get("exitCode"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            let resp = payload.get("tool_response")?;
-            resp.get("exit_code").or_else(|| resp.get("exitCode")).and_then(Value::as_i64)
-        })
-}
+    fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
+        let meta = EventMeta {
+            session_id: first_non_empty_str(payload, &["session_id", "thread_id", "conversation_id"])
+                .unwrap_or_default(),
+            cwd: non_empty_str(payload, "cwd").unwrap_or_default(),
+            transcript_path: non_empty_str(payload, "transcript_path"),
+            tool_use_id: non_empty_str(payload, "tool_use_id"),
+        };
 
-fn translate_inputs(event: HookEventName, stdin: &[u8]) -> Vec<(HookEventName, Vec<u8>)> {
-    let Ok(payload) = serde_json::from_slice::<Value>(stdin) else { return Vec::new() };
-    let Some(object) = payload.as_object() else { return Vec::new() };
-
-    let session_id = non_empty_str(&payload, "session_id")
-        .or_else(|| non_empty_str(&payload, "thread_id"))
-        .or_else(|| non_empty_str(&payload, "conversation_id"))
-        .unwrap_or_default();
-    let cwd = non_empty_str(&payload, "cwd").unwrap_or_default();
-    let transcript_path = non_empty_str(&payload, "transcript_path");
-
-    let base_obj = || {
-        json!({
-            "session_id": session_id,
-            "cwd": cwd,
-            "transcript_path": transcript_path,
-        })
-    };
-
-    match event {
-        HookEventName::SessionStart => {
-            let mut out = base_obj();
-            out["hook_event_name"] = json!(HookEventName::SessionStart.as_str());
-            serde_json::to_vec(&out)
-                .ok()
-                .map(|bytes| vec![(HookEventName::SessionStart, bytes)])
-                .unwrap_or_default()
-        }
-        HookEventName::PreToolUse => {
-            let Some(tool_name) = non_empty_str(&payload, "tool_name") else { return Vec::new() };
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let tool_use_id = non_empty_str(&payload, "tool_use_id");
-            normalize_tools(&tool_name, tool_input)
-                .into_iter()
-                .filter_map(|(tool, input)| {
-                    let mut out = base_obj();
-                    out["tool_name"] = json!(tool);
-                    out["tool_input"] = input;
-                    out["tool_use_id"] = json!(tool_use_id);
-                    out["hook_event_name"] = json!(HookEventName::PreToolUse.as_str());
-                    serde_json::to_vec(&out).ok().map(|bytes| (HookEventName::PreToolUse, bytes))
-                })
-                .collect()
-        }
-        HookEventName::PostToolUse => {
-            let Some(tool_name) = non_empty_str(&payload, "tool_name") else { return Vec::new() };
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return Vec::new();
-            }
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let Some((tool, input)) = normalize_tools(&tool_name, tool_input).into_iter().next() else {
-                return Vec::new();
-            };
-            let mut out = base_obj();
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(non_empty_str(&payload, "tool_use_id"));
-            let failed_err = object.get("error").and_then(non_empty_error).or_else(|| {
-                response_exit_code(&payload)
-                    .filter(|&code| code != 0)
-                    .map(|code| format!("Exit code {code}"))
-            });
-            let inner = if let Some(err) = failed_err {
-                out["error"] = json!(err);
-                HookEventName::PostToolUseFailure
-            } else {
-                match object.get("tool_response") {
-                    Some(Value::Object(map)) => out["tool_response"] = Value::Object(map.clone()),
-                    Some(Value::String(s)) => out["tool_response"] = json!({ "stdout": s }),
-                    _ => {}
+        match event {
+            HookEventName::SessionStart => Some(Translation::single(meta.session_start())),
+            HookEventName::PreToolUse => {
+                let tool_name = non_empty_str(payload, "tool_name")?;
+                let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
+                if APPLY_PATCH_TOOLS.contains(&tool_name.as_str()) {
+                    let targets = extract_apply_patch_targets(&tool_input);
+                    if targets.is_empty() {
+                        return None;
+                    }
+                    let added = extract_apply_patch_added_content(&tool_input);
+                    let batch: Vec<TranslatedEvent> = targets
+                        .into_iter()
+                        .map(|path| meta.clone().pre_tool_write(path, added.clone()))
+                        .collect();
+                    return Some(Translation::Batch(batch));
                 }
-                HookEventName::PostToolUse
-            };
-            out["hook_event_name"] = json!(inner.as_str());
-            serde_json::to_vec(&out).ok().map(|bytes| vec![(inner, bytes)]).unwrap_or_default()
-        }
-        HookEventName::PostToolUseFailure => {
-            let Some(tool_name) = non_empty_str(&payload, "tool_name") else { return Vec::new() };
-            if !SHELL_TOOLS.contains(&tool_name.as_str()) {
-                return Vec::new();
+                Some(Translation::single(meta.pre_tool(normalize_codex_single(&tool_name, tool_input)?)))
             }
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let Some((tool, input)) = normalize_tools(&tool_name, tool_input).into_iter().next() else {
-                return Vec::new();
-            };
-            let mut out = base_obj();
-            out["tool_name"] = json!(tool);
-            out["tool_input"] = input;
-            out["tool_use_id"] = json!(non_empty_str(&payload, "tool_use_id"));
-            if let Some(err) = object.get("error").and_then(non_empty_error) {
-                out["error"] = json!(err);
+            HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
+                let tool_name = non_empty_str(payload, "tool_name")?;
+                if !SHELL_TOOLS.contains(&tool_name.as_str()) {
+                    return None;
+                }
+                let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
+                let norm = normalize_codex_single(&tool_name, tool_input)?;
+                let ev = if event == HookEventName::PostToolUseFailure {
+                    meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
+                } else {
+                    let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
+                        extract_exit_code(payload, &["tool_response"])
+                            .filter(|&code| code != 0)
+                            .map(|code| format!("Exit code {code}"))
+                    });
+                    match failed_err {
+                        Some(err) => meta.post_tool_failure(norm, Some(err)),
+                        None => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
+                    }
+                };
+                Some(Translation::single(ev))
             }
-            out["hook_event_name"] = json!(HookEventName::PostToolUseFailure.as_str());
-            serde_json::to_vec(&out)
-                .ok()
-                .map(|bytes| vec![(HookEventName::PostToolUseFailure, bytes)])
-                .unwrap_or_default()
-        }
-        HookEventName::Stop => {
-            let mut out = base_obj();
-            let active = object.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            out["stop_hook_active"] = json!(active);
-            if let Some(msg) = non_empty_str(&payload, "last_assistant_message") {
-                out["last_assistant_message"] = json!(msg);
+            HookEventName::Stop => {
+                let active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+                Some(Translation::single(meta.stop(active, non_empty_str(payload, "last_assistant_message"))))
             }
-            out["hook_event_name"] = json!(HookEventName::Stop.as_str());
-            serde_json::to_vec(&out)
-                .ok()
-                .map(|bytes| vec![(HookEventName::Stop, bytes)])
-                .unwrap_or_default()
         }
+    }
+
+    fn translate_output(&self, event: HookEventName, output: &HookOutput) -> HookOutput {
+        translate_output(event, output)
     }
 }
 
@@ -400,18 +234,9 @@ fn translate_inputs(event: HookEventName, stdin: &[u8]) -> Vec<(HookEventName, V
 /// Returns `None` for invalid JSON or unsupported tools (fail open).
 ///
 /// For multi-file `apply_patch` payloads, returns the first target path;
-/// `handle` evaluates every target path in the patch.
+/// `handle` evaluates every target path in the patch against a single loaded plan.
 pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventName, Vec<u8>)> {
-    translate_inputs(event, stdin).into_iter().next()
-}
-
-fn extract_system_message(output: &HookOutput) -> Option<String> {
-    if output.exit_code != 0 || output.stdout.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&output.stdout).ok()?;
-    let msg = value.get("systemMessage")?.as_str()?.trim();
-    (!msg.is_empty()).then(|| msg.to_owned())
+    translate_input_bytes(&CodexTranslator, event, stdin)
 }
 
 /// Translates a Claude-shaped `HookOutput` into the Codex CLI output contract:
@@ -420,53 +245,23 @@ fn extract_system_message(output: &HookOutput) -> Option<String> {
 /// - `Warn` / notices -> exit 0 + `{"systemMessage":"..."}`;
 /// - `Allow` -> silent (exit 0).
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
-    let sys_msg = |msg: String| HookOutput {
-        exit_code: 0,
-        stdout: json!({ "systemMessage": msg }).to_string(),
-        stderr: String::new(),
-    };
+    let sys_msg = |msg: String| json_output(json!({ "systemMessage": msg }));
 
     match event {
-        HookEventName::PreToolUse => {
-            if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
-                let specific = &value["hookSpecificOutput"];
-                if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask")) {
-                    if let Some(reason) = specific["permissionDecisionReason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                    {
-                        return HookOutput {
-                            exit_code: 0,
-                            stdout: json!({
-                                "hookSpecificOutput": {
-                                    "hookEventName": "PreToolUse",
-                                    "permissionDecision": "deny",
-                                    "permissionDecisionReason": reason,
-                                }
-                            })
-                            .to_string(),
-                            stderr: String::new(),
-                        };
-                    }
+        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
+            PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => json_output(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
                 }
-                if let Some(msg) = value
-                    .get("systemMessage")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return sys_msg(msg.to_owned());
-                }
-            }
-            HookOutput::silent()
-        }
+            })),
+            PreToolDecision::Warn(msg) => sys_msg(msg),
+            PreToolDecision::Allow => HookOutput::silent(),
+        },
         HookEventName::Stop => {
             if output.exit_code == 2 && !output.stderr.trim().is_empty() {
-                return HookOutput {
-                    exit_code: 0,
-                    stdout: json!({ "decision": "block", "reason": output.stderr }).to_string(),
-                    stderr: String::new(),
-                };
+                return json_output(json!({ "decision": "block", "reason": output.stderr }));
             }
             if let Some(msg) = extract_system_message(output) {
                 return sys_msg(msg);
@@ -694,6 +489,77 @@ checks:
         assert_eq!(move_out.exit_code, 0, "{move_out:?}");
         let mv: Value = serde_json::from_str(&move_out.stdout).unwrap();
         assert_eq!(mv["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_patch_batch_handles_many_files_and_collects_warnings() {
+        let dir = temp_write_rule_repo("apply-patch-batch");
+        std::fs::write(
+            dir.join(".ratchet/checks.yaml"),
+            r#"ratchet: 1
+checks:
+  - id: warn-generated
+    kind: action
+    from: { source: AGENTS.md, quote: "Avoid editing generated files" }
+    level: warn
+    match: { write: ["gen/*.ts"] }
+    message: "Generated file touched."
+    tests:
+      match: ["gen/a.ts"]
+      no_match: ["src/a.ts"]
+  - id: deny-env
+    kind: action
+    from: { source: AGENTS.md, quote: "Never write .env" }
+    level: enforce
+    match: { write: [".env"] }
+    message: "Never edit .env."
+    tests:
+      match: [".env"]
+      no_match: ["src/a.ts"]
+"#,
+        )
+        .unwrap();
+        let opts = Options { harness: Harness::Codex, ..Options::default() };
+
+        // 20-file patch touching benign files + two warned files -> allowed with deduplicated warning.
+        let mut patch = String::from("*** Begin Patch\n");
+        for i in 0..18 {
+            patch.push_str(&format!("*** Update File: src/f{i}.ts\n@@\n-1\n+2\n"));
+        }
+        patch.push_str("*** Update File: gen/a.ts\n@@\n-1\n+2\n");
+        patch.push_str("*** Update File: gen/b.ts\n@@\n-1\n+2\n");
+        patch.push_str("*** End Patch");
+        let payload = json!({
+            "session_id": "cx-batch",
+            "cwd": dir,
+            "tool_name": "apply_patch",
+            "tool_input": { "command": patch }
+        });
+        let out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), &opts);
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        let msg = v["systemMessage"].as_str().unwrap();
+        assert!(msg.contains("warn-generated"), "{msg}");
+        assert_eq!(msg.matches("warn-generated").count(), 1, "should warn once per session: {msg}");
+
+        // 20-file patch where the 20th file is `.env` -> denied.
+        let mut deny_patch = String::from("*** Begin Patch\n");
+        for i in 0..19 {
+            deny_patch.push_str(&format!("*** Update File: src/f{i}.ts\n@@\n-1\n+2\n"));
+        }
+        deny_patch.push_str("*** Add File: .env\n+SECRET=1\n*** End Patch");
+        let deny_payload = json!({
+            "session_id": "cx-batch",
+            "cwd": dir,
+            "tool_name": "apply_patch",
+            "tool_input": { "command": deny_patch }
+        });
+        let deny_out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&deny_payload).unwrap(), &opts);
+        assert_eq!(deny_out.exit_code, 0);
+        let dv: Value = serde_json::from_str(&deny_out.stdout).unwrap();
+        assert_eq!(dv["hookSpecificOutput"]["permissionDecision"], "deny", "{dv}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

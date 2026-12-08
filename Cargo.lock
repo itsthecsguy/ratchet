@@ -33,16 +33,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bstr"
-version = "1.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
-dependencies = [
- "memchr",
- "serde_core",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -138,18 +128,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "globset"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
-dependencies = [
- "aho-corasick",
- "bstr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -209,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -227,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-hook"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ratchet-io",
@@ -240,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-io"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ratchet-rules-core",
@@ -253,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-modeltest"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "ratchet-io",
@@ -266,16 +244,15 @@ dependencies = [
 
 [[package]]
 name = "ratchet-pre-commit"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ratchet-cli",
 ]
 
 [[package]]
 name = "ratchet-rules-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
- "globset",
  "regex",
  "serde",
  "serde_json",
@@ -284,16 +261,15 @@ dependencies = [
 
 [[package]]
 name = "ratchet-shell"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ratchet-rules-core",
 ]
 
 [[package]]
 name = "ratchet-syntax"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
- "globset",
  "ratchet-rules-core",
  "regex",
  "serde",

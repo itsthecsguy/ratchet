@@ -10,6 +10,8 @@ use std::process::Command;
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+use crate::style::outln;
+
 const DEFAULT_REPO_URL: &str = "https://github.com/itsthecsguy/ratchet";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -45,16 +47,12 @@ impl Drop for StagedFileGuard {
 }
 
 fn release_target() -> Result<&'static str> {
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        return Ok("x86_64-pc-windows-msvc");
-    }
-    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
         ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("windows", "x86_64") => Ok("x86_64-pc-windows-msvc"),
         (os, arch) => bail!(
             "no prebuilt release binary for {os}/{arch}; update from source with:\n  cargo install --git {DEFAULT_REPO_URL} --locked ratchet-cli"
         ),
@@ -200,7 +198,7 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
     let url = effective.trim().split('?').next().unwrap_or("").trim_end_matches('/');
     let raw_tag = url.rsplit('/').next().unwrap_or("");
     if !raw_tag.starts_with('v') {
-        bail!("could not parse latest release tag from redirect URL `{url}` (try `--version v0.1.1`)");
+        bail!("could not parse latest release tag from redirect URL `{url}` (try `--version v{CURRENT_VERSION}`)");
     }
     normalize_tag(raw_tag)
 }
@@ -323,23 +321,35 @@ fn extract_archive(archive_path: &Path, archive_name: &str, dest_dir: &Path) -> 
             return Ok(());
         }
     }
-    // Fallback to PowerShell `Expand-Archive` (passing paths via env vars avoids quoting issues).
-    let ps_out = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Expand-Archive -LiteralPath $env:RATCHET_ZIP -DestinationPath $env:RATCHET_DEST -Force",
-        ])
-        .env("RATCHET_ZIP", archive_path)
-        .env("RATCHET_DEST", dest_dir)
-        .output()
-        .context("running PowerShell Expand-Archive to extract release archive")?;
-    if !ps_out.status.success() {
-        let stderr = String::from_utf8_lossy(&ps_out.stderr);
-        bail!("failed to extract {archive_name}: {}", stderr.trim());
+    // Fallback to PowerShell `Expand-Archive` (try `pwsh` first, then `powershell`;
+    // passing paths via env vars avoids quoting issues).
+    let mut last_err: Option<String> = None;
+    for shell in ["pwsh", "powershell"] {
+        match Command::new(shell)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Expand-Archive -LiteralPath $env:RATCHET_ZIP -DestinationPath $env:RATCHET_DEST -Force",
+            ])
+            .env("RATCHET_ZIP", archive_path)
+            .env("RATCHET_DEST", dest_dir)
+            .output()
+        {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                last_err = Some(format!("{shell}: {stderr}"));
+            }
+            Err(e) => {
+                last_err = Some(format!("{shell}: {e}"));
+            }
+        }
     }
-    Ok(())
+    bail!(
+        "failed to extract {archive_name}: {}",
+        last_err.unwrap_or_else(|| "PowerShell Expand-Archive failed".to_owned())
+    );
 }
 
 #[cfg(not(windows))]
@@ -393,19 +403,21 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     if opts.check {
         if opts.json {
             let doc = serde_json::json!({
+                "version": 1,
                 "current": current_tag,
                 "latest": target_tag,
+                "target_version": target_tag,
                 "target": target,
                 "update_available": newer,
                 "up_to_date": !newer,
                 "updated": false,
             });
-            println!("{}", serde_json::to_string_pretty(&doc)?);
+            outln!("{}", serde_json::to_string_pretty(&doc)?);
         } else if newer {
-            println!("Update available: {current_tag} -> {target_tag} ({target})");
-            println!("Run `ratchet update` to install.");
+            outln!("Update available: {current_tag} -> {target_tag} ({target})");
+            outln!("Run `ratchet update` to install.");
         } else {
-            println!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
+            outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
         }
         return Ok(0);
     }
@@ -413,15 +425,18 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     if (same_version || (opts.version.is_none() && !newer)) && !opts.force {
         if opts.json {
             let doc = serde_json::json!({
+                "version": 1,
                 "current": current_tag,
+                "latest": target_tag,
                 "target_version": target_tag,
                 "target": target,
+                "update_available": false,
                 "up_to_date": true,
                 "updated": false,
             });
-            println!("{}", serde_json::to_string_pretty(&doc)?);
+            outln!("{}", serde_json::to_string_pretty(&doc)?);
         } else {
-            println!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
+            outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
         }
         return Ok(0);
     }
@@ -452,7 +467,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     let sums_path = tmp_dir.join("SHA256SUMS.txt");
 
     if !opts.json {
-        println!("Downloading ratchet {target_tag} ({target})...");
+        outln!("Downloading ratchet {target_tag} ({target})...");
     }
     download_file(&format!("{download_base}/{archive_name}"), &archive_path)?;
     download_file(&format!("{download_base}/SHA256SUMS.txt"), &sums_path)?;
@@ -512,16 +527,20 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
 
     if opts.json {
         let doc = serde_json::json!({
+            "version": 1,
             "current": current_tag,
+            "latest": target_tag,
             "target_version": target_tag,
             "target": target,
+            "update_available": newer,
+            "up_to_date": false,
             "sha256": actual,
             "path": dest_exe.display().to_string(),
             "updated": true,
         });
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        outln!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
-        println!("Updated ratchet: {current_tag} -> {target_tag} ({})", dest_exe.display());
+        outln!("Updated ratchet: {current_tag} -> {target_tag} ({})", dest_exe.display());
     }
     Ok(0)
 }

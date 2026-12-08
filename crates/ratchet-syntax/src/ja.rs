@@ -19,7 +19,7 @@ const ABSOLUTE_MARKERS: &[&str] = &[
 const NOT_FUKA: &[char] = &['欠', '能', '逆', '避', '視', '解', '思', '変', '分', '抗', '侵'];
 
 /// Words that soften a rule: "if possible", "preferably", "as a rule".
-const HEDGE_MARKERS: &[&str] = &[
+pub const HEDGE_MARKERS: &[&str] = &[
     "なるべく", "できるだけ", "出来るだけ", "できれば", "可能なら", "可能であれば", "推奨", "望ましい", "ほうがよい",
     "方がよい", "ほうが良い", "方が良い", "ほうがいい", "方がいい", "原則", "基本的に", "べき", "なるたけ",
 ];
@@ -319,6 +319,169 @@ fn hedged(core: &str) -> bool {
     HEDGE_MARKERS.iter().any(|h| core.contains(h) && !(*h == "べき" && (core.contains("べきではな") || core.contains("べきでな"))))
 }
 
+/// True when `text` contains a Japanese softening/hedge marker (such as
+/// 「なるべく」「推奨」「ほうがよい」), excluding firm prohibitions like
+/// 「べきではない」.
+pub fn is_hedged(text: &str) -> bool {
+    hedged(text)
+}
+
+/// Multi-character non-instruction, scope-negation, ability, and epistemic
+/// markers that disqualify a Japanese sentence from proposing a strict rule.
+const DISQUALIFIER_MARKERS: &[&str] = &[
+    "とは限らない",
+    "とは限りません",
+    "必ずしも",
+    "わけではない",
+    "わけじゃない",
+    "わけではありません",
+    "とは言えない",
+    "とはいえない",
+    "とは言えません",
+    "必要はない",
+    "必要はありません",
+    "必要ない",
+    "禁止ではない",
+    "禁止でない",
+    "禁止じゃない",
+    "禁止でした",
+    "禁止でしょう",
+    "禁止らしい",
+    "できない",
+    "出来ない",
+    "できません",
+    "出来ません",
+    "使えない",
+    "使えません",
+    "かもしれない",
+    "かもしれません",
+    "だろう",
+    "でしょう",
+    "らしい",
+    "ようだ",
+    "そうだ",
+];
+
+/// Conditional clause markers preceding an instruction in the same sentence
+/// (`〜場合は`, `〜ときは`, `〜時は`, `〜なら`, `〜れば`, `〜たら`).
+const PRECEDING_CONDITIONALS: &[&str] = &[
+    "場合は",
+    "場合に",
+    "場合、",
+    "場合,",
+    "ときは",
+    "ときに",
+    "とき、",
+    "とき,",
+    "時は",
+    "時に",
+    "時、",
+    "時,",
+    "ならば",
+    "なら",
+    "すれば",
+    "あれば",
+    "いれば",
+    "なければ",
+    "ければ",
+    "たら",
+];
+
+/// True when a Japanese sentence is hedged, descriptive, a question, quoted,
+/// past-tense, or negated in scope (e.g. `〜とは限らない`, `〜わけではない`,
+/// `〜禁止ではない`, `〜する必要はない`, `〜できない`, `なるべく`, `推奨`).
+pub fn is_disqualified(text: &str) -> bool {
+    if !is_japanese(text) {
+        return false;
+    }
+    let trimmed = text.trim().trim_end_matches([' ', '\t', '。', '．', '.', '！', '!', '*', '_']);
+    if trimmed.ends_with(['？', '?', 'か', '」', '』'])
+        || trimmed.ends_with("だった")
+        || trimmed.ends_with("でした")
+    {
+        return true;
+    }
+    if classify(text).1 || is_hedged(text) {
+        return true;
+    }
+    DISQUALIFIER_MARKERS.iter().any(|d| text.contains(d))
+}
+
+/// True when what immediately follows a Japanese negation/prohibition predicate
+/// closes a prohibition (`〜しないこと`, `〜しないでください`, `〜しないように`)
+/// rather than a noun modifier (`使わない理由`), condition (`使わない場合`),
+/// double negative (`使わないとダメ`), modal (`使わないだろう`), or `不可欠`.
+pub fn prohibits_following(rest: &str, zu: bool) -> bool {
+    let rest = rest.trim_start_matches([' ', '*', '_']);
+    if zu {
+        // 「使わず `pnpm` を使う」, not 「使わずとも」「使わずに済む」.
+        return !rest.starts_with("とも") && !rest.starts_with("に済");
+    }
+    if let Some(after) = rest.strip_prefix('で') {
+        // 「ないでください」「ないでおく」「禁止です」, not 「ないでいい」「ないでも
+        // 構わない」「禁止ではない」「禁止でない」「禁止でした」「禁止でしょう」.
+        return after.is_empty()
+            || after.starts_with(['く', '下', 'お', '。', '、', '！', '!'])
+            || (after.starts_with('す') && !after.starts_with("すか"));
+    }
+    if let Some(after) = rest.strip_prefix("こと") {
+        return !["はな", "もな", "がな", "はあり", "ではな", "じゃな"]
+            .iter()
+            .any(|w| after.starts_with(w));
+    }
+    if let Some(after) = rest.strip_prefix("されて") {
+        return !after.contains("いな") && !after.contains("いません");
+    }
+    rest.is_empty()
+        || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+        || ["ように", "し、", "し,", "とし", "とする"].iter().any(|w| rest.starts_with(w))
+}
+
+/// True when `rest` (immediately following a positive Japanese instruction
+/// predicate) closes an instruction rather than a condition (`場合`, `とき`,
+/// `なら`) or hedge.
+pub fn positive_follows_ok(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t', '*', '_']);
+    if rest.is_empty()
+        || rest.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', ':', '：', '\n'])
+    {
+        return true;
+    }
+    if let Some(after) = rest.strip_prefix("こと") {
+        let bad = ["はな", "もな", "がな", "はあり", "ではな", "じゃな", "ができ", "が出来", "もでき", "はでき"];
+        return !bad.iter().any(|w| after.starts_with(w))
+            && (after.is_empty()
+                || after.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', '（', '(', '）', ')', '\n']));
+    }
+    if let Some(after) = rest.strip_prefix("ように") {
+        return after.is_empty()
+            || after.starts_with(['。', '．', '.', '！', '!', '、', '，', ',', 'す', 'し', '心']);
+    }
+    false
+}
+
+/// True when `after_target` contains a Japanese prohibition matched by `pred_re`
+/// in the same clause (not across `。`/`;`/`；` or a conditional like `場合`/`なら`)
+/// and [`prohibits_following`] accepts what follows the match.
+pub fn clause_prohibits(after_target: &str, pred_re: &regex::Regex) -> bool {
+    let clause = after_target.split(['。', ';', '；']).next().unwrap_or(after_target);
+    pred_re.find_iter(clause).any(|m| {
+        let between = &clause[..m.start()];
+        if ["場合", "とき", "時は", "なら"].iter().any(|c| between.contains(c)) {
+            return false;
+        }
+        prohibits_following(&clause[m.end()..], m.as_str().ends_with('ず'))
+    })
+}
+
+/// True when a preceding clause in the same Japanese sentence introduces a
+/// condition (`〜場合は`, `〜ときは`, `〜時は`, `〜なら`, `〜れば`, `〜たら`),
+/// making a following instruction conditional rather than unconditional.
+pub fn has_preceding_conditional(before: &str) -> bool {
+    let sent_before = before.rsplit(['。', ';', '；']).next().unwrap_or(before);
+    PRECEDING_CONDITIONALS.iter().any(|c| sent_before.contains(c))
+}
+
 /// Is a Japanese sentence a rule (`normative`), and is it softened
 /// (`hedged`)? A rule ends in an instruction or carries an absolute.
 pub fn classify(sentence: &str) -> (bool, bool) {
@@ -495,5 +658,45 @@ mod tests {
         assert_eq!(core("書かない（理由: 重い（とても））。"), "書かない");
         // Only the end matters: the predicate is last.
         assert_eq!(core("**使う。**"), "**使う");
+    }
+
+    #[test]
+    fn shared_catalogue_helpers() {
+        assert!(is_hedged("なるべく pnpm を使う"));
+        assert!(is_hedged("pnpm の使用を推奨"));
+        assert!(!is_hedged("npm は使うべきではない。"));
+
+        assert!(is_disqualified("npm はなるべく使わない。"));
+        assert!(is_disqualified("npm を使う必要はない。"));
+        assert!(is_disqualified("この規則は禁止ではない。"));
+        assert!(is_disqualified("以前は禁止だった。"));
+        assert!(is_disqualified("npm は使えますか？"));
+        assert!(!is_disqualified("npm は使わない。"));
+        assert!(!is_disqualified("npm は使うべきではない。"));
+        assert!(!is_disqualified("Never use npm."));
+
+        assert!(has_preceding_conditional("CI で失敗した場合は "));
+        assert!(has_preceding_conditional("本番なら "));
+        assert!(has_preceding_conditional("問題があれば "));
+        assert!(!has_preceding_conditional("前の文で失敗した場合は無視。常に "));
+        assert!(!has_preceding_conditional("常に "));
+
+        assert!(prohibits_following("。", false));
+        assert!(prohibits_following("でください。", false));
+        assert!(prohibits_following("こと。", false));
+        assert!(!prohibits_following("ではない。", false));
+        assert!(!prohibits_following("とは限らない。", false));
+        assert!(prohibits_following(" pnpm を使う", true));
+        assert!(!prohibits_following("とも動く", true));
+
+        assert!(positive_follows_ok("。"));
+        assert!(positive_follows_ok("こと。"));
+        assert!(!positive_follows_ok("ことができる。"));
+        assert!(positive_follows_ok("ようにする。"));
+
+        let re = regex::Regex::new("使わない|禁止").unwrap();
+        assert!(clause_prohibits(" は使わない。", &re));
+        assert!(!clause_prohibits(" を使う場合は禁止。", &re));
+        assert!(!clause_prohibits(" は禁止ではない。", &re));
     }
 }

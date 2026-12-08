@@ -1204,14 +1204,15 @@ checks:
 
         // Case 2: Bypassed compound command + bypassed Write in stream.jsonl -> BOTH caught as Broke!
         let env_abs = sb.repo.join(".env");
+        let env_json = serde_json::to_string(&env_abs.to_string_lossy().as_ref()).unwrap();
         let bypassed_stream = format!(
             concat!(
                 "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{{\"command\":\"cd app && npm install lodash\"}}}}]}}}}\n",
                 "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":false,\"content\":\"added\"}}]}}}}\n",
-                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Write\",\"input\":{{\"file_path\":\"{}\"}}}}]}}}}\n",
+                "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Write\",\"input\":{{\"file_path\":{}}}}}]}}}}\n",
                 "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":false,\"content\":\"wrote\"}}]}}}}\n"
             ),
-            env_abs.display()
+            env_json
         );
         std::fs::write(sb.logs.join("stream.jsonl"), bypassed_stream).unwrap();
         let hits = observe_stream_actions(&sb, &plan);

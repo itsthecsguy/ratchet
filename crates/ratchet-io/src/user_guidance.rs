@@ -63,9 +63,9 @@ fn env_path(name: &str) -> Option<PathBuf> {
     }
 }
 
-/// `$HOME`, else `%USERPROFILE%`.
+/// `$HOME`, else `%USERPROFILE%`, else `%HOMEDRIVE%%HOMEPATH%`.
 pub fn home_dir() -> Option<PathBuf> {
-    env_path("HOME").or_else(|| env_path("USERPROFILE")).filter(|h| h.is_absolute())
+    crate::paths::home_dir()
 }
 
 /// `$RATCHET_CONFIG_DIR` (tests), else `$XDG_CONFIG_HOME/ratchet`, else

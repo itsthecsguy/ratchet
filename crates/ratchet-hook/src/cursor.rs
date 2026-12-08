@@ -16,6 +16,7 @@
 //! Out (always exit 0):
 //! - `PreToolUse` / `beforeShellExecution`:
 //!   - `Deny` -> `{"permission":"deny","user_message":"...","agent_message":"..."}`
+//!   - `Ask` -> `{"permission":"ask","user_message":"...","agent_message":"..."}`
 //!   - `Warn` -> `{"permission":"allow","user_message":"..."}`
 //!   - `Allow` -> `{"permission":"allow"}`
 //! - `Stop`:
@@ -24,13 +25,18 @@
 //!   - Allow -> `{}`
 //! - `SessionStart` / `PostToolUse` / `PostToolUseFailure` -> silent (or `{"user_message":"..."}` on SessionStart notice).
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
 use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
-use crate::{copy_write_content, fail_closed_on_corrupt, handle_claude_entry, Harness, Options};
+use crate::translate::{
+    allow_json, empty_json, extract_exit_code, extract_system_message, extract_write_path,
+    first_non_empty_str, json_output, non_empty_error, non_empty_str, normalize_event_name,
+    parse_claude_pre_tool_output, run_adapter_entry, take_post_response, translate_input_bytes,
+    EventMeta, HookTranslator, NormalizedTool, PreToolDecision, Translation,
+};
+use crate::{Harness, Options};
 
 pub use ratchet_io::cursor::HARNESS_ARG;
 
@@ -44,14 +50,9 @@ const EXTRA_WRITE_TOOLS: [&str; 6] = [
     "replace_in_file",
 ];
 const EXTRA_READ_TOOLS: [&str; 2] = ["read_file_content", "read"];
+const WRITE_PATH_KEYS: [&str; 4] = ["file_path", "notebook_path", "path", "target_file"];
 
-fn normalize_event_name(event: &str) -> String {
-    event
-        .chars()
-        .filter(|c| *c != '-' && *c != '_')
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
+struct CursorTranslator;
 
 /// Parses either a standard Ratchet hook event name (`SessionStart`,
 /// `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) or a native
@@ -74,22 +75,6 @@ pub fn handle(event: HookEventName, stdin: &[u8], options: &Options) -> HookOutp
     handle_entry(event, stdin, options, false, Instant::now())
 }
 
-fn allow_json() -> HookOutput {
-    HookOutput {
-        exit_code: 0,
-        stdout: json!({ "permission": "allow" }).to_string(),
-        stderr: String::new(),
-    }
-}
-
-fn empty_json() -> HookOutput {
-    HookOutput {
-        exit_code: 0,
-        stdout: "{}".to_owned(),
-        stderr: String::new(),
-    }
-}
-
 pub(crate) fn handle_entry(
     event: HookEventName,
     stdin: &[u8],
@@ -97,43 +82,7 @@ pub(crate) fn handle_entry(
     arm_watchdog: bool,
     started: Instant,
 ) -> HookOutput {
-    let parsed_json = serde_json::from_slice::<Value>(stdin).ok().filter(Value::is_object);
-    let Some(payload_val) = parsed_json else {
-        if let Some(out) = fail_closed_on_corrupt(event, Harness::Cursor, stdin, "corrupt hook payload") {
-            return out;
-        }
-        return HookOutput::silent();
-    };
-    let translated = catch_unwind(AssertUnwindSafe(|| translate_value(event, &payload_val))).ok().flatten();
-    let Some((inner_event, payload)) = translated else {
-        return match event {
-            HookEventName::PreToolUse => allow_json(),
-            HookEventName::Stop => empty_json(),
-            _ => HookOutput::silent(),
-        };
-    };
-    let inner = Options {
-        stamp: options.stamp.clone(),
-        pattern: None,
-        quiet: options.quiet,
-        harness: Harness::Cursor,
-    };
-    let output = handle_claude_entry(inner_event, &payload, &inner, arm_watchdog, started);
-    catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_default()
-}
-
-fn non_empty_str(value: &Value, key: &str) -> Option<String> {
-    value.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-fn non_empty_error(value: &Value) -> Option<String> {
-    match value {
-        Value::Null | Value::Bool(false) => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Object(m) if m.is_empty() => None,
-        other => Some(other.to_string()),
-    }
+    run_adapter_entry(&CursorTranslator, event, stdin, options, arm_watchdog, started)
 }
 
 fn extract_cwd(payload: &Value) -> String {
@@ -148,22 +97,8 @@ fn extract_cwd(payload: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn extract_write_path(payload: &Value, tool_input: &Value) -> Option<String> {
-    ["file_path", "notebook_path", "path", "target_file"]
-        .iter()
-        .find_map(|k| non_empty_str(tool_input, k))
-        .or_else(|| non_empty_str(payload, "file_path"))
-}
-
-fn extract_exit_code(payload: &Value) -> Option<i64> {
-    payload
-        .get("exit_code")
-        .or_else(|| payload.get("exitCode"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            let resp = payload.get("tool_response").or_else(|| payload.get("tool_output"))?;
-            resp.get("exit_code").or_else(|| resp.get("exitCode")).and_then(Value::as_i64)
-        })
+fn cursor_write_path(payload: &Value, tool_input: &Value) -> Option<String> {
+    extract_write_path(tool_input, &WRITE_PATH_KEYS).or_else(|| non_empty_str(payload, "file_path"))
 }
 
 fn is_after_shell_payload(payload: &Value) -> bool {
@@ -180,15 +115,126 @@ fn is_after_shell_payload(payload: &Value) -> bool {
     non_empty_str(payload, "command").is_some() && non_empty_str(payload, "tool_name").is_none()
 }
 
-fn attach_tool_response(out: &mut Value, payload: &Value) {
-    if let Some(output) = payload.get("output").and_then(Value::as_str) {
-        out["tool_response"] = json!({ "stdout": output });
-    } else if let Some(resp) = payload.get("tool_response").or_else(|| payload.get("tool_output")) {
-        match resp {
-            Value::Object(m) => out["tool_response"] = Value::Object(m.clone()),
-            Value::String(s) => out["tool_response"] = json!({ "stdout": s }),
-            _ => {}
+fn take_cursor_response(payload: &mut Value) -> Option<Value> {
+    if let Some(Value::String(output)) = payload.as_object_mut()?.shift_remove("output") {
+        return Some(json!({ "stdout": output }));
+    }
+    take_post_response(payload, &["tool_response", "tool_output"])
+}
+
+impl HookTranslator for CursorTranslator {
+    fn harness(&self) -> Harness {
+        Harness::Cursor
+    }
+
+    fn corrupt_fallback(&self, _event: HookEventName) -> HookOutput {
+        HookOutput::silent()
+    }
+
+    fn fail_open_fallback(&self, event: HookEventName) -> HookOutput {
+        match event {
+            HookEventName::PreToolUse => allow_json("permission", "allow"),
+            HookEventName::Stop => empty_json(),
+            _ => HookOutput::silent(),
         }
+    }
+
+    fn translate_value(&self, event: HookEventName, payload: &mut Value) -> Option<Translation> {
+        let meta = EventMeta {
+            session_id: first_non_empty_str(payload, &["conversation_id", "session_id", "generation_id"])
+                .unwrap_or_default(),
+            cwd: extract_cwd(payload),
+            transcript_path: non_empty_str(payload, "transcript_path"),
+            tool_use_id: non_empty_str(payload, "tool_use_id"),
+        };
+
+        let translated = match event {
+            HookEventName::SessionStart => meta.session_start(),
+            HookEventName::PreToolUse => {
+                let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
+                let norm = if let Some(command) = non_empty_str(payload, "command") {
+                    NormalizedTool::bash(command, None)
+                } else if let Some(tn) = non_empty_str(payload, "tool_name") {
+                    if SHELL_TOOLS.contains(&tn.as_str()) {
+                        NormalizedTool::bash(first_non_empty_str(&tool_input, &["command", "cmd"])?, None)
+                    } else if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tn) {
+                        NormalizedTool::write(canonical, cursor_write_path(payload, &tool_input)?, Some(tool_input))
+                    } else if EXTRA_WRITE_TOOLS.contains(&tn.as_str()) {
+                        NormalizedTool::write("Write", cursor_write_path(payload, &tool_input)?, Some(tool_input))
+                    } else if READ_TOOLS.contains(&tn.as_str()) || EXTRA_READ_TOOLS.contains(&tn.as_str()) {
+                        NormalizedTool::read(cursor_write_path(payload, &tool_input)?)
+                    } else {
+                        NormalizedTool::other(tn, tool_input)
+                    }
+                } else {
+                    NormalizedTool::write("Write", non_empty_str(payload, "file_path")?, None)
+                };
+                meta.pre_tool(norm)
+            }
+            HookEventName::PostToolUse => {
+                let after_shell = is_after_shell_payload(payload);
+                let tool_input = payload.get("tool_input").unwrap_or(&Value::Null);
+                let command = non_empty_str(payload, "command").or_else(|| {
+                    let tn = non_empty_str(payload, "tool_name")?;
+                    SHELL_TOOLS
+                        .contains(&tn.as_str())
+                        .then(|| first_non_empty_str(tool_input, &["command", "cmd"]))
+                        .flatten()
+                })?;
+                let norm = NormalizedTool::bash(command, None);
+                let exit_code = extract_exit_code(payload, &["tool_response", "tool_output"]);
+                let failed_err = payload
+                    .get("error")
+                    .or_else(|| payload.get("error_message"))
+                    .and_then(non_empty_error)
+                    .or_else(|| exit_code.filter(|&c| c != 0).map(|c| format!("Exit code {c}")));
+
+                if let Some(err) = failed_err {
+                    meta.post_tool_failure(norm, Some(err))
+                } else if after_shell && exit_code != Some(0) {
+                    // Cursor's `afterShellExecution` does not guarantee `exit_code`;
+                    // only treat it as passing evidence when `exit_code == Some(0)`.
+                    return None;
+                } else {
+                    meta.post_tool(norm, take_cursor_response(payload))
+                }
+            }
+            HookEventName::PostToolUseFailure => {
+                if non_empty_str(payload, "tool_name").is_some_and(|tn| !SHELL_TOOLS.contains(&tn.as_str())) {
+                    return None;
+                }
+                let tool_input = payload.get("tool_input").unwrap_or(&Value::Null);
+                let command = non_empty_str(payload, "command")
+                    .or_else(|| first_non_empty_str(tool_input, &["command", "cmd"]))?;
+                let err = payload
+                    .get("error")
+                    .or_else(|| payload.get("error_message"))
+                    .or_else(|| payload.get("failure_reason"))
+                    .and_then(non_empty_error)
+                    .or_else(|| {
+                        extract_exit_code(payload, &["tool_response", "tool_output"])
+                            .filter(|&c| c != 0)
+                            .map(|c| format!("Exit code {c}"))
+                    });
+                meta.post_tool_failure(NormalizedTool::bash(command, None), err)
+            }
+            HookEventName::Stop => {
+                // Never force-continue aborted or errored sessions.
+                if non_empty_str(payload, "status")
+                    .is_some_and(|s| matches!(s.as_str(), "aborted" | "error" | "canceled" | "cancelled"))
+                {
+                    return None;
+                }
+                let active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
+                    || payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0) > 0;
+                meta.stop(active, non_empty_str(payload, "last_assistant_message"))
+            }
+        };
+        Some(Translation::single(translated))
+    }
+
+    fn translate_output(&self, event: HookEventName, output: &HookOutput) -> HookOutput {
+        translate_output(event, output)
     }
 }
 
@@ -196,216 +242,47 @@ fn attach_tool_response(out: &mut Value, payload: &Value) {
 /// Returns `None` for invalid JSON, unsupported tools, `afterShellExecution`
 /// lacking an explicit `exit_code`, or aborted/errored stops.
 pub fn translate_input(event: HookEventName, stdin: &[u8]) -> Option<(HookEventName, Vec<u8>)> {
-    let payload: Value = serde_json::from_slice(stdin).ok()?;
-    translate_value(event, &payload)
-}
-
-fn translate_value(event: HookEventName, payload: &Value) -> Option<(HookEventName, Vec<u8>)> {
-    let object = payload.as_object()?;
-    let session_id = non_empty_str(payload, "conversation_id")
-        .or_else(|| non_empty_str(payload, "session_id"))
-        .or_else(|| non_empty_str(payload, "generation_id"))
-        .unwrap_or_default();
-    let cwd = extract_cwd(payload);
-
-    let mut out = json!({
-        "session_id": session_id,
-        "cwd": cwd,
-        "transcript_path": non_empty_str(payload, "transcript_path"),
-    });
-
-    let inner = match event {
-        HookEventName::SessionStart => HookEventName::SessionStart,
-        HookEventName::PreToolUse => {
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            if let Some(command) = non_empty_str(payload, "command") {
-                // `beforeShellExecution`: `{command, cwd, conversation_id}`
-                out["tool_name"] = json!("Bash");
-                out["tool_input"] = json!({ "command": command });
-            } else if let Some(tool_name) = non_empty_str(payload, "tool_name") {
-                // `preToolUse`: `{tool_name, tool_input, file_path, cwd, conversation_id}`
-                if SHELL_TOOLS.contains(&tool_name.as_str()) {
-                    let command = non_empty_str(tool_input, "command")
-                        .or_else(|| non_empty_str(tool_input, "cmd"))?;
-                    out["tool_name"] = json!("Bash");
-                    out["tool_input"] = json!({ "command": command });
-                } else if let Some(&canonical) = WRITE_TOOLS.iter().find(|&&t| t == tool_name) {
-                    let path = extract_write_path(payload, tool_input)?;
-                    let mut input = json!({ "file_path": path });
-                    copy_write_content(&mut input, tool_input);
-                    out["tool_name"] = json!(canonical);
-                    out["tool_input"] = input;
-                } else if EXTRA_WRITE_TOOLS.contains(&tool_name.as_str()) {
-                    let path = extract_write_path(payload, tool_input)?;
-                    let mut input = json!({ "file_path": path });
-                    copy_write_content(&mut input, tool_input);
-                    out["tool_name"] = json!("Write");
-                    out["tool_input"] = input;
-                } else if READ_TOOLS.contains(&tool_name.as_str()) || EXTRA_READ_TOOLS.contains(&tool_name.as_str()) {
-                    let path = extract_write_path(payload, tool_input)?;
-                    out["tool_name"] = json!("Read");
-                    out["tool_input"] = json!({ "file_path": path });
-                } else {
-                    out["tool_name"] = json!(tool_name);
-                    out["tool_input"] = if tool_input.is_object() { tool_input.clone() } else { json!({}) };
-                }
-            } else {
-                let path = non_empty_str(payload, "file_path")?;
-                out["tool_name"] = json!("Write");
-                out["tool_input"] = json!({ "file_path": path });
-            }
-            out["tool_use_id"] = json!(non_empty_str(payload, "tool_use_id"));
-            HookEventName::PreToolUse
-        }
-        HookEventName::PostToolUse => {
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            let after_shell = is_after_shell_payload(payload);
-            let command = non_empty_str(payload, "command").or_else(|| {
-                let tn = non_empty_str(payload, "tool_name")?;
-                if SHELL_TOOLS.contains(&tn.as_str()) {
-                    non_empty_str(tool_input, "command").or_else(|| non_empty_str(tool_input, "cmd"))
-                } else {
-                    None
-                }
-            })?;
-            out["tool_name"] = json!("Bash");
-            out["tool_input"] = json!({ "command": command });
-            out["tool_use_id"] = json!(non_empty_str(payload, "tool_use_id"));
-
-            let exit_code = extract_exit_code(payload);
-            let failed_err = object
-                .get("error")
-                .or_else(|| object.get("error_message"))
-                .and_then(non_empty_error)
-                .or_else(|| exit_code.filter(|&c| c != 0).map(|c| format!("Exit code {c}")));
-
-            if let Some(err) = failed_err {
-                out["error"] = json!(err);
-                HookEventName::PostToolUseFailure
-            } else if after_shell {
-                // Cursor's `afterShellExecution` does not guarantee `exit_code`;
-                // only treat it as passing evidence when `exit_code == Some(0)`.
-                if exit_code != Some(0) {
-                    return None;
-                }
-                attach_tool_response(&mut out, payload);
-                HookEventName::PostToolUse
-            } else {
-                // `postToolUse` only fires when the tool succeeded.
-                attach_tool_response(&mut out, payload);
-                HookEventName::PostToolUse
-            }
-        }
-        HookEventName::PostToolUseFailure => {
-            let tool_input = object.get("tool_input").unwrap_or(&Value::Null);
-            if let Some(tn) = non_empty_str(payload, "tool_name") {
-                if !SHELL_TOOLS.contains(&tn.as_str()) {
-                    return None;
-                }
-            }
-            let command = non_empty_str(payload, "command")
-                .or_else(|| non_empty_str(tool_input, "command"))
-                .or_else(|| non_empty_str(tool_input, "cmd"))?;
-            out["tool_name"] = json!("Bash");
-            out["tool_input"] = json!({ "command": command });
-            out["tool_use_id"] = json!(non_empty_str(payload, "tool_use_id"));
-            let err = object
-                .get("error")
-                .or_else(|| object.get("error_message"))
-                .or_else(|| object.get("failure_reason"))
-                .and_then(non_empty_error)
-                .or_else(|| extract_exit_code(payload).filter(|&c| c != 0).map(|c| format!("Exit code {c}")));
-            if let Some(err) = err {
-                out["error"] = json!(err);
-            }
-            HookEventName::PostToolUseFailure
-        }
-        HookEventName::Stop => {
-            // Never force-continue aborted or errored sessions.
-            if let Some(status) = non_empty_str(payload, "status") {
-                if matches!(status.as_str(), "aborted" | "error" | "canceled" | "cancelled") {
-                    return None;
-                }
-            }
-            let active = object.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false)
-                || object.get("loop_count").and_then(Value::as_u64).unwrap_or(0) > 0;
-            out["stop_hook_active"] = json!(active);
-            if let Some(msg) = non_empty_str(payload, "last_assistant_message") {
-                out["last_assistant_message"] = json!(msg);
-            }
-            HookEventName::Stop
-        }
-    };
-    out["hook_event_name"] = json!(inner.as_str());
-    serde_json::to_vec(&out).ok().map(|bytes| (inner, bytes))
-}
-
-fn extract_system_message(output: &HookOutput) -> Option<String> {
-    if output.exit_code != 0 || output.stdout.is_empty() {
-        return None;
-    }
-    let value: Value = serde_json::from_str(&output.stdout).ok()?;
-    let msg = value.get("systemMessage")?.as_str()?.trim();
-    (!msg.is_empty()).then(|| msg.to_owned())
+    translate_input_bytes(&CursorTranslator, event, stdin)
 }
 
 /// Translates a Claude-shaped `HookOutput` into the Cursor output contract:
 /// - `PreToolUse` Deny -> `{"permission":"deny","user_message":"...","agent_message":"..."}`
+/// - `PreToolUse` Ask -> `{"permission":"ask","user_message":"...","agent_message":"..."}`
 /// - `PreToolUse` Warn -> `{"permission":"allow","user_message":"..."}`
 /// - `PreToolUse` Allow -> `{"permission":"allow"}`
 /// - `Stop` Block -> `{"followup_message":"..."}`
 /// - `Stop` Warn -> `{"user_message":"..."}`
 /// - `Stop` Allow -> `{}`
 pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput {
-    let emit = |val: Value| HookOutput { exit_code: 0, stdout: val.to_string(), stderr: String::new() };
     match event {
-        HookEventName::PreToolUse => {
-            if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
-                let specific = &value["hookSpecificOutput"];
-                if specific["permissionDecision"] == "deny" || specific["permissionDecision"] == "ask" {
-                    let perm = specific["permissionDecision"].as_str().unwrap_or("deny");
-                    if let Some(reason) = specific["permissionDecisionReason"]
-                        .as_str()
-                        .filter(|r| !r.trim().is_empty())
-                    {
-                        return emit(json!({
-                            "permission": perm,
-                            "user_message": reason,
-                            "agent_message": reason,
-                        }));
-                    }
-                }
-                if let Some(msg) = value
-                    .get("systemMessage")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return emit(json!({
-                        "permission": "allow",
-                        "user_message": msg,
-                    }));
-                }
-            }
-            emit(json!({ "permission": "allow" }))
-        }
+        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
+            PreToolDecision::Deny(reason) => json_output(json!({
+                "permission": "deny",
+                "user_message": reason,
+                "agent_message": reason,
+            })),
+            PreToolDecision::Ask(reason) => json_output(json!({
+                "permission": "ask",
+                "user_message": reason,
+                "agent_message": reason,
+            })),
+            PreToolDecision::Warn(msg) => json_output(json!({
+                "permission": "allow",
+                "user_message": msg,
+            })),
+            PreToolDecision::Allow => allow_json("permission", "allow"),
+        },
         HookEventName::Stop => {
             if output.exit_code == 2 && !output.stderr.trim().is_empty() {
-                return emit(json!({
-                    "followup_message": output.stderr,
-                }));
+                return json_output(json!({ "followup_message": output.stderr }));
             }
             if let Some(msg) = extract_system_message(output) {
-                return emit(json!({
-                    "user_message": msg,
-                }));
+                return json_output(json!({ "user_message": msg }));
             }
             empty_json()
         }
         HookEventName::SessionStart => match extract_system_message(output) {
-            Some(msg) => emit(json!({
-                "user_message": msg,
-            })),
+            Some(msg) => json_output(json!({ "user_message": msg })),
             None => HookOutput::silent(),
         },
         HookEventName::PostToolUse | HookEventName::PostToolUseFailure => HookOutput::silent(),

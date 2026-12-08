@@ -466,13 +466,13 @@ expect_contains "check reports the edited migration" "migrations-append-only" "$
 expect_contains "check annotates shadow hits" "no-skipped-tests" "$o"
 
 # A change cannot choose its own rules: deleting the rule in the same range does not help.
-(cd "$repo" && sed -i 's/^\( *level: \)enforce/\1shadow/' .ratchet/checks.yaml && git commit -q -am "weaken by hand")
+(cd "$repo" && sed -i.bak 's/^\( *level: \)enforce/\1shadow/' .ratchet/checks.yaml && rm -f .ratchet/checks.yaml.bak && git commit -q -am "weaken by hand")
 o="$(rt check --ci --base main)"; c=$?
 expect_code "check --ci: rules come from the base commit" 1 "$c" "$o"
 expect_contains "no-weaken reports the lowered level" "no-weaken" "$o"
 
 (cd "$repo" && git checkout -q main && git checkout -q -b weaken-only \
-  && sed -i 's/^\( *level: \)enforce/\1shadow/' .ratchet/checks.yaml && git commit -q -am "weaken by hand")
+  && sed -i.bak 's/^\( *level: \)enforce/\1shadow/' .ratchet/checks.yaml && rm -f .ratchet/checks.yaml.bak && git commit -q -am "weaken by hand")
 o="$(rt check --ci --base main)"; c=$?
 expect_code "check --ci: undeclared weakening fails" 1 "$c" "$o"
 
@@ -491,7 +491,8 @@ o="$(rt promote no-skipped-tests --to enforce)"; c=$?
 expect_code "promote no-skipped-tests" 0 "$c" "$o"
 commit_all "enforce no-skipped-tests"
 (cd "$repo" && git checkout -q -b loosen \
-  && sed -i 's/(?:only|skip)/(?:onlyZZ|skipZZ)/; s/it\.only(/it.onlyZZ(/; s/describe\.skip(/describe.skipZZ(/' .ratchet/checks.yaml \
+  && sed -i.bak 's/(?:only|skip)/(?:onlyZZ|skipZZ)/; s/it\.only(/it.onlyZZ(/; s/describe\.skip(/describe.skipZZ(/' .ratchet/checks.yaml \
+  && rm -f .ratchet/checks.yaml.bak \
   && git commit -q -am "loosen the pattern, swap the fixture")
 o="$(rt test)"; c=$?
 expect_code "the loosened rule still passes its own (swapped) fixtures" 0 "$c" "$o"

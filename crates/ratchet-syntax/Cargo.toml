@@ -15,6 +15,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 regex = { workspace = true }
-globset = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

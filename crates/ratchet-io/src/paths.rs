@@ -54,9 +54,47 @@ fn env_path(name: &str) -> Option<PathBuf> {
     }
 }
 
+fn resolve_home_dir(
+    home: Option<PathBuf>,
+    userprofile: Option<PathBuf>,
+    homedrive: Option<std::ffi::OsString>,
+    homepath: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(dir) = home.filter(|h| !h.as_os_str().is_empty() && h.is_absolute()) {
+        return Some(dir);
+    }
+    if let Some(dir) = userprofile.filter(|h| !h.as_os_str().is_empty() && h.is_absolute()) {
+        return Some(dir);
+    }
+    if let (Some(drive), Some(path)) = (homedrive, homepath) {
+        if !drive.is_empty() && !path.is_empty() {
+            let mut combined = drive;
+            combined.push(&path);
+            let dir = PathBuf::from(combined);
+            if dir.is_absolute() {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
+/// The current user's home directory from environment variables:
+/// `$HOME`, else `%USERPROFILE%`, else `%HOMEDRIVE%%HOMEPATH%`.
+/// Relative values are ignored.
+pub fn home_dir() -> Option<PathBuf> {
+    resolve_home_dir(
+        env_path("HOME"),
+        env_path("USERPROFILE"),
+        std::env::var_os("HOMEDRIVE"),
+        std::env::var_os("HOMEPATH"),
+    )
+}
+
 /// `$RATCHET_STATE_DIR/<repo-id>` if set (tests), else
-/// `$XDG_STATE_HOME/ratchet/<repo-id>`, else
-/// `~/.local/state/ratchet/<repo-id>`. Not created.
+/// `$XDG_STATE_HOME/ratchet/<repo-id>`, else on Windows
+/// `%LOCALAPPDATA%/ratchet/<repo-id>` (falling back to `<home>/.local/state/ratchet/<repo-id>`),
+/// else `~/.local/state/ratchet/<repo-id>`. Not created.
 pub fn state_dir(root: &Path) -> PathBuf {
     let id = repo_id(root);
     if let Some(dir) = env_path("RATCHET_STATE_DIR") {
@@ -66,8 +104,21 @@ pub fn state_dir(root: &Path) -> PathBuf {
     if let Some(dir) = env_path("XDG_STATE_HOME").filter(|d| d.is_absolute()) {
         return dir.join("ratchet").join(id);
     }
-    let home = env_path("HOME").unwrap_or_else(|| PathBuf::from("/"));
-    home.join(".local").join("state").join("ratchet").join(id)
+    #[cfg(windows)]
+    {
+        if let Some(dir) = env_path("LOCALAPPDATA").filter(|d| d.is_absolute()) {
+            return dir.join("ratchet").join(id);
+        }
+        if let Some(home) = home_dir() {
+            return home.join(".local").join("state").join("ratchet").join(id);
+        }
+        std::env::temp_dir().join("ratchet-state").join(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        home.join(".local").join("state").join("ratchet").join(id)
+    }
 }
 
 /// `<root>/.ratchet/checks.yaml`.
@@ -270,6 +321,13 @@ fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Canonicalizes `root` once (falling back to lexical normalization) so callers
+/// that check many paths against the same repo root avoid calling
+/// `std::fs::canonicalize(root)` on every path.
+pub fn canonical_root(root: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(root).ok().or_else(|| normalize(root))
+}
+
 /// Returns all repo-relative targets of a path a tool is about to write (or
 /// read): the lexical path (from `repo_relative`) plus, when symlink
 /// resolution maps the file or a directory on the way to a different path
@@ -277,6 +335,18 @@ fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
 /// Rules are evaluated against every entry, so a link to a protected file
 /// is judged as the file it points to. Hard links cannot be seen this way.
 pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String> {
+    let canon_root = canonical_root(root);
+    repo_relative_targets_with_canon(root, canon_root.as_deref(), cwd, path)
+}
+
+/// Same as [`repo_relative_targets`], reusing a pre-canonicalized `canon_root`
+/// (from [`canonical_root`]) to avoid per-call `fs::canonicalize(root)`.
+pub fn repo_relative_targets_with_canon(
+    root: &Path,
+    canon_root: Option<&Path>,
+    cwd: &Path,
+    path: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(rel) = repo_relative(root, cwd, path) {
         out.push(rel);
@@ -286,7 +356,6 @@ pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String>
     }
     let p = Path::new(path);
     let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
-    let canon_root = std::fs::canonicalize(root).ok().or_else(|| normalize(root));
     let Some(canon_root) = canon_root else {
         return out;
     };
@@ -297,7 +366,7 @@ pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String>
     let readings = [Some(abs.clone()), lexical.filter(|l| *l != abs)];
     for reading in readings.into_iter().flatten() {
         let Some(target) = resolve_write_target(&reading) else { continue };
-        let Ok(rel) = target.strip_prefix(&canon_root) else { continue };
+        let Ok(rel) = target.strip_prefix(canon_root) else { continue };
         let Some(parts) = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>() else { continue };
         if parts.is_empty() {
             continue;
@@ -518,6 +587,37 @@ mod tests {
         assert!(!is_ephemeral_binary(Path::new("/opt/homebrew/bin/ratchet")));
         assert!(!is_ephemeral_binary(Path::new("/home/u/.cargo/bin/ratchet")));
         assert!(!is_ephemeral_binary(Path::new("/home/u/.local/bin/ratchet")));
+    }
+
+    #[test]
+    fn resolve_home_dir_checks_home_userprofile_and_homedrive_homepath() {
+        let abs = |s: &str| PathBuf::from(s);
+        let root_a = if cfg!(windows) { r"C:\Users\alice" } else { "/home/alice" };
+        let root_b = if cfg!(windows) { r"C:\Users\bob" } else { "/home/bob" };
+        assert_eq!(
+            resolve_home_dir(Some(abs(root_a)), Some(abs(root_b)), None, None),
+            Some(abs(root_a))
+        );
+        // Falls back to USERPROFILE when HOME is missing or relative.
+        assert_eq!(
+            resolve_home_dir(None, Some(abs(root_b)), None, None),
+            Some(abs(root_b))
+        );
+        assert_eq!(
+            resolve_home_dir(Some(abs("relative")), Some(abs(root_b)), None, None),
+            Some(abs(root_b))
+        );
+        // Falls back to HOMEDRIVE + HOMEPATH.
+        let (drive, tail, expected) = if cfg!(windows) {
+            ("C:", r"\Users\carol", r"C:\Users\carol")
+        } else {
+            ("/", "home/carol", "/home/carol")
+        };
+        assert_eq!(
+            resolve_home_dir(None, None, Some(drive.into()), Some(tail.into())),
+            Some(abs(expected))
+        );
+        assert_eq!(resolve_home_dir(None, None, None, None), None);
     }
 
     #[cfg(unix)]

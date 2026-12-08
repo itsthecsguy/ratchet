@@ -28,15 +28,19 @@
 //! An event is registered only when a rule needs it, with the same rule as
 //! the Claude block (`settings::handlers_for`).
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use ratchet_core::types::{HookEventName, Level, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
-use crate::settings::{self, handlers_for, hook_stamp, SyncReport};
-use crate::{paths, state};
+use crate::harness::json_store::{
+    extract_binary_from_command, extract_stamp_from_command, file_has_shared_hooks, format_hook_command,
+    format_shared_command, read_json_object, remove_json_file, sync_json_file, sync_shared_json_file,
+    target_path, FileMarkers,
+};
+use crate::paths;
+use crate::settings::{handlers_for, hook_stamp, SyncReport};
 
 /// The hooks file, relative to the repo root.
 pub const HOOKS_FILE: &str = ".agents/hooks.json";
@@ -68,6 +72,14 @@ const CREATED_MARKER: &str = "agy-hooks-created";
 const DIR_CREATED_MARKER: &str = "agy-hooks-dir-created";
 const BACKUP_FILE: &str = "agy-hooks.orig";
 
+const MARKERS: FileMarkers = FileMarkers {
+    created: CREATED_MARKER,
+    dir_created: DIR_CREATED_MARKER,
+    ancestor_dir: None,
+    backup: BACKUP_FILE,
+    strip_added_version_1: false,
+};
+
 pub fn hooks_path(root: &Path) -> PathBuf {
     root.join(HOOKS_FILE)
 }
@@ -77,15 +89,12 @@ pub fn detected(root: &Path) -> bool {
     root.join(AGENTS_DIR).is_dir()
 }
 
-/// POSIX single-quoting: safe for any path under `sh -c`.
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
+/// `binary` is the local binary path, or `None` for the team-shared wrapper
+/// that resolves `ratchet` from `PATH` and exits 0 silently when it is missing.
 fn command_line_named(binary: Option<&str>, event: &str, stamp: &str) -> String {
     match binary {
-        Some(bin) => format!("{} hook {event} --harness {HARNESS_ARG} --stamp {stamp}", sh_quote(bin)),
-        None => settings::shared_hook_command(&["hook", event, "--harness", HARNESS_ARG, "--stamp", stamp]),
+        Some(bin) => format_hook_command(bin, event, HARNESS_ARG, stamp),
+        None => format_shared_command(event, HARNESS_ARG, stamp),
     }
 }
 
@@ -93,7 +102,28 @@ fn command_line(binary: Option<&str>, event: HookEventName, stamp: &str) -> Stri
     command_line_named(binary, event.as_str(), stamp)
 }
 
-fn hooks_entry_inner(plan: &Plan, binary: Option<&str>, stamp: &str) -> Option<(Value, usize)> {
+/// Pure: the value of the `ratchet` key for `plan`, or `None` when no rule
+/// needs a hook. Returns the entry and its handler count.
+///
+/// Registers a `PostInvocation` hook whenever `plan` has at least one supported
+/// `Level::Warn` rule so Antigravity can deliver queued warning messages via
+/// `injectSteps` `user_markdown`.
+pub fn hooks_entry(plan: &Plan, binary: &str, stamp: &str) -> Option<(Value, usize)> {
+    hooks_entry_inner(plan, Some(binary), stamp, false)
+}
+
+/// Pure: the team-shared value of the `ratchet` key (graceful missing-binary
+/// wrapper) for `plan`, or `None` when no rule needs a hook.
+pub fn shared_hooks_entry(plan: &Plan, stamp: &str) -> Option<(Value, usize)> {
+    hooks_entry_inner(plan, None, stamp, false)
+}
+
+fn hooks_entry_inner(
+    plan: &Plan,
+    binary: Option<&str>,
+    stamp: &str,
+    force_session_start: bool,
+) -> Option<(Value, usize)> {
     let specs = handlers_for(plan);
     let has = |event: HookEventName, tools: &[&str]| {
         specs.iter().any(|h| {
@@ -112,7 +142,7 @@ fn hooks_entry_inner(plan: &Plan, binary: Option<&str>, stamp: &str) -> Option<(
 
     let mut entry = Map::new();
     let mut count = 0usize;
-    if has(HookEventName::SessionStart, &[]) {
+    if force_session_start || has(HookEventName::SessionStart, &[]) {
         entry.insert("SessionStart".into(), flat(HookEventName::SessionStart, START_TIMEOUT_SECS));
         count += 1;
     }
@@ -153,22 +183,6 @@ fn hooks_entry_inner(plan: &Plan, binary: Option<&str>, stamp: &str) -> Option<(
     (count > 0).then(|| (Value::Object(entry), count))
 }
 
-/// Pure: the value of the `ratchet` key for `plan`, or `None` when no rule
-/// needs a hook. Returns the entry and its handler count.
-///
-/// Registers a `PostInvocation` hook whenever `plan` has at least one supported
-/// `Level::Warn` rule so Antigravity can deliver queued warning messages via
-/// `injectSteps` `user_markdown`.
-pub fn hooks_entry(plan: &Plan, binary: &str, stamp: &str) -> Option<(Value, usize)> {
-    hooks_entry_inner(plan, Some(binary), stamp)
-}
-
-/// Pure: the team-shared value of the `ratchet` key (graceful missing-binary
-/// wrapper) for `plan`, or `None` when no rule needs a hook.
-pub fn shared_hooks_entry(plan: &Plan, stamp: &str) -> Option<(Value, usize)> {
-    hooks_entry_inner(plan, None, stamp)
-}
-
 /// Pure: `doc` with the `ratchet` key set to `entry` (kept in place when it
 /// already exists, appended otherwise) or removed for `None`.
 pub fn apply_entry(doc: &Value, entry: Option<Value>) -> Value {
@@ -204,11 +218,7 @@ fn collect_commands<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 pub fn find_stamp(doc: &Value) -> Option<String> {
     let mut commands = Vec::new();
     collect_commands(doc.get(HOOK_NAME)?, &mut commands);
-    commands.iter().find_map(|c| {
-        let mut words = c.split_whitespace();
-        words.find(|w| *w == "--stamp")?;
-        words.next().map(str::to_owned)
-    })
+    commands.iter().find_map(|c| extract_stamp_from_command(c))
 }
 
 /// Pure: the binary named by each handler under the `ratchet` key (the
@@ -221,52 +231,38 @@ pub fn find_binaries(doc: &Value) -> Vec<String> {
     }
     let mut out: Vec<String> = commands
         .iter()
-        .filter(|c| !settings::is_shared_hook_command(c))
-        .filter_map(|c| match c.strip_prefix('\'') {
-            Some(rest) => rest.split_once("' hook ").map(|(bin, _)| bin.replace("'\\''", "'")),
-            None => c.split_whitespace().next().map(str::to_owned),
-        })
+        .filter_map(|c| extract_binary_from_command(c))
         .collect();
-    out.sort();
+    out.sort_unstable();
     out.dedup();
     out
 }
 
-/// Pure: true when any command under the `ratchet` key uses the team-shared
-/// missing-binary wrapper.
-pub fn entry_has_shared_hooks(doc: &Value) -> bool {
-    let Some(entry) = doc.get(HOOK_NAME) else { return false };
-    let mut commands = Vec::new();
-    collect_commands(entry, &mut commands);
-    commands.iter().any(|c| settings::is_shared_hook_command(c))
-}
-
 fn target(root: &Path) -> PathBuf {
-    let path = hooks_path(root);
-    path.canonicalize().unwrap_or(path)
+    target_path(hooks_path(root))
 }
 
-fn read_doc(path: &Path) -> Result<Option<(String, Value)>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let value = if text.trim().is_empty() {
-        Value::Object(Map::new())
-    } else {
-        serde_json::from_str(&text).with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?
-    };
-    if !value.is_object() {
-        bail!("{} is not a JSON object; fix or remove it", path.display());
-    }
-    Ok(Some((text, value)))
-}
-
-fn render(value: &Value) -> Result<String> {
-    let mut text = serde_json::to_string_pretty(value)?;
-    text.push('\n');
-    Ok(text)
+fn sync_inner(
+    root: &Path,
+    plan: &Plan,
+    binary: &Path,
+    state_dir: &Path,
+    force_session_start: bool,
+) -> Result<SyncReport> {
+    let stamp = hook_stamp(plan);
+    let bin = binary.to_string_lossy();
+    let entry = hooks_entry_inner(plan, Some(&bin), &stamp, force_session_start);
+    let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
+    let entry_val = entry.map(|(v, _)| v);
+    sync_json_file(
+        root,
+        HOOKS_FILE,
+        state_dir,
+        &MARKERS,
+        stamp,
+        |old| (apply_entry(old, entry_val), handlers, handlers),
+        |v| v.get(HOOK_NAME).is_none(),
+    )
 }
 
 /// Writes the `ratchet` key for `plan` into `<root>/.agents/hooks.json`
@@ -280,135 +276,47 @@ pub fn sync_hooks(root: &Path, plan: &Plan, binary: &Path) -> Result<SyncReport>
 /// [`sync_hooks`] with the state directory given by the caller instead of
 /// taken from the environment (the model-test sandbox).
 pub fn sync_hooks_in(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) -> Result<SyncReport> {
-    let path = target(root);
-    let existing = read_doc(&path)?;
-    let stamp = hook_stamp(plan);
-    let entry = hooks_entry(plan, &binary.to_string_lossy(), &stamp);
-    let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
-    let (old_text, old_value) = match &existing {
-        Some((t, v)) => (Some(t.as_str()), v.clone()),
-        None => (None, Value::Object(Map::new())),
-    };
-    let new_value = apply_entry(&old_value, entry.map(|(v, _)| v));
-    let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
-    if new_value == old_value && existing.is_some() {
-        return Ok(report);
-    }
-    let dir = state_dir.to_path_buf();
-    match &existing {
-        None => {
-            if handlers == 0 {
-                return Ok(report);
-            }
-            let parent_missing = path.parent().is_some_and(|p| !p.exists());
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-            }
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(CREATED_MARKER), b"");
-                if parent_missing {
-                    let _ = std::fs::write(dir.join(DIR_CREATED_MARKER), b"");
-                }
-            }
-        }
-        // No `ratchet` key yet: these are the user's own bytes.
-        Some((text, value)) if value.get(HOOK_NAME).is_none() => {
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(BACKUP_FILE), text.as_bytes());
-            }
-        }
-        Some(_) => {}
-    }
-    let new_text = render(&new_value)?;
-    if old_text != Some(new_text.as_str()) {
-        state::write_atomic(&path, new_text.as_bytes())?;
-        report.changed = true;
-    }
-    Ok(report)
+    sync_inner(root, plan, binary, state_dir, false)
+}
+
+/// [`sync_hooks_in`] guaranteeing a synchronous `SessionStart` hook (for
+/// model-test sandbox verification).
+pub fn sync_for_sandbox(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) -> Result<SyncReport> {
+    sync_inner(root, plan, binary, state_dir, true)
 }
 
 /// Writes team-shared Antigravity hooks (with graceful missing-binary fallback)
 /// into `<root>/.agents/hooks.json` without touching local state markers or
-/// `.git/info/exclude`.
+/// `.git/info/exclude`. Foreign top-level keys are preserved.
 pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
-    let path = target(root);
-    let existing = read_doc(&path)?;
     let stamp = hook_stamp(plan);
     let entry = shared_hooks_entry(plan, &stamp);
     let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
-    let (old_text, old_value) = match &existing {
-        Some((t, v)) => (Some(t.as_str()), v.clone()),
-        None => (None, Value::Object(Map::new())),
-    };
-    let new_value = apply_entry(&old_value, entry.map(|(v, _)| v));
-    let mut report = SyncReport { changed: false, handlers, sync_handlers: handlers, stamp };
-    if new_value == old_value && existing.is_some() {
-        return Ok(report);
-    }
-    if existing.is_none() && handlers == 0 {
-        return Ok(report);
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let new_text = render(&new_value)?;
-    if old_text != Some(new_text.as_str()) {
-        state::write_atomic(&path, new_text.as_bytes())?;
-        report.changed = true;
-    }
-    Ok(report)
+    let entry_val = entry.map(|(v, _)| v);
+    sync_shared_json_file(root, HOOKS_FILE, stamp, |old| (apply_entry(old, entry_val), handlers, handlers))
 }
 
 /// True when `<root>/.agents/hooks.json` currently has team-shared Ratchet hooks.
 pub fn has_shared_hooks(root: &Path) -> bool {
-    read_doc(&target(root)).ok().flatten().is_some_and(|(_, v)| entry_has_shared_hooks(&v))
+    file_has_shared_hooks(&hooks_path(root))
 }
 
 /// Removes the `ratchet` key (`ratchet off`, `uninstall`). Deletes the file
 /// (and `.agents/`) only when Ratchet created it and nothing else is left.
 /// Returns whether anything changed.
 pub fn remove_hooks(root: &Path) -> Result<bool> {
-    let path = target(root);
-    let Some((old_text, old_value)) = read_doc(&path)? else { return Ok(false) };
-    if old_value.get(HOOK_NAME).is_none() {
-        return Ok(false);
-    }
-    let new_value = apply_entry(&old_value, None);
-    let dir = paths::state_dir(root);
-    let marker = dir.join(CREATED_MARKER);
-    if new_value.as_object().is_some_and(Map::is_empty) && marker.exists() {
-        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        let _ = std::fs::remove_file(&marker);
-        let dir_marker = dir.join(DIR_CREATED_MARKER);
-        if dir_marker.exists() {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::remove_dir(parent); // only when empty
-            }
-            let _ = std::fs::remove_file(&dir_marker);
-        }
-        return Ok(true);
-    }
-    // What is left is what the user had: put the original bytes back.
-    let backup = dir.join(BACKUP_FILE);
-    if let Ok(original) = std::fs::read_to_string(&backup) {
-        let original_value = if original.trim().is_empty() {
-            Some(Value::Object(Map::new()))
+    remove_hooks_in(root, &paths::state_dir(root))
+}
+
+/// [`remove_hooks`] with an explicit state directory.
+pub fn remove_hooks_in(root: &Path, state_dir: &Path) -> Result<bool> {
+    remove_json_file(root, HOOKS_FILE, state_dir, &MARKERS, |old| {
+        if old.get(HOOK_NAME).is_none() {
+            old.clone()
         } else {
-            serde_json::from_str::<Value>(&original).ok()
-        };
-        if original_value.as_ref() == Some(&new_value) {
-            if original != old_text {
-                state::write_atomic(&path, original.as_bytes())?;
-            }
-            let _ = std::fs::remove_file(&backup);
-            return Ok(true);
+            apply_entry(old, None)
         }
-    }
-    let new_text = render(&new_value)?;
-    if new_text != old_text {
-        state::write_atomic(&path, new_text.as_bytes())?;
-    }
-    Ok(true)
+    })
 }
 
 /// Ratchet created the hooks file (it did not exist before the first sync),
@@ -419,12 +327,12 @@ pub fn created_by_ratchet(root: &Path) -> bool {
 
 /// The stamp currently in the hooks file, if the `ratchet` key is present.
 pub fn installed_stamp(root: &Path) -> Result<Option<String>> {
-    Ok(read_doc(&target(root))?.and_then(|(_, v)| find_stamp(&v)))
+    Ok(read_json_object(&target(root))?.and_then(|(_, v)| find_stamp(&v)))
 }
 
 /// The binaries the installed handlers name (for `ratchet doctor`).
 pub fn installed_binaries(root: &Path) -> Vec<String> {
-    read_doc(&target(root)).ok().flatten().map(|(_, v)| find_binaries(&v)).unwrap_or_default()
+    read_json_object(&target(root)).ok().flatten().map(|(_, v)| find_binaries(&v)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -478,7 +386,8 @@ mod tests {
         let (entry, count) =
             hooks_entry(&plan(&[&ACTION.replace("LEVEL", "enforce"), WRITE, FRESH]), "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 5);
-        let cmd = |event: &str| format!("'/abs/ratchet' hook {event} --harness antigravity --stamp 0123456789abcdef");
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
+        let cmd = |event: &str| format!("{bin} hook {event} --harness antigravity --stamp 0123456789abcdef");
         assert_eq!(
             entry,
             json!({
@@ -534,7 +443,12 @@ mod tests {
     fn a_path_with_spaces_or_quotes_is_quoted_for_sh() {
         let (entry, _) = hooks_entry(&plan(&[&ACTION.replace("LEVEL", "warn")]), "/home/o'neil/my bin/ratchet", "s").unwrap();
         let command = entry["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(command, "'/home/o'\\''neil/my bin/ratchet' hook PreToolUse --harness antigravity --stamp s");
+        let expected = if cfg!(windows) {
+            "\"/home/o'neil/my bin/ratchet\" hook PreToolUse --harness antigravity --stamp s"
+        } else {
+            "'/home/o'\\''neil/my bin/ratchet' hook PreToolUse --harness antigravity --stamp s"
+        };
+        assert_eq!(command, expected);
         assert_eq!(find_binaries(&json!({ "ratchet": entry })), vec!["/home/o'neil/my bin/ratchet".to_owned()]);
     }
 
@@ -617,9 +531,10 @@ mod tests {
         let (entry, count) = hooks_entry(&p_warn, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count, 2);
         assert_eq!(events(&entry), ["PreToolUse", "PostInvocation"]);
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
         assert_eq!(
             entry["PostInvocation"],
-            json!([{ "command": "'/abs/ratchet' hook PostInvocation --harness antigravity --stamp 0123456789abcdef", "timeout": 5 }])
+            json!([{ "command": format!("{bin} hook PostInvocation --harness antigravity --stamp 0123456789abcdef"), "timeout": 5 }])
         );
 
         let p_enforce = plan(&[&ACTION.replace("LEVEL", "enforce")]);
@@ -649,7 +564,7 @@ mod tests {
         let mut cmds = Vec::new();
         collect_commands(&doc[HOOK_NAME], &mut cmds);
         assert_eq!(cmds.len(), 6);
-        assert!(cmds.iter().all(|c| settings::is_shared_hook_command(c)), "{cmds:?}");
+        assert!(cmds.iter().all(|c| crate::settings::is_shared_hook_command(c)), "{cmds:?}");
 
         let rep2 = sync_shared(&root, &p).unwrap();
         assert!(!rep2.changed, "second shared sync must be idempotent");

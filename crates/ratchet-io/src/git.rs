@@ -431,7 +431,7 @@ fn parse_ls_files_z(stdout: &[u8]) -> Vec<String> {
         .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
         .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
         .collect();
-    untracked.sort();
+    untracked.sort_unstable();
     untracked.dedup();
     untracked
 }
@@ -719,7 +719,7 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
         untracked_files.extend(parse_ls_files_z(&expanded.stdout));
     }
 
-    untracked_files.sort();
+    untracked_files.sort_unstable();
     untracked_files.dedup();
     Ok(untracked_files)
 }
@@ -797,7 +797,7 @@ pub fn session_changes(
         }
     }
 
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
 }
 
@@ -815,7 +815,7 @@ pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> 
         bail!("git diff {base} {head}: exit {:?}", diff.code);
     }
     let mut files = parse_diff(&diff.stdout);
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files })
 }
 
@@ -834,7 +834,7 @@ pub fn staged_changes(root: &Path, deadline: Instant) -> Result<ChangeSet> {
         bail!("git diff --cached: exit {:?}", diff.code);
     }
     let mut files = parse_diff(&diff.stdout);
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
 }
 
@@ -1053,7 +1053,7 @@ pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> R
         let Ok(size) = size.parse::<u64>() else { continue };
         files.push(TreeFile { path: path.to_owned(), size, symlink: mode == "120000" });
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 

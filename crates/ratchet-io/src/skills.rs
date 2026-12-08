@@ -741,13 +741,13 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     }
     walk_nested_root(root, &mut out, &mut stamps);
 
-    out.files.sort();
+    out.files.sort_unstable();
     out.files.dedup();
-    out.dirs.sort();
+    out.dirs.sort_unstable();
     out.dirs.dedup();
-    out.absent.sort();
+    out.absent.sort_unstable();
     out.absent.dedup();
-    out.skipped.sort();
+    out.skipped.sort_unstable();
     out.skipped.dedup();
     Ok(out)
 }

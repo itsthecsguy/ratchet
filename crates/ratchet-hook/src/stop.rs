@@ -1,0 +1,440 @@
+//! Lifecycle handlers: `session_start`, `post_tool_use`,
+//! `post_tool_use_failure`, and `stop`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ratchet_core::stop::{decide_stop_with_retries, StopContext};
+use ratchet_core::types::{
+    EventKind, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
+    PostToolUseInput, SessionEntry, SessionRecord, SessionStartInput, SessionState, StopInput,
+    StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
+};
+use ratchet_core::{artifact, freshness, render};
+use ratchet_io::{git, state};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::cmd_runner::evaluate_artifact_commands;
+use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output, Ctx};
+
+/// Source of a `PostToolUse` response payload.
+pub(crate) enum PostResponse<'a> {
+    /// Claude path: unparsed `RawValue` JSON slice (deserialized lazily).
+    Raw(Option<&'a serde_json::value::RawValue>),
+    /// Non-Claude adapter path: already-parsed `Value` (never re-serialized).
+    Value(Option<&'a Value>),
+}
+
+/// The session record, writing a late one (hooks installed mid-session)
+/// when the session file has none. Returns `(record, just_read_head)` so
+/// `stop()` does not call `git::head` a second time.
+fn ensure_record(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    session: &mut SessionState,
+) -> anyhow::Result<(SessionRecord, bool)> {
+    if let Some(record) = &session.record {
+        return Ok((record.clone(), false));
+    }
+    let record = SessionRecord {
+        session_id: session_id.to_owned(),
+        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        started_at: state::now_secs(),
+        started_at_ms: state::now_millis(),
+        late: true,
+    };
+    state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record.clone()))?;
+    session.record = Some(record.clone());
+    Ok((record, true))
+}
+
+/// Records the session base (`git rev-parse HEAD`, one child) as a
+/// `SessionEntry::Base` unless the session file already has one (resume,
+/// compact). Prints nothing, except a pending once-per-session user line.
+pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result<HookOutput> {
+    let session_id = &input.session_id;
+    if state::load_session(ctx.state_dir, session_id)?.record.is_some() {
+        return Ok(user_output(ctx, session_id, Vec::new()));
+    }
+    arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::SessionStart, ctx.harness, ctx.started());
+    // The clock is read before git runs: a file saved while this handler
+    // works belongs to the session.
+    let (started_at, started_at_ms) = (state::now_secs(), state::now_millis());
+    let record = SessionRecord {
+        session_id: session_id.clone(),
+        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        started_at,
+        started_at_ms,
+        late: false,
+    };
+    state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record))?;
+    Ok(user_output(ctx, session_id, Vec::new()))
+}
+
+/// Full Bash `tool_response`, deserialized ONLY for masked test runs.
+#[derive(Debug, Default, Deserialize)]
+struct BashToolResponse {
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    interrupted: bool,
+}
+
+/// Zero-alloc `interrupted` extractor for unmasked test runs (skips `stdout`/`stderr`).
+#[derive(Debug, Default, Deserialize)]
+struct BashInterruptedOnly {
+    #[serde(default)]
+    interrupted: bool,
+}
+
+/// Evidence for one finished Bash call, when it ran a test command of a
+/// freshness rule. `tool_response` is inspected lazily ONLY when
+/// `classify_test_run` matches (and `stdout`/`stderr` are read ONLY when
+/// `run.masked` is true).
+pub(crate) fn record_evidence(
+    ctx: &Ctx<'_>,
+    event: HookEventName,
+    session_id: &str,
+    tool_name: &str,
+    tool_input: &HookToolInput,
+    response: PostResponse<'_>,
+    failure: bool,
+) -> anyhow::Result<HookOutput> {
+    let ToolCall::Bash { command } = ToolCall::from_hook_input(tool_name, tool_input) else {
+        return Ok(HookOutput::silent());
+    };
+    // A background launch reports success before the command has finished.
+    if tool_input.run_in_background == Some(true) {
+        return Ok(HookOutput::silent());
+    }
+    // Fast pre-parse filter: avoid shell parsing and response parsing unless
+    // the command could match at least one freshness rule.
+    if !freshness::could_match_any_freshness_command(ctx.plan, &command) {
+        return Ok(HookOutput::silent());
+    }
+    let families: Vec<String> = ctx
+        .plan
+        .rules_of(Kind::Freshness)
+        .filter_map(|r| r.freshness())
+        .flat_map(|f| f.commands.iter().cloned())
+        .collect();
+    if families.is_empty() {
+        return Ok(HookOutput::silent());
+    }
+    let commands = ratchet_shell::parse(&command);
+    let Some(primary_run) = freshness::classify_test_run(&commands, &families) else {
+        return Ok(HookOutput::silent());
+    };
+
+    // About to spawn git: arm the deferred watchdog now.
+    arm_watchdog_if_needed(ctx.arm_watchdog(), event, ctx.harness, ctx.started());
+
+    let needs_streams = !failure
+        && (primary_run.masked
+            || ctx.plan.rules_of(Kind::Freshness).any(|r| {
+                r.freshness()
+                    .and_then(|spec| freshness::classify_test_run(&commands, &spec.commands))
+                    .is_some_and(|run| run.masked && !run.may_not_run)
+            }));
+
+    let (success, stdout, stderr) = if failure {
+        (false, String::new(), String::new())
+    } else if needs_streams {
+        match response {
+            PostResponse::Raw(raw_response) => {
+                let parsed = raw_response
+                    .and_then(|raw| serde_json::from_str::<BashToolResponse>(raw.get()).ok())
+                    .unwrap_or_default();
+                (!parsed.interrupted, parsed.stdout, parsed.stderr)
+            }
+            PostResponse::Value(Some(val)) => {
+                let interrupted = val.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
+                let out = val.get("stdout").and_then(Value::as_str).unwrap_or("").to_owned();
+                let err = val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned();
+                (!interrupted, out, err)
+            }
+            PostResponse::Value(None) => (true, String::new(), String::new()),
+        }
+    } else {
+        // Unmasked test run: skip stdout/stderr zero-alloc; only check `interrupted`.
+        let interrupted = match response {
+            PostResponse::Raw(raw_response) => raw_response
+                .and_then(|raw| serde_json::from_str::<BashInterruptedOnly>(raw.get()).ok())
+                .is_some_and(|r| r.interrupted),
+            PostResponse::Value(Some(val)) => {
+                val.get("interrupted").and_then(Value::as_bool).unwrap_or(false)
+            }
+            PostResponse::Value(None) => false,
+        };
+        (!interrupted, String::new(), String::new())
+    };
+    let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
+    let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
+
+    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let (record, _) = ensure_record(ctx, session_id, &mut session)?;
+    let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
+    if let Some(evidence) =
+        freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    {
+        state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
+    }
+    Ok(HookOutput::silent())
+}
+
+/// Evidence after a successful Bash call: when the command contains a test
+/// command of a freshness rule, appends one `SessionEntry::Evidence`
+/// (`success: true`; for a piped or masked run, what `tool_response.stdout`
+/// and `stderr` show). Never blocks, prints nothing.
+pub fn post_tool_use(ctx: &Ctx<'_>, input: &PostToolUseInput) -> anyhow::Result<HookOutput> {
+    record_evidence(
+        ctx,
+        HookEventName::PostToolUse,
+        &input.session_id,
+        &input.tool_name,
+        &input.tool_input,
+        PostResponse::Raw(input.tool_response.as_deref()),
+        false,
+    )
+}
+
+/// Evidence after a failed Bash call (`success: false`). Never blocks,
+/// prints nothing.
+pub fn post_tool_use_failure(
+    ctx: &Ctx<'_>,
+    input: &PostToolUseFailureInput,
+) -> anyhow::Result<HookOutput> {
+    record_evidence(
+        ctx,
+        HookEventName::PostToolUseFailure,
+        &input.session_id,
+        &input.tool_name,
+        &input.tool_input,
+        PostResponse::Raw(None),
+        true,
+    )
+}
+
+/// One deferral line per session and reason; the event is recorded with it.
+fn defer_once(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    session: &SessionState,
+    reason_key: &str,
+    what: &str,
+    reason: &str,
+    lines: &mut Vec<String>,
+) {
+    let key = format!("deferral:{reason_key}");
+    if session.warned.contains(&key) {
+        return;
+    }
+    if ctx.quiet {
+        // The line cannot be shown from here; a later sync handler shows
+        // (and records) it. The event is logged once all the same.
+        let logged = format!("deferral-logged:{reason_key}");
+        if !session.warned.contains(&logged)
+            && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
+        {
+            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
+        }
+        return;
+    }
+    if !session.warned.contains(&format!("deferral-logged:{reason_key}")) {
+        log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
+    }
+    if state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key }).is_ok() {
+        lines.push(render::render_deferral_line(what, reason));
+    }
+}
+
+/// The finish check: ensures a session record (writing a late one if
+/// missing), computes the session changes, skips when the digest equals the
+/// last Stop's and nothing blocked, evaluates artifact and freshness rules,
+/// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
+/// (plus `Warned` entries), and returns the block (exit 2, stderr), the
+/// user lines (`systemMessage`), or silence. More than
+/// `MAX_CHANGED_FILES_AT_STOP` changed files: deferred with one line.
+pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
+    arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::Stop, ctx.harness, ctx.started());
+    let session_id = &input.session_id;
+    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
+    let mut lines: Vec<String> = Vec::new();
+
+    // Re-baseline when the session base is no longer in HEAD's history
+    // (rebase, reset, branch switch): the agent is not blamed for that
+    // range, which pre-push and CI still check.
+    // TODO(slice): also re-baseline when the range contains a commit that
+    // is already on a remote-tracking ref (a pull).
+    let mut base = record.base.clone();
+    if !base.is_empty() && !just_read_head {
+        let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
+        if !head.is_empty() && base != head && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)? {
+            state::append_session(
+                ctx.state_dir,
+                session_id,
+                &SessionEntry::Rebase { base: head.clone(), ts: state::now_secs() },
+            )?;
+            base = head;
+            defer_once(
+                ctx,
+                session_id,
+                &session,
+                "rebase",
+                "commits before the branch moved",
+                "the session base is no longer in the history",
+                &mut lines,
+            );
+        }
+    }
+
+    let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
+    if changes.files.len() > ratchet_core::types::MAX_CHANGED_FILES_AT_STOP {
+        defer_once(
+            ctx,
+            session_id,
+            &session,
+            "too-many-files",
+            "the finish check",
+            &format!("more than {} changed files", ratchet_core::types::MAX_CHANGED_FILES_AT_STOP),
+            &mut lines,
+        );
+        return Ok(user_output(ctx, session_id, lines));
+    }
+
+    let digest = freshness::scope_digest(&changes, &[], &[]);
+    let same_digest = session.last_stop_digest() == Some(digest.as_str());
+    if same_digest {
+        // Nothing changed since the last Stop. If that Stop left nothing
+        // open (no warn or enforce finding), its result stands.
+        let open = session.stops.last().is_some_and(|last| {
+            last.blocked
+                || last.rule_ids.iter().any(|id| ctx.plan.rule(id).is_some_and(|r| r.level != Level::Shadow))
+        });
+        if !open {
+            return Ok(user_output(ctx, session_id, lines));
+        }
+    }
+
+    let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
+    findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
+    findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
+    ratchet_core::types::sort_findings(&mut findings);
+
+    // The block key of a rule comes from the changes in ITS scope: an edit
+    // to README.md must not make an old tests-fresh finding block again.
+    let mut rule_digests: BTreeMap<String, String> = BTreeMap::new();
+    for finding in findings.iter().filter(|f| f.level == Level::Enforce) {
+        if rule_digests.contains_key(&finding.rule_id) {
+            continue;
+        }
+        let Some(rule) = ctx.plan.rule(&finding.rule_id) else { continue };
+        let scoped = match rule.freshness() {
+            Some(spec) => freshness::scope_digest(&changes, &spec.changed, &[]),
+            None => freshness::scope_digest(&changes, &rule.scope.paths, &rule.scope.exclude),
+        };
+        rule_digests.insert(finding.rule_id.clone(), scoped);
+    }
+
+    // Count how many times each `(rule, scope_digest)` key has already blocked
+    // in this session, and detect freshness keys that recorded new failing test
+    // evidence since the last stop so we block up to `MAX_BLOCKS_PER_KEY` times
+    // instead of letting the agent finish red on the 2nd stop.
+    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in session.stops.iter().filter(|s| s.blocked) {
+        for key in &s.block_keys {
+            *block_counts.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut retry_keys: BTreeSet<String> = BTreeSet::new();
+    let mut fail_evidence_markers: Vec<String> = Vec::new();
+    if !ctx.quiet {
+        for finding in findings.iter().filter(|f| f.level == Level::Enforce && f.kind == Kind::Freshness) {
+            let scoped = rule_digests.get(&finding.rule_id).map(String::as_str).unwrap_or(digest.as_str());
+            let key = format!("{}@{scoped}", finding.rule_id);
+            let latest_for_scope = session
+                .evidence
+                .iter()
+                .rev()
+                .find(|e| e.digests.get(&finding.rule_id).map(String::as_str) == Some(scoped));
+            if latest_for_scope.is_some_and(|e| !e.success) {
+                let fail_count = session
+                    .evidence
+                    .iter()
+                    .filter(|e| !e.success && e.digests.get(&finding.rule_id).map(String::as_str) == Some(scoped))
+                    .count();
+                let marker = format!("stop-fail-evidence:{key}:{fail_count}");
+                if !session.warned.contains(&marker) {
+                    retry_keys.insert(key);
+                    fail_evidence_markers.push(marker);
+                }
+            }
+        }
+    }
+
+    let mut decision = decide_stop_with_retries(
+        &findings,
+        &StopContext {
+            // An async handler cannot block; it only observes.
+            stop_hook_active: input.stop_hook_active || ctx.quiet,
+            digest: &digest,
+            rule_digests: &rule_digests,
+            blocked_keys: &session.blocked_keys,
+            warned: &session.warned,
+            last_assistant_message: input.last_assistant_message.as_deref(),
+        },
+        &block_counts,
+        &retry_keys,
+    );
+    let blocked = matches!(decision.outcome, StopOutcome::Block { .. });
+
+    // Hits are recorded once per digest, plus the findings of a block.
+    for finding in &findings {
+        if !same_digest || (blocked && finding.level == Level::Enforce) {
+            log_finding(ctx, session_id, HookEventName::Stop, finding);
+        }
+    }
+
+    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).collect();
+    // The record carries the block key. If it cannot be written, the same
+    // findings could block again, so the error fails open instead.
+    state::append_session(
+        ctx.state_dir,
+        session_id,
+        &SessionEntry::Stop(StopRecord {
+            ts: state::now_secs(),
+            digest: digest.clone(),
+            rule_ids: rule_ids.into_iter().collect(),
+            blocked,
+            block_key: decision.block_key.clone(),
+            block_keys: decision.block_keys.clone(),
+        }),
+    )?;
+    if blocked {
+        for marker in fail_evidence_markers {
+            let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: marker });
+        }
+    }
+    if ctx.quiet {
+        // Nothing is shown from an async handler, so nothing is used up.
+        decision.newly_warned.clear();
+        decision.user_lines.clear();
+    }
+    state::note_healthy(ctx.state_dir, &state::load_overrides(ctx.state_dir));
+
+    match decision.outcome {
+        // A block goes to the model on stderr; user lines cannot ride along,
+        // so warn lines are not marked as shown and come back next time.
+        StopOutcome::Block { message } => Ok(HookOutput::stop_block(&render::truncate_bytes(&message, STOP_MAX_BYTES))),
+        StopOutcome::Allow => {
+            for id in &decision.newly_warned {
+                let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.clone() });
+            }
+            lines.extend(decision.user_lines);
+            Ok(user_output(ctx, session_id, lines))
+        }
+    }
+}

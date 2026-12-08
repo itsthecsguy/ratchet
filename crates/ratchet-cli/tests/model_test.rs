@@ -20,6 +20,7 @@
 //! - an agent that exits 1, and one that sleeps past `--timeout 1`: error;
 //! - `--json` parses as `ratchet_modeltest::Report` with `version: 1`;
 //! - `--keep` leaves the sandbox; without it the temp directory is gone.
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -44,7 +44,7 @@ fn git(dir: &Path, args: &[&str]) {
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2932,7 +2932,11 @@ checks:
 
     // Corrupt JSON payload containing `"cwd"` fails CLOSED when `fail_closed: true`
     // and fails OPEN when `fail_closed: false` or shadow-only.
-    let corrupt_fc = format!(r#"{{"cwd":"{}", "broken": "#, fc_dir.display());
+    let corrupt_json = |dir: &std::path::Path| {
+        let cwd_json = serde_json::to_string(&dir.display().to_string()).unwrap();
+        format!(r#"{{"cwd":{cwd_json}, "broken": "#)
+    };
+    let corrupt_fc = corrupt_json(&fc_dir);
     let pre_fc = ratchet_hook::handle(HookEventName::PreToolUse, corrupt_fc.as_bytes(), None);
     let reason = deny_reason(&pre_fc);
     assert!(reason.contains("fail-closed"), "{reason}");
@@ -2951,11 +2955,11 @@ checks:
     let cpv: Value = serde_json::from_str(&copilot_fc.stdout).unwrap();
     assert_eq!(cpv["permissionDecision"], "deny", "{cpv}");
 
-    let corrupt_open = format!(r#"{{"cwd":"{}", "broken": "#, open_dir.display());
+    let corrupt_open = corrupt_json(&open_dir);
     assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, corrupt_open.as_bytes(), None), HookOutput::silent());
     assert_eq!(ratchet_hook::handle(HookEventName::Stop, corrupt_open.as_bytes(), None), HookOutput::silent());
 
-    let corrupt_shadow = format!(r#"{{"cwd":"{}", "broken": "#, shadow_dir.display());
+    let corrupt_shadow = corrupt_json(&shadow_dir);
     assert_eq!(
         ratchet_hook::handle(HookEventName::PreToolUse, corrupt_shadow.as_bytes(), None),
         HookOutput::silent()
@@ -3261,25 +3265,32 @@ checks:
 
 #[test]
 fn gap6_pre_write_content_scan_and_stop_command_check() {
-    let yaml = r#"ratchet: 1
+    let marker_cmd = if cfg!(windows) {
+        r"if exist src\bad.marker (>&2 echo found bad marker in src & exit /b 1)"
+    } else {
+        r#"test ! -f src/bad.marker || (echo "found bad marker in src" >&2; exit 1)"#
+    };
+    let yaml = format!(
+        r#"ratchet: 1
 checks:
   - id: no-hardcoded-secret
     kind: action
-    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    from: {{ source: AGENTS.md, quote: "Never edit .env files." }}
     level: enforce
-    match: { write: ["src/**/*.ts"], content_pattern: "API_KEY\\s*=\\s*['\"]sk-" }
-    message: "Do not hardcode API keys in {{file}}."
-    tests: { match: ["src/a.ts"], no_match: ["README.md"] }
+    match: {{ write: ["src/**/*.ts"], content_pattern: "API_KEY\\s*=\\s*['\"]sk-" }}
+    message: "Do not hardcode API keys in {{{{file}}}}."
+    tests: {{ match: ["src/a.ts"], no_match: ["README.md"] }}
 
   - id: custom-lint
     kind: artifact
-    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
     level: enforce
-    scope: { paths: ["src/**/*.ts"] }
-    check: { command: { run: "test ! -f src/bad.marker || (echo 'found bad marker in src' >&2; exit 1)", timeout_secs: 5 } }
+    scope: {{ paths: ["src/**/*.ts"] }}
+    check: {{ command: {{ run: '{marker_cmd}', timeout_secs: 5 }} }}
     message: "Custom lint check failed."
-"#;
-    let dir = custom_repo("gap6-content-and-cmd", yaml);
+"#
+    );
+    let dir = custom_repo("gap6-content-and-cmd", &yaml);
     let ts_abs = dir.join("src/a.ts").to_string_lossy().into_owned();
 
     // Write with matching content is denied.
@@ -3350,16 +3361,23 @@ checks:
     assert!(blocked.contains("found bad marker in src"), "{blocked}");
 
     // 3. Large output (> 4 KiB) is bounded and never deadlocks.
-    let big_yaml = r#"ratchet: 1
+    let big_cmd = if cfg!(windows) {
+        "(for /L %i in (1,1,500) do @echo 0123456789abcdef0123456789abcdef) & exit /b 1"
+    } else {
+        r#"i=0; while [ $i -lt 500 ]; do echo "0123456789abcdef0123456789abcdef"; i=$((i+1)); done; exit 1"#
+    };
+    let big_yaml = format!(
+        r#"ratchet: 1
 checks:
   - id: big-out
     kind: artifact
-    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
     level: enforce
-    check: { command: { run: "i=0; while [ $i -lt 500 ]; do echo '0123456789abcdef0123456789abcdef'; i=$((i+1)); done; exit 1", timeout_secs: 5 } }
+    check: {{ command: {{ run: '{big_cmd}', timeout_secs: 5 }} }}
     message: "Big output command failed."
-"#;
-    let big_dir = custom_repo("gap6-big-out", big_yaml);
+"#
+    );
+    let big_dir = custom_repo("gap6-big-out", &big_yaml);
     start(&big_dir, "s-big");
     write(&big_dir, "src/a.ts", "export const a = 4;\n");
     let big_out = stop(&big_dir, "s-big");
@@ -3367,16 +3385,19 @@ checks:
     assert!(big_msg.contains("big-out") && big_msg.len() <= STOP_MAX_BYTES, "{big_msg}");
 
     // 4. Command timeout: fail-open by default, fail-closed when `fail_closed: true`.
-    let slow_open_yaml = r#"ratchet: 1
+    let sleep_cmd = if cfg!(windows) { "ping -n 6 127.0.0.1 >nul" } else { "sleep 5" };
+    let slow_open_yaml = format!(
+        r#"ratchet: 1
 checks:
   - id: slow-check
     kind: artifact
-    from: { source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
     level: enforce
-    check: { command: { run: "sleep 5", timeout_secs: 1 } }
+    check: {{ command: {{ run: '{sleep_cmd}', timeout_secs: 1 }} }}
     message: "Slow check failed."
-"#;
-    let slow_open_dir = custom_repo("gap6-slow-open", slow_open_yaml);
+"#
+    );
+    let slow_open_dir = custom_repo("gap6-slow-open", &slow_open_yaml);
     start(&slow_open_dir, "s-slow");
     write(&slow_open_dir, "src/a.ts", "export const a = 5;\n");
     let t0 = Instant::now();

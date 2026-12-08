@@ -2,7 +2,7 @@
 # Install a prebuilt Ratchet release binary from GitHub Releases.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
-#   RATCHET_VERSION=v0.1.0 sh scripts/install.sh
+#   RATCHET_VERSION=v0.1.4 sh scripts/install.sh
 #   RATCHET_INSTALL_DIR="$HOME/.local/bin" sh scripts/install.sh
 
 set -eu
@@ -60,7 +60,7 @@ else
     case "$VERSION" in
         v*) ;;
         *)
-            echo "ratchet install: could not resolve latest release tag (set RATCHET_VERSION=v0.1.0)" >&2
+            echo "ratchet install: could not resolve latest release tag (set RATCHET_VERSION=v0.1.4)" >&2
             exit 1
             ;;
     esac

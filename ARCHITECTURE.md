@@ -28,12 +28,12 @@ Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTr
 
 ## Shared types (`ratchet-core/src/types.rs`, re-exported at the crate root)
 
-- Rules: `Level {Shadow<Warn<Enforce}`, `Kind {Action, Artifact, Freshness}`, `Provenance {source, quote, line}`, `Scope {paths, exclude}`, `Rule {id, kind, level, from, scope, message, fix, spec, tests, demote_reason}`, `RuleSpec {Action(ActionSpec), Artifact(ArtifactCheck), Freshness(FreshnessSpec)}`, `ActionSpec {matcher: ActionMatch, suggest}`, `ActionMatch {program, subcommand, flags, pattern, write}`, `ArtifactCheck {Line(LineCheck{pattern}), Diff(DiffCheck{modified_or_deleted, added, existed_at}), Unsupported{check_type}}`, `FreshnessSpec {changed, commands, accept_scoped}`, `Fixtures {None, Action{matching,no_match}, Snippets{invalid,valid}, Diff(Vec<DiffFixture>), Trace(Vec<TraceFixture>)}`, `Expect`, `TraceStep {Edit, Run, Stop}`, `Plan {version, rules, source_hash}` with `rule`, `rules_of`, `max_level`, `stamp`, `with_overrides`.
+- Rules: `Level {Shadow<Warn<Ask<Enforce}`, `OpaquePolicy {Allow<Ask<Deny}`, `Kind {Action, Artifact, Freshness}`, `Provenance {source, quote, line}`, `Scope {paths, exclude}`, `Rule {id, kind, level, from, scope, message, fix, spec, tests, demote_reason, max_level, fail_closed, on_opaque, locked}`, `RuleSpec {Action(ActionSpec), Artifact(ArtifactCheck), Freshness(FreshnessSpec)}`, `ActionSpec {matcher: ActionMatch, suggest}`, `ActionMatch {program, subcommand, flags, pattern, write, read, tool, content_pattern}`, `ArtifactCheck {Line(LineCheck{pattern}), Diff(DiffCheck{modified_or_deleted, added, existed_at}), Command(CommandCheck{command, timeout_secs}), Unsupported{check_type}}`, `FreshnessSpec {changed, commands, accept_scoped}`, `Fixtures {None, Action{matching,no_match}, Snippets{invalid,valid}, Diff(Vec<DiffFixture>), Trace(Vec<TraceFixture>)}`, `Expect`, `TraceStep {Edit, Run, Stop}`, `Plan {version, rules, source_hash, replaces_personal}` with `rule`, `rules_of`, `max_level`, `stamp`, `with_overrides`.
 - Shell: `SimpleCommand {program, program_raw, args, env, text, depth, piped, status_masked, operator_after}`, `Operator`, `ToolCall {Bash, Write, Other}` with `ToolCall::from_payload`.
 - Changes: `ChangeSet {base, head, files}`, `FileChange {path, status, old_path, lines, change_hash, pre_session, binary}`, `ChangedLine {line, text}`, `FileStatus`.
 - Results: `Finding {rule_id, kind, level, message, fix, source, source_line, quote, path, line, observed, heuristic}`, `sort_findings`, `Decision {Allow, Warn{lines}, Deny{reason}}`, `StopOutcome {Allow, Block{message}}`, `StopDecision {outcome, user_lines, newly_warned, block_key, block_keys}`.
 - Hooks: `HookEventName`, `HookCommon`, `SessionStartInput`, `PreToolUseInput`, `PostToolUseInput`, `PostToolUseFailureInput`, `StopInput`, `HookEvent::parse`, `HookOutput {exit_code, stdout, stderr}` with `silent`, `deny`, `system_message`, `stop_block`, `HandlerSpec {event, matcher, if_filter, is_async, timeout_secs}`.
-- State: `SessionRecord {session_id, base, started_at, started_at_ms, late}`, `TestEvidence {ts, command, family, success, scoped, masked, piped, inferred_from_output, head, digests}` with `proves`, `StopRecord`, `SessionEntry {Base, Evidence, Stop, Warned, Rebase}`, `SessionState::from_entries`, `Event {ts, kind, session_id, surface, rule_id, detail}`, `EventKind`, `Overrides {wrong, tripped_sessions, disabled}`.
+- State: `SessionRecord {session_id, base, started_at, started_at_ms, late}`, `TestEvidence {ts, command, family, success, scoped, masked, piped, inferred_from_output, head, digests}` with `proves`, `StopRecord`, `SessionEntry {Base, Evidence, Stop, Warned, Rebase}`, `SessionState::from_entries`, `Event {ts, kind, session_id, surface, rule_id, detail, duration_ms}`, `EventKind {Violation, Ask, Warn, ShadowHit, Approved, FailOpen, Deferral, Dispute, SlowHook}`, `Overrides {wrong, tripped_sessions, disabled}`.
 - Constants: `DENY_MAX_BYTES` 600, `STOP_MAX_BYTES` 1500, `MAX_FINDINGS_PER_MESSAGE` 5, `MAX_CHECKS_BYTES`, `BREAKER_THRESHOLD` 3, `BREAKER_DISABLE_SESSIONS` 3, `MAX_CHANGED_FILES_AT_STOP` 200, `MAX_APPEND_BYTES` 4096.
 
 ## Public signatures by file
@@ -215,15 +215,15 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 
 ## checks.yaml to model mapping
 
-As in `examples/ts-service/.ratchet/checks.yaml`. `match: {program, subcommand, flags, pattern, write}` -> `ActionMatch`; `suggest` -> `ActionSpec::suggest`; `scope: {paths, exclude}` -> `Rule::scope`; `check: {line: {pattern}}`, `check: {diff: {modified_or_deleted, added, existed_at: base}}`; `check: {ast|command}` -> `ArtifactCheck::Unsupported` (skipped with a warning; `ci:` accepted and ignored); `when: {changed}` + `require: {commands, accept_scoped}` -> `FreshnessSpec` (and `scope.paths = when.changed`); `message`, optional `fix`, optional `reason` -> `demote_reason`; `tests` -> `Fixtures` by shape (`match`/`no_match`, `invalid`/`valid`, list with `base|modified|deleted|added` + `expect`, list with `trace` + `expect`).
+As in `examples/ts-service/.ratchet/checks.yaml`. `match: {program, subcommand, flags, pattern, write, read, tool, content_pattern}` -> `ActionMatch`; `suggest` -> `ActionSpec::suggest`; `scope: {paths, exclude}` -> `Rule::scope`; `check: {line: {pattern}}`, `check: {diff: {modified_or_deleted, added, existed_at: base}}`, `check: {command: ...}` (with optional `timeout_secs`) -> `ArtifactCheck::Command` (executed at Stop and in `ratchet check`); `check: {ast}` -> `ArtifactCheck::Unsupported` (skipped with a warning; `ci:` accepted and ignored); `when: {changed}` + `require: {commands, accept_scoped}` -> `FreshnessSpec` (and `scope.paths = when.changed`); `message`, optional `fix`, optional `reason` -> `demote_reason`; `tests` -> `Fixtures` by shape (`match`/`no_match`, `invalid`/`valid`, list with `base|modified|deleted|added` + `expect`, list with `trace` + `expect`).
 
 ## State on disk
 
 State directory: `$RATCHET_STATE_DIR/<repo-id>` (tests), else `$XDG_STATE_HOME/ratchet/<repo-id>`, else `~/.local/state/ratchet/<repo-id>`; `<repo-id>` = first 16 hex of SHA-256 of the canonical repo root.
 
 ```text
-events.jsonl                 one Event per line: {"ts","kind","session_id","surface","rule_id","detail"}
-                             kind: violation | warn | shadow_hit | fail_open | deferral | dispute
+events.jsonl                 one Event per line: {"ts","kind","session_id","surface","rule_id","detail","duration_ms"?}
+                             kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
@@ -355,7 +355,7 @@ Contract: `docs/SKILL-FORMAT.md`. Rules may live in ```` ```rule ```` blocks of 
 | `ratchet-core/src/skill.rs` | Shared types: `SkillFile` (headings, sections, prose lines, blocks with positions), `Block`, `Entry`, `BlockRule`, `Scenario`, `RuleOrigin`, `Diagnostic`, `Code` |
 | `ratchet-syntax/src/skill.rs` | Block extraction, shorthand to `Rule`, scenarios, level edit inside a block |
 | `ratchet-io/src/{plan,skills}.rs` | File discovery, the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
-| `ratchet-cli/src/lint.rs` | `ratchet lint`: E001 to E005, W101 to W107, `--fix [--rules]`, text and JSON output |
+| `ratchet-cli/src/lint.rs` | `ratchet lint`: E001 to E006, W101 to W108, `--fix [--rules]`, text and JSON output |
 | `ratchet-modeltest` | `ratchet test --models`: sandboxes, agent drivers, `.ratchet/models.yaml` registry, verdicts, report |
 | `ratchet-cli/tests/model_test.rs` | Runner tests with the `cmd:` driver |
 
@@ -372,4 +372,4 @@ Example: `examples/orders-service` (inline ```` ```rule ```` and ```` ```scenari
 
 ## Not yet implemented (TODO)
 
-AST rules, command-backed linter checks, async shadow observers beyond the `async` flag, external linter config importers, `ratchet baseline`, pre-push hooks, native Windows support.
+AST rules, async shadow observers beyond the `async` flag, external linter config importers, `ratchet baseline`, pre-push hooks.

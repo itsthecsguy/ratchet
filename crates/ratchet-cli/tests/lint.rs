@@ -251,7 +251,13 @@ fn explicit_files_and_directories() {
     let elsewhere = Dir::new("elsewhere");
     let absolute = dir.path.join("docs/guide.md");
     let out = lint_in(&elsewhere.path, &["--all", absolute.to_str().unwrap()]);
-    assert_eq!(headlines(&out), [format!("{}:2:1: warning[W102]: unchecked claim: \"Never two.\"", absolute.display())]);
+    assert_eq!(
+        headlines(&out),
+        [format!(
+            "{}:2:1: warning[W102]: unchecked claim: \"Never two.\"",
+            absolute.display().to_string().replace('\\', "/")
+        )]
+    );
 
     // A path that does not exist is a usage error.
     let out = dir.lint(&["nope.md"]);
