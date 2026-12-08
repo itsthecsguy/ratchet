@@ -316,3 +316,111 @@ mod links {
         assert!(!dir.path.join("AGENTS.md").symlink_metadata().unwrap().file_type().is_symlink());
     }
 }
+
+/// The lines of `stdout` between the line that stops workflow commands and
+/// the line that starts them again, and the lines outside them.
+fn guarded(stdout: &str) -> (Vec<&str>, Vec<&str>) {
+    let mut inside = Vec::new();
+    let mut outside = Vec::new();
+    let mut token: Option<&str> = None;
+    for line in stdout.lines() {
+        match token {
+            None => match line.strip_prefix("::stop-commands::") {
+                Some(t) => {
+                    assert!(t.len() > 32, "a token that cannot be guessed: {t}");
+                    token = Some(t);
+                }
+                None => outside.push(line),
+            },
+            Some(t) if line == format!("::{t}::") => token = None,
+            Some(_) => inside.push(line),
+        }
+    }
+    assert!(token.is_none(), "workflow commands are started again before the end:\n{stdout}");
+    (inside, outside)
+}
+
+const HOSTILE: &str = "# Rules\n\n- Never force push to main ##[error]forged.\n- Never commit \u{1b}[2J\u{1b}[1;1Hsecrets \u{1b}]0;title\u{7}here.\n- The parser is in `src/::error file=x.rs,line=1::forged.rs`.\n";
+
+#[test]
+fn a_report_shows_control_characters_and_a_document_keeps_them() {
+    let dir = Dir::repo("control");
+    dir.write("AGENTS.md", HOSTILE);
+    dir.commit("base");
+    let text = dir.run(&["lint", "--all"]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(!text.stdout.contains('\u{1b}') && !text.stdout.contains('\u{7}'), "{:?}", text.stdout);
+    assert!(text.stdout.contains("Never commit \\u{1b}[2J\\u{1b}[1;1Hsecrets \\u{1b}]0;title\\u{7}here."), "{}", text.stdout);
+    // Colour is still colour, and the quoted text still is not.
+    let colour = dir.run(&["--color", "always", "lint", "--all"]);
+    assert!(colour.stdout.contains("\u{1b}[1m") && colour.stdout.contains("\\u{1b}[2J"), "{:?}", colour.stdout);
+    assert!(!colour.stdout.contains("\u{1b}[2J") && !colour.stdout.contains("\u{1b}]0;"), "{:?}", colour.stdout);
+    // JSON says what the file says.
+    let json = dir.run(&["lint", "--format", "json", "--all"]);
+    let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    let messages: Vec<&str> = doc["diagnostics"].as_array().unwrap().iter().filter_map(|d| d["message"].as_str()).collect();
+    assert!(messages.iter().any(|m| m.contains("\u{1b}[2J\u{1b}[1;1Hsecrets")), "{messages:?}");
+    assert!(!json.stdout.contains("stop-commands"));
+}
+
+#[test]
+fn a_lint_report_in_actions_is_kept_apart_from_workflow_commands() {
+    let dir = Dir::repo("commands-lint");
+    dir.write("src/a.rs", "");
+    dir.write("AGENTS.md", HOSTILE);
+    dir.commit("base");
+    // Outside Actions a text report is as it was.
+    let plain = dir.run(&["lint", "--all"]);
+    assert!(!plain.stdout.contains("stop-commands"), "{}", plain.stdout);
+
+    let in_actions = Ran::of(dir.command(&["lint", "--all"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    let (inside, outside) = guarded(&in_actions.stdout);
+    assert_eq!(inside.join("\n") + "\n", plain.stdout);
+    assert!(outside.is_empty(), "{outside:?}");
+
+    let github = dir.run(&["lint", "--all", "--format", "github"]);
+    let (inside, outside) = guarded(&github.stdout);
+    assert_eq!(inside.join("\n") + "\n", plain.stdout);
+    // What the file says is in the report, or in the message of one of
+    // Ratchet's own commands; it never starts a line outside the report.
+    assert!(inside.iter().any(|l| l.contains("##[error]forged")), "{inside:?}");
+    assert_eq!(outside.len(), 2, "{outside:?}");
+    for line in &outside {
+        assert!(line.starts_with("::warning file=AGENTS.md,line="), "{line}");
+    }
+    // The token is new each run.
+    let again = dir.run(&["lint", "--all", "--format", "github"]);
+    assert_ne!(github.stdout.lines().next(), again.stdout.lines().next());
+}
+
+#[test]
+fn a_check_report_in_actions_is_kept_apart_from_workflow_commands() {
+    let dir = Dir::repo("commands-check");
+    dir.write(
+        "AGENTS.md",
+        "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n",
+    );
+    dir.write("src/a.rs", "fn a() {}\n");
+    dir.commit("base");
+    // The name of a changed file is the author's to choose.
+    let name = if cfg!(windows) { "src/b.rs" } else { "src/##[error]forged.rs" };
+    dir.write(name, "// TODO later\n");
+    dir.commit("change");
+
+    let plain = dir.run(&["check", "--ci", "--base", "HEAD~1"]);
+    assert_eq!(plain.code, Some(1), "{}{}", plain.stdout, plain.stderr);
+    assert!(!plain.stdout.contains("::"), "{}", plain.stdout);
+
+    let run = Ran::of(dir.command(&["check", "--ci", "--base", "HEAD~1"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let (inside, outside) = guarded(&run.stdout);
+    assert_eq!(inside.join("\n") + "\n", plain.stdout);
+    assert_eq!(outside.len(), 1, "{outside:?}");
+    assert!(outside[0].starts_with("::error file=src/"), "{}", outside[0]);
+    assert!(outside[0].contains("title=ratchet no-todo (enforce)::"), "{}", outside[0]);
+    // A document is not wrapped.
+    let json = Ran::of(
+        dir.command(&["check", "--ci", "--base", "HEAD~1", "--json"]).env("GITHUB_ACTIONS", "true").output().unwrap(),
+    );
+    assert!(serde_json::from_str::<serde_json::Value>(&json.stdout).is_ok(), "{}", json.stdout);
+}

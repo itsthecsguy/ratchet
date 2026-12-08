@@ -274,18 +274,30 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
     };
     let input = collect(&base)?;
     if input.files.is_empty() && !options.format.is_document() {
-        eprintln!(
+        crate::style::errln!(
             "ratchet lint: no guidance files found ({}, {SKILL_FILE_NAME}, .claude/rules/*.md, or .cursor/rules/*.mdc)\n  hint: run `ratchet setup` to configure rules or `ratchet add --list` to browse starter packs",
             ROOT_FILES.join(", ")
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
-    write_stdout(&match options.format {
-        Format::Text => render_text_with_options(&report, options.show_all_prose),
-        Format::Json => render_json(&report),
-        Format::Sarif => render::render_sarif(&report, options.show_all_prose),
-        Format::Github => render::render_github(&report, options.show_all_prose),
-    });
+    match options.format {
+        // A document is written as it is: JSON has escaped what needs it.
+        Format::Json => write_stdout(&render_json(&report)),
+        Format::Sarif => write_stdout(&render::render_sarif(&report, options.show_all_prose)),
+        Format::Text => {
+            if crate::style::in_github_actions() {
+                crate::style::guard_workflow_commands();
+            }
+            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+        }
+        Format::Github => {
+            crate::style::guard_workflow_commands();
+            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            for command in render::render_github_annotations(&report, options.show_all_prose).lines() {
+                crate::style::annotation(command);
+            }
+        }
+    }
     Ok(exit_status(&report, options.strict))
 }
 

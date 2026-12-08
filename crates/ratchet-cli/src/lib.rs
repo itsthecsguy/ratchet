@@ -488,10 +488,12 @@ pub fn main_entry() {
     let code = match commands::run(cli.command) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("ratchet: {err:#}");
+            style::finish();
+            style::errln!("ratchet: {err:#}");
             2
         }
     };
+    style::finish();
     std::process::exit(code);
 }
 

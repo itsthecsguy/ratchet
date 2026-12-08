@@ -25,7 +25,7 @@ pub(crate) fn check(ci: bool, staged: bool, json: bool, base: Option<&str>, head
     match check_inner(ci, staged, json, base, head) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("ratchet check: could not evaluate: {e:#}");
+            style::errln!("ratchet check: could not evaluate: {e:#}");
             EXIT_COULD_NOT_EVALUATE
         }
     }
@@ -117,7 +117,7 @@ fn print_findings(findings: &[Finding], annotate: bool) {
                 props.push(format!("line={l}"));
             }
             props.push(format!("title={}", gh_escape(&format!("ratchet {} ({})", f.rule_id, f.level.as_str()), true)));
-            outln!("::{command} {}::{}", props.join(","), gh_escape(&f.message, false));
+            style::annotation(&format!("::{command} {}::{}", props.join(","), gh_escape(&f.message, false)));
         }
     }
 }
@@ -351,7 +351,7 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
         if *declared {
             outln!("  {} lint baseline {what} (for human review)", style::warn("no-weaken:"));
             if annotate {
-                outln!("::notice file={BASELINE_FILE},title=ratchet lint baseline::{}", gh_escape(what, false));
+                style::annotation(&format!("::notice file={BASELINE_FILE},title=ratchet lint baseline::{}", gh_escape(what, false)));
             }
         } else {
             outln!(
@@ -359,7 +359,10 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
                 style::err("no-weaken:")
             );
             if annotate {
-                outln!("::error file={BASELINE_FILE},title=ratchet no-weaken::{}", gh_escape(&format!("lint baseline {what} without a recorded reason"), false));
+                style::annotation(&format!(
+                    "::error file={BASELINE_FILE},title=ratchet no-weaken::{}",
+                    gh_escape(&format!("lint baseline {what} without a recorded reason"), false)
+                ));
             }
         }
     }
@@ -369,7 +372,11 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
 fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let annotate = ci && !json && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
+    let annotate = ci && !json && style::in_github_actions();
+    if !json && style::in_github_actions() {
+        // The report names files and quotes lines of the change under check.
+        style::guard_workflow_commands();
+    }
 
     if staged {
         return check_staged(&root, json, deadline);
@@ -493,7 +500,10 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                 if !json {
                     outln!("  {} the rules at the head commit do not load: {e:#}", style::err("no-weaken:"));
                     if annotate {
-                        outln!("::error file={},title=ratchet no-weaken::the rules at the head commit do not load", paths::CHECKS_FILE);
+                        style::annotation(&format!(
+                            "::error file={},title=ratchet no-weaken::the rules at the head commit do not load",
+                            paths::CHECKS_FILE
+                        ));
                     }
                 }
                 weakenings_json.push(serde_json::json!({
@@ -553,11 +563,11 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         w.what
                     );
                     if annotate {
-                        outln!(
+                        style::annotation(&format!(
                             "::notice file={},title=ratchet declared weakening::{}",
                             gh_escape(file, true),
                             gh_escape(&format!("{} {}", w.rule_id, w.what), false)
-                        );
+                        ));
                     }
                 }
             } else {
@@ -571,11 +581,11 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         w.rule_id
                     );
                     if annotate {
-                        outln!(
+                        style::annotation(&format!(
                             "::error file={},title=ratchet no-weaken::{}",
                             gh_escape(file, true),
                             gh_escape(&format!("{} {} without a recorded reason", w.rule_id, w.what), false)
-                        );
+                        ));
                     }
                 }
             }
@@ -610,7 +620,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         return Ok(EXIT_FINDINGS);
     }
     if !unevaluated.is_empty() {
-        eprintln!(
+        style::errln!(
             "ratchet check: could not evaluate enforce rule(s) {}: their check type is not built in this version",
             unevaluated.join(", ")
         );

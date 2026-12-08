@@ -318,13 +318,13 @@ pub fn gh_escape(s: &str, property: bool) -> String {
     out
 }
 
-/// The `--format github` output: the text report, for the log, and after
-/// it one `::error` or `::warning` workflow command per diagnostic, which
-/// GitHub shows on that line of the pull request. Past ten of a level the
-/// tenth says how many more are in the log, since GitHub would show ten
-/// and hide the others.
-pub fn render_github(report: &LintReport, show_all_prose: bool) -> String {
-    let mut out = render_text_with_options(report, show_all_prose);
+/// The workflow commands of `--format github`, one a line: an `::error` or
+/// a `::warning` per diagnostic, which GitHub shows on that line of the pull
+/// request. They are printed after the text report, which is for the log.
+/// Past ten of a level the tenth says how many more are in the log, since
+/// GitHub would show ten and hide the others.
+pub fn render_github_annotations(report: &LintReport, show_all_prose: bool) -> String {
+    let mut out = String::new();
     for severity in [Severity::Error, Severity::Warning] {
         let level: Vec<&Diagnostic> = shown(report, show_all_prose).filter(|d| d.severity() == severity).collect();
         let whole = if level.len() > ANNOTATIONS_PER_LEVEL { ANNOTATIONS_PER_LEVEL - 1 } else { level.len() };

@@ -174,7 +174,12 @@ fn github_prints_the_report_and_then_an_annotation_for_each_line() {
     let text = dir.ratchet(&["lint"]).stdout;
     let out = dir.ratchet(&["lint", "--format", "github"]);
     assert_eq!(out.code, 0);
-    let annotations = out.stdout.strip_prefix(text.as_str()).expect("the text report comes first");
+    // The report stands between a line that stops workflow commands and
+    // the line that starts them again; the annotations come after it.
+    let (stop, rest) = out.stdout.split_once('\n').unwrap();
+    let token = stop.strip_prefix("::stop-commands::").expect("the report is guarded");
+    let rest = rest.strip_prefix(text.as_str()).expect("the text report comes first");
+    let annotations = rest.strip_prefix(&format!("::{token}::\n")).expect("commands start again after the report");
     let lines: Vec<&str> = annotations.lines().collect();
     assert_eq!(lines.len(), 3, "{annotations}");
     assert!(lines[0].starts_with("::warning file=AGENTS.md,line=3,col=3,title=ratchet W102::unchecked claim: \"Never force push to main.\"%0Ahint: "));
@@ -198,7 +203,8 @@ fn github_keeps_to_ten_annotations_of_a_level_and_says_so() {
     dir.write("AGENTS.md", &text);
     let out = dir.ratchet(&["lint", "--format", "github"]);
     assert_eq!(out.code, 1, "{}", out.stdout);
-    let annotations: Vec<&str> = out.stdout.lines().filter(|line| line.starts_with("::")).collect();
+    let annotations: Vec<&str> =
+        out.stdout.lines().filter(|line| line.starts_with("::error") || line.starts_with("::warning")).collect();
     assert_eq!(annotations.len(), 11, "{}", out.stdout);
     assert!(annotations[0].starts_with("::error file=AGENTS.md,line="), "{}", annotations[0]);
     assert!(annotations[1].contains("src/gone_0.rs") && annotations[9].contains("src/gone_8.rs"));

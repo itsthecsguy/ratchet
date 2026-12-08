@@ -5,9 +5,11 @@
 //! When styling is disabled (non-TTY pipes, tests, CI without `FORCE_COLOR`,
 //! or `--color never`), every helper returns plain text unchanged.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use ratchet_core::types::Level;
 
@@ -156,15 +158,150 @@ pub fn level_padded(level: Level, width: usize) -> String {
     styled_pad(level.as_str(), width, level_fn(level))
 }
 
-/// Writes to stdout; a closed pipe (`ratchet status | head -1`) ends the
-/// process quietly with exit 0 instead of the panic `println!` raises.
-pub(crate) fn out_str(text: &str) {
-    let mut stdout = std::io::stdout().lock();
+// ---------------------------------------------------------------------------
+// What reaches the terminal and the log
+// ---------------------------------------------------------------------------
+
+/// `text` with its control characters made visible (`\u{1b}`), so that a
+/// file name, a quoted line or a rule message cannot move the cursor, clear
+/// the screen or rewrite a line that was already printed.
+///
+/// A line feed, a tab and the carriage return of a CR LF pair are kept.
+/// With `keep_color`, so is a colour sequence (`ESC [ digits m`): that is
+/// what the helpers above write. Nothing is changed in the value itself;
+/// `--json` and SARIF carry the text as it is, escaped by JSON.
+pub(crate) fn printable(text: &str, keep_color: bool) -> Cow<'_, str> {
+    if !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if !c.is_control() || c == '\n' || c == '\t' || (c == '\r' && after.starts_with('\n')) {
+            out.push(c);
+            rest = after;
+            continue;
+        }
+        if keep_color && c == '\x1b' {
+            if let Some(len) = color_sequence(after) {
+                out.push(c);
+                out.push_str(&after[..len]);
+                rest = &after[len..];
+                continue;
+            }
+        }
+        out.extend(c.escape_default());
+        rest = after;
+    }
+    Cow::Owned(out)
+}
+
+/// The length of `[ digits and semicolons m` at the start of `s`.
+fn color_sequence(s: &str) -> Option<usize> {
+    let body = s.strip_prefix('[')?;
+    let digits = body.bytes().take_while(|b| b.is_ascii_digit() || *b == b';').count();
+    (body.as_bytes().get(digits) == Some(&b'm')).then_some(digits + 2)
+}
+
+/// Whether GitHub Actions reads this process's output.
+pub(crate) fn in_github_actions() -> bool {
+    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+}
+
+const COMMANDS_UNGUARDED: u8 = 0;
+const COMMANDS_RUNNING: u8 = 1;
+const COMMANDS_STOPPED: u8 = 2;
+
+/// Whether the report is kept apart from workflow commands, and whether the
+/// runner is at present told to read none.
+static COMMANDS: AtomicU8 = AtomicU8::new(COMMANDS_UNGUARDED);
+/// Whether the last byte written to stdout ended a line.
+static LINE_START: AtomicBool = AtomicBool::new(true);
+static STOP_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// The word that turns workflow commands back on. The runner takes any
+/// word, and whoever knows it can end the pause, so it is drawn at random
+/// for each run: the text of the repository is written before it exists.
+fn stop_token() -> &'static str {
+    STOP_TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let word = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!("ratchet-{:016x}{:016x}", word(), word())
+    })
+}
+
+/// From here on, what is printed to stdout is a report for a person, and a
+/// GitHub Actions runner must not act on it.
+///
+/// The runner reads every line of a step's output for workflow commands
+/// (`::error ...::`, and `##[...]` anywhere in a line). A report quotes
+/// file names and lines of the repository, and in a pull request from a
+/// fork those are written by a stranger. So the report is printed between
+/// `::stop-commands::<token>` and `::<token>::`, and only the annotations
+/// Ratchet writes itself, through `annotation`, are printed outside.
+pub(crate) fn guard_workflow_commands() {
+    let _ = COMMANDS.compare_exchange(COMMANDS_UNGUARDED, COMMANDS_RUNNING, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
     if let Err(e) = stdout.write_all(text.as_bytes()) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
     }
+    LINE_START.store(text.ends_with('\n'), Ordering::Relaxed);
+}
+
+/// Turns workflow commands back on, if the guard turned them off.
+fn resume_commands(stdout: &mut std::io::StdoutLock<'_>) {
+    if COMMANDS.compare_exchange(COMMANDS_STOPPED, COMMANDS_RUNNING, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        if !LINE_START.load(Ordering::Relaxed) {
+            write_stdout(stdout, "\n");
+        }
+        write_stdout(stdout, &format!("::{}::\n", stop_token()));
+    }
+}
+
+/// Writes to stdout; a closed pipe (`ratchet status | head -1`) ends the
+/// process quietly with exit 0 instead of the panic `println!` raises.
+pub(crate) fn out_str(text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let text = printable(text, enabled());
+    let mut stdout = std::io::stdout().lock();
+    if COMMANDS.compare_exchange(COMMANDS_RUNNING, COMMANDS_STOPPED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        write_stdout(&mut stdout, &format!("::stop-commands::{}\n", stop_token()));
+    }
+    write_stdout(&mut stdout, &text);
+}
+
+/// Writes one workflow command of Ratchet's own (`::error file=...::...`),
+/// outside the guarded report.
+pub(crate) fn annotation(command: &str) {
+    let command = printable(command, false);
+    let mut stdout = std::io::stdout().lock();
+    resume_commands(&mut stdout);
+    write_stdout(&mut stdout, &command);
+    write_stdout(&mut stdout, "\n");
+}
+
+/// Ends the guarded report. Called before the process exits, so that the
+/// steps and commands after Ratchet are read as usual.
+pub(crate) fn finish() {
+    let mut stdout = std::io::stdout().lock();
+    resume_commands(&mut stdout);
+    let _ = stdout.flush();
+}
+
+/// Writes to stderr, with control characters made visible.
+pub(crate) fn err_str(text: &str) {
+    let text = printable(text, false);
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
 /// `println!` through `out_str`.
@@ -185,6 +322,14 @@ macro_rules! out {
     };
 }
 pub(crate) use out;
+
+/// `eprintln!` through `err_str`.
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        $crate::style::err_str(&format!("{}\n", format_args!($($arg)*)))
+    };
+}
+pub(crate) use errln;
 
 #[cfg(test)]
 mod tests {
@@ -220,6 +365,29 @@ mod tests {
         // TERM=dumb disables on TTY when not forced.
         assert!(!resolve_enabled(ColorChoice::Auto, true, None, None, None, dumb));
         assert!(resolve_enabled(ColorChoice::Auto, true, None, one, None, dumb));
+    }
+
+    #[test]
+    fn control_characters_are_made_visible_and_plain_text_is_not_copied() {
+        assert!(matches!(printable("plain text\n\twith a tab\n", false), Cow::Borrowed(_)));
+        assert!(matches!(printable("naïve ✓ 日本語\n", false), Cow::Borrowed(_)));
+        assert_eq!(printable("a\x1b[2Jb", false), "a\\u{1b}[2Jb");
+        assert_eq!(printable("a\x1b]0;title\x07b", true), "a\\u{1b}]0;title\\u{7}b");
+        assert_eq!(printable("line\rover", false), "line\\rover");
+        assert_eq!(printable("dos\r\nline\r\n", false), "dos\r\nline\r\n");
+        assert_eq!(printable("del\x7f nul\0 c1\u{9b}", false), "del\\u{7f} nul\\u{0} c1\\u{9b}");
+        // A colour sequence is kept only where colour is on; nothing else
+        // that starts with ESC is.
+        assert_eq!(printable("\x1b[1;31mred\x1b[0m", true), "\x1b[1;31mred\x1b[0m");
+        assert_eq!(printable("\x1b[1;31mred\x1b[0m", false), "\\u{1b}[1;31mred\\u{1b}[0m");
+        assert_eq!(printable("\x1b[2J \x1b[1;1H \x1b[", true), "\\u{1b}[2J \\u{1b}[1;1H \\u{1b}[");
+    }
+
+    #[test]
+    fn the_stop_token_is_one_long_word() {
+        let token = stop_token();
+        assert_eq!(token, stop_token());
+        assert!(token.len() > 32 && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'), "{token}");
     }
 
     #[test]
