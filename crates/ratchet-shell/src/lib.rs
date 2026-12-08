@@ -1599,7 +1599,8 @@ impl Frame {
             let cmd_env = &out[out.len() - 1].env;
             let rest = &words[a + 1..b];
             // These run their command zero or many times, or forever.
-            let inner_conditional = conditional || matches!(program.as_str(), "find" | "watch" | "xargs");
+            let inner_conditional =
+                conditional || matches!(program.as_str(), "find" | "parallel" | "trap" | "watch" | "xargs");
             match unwrap_command(&program, rest) {
                 Unwrap::None => {}
                 Unwrap::Wrapped(ranges) => {
@@ -1613,8 +1614,24 @@ impl Frame {
                         script,
                         depth: inner_depth,
                         force_masked: false,
-                        conditional,
+                        conditional: inner_conditional,
                         pipefail,
+                        shell_env: carry.copy(cmd_env, opaque),
+                    });
+                    self.extend_last = true;
+                }
+                Unwrap::Mixed { script, ranges } => {
+                    // At most one of the two runs.
+                    for (s, e, wrap_env) in ranges {
+                        let env = merge_env(carry.copy(cmd_env, opaque), wrap_env, opaque);
+                        queue.push_back(((a + 1 + s, a + 1 + e, env), true));
+                    }
+                    nested.push(Nested {
+                        script,
+                        depth: inner_depth,
+                        force_masked: false,
+                        conditional: true,
+                        pipefail: false,
                         shell_env: carry.copy(cmd_env, opaque),
                     });
                     self.extend_last = true;
@@ -2078,6 +2095,9 @@ enum Unwrap {
     Wrapped(Vec<WrappedRange>),
     /// A script to lex one level deeper.
     Script { script: String, pipefail: bool },
+    /// Both, where two programs of one name read the same words in two
+    /// ways (`script` of util-linux and of BSD).
+    Mixed { script: String, ranges: Vec<WrappedRange> },
     /// A shell that reads its script from standard input.
     Stdin { pipefail: bool },
 }
@@ -2108,17 +2128,75 @@ const fn launcher(
 
 const LAUNCHERS: &[Launcher] = &[
     launcher("builtin", "", &[], 0, false),
+    // `busybox sh -c ...`, `busybox env ...`: the applet is the command.
+    launcher("busybox", "", &[], 0, false),
     launcher("caffeinate", "tw", &[], 0, false),
     launcher("chronic", "", &[], 0, false),
+    launcher("chroot", "", &["--userspec", "--groups"], 1, false),
+    launcher("chrt", "TPD", &["--sched-runtime", "--sched-period", "--sched-deadline"], 0, false),
     launcher("command", "", &[], 0, false),
+    launcher("coproc", "", &[], 0, false),
     launcher("doas", "uC", &[], 0, false),
     launcher("env", "uC", &["--unset", "--chdir"], 0, true),
     launcher("exec", "a", &[], 0, false),
+    launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
+    launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
     launcher("ionice", "cn", &["--class", "--classdata"], 0, false),
+    launcher(
+        "ltrace",
+        "aADeFlnopsuwx",
+        &["--align", "--config", "--debug", "--indent", "--library", "--max-depth", "--output", "--where"],
+        0,
+        false,
+    ),
     launcher("nice", "n", &["--adjustment"], 0, false),
     launcher("nohup", "", &[], 0, false),
+    launcher("nsenter", "tSG", &["--target", "--setuid", "--setgid"], 0, false),
+    launcher("pkexec", "", &["--user"], 0, false),
+    launcher(
+        "runuser",
+        "ugGsw",
+        &["--user", "--group", "--supp-group", "--shell", "--whitelist-environment"],
+        0,
+        false,
+    ),
     launcher("setsid", "", &[], 0, false),
     launcher("stdbuf", "ioe", &["--input", "--output", "--error"], 0, false),
+    launcher(
+        "strace",
+        "abeEIoOpPsSuUX",
+        &[
+            "--abbrev",
+            "--attach",
+            "--columns",
+            "--const-print-style",
+            "--detach-on",
+            "--env",
+            "--fault",
+            "--inject",
+            "--interruptible",
+            "--kvm",
+            "--output",
+            "--raw",
+            "--read",
+            "--signal",
+            "--stack-trace-frame-limit",
+            "--status",
+            "--string-limit",
+            "--summary-columns",
+            "--summary-sort-by",
+            "--summary-syscall-overhead",
+            "--syscall-limit",
+            "--trace",
+            "--trace-fds",
+            "--trace-path",
+            "--user",
+            "--verbose",
+            "--write",
+        ],
+        0,
+        false,
+    ),
     launcher(
         "sudo",
         "ughpCDRrtTU",
@@ -2126,8 +2204,68 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         true,
     ),
+    launcher(
+        "systemd-run",
+        "HMCupE",
+        &[
+            "--host",
+            "--machine",
+            "--capsule",
+            "--unit",
+            "--property",
+            "--description",
+            "--slice",
+            "--expand-environment",
+            "--service-type",
+            "--uid",
+            "--gid",
+            "--nice",
+            "--working-directory",
+            "--root-directory",
+            "--setenv",
+            "--output",
+            "--json",
+            "--job-mode",
+            "--background",
+            "--path-property",
+            "--socket-property",
+            "--timer-property",
+            "--on-active",
+            "--on-boot",
+            "--on-startup",
+            "--on-unit-active",
+            "--on-unit-inactive",
+            "--on-calendar",
+        ],
+        0,
+        false,
+    ),
+    launcher("taskset", "", &[], 1, false),
     launcher("time", "fo", &["--format", "--output"], 0, false),
     launcher("timeout", "sk", &["--signal", "--kill-after"], 1, false),
+    launcher("toybox", "", &[], 0, false),
+    launcher("unbuffer", "", &[], 0, false),
+    launcher(
+        "unshare",
+        "SGRw",
+        &[
+            "--setuid",
+            "--setgid",
+            "--root",
+            "--wd",
+            "--propagation",
+            "--map-user",
+            "--map-group",
+            "--map-users",
+            "--map-groups",
+            "--setgroups",
+            "--monotonic",
+            "--boottime",
+            "--load-interp",
+        ],
+        0,
+        false,
+    ),
     launcher("watch", "nd", &["--interval"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
     launcher(
@@ -2179,6 +2317,26 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             }
             return if ranges.is_empty() { Unwrap::None } else { Unwrap::Wrapped(ranges) };
         }
+        "trap" => return trap_script(args),
+        "parallel" => return parallel_script(args),
+        "su" | "runuser" => {
+            const VAL_LONG: &[&str] = &["--user", "--group", "--supp-group", "--shell", "--whitelist-environment"];
+            // `runuser -u user [--] command ...` starts the command itself,
+            // and what follows the command is the command's. `-u` counts
+            // only among runuser's own options, before any `--`.
+            let own = args.iter().position(|w| w.text == "--").map_or(args, |dashes| &args[..dashes]);
+            let names_user = program == "runuser"
+                && own.iter().any(|w| w.text.starts_with("--user") || is_short_cluster_with(&w.text, 'u'));
+            if !names_user {
+                // `su [options] [-] [user [argument ...]]`: the arguments
+                // go to the user's shell, so `-c` counts wherever it stands.
+                return match command_option(args, "ugGsw", VAL_LONG, &["--command", "--session-command"]) {
+                    Some(script) => Unwrap::Script { script, pipefail: false },
+                    None => Unwrap::None,
+                };
+            }
+        }
+        "script" => return script_command(args),
         _ => {}
     }
     let Some(l) = LAUNCHERS.iter().find(|l| l.name == program || (l.name == "wsl" && program.eq_ignore_ascii_case("wsl"))) else {
@@ -2204,6 +2362,10 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
                 return env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]);
             }
+            if matches!(program, "taskset" | "chrt") && t == "--pid" {
+                // These act on a running process; nothing is started.
+                return Unwrap::None;
+            }
             i += if !t.contains('=') && l.val_long.contains(&t) { 2 } else { 1 };
             continue;
         }
@@ -2218,6 +2380,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
                 // `command -v npm` looks a program up; it does not run it.
                 return Unwrap::None;
             }
+            if matches!(program, "taskset" | "chrt") && cluster.contains('p') {
+                return Unwrap::None;
+            }
             if program == "env" {
                 if let Some(p) = cluster.find('S') {
                     return env_split_string(&cluster[p + 1..], &args[i + 1..]);
@@ -2227,17 +2392,280 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             // next word; anywhere else the rest of the word is its value.
             let takes = cluster.chars().position(|c| l.val_short.contains(c));
             let last = cluster.chars().count().saturating_sub(1);
-            i += if takes == Some(last) { 2 } else { 1 };
+            // `ltrace -d` is a flag in one ltrace and takes a depth in
+            // another: a number after it is the depth.
+            let depth = program == "ltrace" && cluster.ends_with('d') && args.get(i + 1).is_some_and(is_number);
+            i += if takes == Some(last) || depth { 2 } else { 1 };
             continue;
         }
         break;
     }
-    i = i.saturating_add(l.positional);
+    if program == "chrt" {
+        // `chrt [options] [priority] command`: the priority may be left
+        // out for the policies that have none.
+        if args.get(i).is_some_and(is_number) {
+            i += 1;
+        }
+    } else {
+        i = i.saturating_add(l.positional);
+    }
+    if program == "flock" && args.get(i).is_some_and(|w| matches!(w.text.as_str(), "-c" | "--command")) {
+        // `flock file -c 'script'`: one string, run through the shell.
+        return match args.get(i + 1) {
+            Some(w) => Unwrap::Script { script: w.text.clone(), pipefail: false },
+            None => Unwrap::None,
+        };
+    }
+    if program == "coproc" {
+        // `coproc [NAME] { list; }`: the first command of the group follows
+        // the brace. The rest of the list is lexed as usual.
+        let brace = |at: usize| args.get(at).is_some_and(|w| w.text == "{");
+        if brace(i) {
+            i += 1;
+        } else if brace(i + 1) {
+            i += 2;
+        }
+    }
     if i < args.len() {
         Unwrap::Wrapped(vec![(i, args.len(), env)])
     } else {
         Unwrap::None
     }
+}
+
+/// Whether `program` is one the lexer follows to the command it starts
+/// (`env`, `sudo`, `timeout`, `strace`, ...). Shells, `eval`, `find`,
+/// `trap`, `su`, `script` and `parallel` are read in ways of their own and
+/// are not in this list.
+pub fn is_launcher(program: &str) -> bool {
+    LAUNCHERS.iter().any(|l| l.name == program)
+}
+
+fn is_number(word: &Word) -> bool {
+    !word.text.is_empty() && word.text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `script`, which is two programs. util-linux: `script [options] [file]
+/// [-- command ...]`, with `-c 'command'` among the options, which may
+/// stand after the file. BSD: `script [options] [file [command ...]]`.
+/// Where the two read a line differently, both readings are reported.
+fn script_command(args: &[Word]) -> Unwrap {
+    const VAL_SHORT: &str = "IOBTmEoF";
+    const VAL_LONG: &[&str] =
+        &["--log-in", "--log-out", "--log-io", "--log-timing", "--logging-format", "--echo", "--output-limit"];
+    let dashes = args.iter().position(|w| w.text == "--");
+    let own = dashes.map_or(args, |d| &args[..d]);
+    let script = command_option(own, VAL_SHORT, VAL_LONG, &["--command"]);
+    let mut ranges = Vec::new();
+    match dashes {
+        Some(d) if d + 1 < args.len() => ranges.push((d + 1, args.len(), Vec::new())),
+        Some(_) => {}
+        None => {
+            // BSD: the options, the file, then the command and all that
+            // follows it.
+            let mut i = 0;
+            while i < args.len() {
+                let t = args[i].text.as_str();
+                if t.len() > 1 && t.starts_with('-') {
+                    let separate = if t.starts_with("--") {
+                        !t.contains('=') && (VAL_LONG.contains(&t) || t == "--command")
+                    } else {
+                        let cluster = &t[1..];
+                        let takes = cluster.chars().position(|c| c == 'c' || VAL_SHORT.contains(c));
+                        takes == Some(cluster.chars().count() - 1)
+                    };
+                    i += if separate { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+            // A command does not start with a dash: `script out.log -c
+            // 'cmd'` is the first program's.
+            if args.get(i + 1).is_some_and(|w| !w.text.starts_with('-')) {
+                ranges.push((i + 1, args.len(), Vec::new()));
+            }
+        }
+    }
+    match (script, ranges.is_empty()) {
+        (Some(script), true) => Unwrap::Script { script, pipefail: false },
+        (Some(script), false) => Unwrap::Mixed { script, ranges },
+        (None, false) => Unwrap::Wrapped(ranges),
+        (None, true) => Unwrap::None,
+    }
+}
+
+/// `-abc` with `flag` among its letters; never a long option.
+fn is_short_cluster_with(word: &str, flag: char) -> bool {
+    word.len() > 1 && word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flag)
+}
+
+/// The script of a `-c <script>` option, wherever it stands among the
+/// arguments (`su - user -c 'cmd'`, `script -qc 'cmd' /dev/null`).
+/// `val_short` and `val_long` are the other options that take a value, so
+/// that a value is not read as an option.
+fn command_option(args: &[Word], val_short: &str, val_long: &[&str], command_long: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if let Some(long) = t.strip_prefix("--") {
+            if let Some((name, value)) = long.split_once('=') {
+                if command_long.iter().any(|c| c[2..] == *name) {
+                    return Some(value.to_owned());
+                }
+                i += 1;
+                continue;
+            }
+            if command_long.contains(&t) {
+                return args.get(i + 1).map(|w| w.text.clone());
+            }
+            i += if val_long.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let cluster = &t[1..];
+            let mut step = 1;
+            for (pos, ch) in cluster.char_indices() {
+                let rest = &cluster[pos + ch.len_utf8()..];
+                if ch == 'c' {
+                    return if rest.is_empty() { args.get(i + 1).map(|w| w.text.clone()) } else { Some(rest.to_owned()) };
+                }
+                if val_short.contains(ch) {
+                    if rest.is_empty() {
+                        step = 2;
+                    }
+                    break;
+                }
+            }
+            i += step;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `trap 'script' SIGNAL ...`. A lone word is a signal to reset, and `-`
+/// or an empty string resets or ignores.
+fn trap_script(args: &[Word]) -> Unwrap {
+    let mut i = 0;
+    match args.first().map(|w| w.text.as_str()) {
+        Some("--") => i = 1,
+        // `trap -l`, `trap -p`: these print.
+        Some(t) if t.len() > 1 && t.starts_with('-') => return Unwrap::None,
+        _ => {}
+    }
+    if args.len() < i + 2 {
+        return Unwrap::None;
+    }
+    let action = &args[i].text;
+    if action.is_empty() || action == "-" {
+        return Unwrap::None;
+    }
+    Unwrap::Script { script: action.clone(), pipefail: false }
+}
+
+/// GNU `parallel [options] command ... ::: arguments`: the command words are
+/// joined and run through a shell. With no command, the lines of standard
+/// input are the commands.
+fn parallel_script(args: &[Word]) -> Unwrap {
+    const VAL_SHORT: &str = "aCdEIJjLnNPsS";
+    const VAL_LONG: &[&str] = &[
+        "--arg-file",
+        "--arg-file-sep",
+        "--arg-sep",
+        "--basefile",
+        "--bf",
+        "--block",
+        "--block-size",
+        "--block-timeout",
+        "--colsep",
+        "--compress-program",
+        "--decompress-program",
+        "--delay",
+        "--delimiter",
+        "--env",
+        "--filter",
+        "--group-by",
+        "--halt",
+        "--halt-on-error",
+        "--joblog",
+        "--jobs",
+        "--load",
+        "--max-args",
+        "--max-chars",
+        "--max-lines",
+        "--max-procs",
+        "--max-replace-args",
+        "--memfree",
+        "--memsuspend",
+        "--nice",
+        "--profile",
+        "--recend",
+        "--recstart",
+        "--results",
+        "--retries",
+        "--return",
+        "--rsync-opts",
+        "--semaphore-name",
+        "--semaphore-timeout",
+        "--shard",
+        "--ssh",
+        "--ssh-delay",
+        "--sshlogin",
+        "--sshloginfile",
+        "--tagstring",
+        "--term-seq",
+        "--timeout",
+        "--tmpdir",
+        "--total-jobs",
+        "--transferfile",
+        "--wd",
+        "--workdir",
+    ];
+    let is_source = |t: &str| t.starts_with(":::");
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if is_source(t) {
+            break;
+        }
+        if t.starts_with("--") {
+            if matches!(t, "--help" | "--version" | "--citation") {
+                return Unwrap::None;
+            }
+            i += if VAL_LONG.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let cluster = &t[1..];
+            let takes = cluster.chars().position(|c| VAL_SHORT.contains(c));
+            let last = cluster.chars().count().saturating_sub(1);
+            i += if takes == Some(last) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    let end = args[i.min(args.len())..].iter().position(|w| is_source(&w.text)).map_or(args.len(), |p| i + p);
+    if i >= end {
+        // Arguments but no command (`parallel ::: 'npm i'`) run each
+        // argument; a script on standard input is read like a shell's.
+        let sources: Vec<&str> = args[end..].iter().map(|w| w.text.as_str()).filter(|t| !is_source(t)).collect();
+        return if end < args.len() {
+            if sources.is_empty() {
+                Unwrap::None
+            } else {
+                Unwrap::Script { script: sources.join("\n"), pipefail: false }
+            }
+        } else {
+            Unwrap::Stdin { pipefail: false }
+        };
+    }
+    let script: Vec<&str> = args[i..end].iter().map(|w| w.text.as_str()).collect();
+    Unwrap::Script { script: script.join(" "), pipefail: false }
 }
 
 /// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags).

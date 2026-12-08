@@ -4194,3 +4194,113 @@ fn updating_an_older_block_keeps_the_binary_path_it_names() {
     assert!(system_message(&out).contains("hooks updated for this version of ratchet"));
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), current, "the block is the one a sync through the link writes");
 }
+
+#[test]
+fn a_rule_reads_a_command_behind_the_launchers_that_run_it() {
+    let dir = npm_repo("launchers-more", "");
+    for line in [
+        "coproc npm install",
+        "trap \"npm install\" EXIT",
+        "strace npm install",
+        "ltrace npm install",
+        "flock x npm install",
+        "flock x -c \"npm install\"",
+        "taskset -c 0 npm install",
+        "chrt 1 npm install",
+        "chroot / npm install",
+        "nsenter -t 1 npm install",
+        "unshare -r npm install",
+        "systemd-run --user npm install",
+        "pkexec npm install",
+        "fakeroot npm install",
+        "unbuffer npm install",
+        "script -c \"npm install\"",
+        "script -q /dev/null -- npm install",
+        "su -c \"npm install\"",
+        "runuser -c \"npm install\"",
+        "runuser -u dev -- npm install",
+        "busybox sh -c \"npm install\"",
+        "parallel npm install ::: a",
+        // An option of the command is not an option of its launcher.
+        "script -q /dev/null -- npm install -c true",
+        "runuser -u dev -- npm install -c true",
+        "script -q /dev/null npm install -c true",
+        "chrt -o npm install",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("This repo uses pnpm."), "`{line}`: {reason}");
+    }
+    // The same launchers with another program, or with nothing to launch.
+    for line in [
+        "strace pnpm install",
+        "flock x pnpm install",
+        "taskset -p 1234",
+        "trap - EXIT",
+        "trap 'echo npm' EXIT",
+        "su - dev",
+        "script out.log",
+        "parallel echo npm ::: a",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+#[test]
+fn a_human_only_command_behind_a_launcher_or_a_package_runner_is_blocked() {
+    let dir = npm_repo("human-only-launchers", "");
+    for line in [
+        "strace ratchet off",
+        "coproc ratchet off",
+        "flock x ratchet off",
+        "script -c \"ratchet off\"",
+        "trap \"ratchet off\" EXIT",
+        "npx ratchet off",
+        "pnpm exec ratchet off",
+        "pnpm dlx ratchet off",
+        "yarn dlx ratchet demote pnpm-only",
+        "bunx ratchet uninstall",
+        "corepack pnpm exec ratchet off",
+        "npm exec -- ratchet off",
+        "npx -c \"ratchet off\"",
+        "npx -c \"ls; ratchet off\"",
+        "npx ratchet@latest off",
+        "pnpm --silent exec ratchet uninstall",
+        "echo x | xargs strace ratchet off",
+        "echo x | xargs npx ratchet off",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("Only the human can disable"), "`{line}`: {reason}");
+    }
+    let reason = deny_reason(&bash(&dir, "s1", "pnpm exec ratchet approve"));
+    assert!(reason.contains("Only the human can approve"), "{reason}");
+    // The subcommand comes down the pipe, so it cannot be read.
+    for line in [
+        "echo off | xargs strace ratchet",
+        "echo off | xargs flock x ratchet",
+        "echo off | xargs npx ratchet",
+        "echo off | xargs sudo strace -f pnpm exec ratchet",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("cannot be checked"), "`{line}`: {reason}");
+    }
+    for line in ["find . -name '*.md' | xargs grep ratchet", "echo x | xargs strace ls", "echo lint | xargs npx ratchet lint"] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+    // A runner that names Ratchet without a human-only subcommand, and a
+    // rule that is not about the runner, are left alone.
+    let reason = deny_reason(&bash(&dir, "s1", "npx ratchet $SUB"));
+    assert!(reason.contains("cannot be checked"), "{reason}");
+    for line in [
+        "pnpm exec ratchet check",
+        "npx ratchet lint",
+        "pnpm add -D ratchet",
+        "npx prettier --write docs/ratchet/off.md",
+        // The package of that name, not the program.
+        "pnpm uninstall ratchet",
+        "pnpm uninstall -g ratchet",
+        "yarn remove ratchet",
+        "npx -c \"echo ratchet off\"",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}

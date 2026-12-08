@@ -149,7 +149,7 @@ pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: b
         }
         bail!("{CI_WORKFLOW_FILE} already exists; pass --force to overwrite");
     }
-    paths::refuse_link_out(&root, CI_WORKFLOW_FILE)?;
+    paths::refuse_link_out(root, CI_WORKFLOW_FILE)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }

@@ -911,3 +911,138 @@ fn powershell_write_targets() {
     let nested = parse(r#"pwsh -Command "Set-Content -Path .env -Value 'x'""#);
     assert_eq!(find(&nested, "Set-Content").write_targets, [".env"]);
 }
+
+#[test]
+fn more_launchers_run_the_command_after_their_options() {
+    for (line, want) in [
+        ("strace -f -e trace=open npm i", &["strace", "npm"][..]),
+        ("strace -o out.txt -- npm i", &["strace", "npm"]),
+        ("ltrace -e malloc npm i", &["ltrace", "npm"]),
+        ("flock /tmp/l npm i", &["flock", "npm"]),
+        ("flock -n -w 5 /tmp/l npm i", &["flock", "npm"]),
+        ("flock /tmp/l -c 'npm i && ls'", &["flock", "npm", "ls"]),
+        ("taskset -c 0 npm i", &["taskset", "npm"]),
+        ("taskset 0x3 npm i", &["taskset", "npm"]),
+        ("chrt -f 10 npm i", &["chrt", "npm"]),
+        ("chrt 1 npm i", &["chrt", "npm"]),
+        ("chroot / npm i", &["chroot", "npm"]),
+        ("chroot --userspec=u:g /mnt npm i", &["chroot", "npm"]),
+        ("nsenter -t 1 -m -u npm i", &["nsenter", "npm"]),
+        ("unshare -r --map-user 0 npm i", &["unshare", "npm"]),
+        ("systemd-run --user -p MemoryMax=1G --wait npm i", &["systemd-run", "npm"]),
+        ("pkexec --user root npm i", &["pkexec", "npm"]),
+        ("fakeroot -- npm i", &["fakeroot", "npm"]),
+        ("unbuffer -p npm i", &["unbuffer", "npm"]),
+        ("busybox sh -c 'npm i'", &["busybox", "sh", "npm"]),
+        ("busybox env A=1 npm i", &["busybox", "env", "npm"]),
+        ("toybox timeout 5 npm i", &["toybox", "timeout", "npm"]),
+        ("coproc npm i", &["coproc", "npm"]),
+        ("runuser -u dev -- npm i", &["runuser", "npm"]),
+        ("runuser -l dev -c 'npm i'", &["runuser", "npm"]),
+        ("su -c 'npm i'", &["su", "npm"]),
+        ("su - dev -c 'npm i; ls'", &["su", "npm", "ls"]),
+        ("su dev --command='npm i'", &["su", "npm"]),
+        ("script -qc 'npm i' /dev/null", &["script", "npm"]),
+        ("script -q -c 'npm i' /dev/null", &["script", "npm"]),
+        ("script --command 'npm i'", &["script", "npm"]),
+        ("script -q out.log -- npm i", &["script", "npm"]),
+        ("script -q /dev/null npm i", &["script", "npm"]),
+        ("trap 'npm i' EXIT", &["trap", "npm"]),
+        ("trap -- 'npm i; ls' INT TERM", &["trap", "npm", "ls"]),
+        ("parallel npm i ::: a b", &["parallel", "npm"]),
+        ("parallel -j 4 'npm i {}' ::: a b", &["parallel", "npm"]),
+        ("parallel --jobs 2 -- npm i ::: a", &["parallel", "npm"]),
+        ("parallel ::: 'npm i' 'ls -l'", &["parallel", "npm", "ls"]),
+        ("sudo strace -f flock x taskset 1 npm i", &["sudo", "strace", "flock", "taskset", "npm"]),
+        // What follows the command is the command's, not the launcher's.
+        ("runuser -u dev -- npm i -c true", &["runuser", "npm"]),
+        ("runuser -u dev npm i -c true", &["runuser", "npm"]),
+        ("script -q /dev/null -- npm i -c true", &["script", "npm"]),
+        ("flock x npm i -c true", &["flock", "npm"]),
+        ("strace --output out.txt --trace open npm i", &["strace", "npm"]),
+        // A priority that is left out, and one that is given.
+        ("chrt -o npm i", &["chrt", "npm"]),
+        ("chrt --other 0 npm i", &["chrt", "npm"]),
+        ("ltrace -d 3 npm i", &["ltrace", "npm"]),
+        ("ltrace -d npm i", &["ltrace", "npm"]),
+        ("parallel -J prof -S host --results out npm i ::: a", &["parallel", "npm"]),
+    ] {
+        assert_eq!(programs(line), want, "{line}");
+    }
+}
+
+#[test]
+fn a_launcher_with_nothing_to_launch_starts_no_command() {
+    for line in [
+        "strace -p 1234",
+        "flock 9",
+        "flock -u /tmp/l",
+        "taskset -p 1234",
+        "taskset -p 0x3 1234",
+        "taskset --pid 1234",
+        "chrt -p 10 1234",
+        "chrt -m",
+        "chroot /mnt",
+        "nsenter -t 1 -n",
+        "busybox --list",
+        "runuser dev",
+        "su - dev",
+        "su",
+        "script out.log",
+        "script",
+        "trap - EXIT",
+        "trap '' INT",
+        "trap -p",
+        "trap INT",
+        "trap",
+        "parallel --version",
+        "pkexec",
+    ] {
+        assert_eq!(programs(line).len(), 1, "{line}: {:?}", programs(line));
+    }
+}
+
+#[test]
+fn a_script_in_a_trap_or_a_parallel_run_may_not_run() {
+    let cmds = parse("trap 'cargo test' ERR");
+    assert!(find(&cmds, "cargo").conditional);
+    let cmds = parse("parallel cargo test -p ::: a b");
+    assert!(find(&cmds, "cargo").conditional);
+    // A shell script still runs once.
+    let cmds = parse("sh -c 'cargo test'");
+    assert!(!find(&cmds, "cargo").conditional);
+    let cmds = parse("strace cargo test");
+    assert!(!find(&cmds, "cargo").conditional);
+}
+
+#[test]
+fn a_parallel_run_that_reads_its_commands_from_a_pipe_is_opaque() {
+    let lexed = lex("cat jobs.txt | parallel");
+    assert!(lexed.opaque.contains(&Opaque::StdinScript), "{:?}", lexed.opaque);
+    let lexed = lex("parallel echo ::: a b");
+    assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
+}
+
+#[test]
+fn a_named_coprocess_runs_its_group() {
+    assert_eq!(programs("coproc W { npm i; }").last().map(String::as_str), Some("npm"));
+    assert_eq!(programs("coproc { npm i; }").last().map(String::as_str), Some("npm"));
+}
+
+#[test]
+fn both_readings_of_script_are_reported() {
+    // BSD runs `npm i -c true`; util-linux runs `true`.
+    assert_eq!(programs("script -q /dev/null npm i -c true"), ["script", "npm", "true"]);
+    assert_eq!(programs("script -q -c 'ls' out.log"), ["script", "ls"]);
+    assert_eq!(programs("script out.log -c 'ls'"), ["script", "ls"]);
+    // After `--` nothing is an option of `script`.
+    assert_eq!(programs("script out.log -- ls -c x"), ["script", "ls"]);
+}
+
+#[test]
+fn the_user_of_runuser_is_named_only_among_its_own_options() {
+    // `-u` after `--` is an argument for the user's shell.
+    assert_eq!(programs("runuser dev -c 'npm i' -- -u"), ["runuser", "npm"]);
+    assert_eq!(programs("runuser --user=dev npm i"), ["runuser", "npm"]);
+    assert!(is_launcher("strace") && is_launcher("env") && !is_launcher("npm") && !is_launcher("sh"));
+}
