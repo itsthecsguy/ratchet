@@ -1425,20 +1425,18 @@ mod tests {
     fn a_path_in_a_submodule_does_not_fail_the_question() {
         let root = temp_dir("ignored-submodule");
         git(&root, &["init", "-q"]);
-        let sub = temp_dir("ignored-submodule-source");
-        git(&sub, &["init", "-q"]);
-        write(&sub, "a.txt", "a");
-        git(&sub, &["add", "-A"]);
-        git(&sub, &["-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a"]);
-        let source = sub.to_string_lossy().into_owned();
-        git(&root, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &source, "vendor/pro"]);
+        // A submodule as the index and `.gitmodules` record it, without a
+        // clone: `git submodule add` of a local path is refused on Windows.
+        write(&root, ".gitmodules", "[submodule \"vendor/pro\"]\n\tpath = vendor/pro\n\turl = https://example.invalid/pro.git\n");
+        git(&root, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/pro"]);
         write(&root, ".gitignore", "*.log\n");
         let paths: Vec<String> = ["vendor/pro/", "vendor/pro/src/gone.rs", "vendor/", "vendor/product.rs", "a.log"].iter().map(|p| p.to_string()).collect();
-        // Alone, the submodule's paths make `git check-ignore` fail.
+        // Asked as they are, the submodule's paths make `git check-ignore` fail.
+        let asked = std::process::Command::new("git").arg("-C").arg(&root).args(["check-ignore", "vendor/pro/src/gone.rs"]).output().unwrap();
+        assert_eq!(asked.status.code(), Some(128), "{}", String::from_utf8_lossy(&asked.stderr));
         let ignored = ignored_among(&root, &paths, far()).unwrap();
         assert_eq!(ignored.into_iter().collect::<Vec<_>>(), ["a.log", "vendor/pro/", "vendor/pro/src/gone.rs"]);
         let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(sub);
     }
 
     const SAMPLE: &str = "diff --git a/b.bin b/b.bin
