@@ -113,7 +113,7 @@ Automatic for every block rule:
 | `reason` | 0..1 | `Rule.demote_reason` (written by `ratchet demote`) | none |
 | `max_level` | 0..1 | `Rule.max_level` | none |
 
-The compiled rule passes the same validation as a checks.yaml rule: regexes and globs compile, `warn` and `enforce` need at least one `ok` and one `bad`, `level` may not exceed `max_level`. As a last step the compiled rule is written as checks.yaml and parsed back (`checks::rule_problems`), so nothing a block accepts can be a rule the sidecar would refuse.
+The compiled rule passes the same validation as a checks.yaml rule: regexes and globs compile (the `pattern` of a `run`, `write` or `tool` rule within the 1 MiB a hook loads, `ratchet_core::pattern`), `warn` and `enforce` need at least one `ok` and one `bad`, `level` may not exceed `max_level`. As a last step the compiled rule is written as checks.yaml and parsed back (`checks::rule_problems`), so nothing a block accepts can be a rule the sidecar would refuse.
 
 ### 3.4 Mapping by `when`
 
@@ -242,7 +242,7 @@ Files scanned, relative to the repository root:
 
 - root and subdirectory guidance files (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`);
 - rule files under `.claude/rules/**`, `.agents/rules/**`, `.agent/rules/**`, `.cursor/rules/**`, `.windsurf/rules/**`, `.clinerules/**`, `.amp/rules/**`, `.github/instructions/**`;
-- every file named `SKILL.md` under `skills/**` and `.<harness>/skills/**` (at most 6 directory levels down). Symlinks are not followed, neither directories nor files: a `CLAUDE.md` that is a link to `AGENTS.md` is not read a second time (its rules would all be duplicates). Files over 1 MiB and files that are not UTF-8 are skipped. See [GUIDE.md](GUIDE.md) for the complete path list.
+- every file named `SKILL.md` under `skills/**` and `.<harness>/skills/**` (at most 6 directory levels down). Symlinks are not followed, neither directories nor files: a `CLAUDE.md` that is a link to `AGENTS.md` is not read a second time (its rules would all be duplicates). A scanned location that is reached through a link out of the repository (a linked `.claude`, a linked `.ratchet`) is not read at all. Files over 1 MiB and files that are not UTF-8 are skipped. See [GUIDE.md](GUIDE.md) for the complete path list.
 
 A file with no blocks contributes no rules. Files are ordered by path.
 
@@ -329,7 +329,7 @@ CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg
 
 `--json` prints `{"version": 1, "diagnostics": [{"file", "line", "col", "code", "severity", "message", "hint", "rule"}], "summary": {"files", "rules", "examples", "unchecked_claims", "stale_references", "errors", "warnings"}}`. `hint` and `rule` are `null` when absent. `summary.rules` counts rule blocks; `summary.checks_file_rules` (left out when zero) counts the rules of `.ratchet/checks.yaml`, and the text summary adds the two: `8 rules (6 in .ratchet/checks.yaml)`. `summary.baselined` (left out when zero) counts the warnings a baseline held back. With `--fix --rules`, `rule_fixes.blocks` lists `{file, line, id, block}` for each block written, or with `--dry-run` each block that would be.
 
-`--format` chooses the output: `text`, `json` (as `--json`), `github` (the text report, then one `::error` or `::warning` workflow command per finding; at most ten of a level, the tenth saying how many more there are) and `sarif` (a SARIF 2.1.0 document: one rule per code, `partialFingerprints.ratchetFinding/v1` from the file, the code and the recorded message, columns in Unicode code points). `--fix` prints text or JSON only.
+`--format` chooses the output: `text`, `json` (as `--json`), `github` (the text report between `::stop-commands::<token>` and `::<token>::`, then one `::error` or `::warning` workflow command per finding; at most ten of a level, the tenth saying how many more there are) and `sarif` (a SARIF 2.1.0 document: one rule per code, `partialFingerprints.ratchetFinding/v1` from the file, the code and the recorded message, columns in Unicode code points). `--fix` prints text or JSON only.
 
 **Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; two codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>` and W110 records ``commands denied by rule `<id>` ``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/v020_baseline.rs` holds one of each code.
 
