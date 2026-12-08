@@ -168,30 +168,36 @@ totals() {
     }' | LC_ALL=C sort
 }
 
-ratchet_arg() {
-  [ $# -ge 1 ] || { echo "usage: scripts/corpus.sh $cmd <path-to-ratchet>" >&2; exit 2; }
-  case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac
-}
-
 trap restore_moved EXIT
 
 cmd="${1:-}"
 shift || true
+# The binary is checked here, before anything is run or written: a command
+# substitution that fails does not stop the script, and `update` without a
+# binary would write a snapshot of nothing.
+ratchet=""
+case "$cmd" in
+  recall | run | update | check)
+    [ $# -ge 1 ] || { echo "usage: scripts/corpus.sh $cmd <path-to-ratchet>" >&2; exit 2; }
+    case "$1" in /*) ratchet="$1" ;; *) ratchet="$PWD/$1" ;; esac
+    [ -f "$ratchet" ] && [ -x "$ratchet" ] || { echo "corpus: $ratchet is not a program" >&2; exit 2; }
+    ;;
+esac
 case "$cmd" in
   fetch) fetch ;;
   recall)
-    counts "$(ratchet_arg "$@")" | totals | grep '^recall'
+    counts "$ratchet" | totals | grep '^recall'
     cat "$corpus"/results/*.missed.txt
     ;;
-  run) counts "$(ratchet_arg "$@")" | totals ;;
+  run) counts "$ratchet" | totals ;;
   update)
-    counts "$(ratchet_arg "$@")" > "$snapshot"
+    counts "$ratchet" > "$snapshot"
     totals < "$snapshot"
     ;;
   check)
     actual="$(mktemp)"
     trap 'restore_moved; rm -f "$actual"' EXIT
-    counts "$(ratchet_arg "$@")" > "$actual"
+    counts "$ratchet" > "$actual"
     if diff -u "$snapshot" "$actual"; then
       echo "corpus: counts match tests/corpus/snapshot.tsv"
     else
