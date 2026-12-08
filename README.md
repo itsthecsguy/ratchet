@@ -198,7 +198,7 @@ allow (no rules matched) [dry-run — command not executed]
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 745 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # 749 unit & integration tests
 cargo build --release                            # target/release/ratchet (~4 MB)
 bash scripts/e2e.sh target/release/ratchet       # 549 end-to-end checks across all 9 harnesses
 ```
