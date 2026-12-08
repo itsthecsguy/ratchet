@@ -176,7 +176,7 @@ allow (no rules matched) [dry-run — command not executed]
 | Command | Purpose |
 |---|---|
 | `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
-| `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes commit-safe hooks with graceful missing-binary fallback for Claude Code, Cursor, Codex, Windsurf, and Gemini CLI). |
+| `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes commit-safe hooks with graceful missing-binary fallback for Claude Code, Antigravity, Cursor, Codex, Windsurf, and Gemini CLI). |
 | `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E006`, `W101–W108`) including frontmatter, dead globs, stale symbols/env vars, and auto-fix. |
 | `ratchet try [--write <PATH> [--content <TEXT>] \| --read <PATH> \| --tool <NAME> [--args <JSON>]] [--json] [COMMAND]` | Instant dry-run (~2 ms) against loaded rules (including shell write targets and `on_opaque`) without executing anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |

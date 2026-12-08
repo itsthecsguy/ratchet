@@ -133,7 +133,7 @@ enum Command {
         /// Explicit path to the ratchet binary to write into harness hooks.
         #[arg(long, value_name = "PATH", conflicts_with = "shared")]
         bin: Option<PathBuf>,
-        /// Write team-shared hooks with a graceful fallback when `ratchet` is not installed (supported: claude, cursor, codex, windsurf, gemini).
+        /// Write team-shared hooks with a graceful fallback when `ratchet` is not installed (supported: claude, antigravity, cursor, codex, windsurf, gemini).
         #[arg(long)]
         shared: bool,
     },

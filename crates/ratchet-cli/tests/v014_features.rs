@@ -111,10 +111,14 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     let repo = new_repo("multi-shared");
     repo.write("CLAUDE.md", RULES);
 
-    // Pre-existing team config and foreign hooks across all 5 harnesses must survive intact.
+    // Pre-existing team config and foreign hooks across all 6 harnesses must survive intact.
     repo.write(
         ".claude/settings.json",
         r#"{"permissions":{"allow":["Read"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo foreign-claude"}]}]}}"#,
+    );
+    repo.write(
+        ".agents/hooks.json",
+        r#"{"custom-agy":{"Stop":[{"command":"echo foreign-agy","timeout":3}]}}"#,
     );
     repo.write(
         ".cursor/hooks.json",
@@ -134,10 +138,11 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     );
     repo.commit("init");
 
-    // 1. Sync shared hooks for all 5 repo-committable harnesses.
-    let out = repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    // 1. Sync shared hooks for all 6 repo-committable harnesses.
+    let out = repo.ok(&["sync", "--shared", "--harness", "claude,antigravity,cursor,codex,windsurf,gemini"]);
     for expected in [
         ".claude/settings.json",
+        ".agents/hooks.json",
         ".cursor/hooks.json",
         ".codex/hooks.json",
         ".windsurf/hooks.json",
@@ -150,6 +155,7 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
     for tracked in [
         ".claude/settings.json",
+        ".agents/hooks.json",
         ".cursor/hooks.json",
         ".codex/hooks.json",
         ".windsurf/hooks.json",
@@ -160,12 +166,14 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
 
     // 3. Verify foreign settings & hooks are preserved and graceful wrapper is present.
     let claude_raw = repo.read(".claude/settings.json");
+    let agy_raw = repo.read(".agents/hooks.json");
     let cursor_raw = repo.read(".cursor/hooks.json");
     let codex_raw = repo.read(".codex/hooks.json");
     let windsurf_raw = repo.read(".windsurf/hooks.json");
     let gemini_raw = repo.read(".gemini/settings.json");
 
     assert!(claude_raw.contains("echo foreign-claude") && claude_raw.contains("\"Read\""));
+    assert!(agy_raw.contains("echo foreign-agy") && agy_raw.contains("\"custom-agy\""));
     assert!(cursor_raw.contains("echo foreign-cursor"));
     assert!(codex_raw.contains("echo foreign-codex") && codex_raw.contains("keep-codex"));
     assert!(windsurf_raw.contains("echo foreign-windsurf"));
@@ -174,6 +182,7 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     let wrapper_needle = "command -v ratchet >/dev/null 2>&1 || { cat >/dev/null; exit 0; }";
     for (name, raw) in [
         ("claude", &claude_raw),
+        ("antigravity", &agy_raw),
         ("cursor", &cursor_raw),
         ("codex", &codex_raw),
         ("windsurf", &windsurf_raw),
@@ -183,9 +192,10 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     }
 
     // 4. Second run is completely idempotent (unchanged + byte-identical).
-    let out2 = repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
-    assert_eq!(out2.matches("unchanged").count(), 5, "expected 5 unchanged lines:\n{out2}");
+    let out2 = repo.ok(&["sync", "--shared", "--harness", "claude,antigravity,cursor,codex,windsurf,gemini"]);
+    assert_eq!(out2.matches("unchanged").count(), 6, "expected 6 unchanged lines:\n{out2}");
     assert_eq!(repo.read(".claude/settings.json"), claude_raw);
+    assert_eq!(repo.read(".agents/hooks.json"), agy_raw);
     assert_eq!(repo.read(".cursor/hooks.json"), cursor_raw);
     assert_eq!(repo.read(".codex/hooks.json"), codex_raw);
     assert_eq!(repo.read(".windsurf/hooks.json"), windsurf_raw);
@@ -195,6 +205,7 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     //    (a) missing `ratchet` on PATH -> exit 0, empty stdout, empty stderr
     //    (b) `ratchet` on PATH -> enforces `no-npm` and denies `npm install lodash`
     let claude_doc: Value = serde_json::from_str(&claude_raw).unwrap();
+    let agy_doc: Value = serde_json::from_str(&agy_raw).unwrap();
     let cursor_doc: Value = serde_json::from_str(&cursor_raw).unwrap();
     let codex_doc: Value = serde_json::from_str(&codex_raw).unwrap();
     let windsurf_doc: Value = serde_json::from_str(&windsurf_raw).unwrap();
@@ -208,6 +219,15 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
         .flat_map(|e| e["hooks"].as_array().unwrap().iter())
         .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
         .expect("claude shared bash command");
+
+    let agy_cmd = agy_doc["ratchet"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["matcher"] == "run_command")
+        .flat_map(|e| e["hooks"].as_array().unwrap().iter())
+        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
+        .expect("antigravity shared run_command hook");
 
     let cursor_cmd = cursor_doc["hooks"]["beforeShellExecution"]
         .as_array()
@@ -259,6 +279,18 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     })
     .to_string();
 
+    let agy_payload = json!({
+        "conversationId": "s-antigravity",
+        "cwd": repo.dir,
+        "workspacePaths": [repo.dir],
+        "toolCall": {
+            "id": "tc-1",
+            "name": "run_command",
+            "args": { "CommandLine": "npm install lodash" }
+        }
+    })
+    .to_string();
+
     let cursor_payload = json!({
         "conversation_id": "s-cursor",
         "cwd": repo.dir,
@@ -295,6 +327,7 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     // (a) Missing `ratchet` on PATH -> every harness drains stdin and exits 0 silently.
     for (name, cmd, payload) in [
         ("claude", claude_cmd, &claude_payload),
+        ("antigravity", agy_cmd, &agy_payload),
         ("cursor", cursor_cmd, &cursor_payload),
         ("codex", codex_cmd, &codex_payload),
         ("windsurf", windsurf_cmd, &windsurf_payload),
@@ -312,6 +345,12 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
     let claude_out: Value = serde_json::from_str(&claude_hit.stdout).unwrap();
     assert_eq!(claude_out["hookSpecificOutput"]["permissionDecision"], "deny", "{}", claude_hit.stdout);
     assert!(claude_hit.stdout.contains("no-npm"), "{}", claude_hit.stdout);
+
+    let agy_hit = run_shell_hook(&repo.dir, agy_cmd, &agy_payload, &with_ratchet_path, &repo.state);
+    assert_eq!(agy_hit.code, 0, "antigravity stderr: {}", agy_hit.stderr);
+    let agy_out: Value = serde_json::from_str(&agy_hit.stdout).unwrap();
+    assert_eq!(agy_out["decision"], "deny", "{}", agy_hit.stdout);
+    assert!(agy_hit.stdout.contains("no-npm"), "{}", agy_hit.stdout);
 
     let cursor_hit = run_shell_hook(&repo.dir, cursor_cmd, &cursor_payload, &with_ratchet_path, &repo.state);
     assert_eq!(cursor_hit.code, 0, "cursor stderr: {}", cursor_hit.stderr);
@@ -343,10 +382,11 @@ fn sync_shared_all_skips_non_shared_harnesses_and_rejects_unsupported_only() {
     repo.write("AGENTS.md", RULES);
     repo.commit("init");
 
-    // `--harness all` syncs the 5 supported team-shared harnesses and notes skipped ones.
+    // `--harness all` syncs the 6 supported team-shared harnesses and notes skipped ones.
     let out = repo.ok(&["sync", "--shared", "--harness", "all"]);
     for rel in [
         ".claude/settings.json",
+        ".agents/hooks.json",
         ".cursor/hooks.json",
         ".codex/hooks.json",
         ".windsurf/hooks.json",
@@ -386,12 +426,13 @@ fn sync_shared_replaces_prior_local_hooks_cleanly() {
     // Local sync first writes hardcoded binary paths.
     let bin_json = serde_json::to_string(BIN).unwrap();
     let bin_json = bin_json.trim_matches('"');
-    repo.ok(&["sync", "--harness", "cursor,codex,windsurf,gemini"]);
+    repo.ok(&["sync", "--harness", "antigravity,cursor,codex,windsurf,gemini"]);
+    assert!(repo.read(".agents/hooks.json").contains(bin_json));
     assert!(repo.read(".cursor/hooks.json").contains(bin_json));
 
     // Switching to `--shared` strips local handlers and writes wrapped handlers cleanly (no duplicates).
-    repo.ok(&["sync", "--shared", "--harness", "cursor,codex,windsurf,gemini"]);
-    for rel in [".cursor/hooks.json", ".codex/hooks.json", ".windsurf/hooks.json", ".gemini/settings.json"] {
+    repo.ok(&["sync", "--shared", "--harness", "antigravity,cursor,codex,windsurf,gemini"]);
+    for rel in [".agents/hooks.json", ".cursor/hooks.json", ".codex/hooks.json", ".windsurf/hooks.json", ".gemini/settings.json"] {
         let raw = repo.read(rel);
         assert!(!raw.contains(BIN) && !raw.contains(bin_json), "{rel} still contains hardcoded local binary:\n{raw}");
         assert!(raw.contains("command -v ratchet"), "{rel} missing shared wrapper:\n{raw}");
@@ -433,8 +474,8 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
     repo.write("CLAUDE.md", RULES);
     repo.commit("init");
 
-    // 1. Sync `--shared` across all 5 supported harnesses (no local hooks, no exclude entries).
-    repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    // 1. Sync `--shared` across all 6 supported harnesses (no local hooks, no exclude entries).
+    repo.ok(&["sync", "--shared", "--harness", "claude,antigravity,cursor,codex,windsurf,gemini"]);
     assert!(
         !repo.dir.join(".claude/settings.local.json").exists(),
         "sync --shared must not create .claude/settings.local.json"
@@ -445,22 +486,27 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
     assert_eq!(doc.code, 0, "doctor failed after --shared:\nstdout: {}\nstderr: {}", doc.stdout, doc.stderr);
     assert!(doc.stdout.contains("shared"), "doctor should note shared hooks:\n{}", doc.stdout);
     assert!(doc.stdout.contains(".claude/settings.json"), "{}", doc.stdout);
+    assert!(doc.stdout.contains(".agents/hooks.json"), "{}", doc.stdout);
 
     let status = repo.ok(&["status"]);
     assert!(status.contains("hooks: in sync (shared,"), "status should recognize Claude shared hooks:\n{status}");
+    assert!(status.contains("antigravity hooks: in sync (shared,"), "{status}");
     assert!(status.contains("cursor hooks: in sync (shared,"), "{status}");
 
     // 3. `ratchet doctor --fix` when in sync must NOT clobber shared wrappers,
     //    must NOT create `.claude/settings.local.json`, and must NOT touch `.git/info/exclude`.
     let before_claude = repo.read(".claude/settings.json");
+    let before_agy = repo.read(".agents/hooks.json");
     let before_cursor = repo.read(".cursor/hooks.json");
     let doc_fix = repo.run(&["doctor", "--fix"]);
     assert_eq!(doc_fix.code, 0, "doctor --fix failed:\n{}\n{}", doc_fix.stdout, doc_fix.stderr);
     assert!(!repo.dir.join(".claude/settings.local.json").exists());
     assert_eq!(repo.read(".claude/settings.json"), before_claude);
+    assert_eq!(repo.read(".agents/hooks.json"), before_agy);
     assert_eq!(repo.read(".cursor/hooks.json"), before_cursor);
     let exclude = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
     assert!(!exclude.contains(".claude/settings"), "exclude touched:\n{exclude}");
+    assert!(!exclude.contains(".agents/hooks.json"), "exclude touched:\n{exclude}");
     assert!(!exclude.contains(".cursor/hooks.json"), "exclude touched:\n{exclude}");
 
     // 4. Add a new rule so the expected stamp changes -> stale-stamp hook fire MUST NOT
@@ -502,12 +548,43 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
     );
     assert_eq!(repo.read(".claude/settings.json"), before_claude, "stale hook must not silently edit committed file");
 
+    let agy_stale_payload = json!({
+        "conversationId": "s-stale-agy-shared",
+        "cwd": repo.dir,
+        "workspacePaths": [repo.dir],
+        "toolCall": {
+            "id": "tc-stale",
+            "name": "run_command",
+            "args": { "CommandLine": "echo hi" }
+        }
+    })
+    .to_string();
+    let mut agy_child = Command::new(BIN)
+        .args(["hook", "PreToolUse", "--harness", "antigravity", "--stamp", "0000000000000000"])
+        .current_dir(&repo.dir)
+        .env("RATCHET_STATE_DIR", &repo.state)
+        .env("RATCHET_DEADLINE_SCALE", "20")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    agy_child.stdin.take().unwrap().write_all(agy_stale_payload.as_bytes()).unwrap();
+    let agy_stale_out = agy_child.wait_with_output().unwrap();
+    assert!(agy_stale_out.status.success(), "stale agy hook failed: {}", String::from_utf8_lossy(&agy_stale_out.stderr));
+    assert_eq!(
+        repo.read(".agents/hooks.json"),
+        before_agy,
+        "stale antigravity hook must not silently overwrite committed shared hooks"
+    );
+
     // 5. `ratchet doctor --fix` on stale shared hooks updates them IN PLACE with shared wrappers.
     let doc_fix2 = repo.run(&["doctor", "--fix"]);
     assert_eq!(doc_fix2.code, 0, "doctor --fix on stale shared failed:\n{}\n{}", doc_fix2.stdout, doc_fix2.stderr);
     assert!(!repo.dir.join(".claude/settings.local.json").exists());
     for rel in [
         ".claude/settings.json",
+        ".agents/hooks.json",
         ".cursor/hooks.json",
         ".codex/hooks.json",
         ".windsurf/hooks.json",
@@ -518,7 +595,12 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
         assert!(!raw.contains(BIN), "{rel} leaked local binary path after doctor --fix:\n{raw}");
     }
     let exclude2 = fs::read_to_string(repo.dir.join(".git/info/exclude")).unwrap_or_default();
-    assert!(!exclude2.contains(".claude/settings") && !exclude2.contains(".cursor/hooks.json"), "{exclude2}");
+    assert!(
+        !exclude2.contains(".claude/settings")
+            && !exclude2.contains(".agents/hooks.json")
+            && !exclude2.contains(".cursor/hooks.json"),
+        "{exclude2}"
+    );
 }
 
 #[test]
@@ -529,6 +611,7 @@ fn shared_hooks_not_clobbered_by_status_off_on_demote_and_promote() {
 
     let shared_files = [
         ".claude/settings.json",
+        ".agents/hooks.json",
         ".cursor/hooks.json",
         ".codex/hooks.json",
         ".windsurf/hooks.json",
@@ -562,8 +645,8 @@ fn shared_hooks_not_clobbered_by_status_off_on_demote_and_promote() {
         }
     };
 
-    // 1. Sync shared hooks across all 5 repo-committable harnesses.
-    repo.ok(&["sync", "--shared", "--harness", "claude,cursor,codex,windsurf,gemini"]);
+    // 1. Sync shared hooks across all 6 repo-committable harnesses.
+    repo.ok(&["sync", "--shared", "--harness", "claude,antigravity,cursor,codex,windsurf,gemini"]);
     assert_shared_intact("initial sync --shared");
 
     // 2. Make hooks stale by adding a new rule, then run `status`:
@@ -588,7 +671,7 @@ fn shared_hooks_not_clobbered_by_status_off_on_demote_and_promote() {
     repo.ok(&["on"]);
     assert_shared_intact("on");
 
-    // 5. `ratchet demote` and `ratchet promote` must preserve shared wrappers across all 5 harnesses.
+    // 5. `ratchet demote` and `ratchet promote` must preserve shared wrappers across all 6 harnesses.
     repo.ok(&["demote", "no-npm", "--to", "shadow", "--reason", "test shared preservation"]);
     assert_shared_intact("demote");
 

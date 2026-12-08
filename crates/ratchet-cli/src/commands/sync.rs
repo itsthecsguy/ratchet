@@ -51,11 +51,11 @@ fn sync_shared(root: &Path, plan: &Plan, harness_spec: Option<&str>) -> Result<i
         let names = skipped.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
         if synced == 0 && harness_spec.is_some() {
             bail!(
-                "--shared does not support {names}; supported harnesses: claude, cursor, codex, windsurf, gemini"
+                "--shared does not support {names}; supported harnesses: claude, antigravity, cursor, codex, windsurf, gemini"
             );
         }
         outln!(
-            "{} skipped {names} for --shared (team-shared hooks are supported for: claude, cursor, codex, windsurf, gemini).",
+            "{} skipped {names} for --shared (team-shared hooks are supported for: claude, antigravity, cursor, codex, windsurf, gemini).",
             style::cyan("Note:"),
         );
     }

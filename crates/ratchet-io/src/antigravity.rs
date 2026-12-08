@@ -35,8 +35,9 @@ use ratchet_core::types::{HookEventName, Level, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Map, Value};
 
 use crate::harness::json_store::{
-    extract_binary_from_command, extract_stamp_from_command, format_hook_command, read_json_object,
-    remove_json_file, sync_json_file, target_path, FileMarkers,
+    extract_binary_from_command, extract_stamp_from_command, file_has_shared_hooks, format_hook_command,
+    format_shared_command, read_json_object, remove_json_file, sync_json_file, sync_shared_json_file,
+    target_path, FileMarkers,
 };
 use crate::paths;
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -88,11 +89,16 @@ pub fn detected(root: &Path) -> bool {
     root.join(AGENTS_DIR).is_dir()
 }
 
-fn command_line_named(binary: &str, event: &str, stamp: &str) -> String {
-    format_hook_command(binary, event, HARNESS_ARG, stamp)
+/// `binary` is the local binary path, or `None` for the team-shared wrapper
+/// that resolves `ratchet` from `PATH` and exits 0 silently when it is missing.
+fn command_line_named(binary: Option<&str>, event: &str, stamp: &str) -> String {
+    match binary {
+        Some(bin) => format_hook_command(bin, event, HARNESS_ARG, stamp),
+        None => format_shared_command(event, HARNESS_ARG, stamp),
+    }
 }
 
-fn command_line(binary: &str, event: HookEventName, stamp: &str) -> String {
+fn command_line(binary: Option<&str>, event: HookEventName, stamp: &str) -> String {
     command_line_named(binary, event.as_str(), stamp)
 }
 
@@ -103,12 +109,18 @@ fn command_line(binary: &str, event: HookEventName, stamp: &str) -> String {
 /// `Level::Warn` rule so Antigravity can deliver queued warning messages via
 /// `injectSteps` `user_markdown`.
 pub fn hooks_entry(plan: &Plan, binary: &str, stamp: &str) -> Option<(Value, usize)> {
-    hooks_entry_inner(plan, binary, stamp, false)
+    hooks_entry_inner(plan, Some(binary), stamp, false)
+}
+
+/// Pure: the team-shared value of the `ratchet` key (graceful missing-binary
+/// wrapper) for `plan`, or `None` when no rule needs a hook.
+pub fn shared_hooks_entry(plan: &Plan, stamp: &str) -> Option<(Value, usize)> {
+    hooks_entry_inner(plan, None, stamp, false)
 }
 
 fn hooks_entry_inner(
     plan: &Plan,
-    binary: &str,
+    binary: Option<&str>,
     stamp: &str,
     force_session_start: bool,
 ) -> Option<(Value, usize)> {
@@ -210,7 +222,8 @@ pub fn find_stamp(doc: &Value) -> Option<String> {
 }
 
 /// Pure: the binary named by each handler under the `ratchet` key (the
-/// first shell word, unquoted), sorted and deduplicated.
+/// first shell word, unquoted), sorted and deduplicated. Team-shared
+/// wrapper commands resolve `ratchet` from `PATH` and are omitted.
 pub fn find_binaries(doc: &Value) -> Vec<String> {
     let mut commands = Vec::new();
     if let Some(entry) = doc.get(HOOK_NAME) {
@@ -238,7 +251,7 @@ fn sync_inner(
 ) -> Result<SyncReport> {
     let stamp = hook_stamp(plan);
     let bin = binary.to_string_lossy();
-    let entry = hooks_entry_inner(plan, &bin, &stamp, force_session_start);
+    let entry = hooks_entry_inner(plan, Some(&bin), &stamp, force_session_start);
     let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
     let entry_val = entry.map(|(v, _)| v);
     sync_json_file(
@@ -270,6 +283,22 @@ pub fn sync_hooks_in(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) 
 /// model-test sandbox verification).
 pub fn sync_for_sandbox(root: &Path, plan: &Plan, binary: &Path, state_dir: &Path) -> Result<SyncReport> {
     sync_inner(root, plan, binary, state_dir, true)
+}
+
+/// Writes team-shared Antigravity hooks (with graceful missing-binary fallback)
+/// into `<root>/.agents/hooks.json` without touching local state markers or
+/// `.git/info/exclude`. Foreign top-level keys are preserved.
+pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
+    let stamp = hook_stamp(plan);
+    let entry = shared_hooks_entry(plan, &stamp);
+    let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
+    let entry_val = entry.map(|(v, _)| v);
+    sync_shared_json_file(root, HOOKS_FILE, stamp, |old| (apply_entry(old, entry_val), handlers, handlers))
+}
+
+/// True when `<root>/.agents/hooks.json` currently has team-shared Ratchet hooks.
+pub fn has_shared_hooks(root: &Path) -> bool {
+    file_has_shared_hooks(&hooks_path(root))
 }
 
 /// Removes the `ratchet` key (`ratchet off`, `uninstall`). Deletes the file
@@ -512,5 +541,32 @@ mod tests {
         let (entry_enforce, count_enforce) = hooks_entry(&p_enforce, "/abs/ratchet", "0123456789abcdef").unwrap();
         assert_eq!(count_enforce, 1);
         assert_eq!(events(&entry_enforce), ["PreToolUse"]);
+    }
+
+    #[test]
+    fn shared_hooks_preserve_foreign_keys_and_omit_hardcoded_binaries() {
+        let p = plan(&[&ACTION.replace("LEVEL", "warn"), WRITE, FRESH]);
+        let root = temp_dir("agy-shared-unit");
+        write(&root, HOOKS_FILE, r#"{"mine":{"Stop":[{"command":"true"}]}}"#);
+
+        let rep1 = sync_shared(&root, &p).unwrap();
+        assert!(rep1.changed);
+        assert_eq!(rep1.handlers, 6);
+        assert_eq!(installed_stamp(&root).unwrap().as_deref(), Some(rep1.stamp.as_str()));
+        assert!(installed_binaries(&root).is_empty(), "shared hooks must not report hardcoded binaries");
+        assert!(has_shared_hooks(&root));
+        assert!(!created_by_ratchet(&root), "shared sync must not write local state markers");
+
+        let raw = std::fs::read_to_string(root.join(HOOKS_FILE)).unwrap();
+        assert!(raw.contains("\"mine\""));
+        assert!(raw.contains("PostInvocation"));
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let mut cmds = Vec::new();
+        collect_commands(&doc[HOOK_NAME], &mut cmds);
+        assert_eq!(cmds.len(), 6);
+        assert!(cmds.iter().all(|c| crate::settings::is_shared_hook_command(c)), "{cmds:?}");
+
+        let rep2 = sync_shared(&root, &p).unwrap();
+        assert!(!rep2.changed, "second shared sync must be idempotent");
     }
 }

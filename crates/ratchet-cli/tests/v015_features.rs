@@ -147,7 +147,7 @@ fn setup_dry_run_previews_rules_and_targets_and_help_is_accurate() {
         "audit must not suggest redundant promote --to enforce after init:\n{audit}"
     );
 
-    // 3. `--help` strings reflect `ask` level and all 5 `--shared` harnesses.
+    // 3. `--help` strings reflect `ask` level and all 6 `--shared` harnesses.
     for sub in ["init", "setup", "add", "propose"] {
         let help = repo.ok(&[sub, "--help"]);
         assert!(
@@ -156,7 +156,7 @@ fn setup_dry_run_previews_rules_and_targets_and_help_is_accurate() {
         );
     }
     let sync_help = repo.ok(&["sync", "--help"]);
-    for harness in ["claude", "cursor", "codex", "windsurf", "gemini"] {
+    for harness in ["claude", "antigravity", "cursor", "codex", "windsurf", "gemini"] {
         assert!(
             sync_help.contains(harness),
             "`ratchet sync --help` should list shared harness `{harness}`:\n{sync_help}"
