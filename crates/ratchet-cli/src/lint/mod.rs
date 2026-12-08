@@ -285,9 +285,7 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
         Format::Json => write_stdout(&render_json(&report)),
         Format::Sarif => write_stdout(&render::render_sarif(&report, options.show_all_prose)),
         Format::Text => {
-            if crate::style::in_github_actions() {
-                crate::style::guard_workflow_commands();
-            }
+            crate::style::guard_report_in_actions();
             crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
         }
         Format::Github => {

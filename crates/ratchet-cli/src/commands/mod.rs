@@ -144,7 +144,13 @@ pub fn run(command: Command) -> Result<i32> {
         }
         Command::Baseline { prune, reason, json } => baseline::baseline_cmd(prune, reason.as_deref(), json),
         Command::Test { list_models: true, json, .. } => fixtures::test_list_models(json),
-        Command::Test { models, json, .. } if models.is_empty() => fixtures::test(json),
+        Command::Test { models, json, .. } if models.is_empty() => {
+            if !json {
+                // The report quotes the `ok:` and `bad:` lines of the rules.
+                crate::style::guard_report_in_actions();
+            }
+            fixtures::test(json)
+        }
         Command::Test { models, list_models: _, runs, rule, scenario, enforce, jobs, timeout, keep, json } => {
             fixtures::test_models(ratchet_modeltest::Options {
                 root: shared::find_root()?,

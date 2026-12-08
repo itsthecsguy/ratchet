@@ -511,3 +511,44 @@ fn rules_come_from_the_merge_base_when_it_has_them_and_from_the_head_when_they_a
     assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("no rules"), "{}", out.stdout);
 }
+
+#[test]
+fn the_test_report_in_actions_is_kept_apart_from_workflow_commands() {
+    let dir = Dir::repo("commands-test");
+    dir.write("AGENTS.md", &NO_TODO.replace("bad: // TODO later", "bad: // TODO ##[error]forged"));
+    dir.commit("base");
+    let plain = dir.run(&["test"]);
+    assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
+    assert!(!plain.stdout.contains("stop-commands"), "{}", plain.stdout);
+    let run = Ran::of(dir.command(&["test"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    let (inside, outside) = guarded(&run.stdout);
+    assert_eq!(inside.join("\n") + "\n", plain.stdout);
+    assert!(outside.is_empty(), "{outside:?}");
+    let json = Ran::of(dir.command(&["test", "--json"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert!(serde_json::from_str::<serde_json::Value>(&json.stdout).is_ok(), "{}", json.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_on_stderr_in_actions_holds_no_workflow_command() {
+    let dir = Dir::repo("commands-stderr");
+    dir.write("AGENTS.md", "# Rules\n");
+    // A name with a line of its own in it, and a file that is not text.
+    let name = ".claude/rules/b\n::error file=a.rs::forged ##[error]z.md";
+    std::fs::create_dir_all(dir.path.join(".claude/rules")).unwrap();
+    std::fs::write(dir.path.join(name), [0xff, 0xfe, b'x']).unwrap();
+    dir.commit("base");
+
+    let plain = dir.run(&["lint"]);
+    assert!(plain.stderr.contains("\n::error file=a.rs::forged ##[error]z.md is not linted"), "{}", plain.stderr);
+    let run = Ran::of(dir.command(&["lint"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert!(run.stderr.contains("\n: :error file=a.rs::forged # #[error]z.md is not linted"), "{}", run.stderr);
+    for line in run.stderr.lines() {
+        assert!(!line.trim_start().starts_with("::") && !line.contains("##["), "{line}");
+    }
+    // The error that ends a run is written the same way.
+    let gone = "gone\n::error::forged ##[error]x.md";
+    let run = Ran::of(dir.command(&["lint", gone]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert_eq!(run.code, Some(2), "{}", run.stderr);
+    assert!(run.stderr.starts_with("ratchet: gone\n: :error::forged # #[error]x.md"), "{}", run.stderr);
+}

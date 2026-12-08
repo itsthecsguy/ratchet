@@ -373,9 +373,9 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
     let annotate = ci && !json && style::in_github_actions();
-    if !json && style::in_github_actions() {
+    if !json {
         // The report names files and quotes lines of the change under check.
-        style::guard_workflow_commands();
+        style::guard_report_in_actions();
     }
 
     if staged {

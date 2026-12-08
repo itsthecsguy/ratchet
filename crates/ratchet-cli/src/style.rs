@@ -244,6 +244,44 @@ pub(crate) fn guard_workflow_commands() {
     let _ = COMMANDS.compare_exchange(COMMANDS_UNGUARDED, COMMANDS_RUNNING, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// `guard_workflow_commands`, where GitHub Actions reads the output.
+pub(crate) fn guard_report_in_actions() {
+    if in_github_actions() {
+        guard_workflow_commands();
+    }
+}
+
+/// `text` with nothing in it that a GitHub Actions runner reads as a
+/// workflow command: `##[` anywhere in a line, and `::` at the start of
+/// one, each get a space between their first two characters.
+///
+/// This is for stderr, which the runner reads as it reads stdout. A pause
+/// of workflow commands cannot cover it: the two streams reach the runner
+/// in no fixed order, so the line that ends a pause on one could end it
+/// for the other too soon.
+pub(crate) fn inert(text: &str) -> Cow<'_, str> {
+    let starts_command = |line: &str| line.trim_start().starts_with("::");
+    if !text.contains("##[") && !text.split('\n').any(starts_command) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for (n, line) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let line = line.replace("##[", "# #[");
+        if starts_command(&line) {
+            let indent = line.len() - line.trim_start().len();
+            out.push_str(&line[..indent]);
+            out.push_str(": :");
+            out.push_str(&line[indent + 2..]);
+        } else {
+            out.push_str(&line);
+        }
+    }
+    Cow::Owned(out)
+}
+
 fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
     if text.is_empty() {
         return;
@@ -298,9 +336,11 @@ pub(crate) fn finish() {
     let _ = stdout.flush();
 }
 
-/// Writes to stderr, with control characters made visible.
+/// Writes to stderr, with control characters made visible and, in GitHub
+/// Actions, with nothing the runner reads as a workflow command.
 pub(crate) fn err_str(text: &str) {
     let text = printable(text, false);
+    let text = if in_github_actions() { inert(&text) } else { Cow::Borrowed(text.as_ref()) };
     let _ = std::io::stderr().lock().write_all(text.as_bytes());
 }
 
@@ -381,6 +421,17 @@ mod tests {
         assert_eq!(printable("\x1b[1;31mred\x1b[0m", true), "\x1b[1;31mred\x1b[0m");
         assert_eq!(printable("\x1b[1;31mred\x1b[0m", false), "\\u{1b}[1;31mred\\u{1b}[0m");
         assert_eq!(printable("\x1b[2J \x1b[1;1H \x1b[", true), "\\u{1b}[2J \\u{1b}[1;1H \\u{1b}[");
+    }
+
+    #[test]
+    fn a_line_for_stderr_holds_no_workflow_command() {
+        assert!(matches!(inert("ratchet lint: a.md is not linted: no such file\n"), Cow::Borrowed(_)));
+        assert!(matches!(inert("use std::fmt; see a::b\n"), Cow::Borrowed(_)));
+        assert_eq!(inert("ratchet: x ##[error]forged\n"), "ratchet: x # #[error]forged\n");
+        assert_eq!(inert("ratchet: a\n::error file=a::forged\n  ::add-mask::x\n"), "ratchet: a\n: :error file=a::forged\n  : :add-mask::x\n");
+        // Breaking one form does not make the other.
+        assert_eq!(inert("##[::x"), "# #[::x");
+        assert_eq!(inert("::##[x]"), ": :# #[x]");
     }
 
     #[test]
