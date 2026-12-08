@@ -416,13 +416,41 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
     let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
 
-    let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, head_loaded) {
-        (Some(loaded), head_loaded) => (loaded.plan, loaded.origins, "base commit", loaded.warnings, Some(head_loaded)),
-        (None, Ok(Some(loaded))) => {
-            (loaded.plan, loaded.origins, "head commit: the rules are new in this range", loaded.warnings, None)
+    // A branch cut before the base had rules has none at its merge-base.
+    // The rules it is held to are then the ones the base has now: taking
+    // them from the head would let the range under check choose its own.
+    let tip_loaded = if base_loaded.is_none() {
+        let read_at_tip = |path: &str| -> Option<String> {
+            git::show_file(&root, &base_name, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+        };
+        plan_io::load_plan_at(&root, &base_name, &read_at_tip, deadline)
+            .with_context(|| format!("the rules at the tip of {base_name}"))?
+    } else {
+        None
+    };
+
+    let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, tip_loaded, head_loaded) {
+        (Some(loaded), _, head_loaded) => {
+            (loaded.plan, loaded.origins, "base commit".to_owned(), loaded.warnings, Some(head_loaded))
         }
-        (None, Err(e)) => return Err(e.context("the rules at the head commit")),
-        (None, Ok(None)) => {
+        // Nothing is weakened here: the range starts where there were no
+        // rules, and a merge brings in the base's own.
+        (None, Some(loaded), _) => (
+            loaded.plan,
+            loaded.origins,
+            format!("tip of {base_name}: this range starts before the rules"),
+            loaded.warnings,
+            None,
+        ),
+        (None, None, Ok(Some(loaded))) => (
+            loaded.plan,
+            loaded.origins,
+            "head commit: the rules are new in this range".to_owned(),
+            loaded.warnings,
+            None,
+        ),
+        (None, None, Err(e)) => return Err(e.context("the rules at the head commit")),
+        (None, None, Ok(None)) => {
             // No rules, but the lint baseline is still held to no-weaken.
             let mut weakenings_json = Vec::new();
             if !json && baseline_items.is_empty() {

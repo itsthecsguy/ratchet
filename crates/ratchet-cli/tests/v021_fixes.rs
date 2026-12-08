@@ -424,3 +424,90 @@ fn a_check_report_in_actions_is_kept_apart_from_workflow_commands() {
     );
     assert!(serde_json::from_str::<serde_json::Value>(&json.stdout).is_ok(), "{}", json.stdout);
 }
+
+const NO_TODO: &str = "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n";
+
+/// `main` has one commit without rules and a second that adds `no-todo`.
+/// Returns the first commit.
+fn repo_that_adopted_rules(dir: &Dir) -> String {
+    dir.write("src/a.rs", "fn a() {}\n");
+    dir.commit("before the rules");
+    let first = dir.git(&["rev-parse", "HEAD"]);
+    dir.write("AGENTS.md", NO_TODO);
+    dir.commit("adopt the rules");
+    first
+}
+
+#[test]
+fn a_branch_cut_before_the_rules_is_held_to_the_rules_of_the_base() {
+    let dir = Dir::repo("ci-old-branch");
+    let first = repo_that_adopted_rules(&dir);
+
+    // Cut before the rules, with a change the rule forbids.
+    dir.git(&["checkout", "-q", "-b", "old", &first]);
+    dir.write("src/b.rs", "// TODO later\n");
+    dir.commit("change");
+    let out = dir.run(&["check", "--ci", "--base", "main"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the tip of main: this range starts before the rules"), "{}", out.stdout);
+    assert!(out.stdout.contains("no-todo") && out.stdout.contains("src/b.rs"), "{}", out.stdout);
+    assert!(out.stdout.contains("0 undeclared weakenings"), "{}", out.stdout);
+    let json = dir.run(&["check", "--ci", "--base", "main", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(doc["summary"]["enforce"], 1, "{}", json.stdout);
+
+    // The same branch with rules of its own: the base's still decide.
+    dir.write(
+        "AGENTS.md",
+        "# Rules\n\n## no-todo\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: warn\npattern: TODO\nin: docs/**\nok: fine\nbad: TODO later\n```\n",
+    );
+    dir.commit("rules of its own");
+    let out = dir.run(&["check", "--ci", "--base", "main"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the tip of main") && out.stdout.contains("src/b.rs"), "{}", out.stdout);
+
+    // A clean branch cut before the rules passes.
+    dir.git(&["checkout", "-q", "-b", "old-clean", &first]);
+    dir.write("src/c.rs", "fn c() {}\n");
+    dir.commit("clean change");
+    let out = dir.run(&["check", "--ci", "--base", "main"]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the tip of main"), "{}", out.stdout);
+}
+
+#[test]
+fn rules_come_from_the_merge_base_when_it_has_them_and_from_the_head_when_they_are_new() {
+    let dir = Dir::repo("ci-rule-source");
+    let first = repo_that_adopted_rules(&dir);
+
+    // Cut after the rules: they are read at the merge-base, and lowering
+    // one without a reason is reported.
+    dir.git(&["checkout", "-q", "-b", "lower", "main"]);
+    dir.write("AGENTS.md", &NO_TODO.replace("level: enforce", "level: warn"));
+    dir.write("src/b.rs", "// TODO later\n");
+    dir.commit("lower the rule");
+    let out = dir.run(&["check", "--ci", "--base", "main"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the base commit"), "{}", out.stdout);
+    assert!(out.stdout.contains("1 finding enforce") && out.stdout.contains("1 undeclared weakening"), "{}", out.stdout);
+
+    // The first rules of a repository are read at the head.
+    let fresh = Dir::repo("ci-first-rules");
+    fresh.write("src/a.rs", "fn a() {}\n");
+    fresh.commit("before the rules");
+    fresh.git(&["checkout", "-q", "-b", "adopt"]);
+    fresh.write("AGENTS.md", NO_TODO);
+    fresh.write("src/b.rs", "// TODO later\n");
+    fresh.commit("adopt the rules");
+    let out = fresh.run(&["check", "--ci", "--base", "main"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the head commit: the rules are new in this range"), "{}", out.stdout);
+
+    // A base given as the commit the branch was cut from is that commit.
+    dir.git(&["checkout", "-q", "-b", "old", &first]);
+    dir.write("src/c.rs", "// TODO later\n");
+    dir.commit("change");
+    let out = dir.run(&["check", "--ci", "--base", &first]);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("no rules"), "{}", out.stdout);
+}
