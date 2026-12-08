@@ -346,7 +346,7 @@ fn walk_skills(
             if depth < MAX_SKILL_DEPTH {
                 let path = format!("{rel}/{name}");
                 if let Some(map) = stamps.as_deref_mut() {
-                    if let Ok(meta) = entry.metadata() {
+                    if let Ok(meta) = entry_meta(&entry) {
                         map.insert(path.clone(), plan::stamp_from_meta(&meta));
                     }
                 }
@@ -388,7 +388,7 @@ fn walk_rules_dir(
             let sub = format!("{rel}/{name}");
             if record_dir {
                 if let Some(map) = stamps.as_deref_mut() {
-                    if let Ok(meta) = entry.metadata() {
+                    if let Ok(meta) = entry_meta(&entry) {
                         map.insert(sub.clone(), plan::stamp_from_meta(&meta));
                     }
                 }
@@ -398,13 +398,29 @@ fn walk_rules_dir(
     }
 }
 
+/// The metadata of a listed entry that is not a symlink, as a later `stat` of
+/// the same path will report it. A Windows directory listing carries its own
+/// copy of each entry's size and times, and NTFS brings that copy up to date
+/// lazily: a stamp taken from it can disagree with the file a moment later,
+/// and the cache that recorded it then looks stale without any change.
+fn entry_meta(entry: &std::fs::DirEntry) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        std::fs::symlink_metadata(entry.path())
+    }
+    #[cfg(not(windows))]
+    {
+        entry.metadata()
+    }
+}
+
 fn record_file(
     entry: &std::fs::DirEntry,
     path: String,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
-    if let Ok(meta) = entry.metadata() {
+    if let Ok(meta) = entry_meta(entry) {
         if let Some(map) = stamps.as_deref_mut() {
             map.insert(path.clone(), plan::stamp_from_meta(&meta));
         }
