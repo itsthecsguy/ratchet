@@ -50,3 +50,7 @@ jobs:
       - name: Run end-to-end suite (Unix)
         if: runner.os != 'Windows'
         run: bash scripts/e2e.sh target/release/ratchet
+
+      - name: Typecheck this repository's own guidance (Unix)
+        if: runner.os != 'Windows'
+        run: ./target/release/ratchet lint AGENTS.md
