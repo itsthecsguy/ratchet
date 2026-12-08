@@ -36,7 +36,7 @@ The typechecker release: `ratchet lint` was measured against 80 public repositor
 
 ### Upgrading
 - `ratchet lint --strict` in CI can fail on an upgrade where it passed: `W109`, `W110` and `W111` are new warnings. Fix them, or run `ratchet baseline` once and commit the file.
-- A baseline or a script that matched the old `W102` hint text (`enforceable as ... (run \`ratchet init\` or add ...)`) needs the new form. Messages, which a baseline records, did not change.
+- A script that matched the old `W102` hint text (``enforceable as `id` (run `ratchet init` or add ...)``) needs the new form. Messages, which a baseline records, did not change.
 
 ## [0.1.7] - 2026-12-07
 

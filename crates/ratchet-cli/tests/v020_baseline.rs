@@ -320,9 +320,19 @@ fn the_recorded_form_of_every_warning_code_is_pinned() {
 }
 "#;
     assert_eq!(dir.read(BASELINE), want);
-    // Every code is in it: a new code has to be added to the fixture.
-    let codes: std::collections::BTreeSet<&str> = want.match_indices("\"code\":\"").map(|(at, pat)| &want[at + pat.len()..at + pat.len() + 4]).collect();
-    assert_eq!(codes.into_iter().collect::<Vec<_>>(), ["W101", "W102", "W103", "W104", "W105", "W106", "W107", "W108", "W109", "W110", "W111"]);
+    // Every warning code lint has is in it (the SARIF output lists them
+    // all): a new code has to be added to the fixture.
+    let pinned: std::collections::BTreeSet<&str> = want.match_indices("\"code\":\"").map(|(at, pat)| &want[at + pat.len()..at + pat.len() + 4]).collect();
+    let sarif: serde_json::Value = serde_json::from_str(&dir.ratchet(&["lint", "--format", "sarif"]).stdout).unwrap();
+    let warnings: std::collections::BTreeSet<&str> = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|rule| rule["id"].as_str())
+        .filter(|id| id.starts_with('W'))
+        .collect();
+    assert!(warnings.len() >= 11, "{warnings:?}");
+    assert_eq!(pinned, warnings);
 
     // And what is recorded is held back, the checks.yaml warning included:
     // it is reported against a file that is no guidance file.
