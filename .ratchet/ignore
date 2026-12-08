@@ -1,0 +1,3 @@
+# The examples are fixtures for the tests and the docs: their rules are not rules for
+# work on Ratchet itself. `ratchet lint examples/ts-service` still checks one.
+examples/

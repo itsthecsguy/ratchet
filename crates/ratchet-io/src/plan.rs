@@ -978,7 +978,10 @@ pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 /// v4: externally-tagged `InputStamp` / `CachedPlan` (no `#[serde(tag)]` or
 /// `#[serde(flatten)]` ContentDeserializer bloat), dropped unused `origins`
 /// and `Fixtures` from the cache wire format, added cached `hook_stamp`.
-pub const PLAN_CACHE_VERSION: u32 = 4;
+///
+/// v5: `.ratchet/ignore` is an input. A v4 cache does not watch for it, so
+/// it would go on serving the rules of a directory listed there.
+pub const PLAN_CACHE_VERSION: u32 = 5;
 
 /// Slim serde representation of `Plan` inside `PlanCache` that omits
 /// `Rule::tests` (`Fixtures` is always `Fixtures::None` in the hook cache)
@@ -1879,6 +1882,7 @@ bad: yarn add ms
                 ".github/copilot-instructions.md",
                 ".github/instructions",
                 ".ratchet/checks.yaml",
+                ".ratchet/ignore",
                 "AGENTS.md",
                 "CLAUDE.md",
                 "GEMINI.md",

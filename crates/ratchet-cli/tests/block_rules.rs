@@ -401,3 +401,50 @@ fn a_checks_file_and_blocks_load_together() {
     assert!(!repo.dir.join(".ratchet/checks.yaml").exists());
     assert!(repo.dir.join("AGENTS.md").exists() && repo.dir.join("CLAUDE.md").exists());
 }
+
+const DEMO_MD: &str = "# Demo service\n\n## no-docker-push\nNever push images.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: docker push\nok: docker build .\nbad: docker push x\n```\n";
+
+#[test]
+fn a_directory_in_the_ignore_file_gives_the_plan_no_rules() {
+    let repo = block_repo("ignore");
+    repo.write("examples/demo/AGENTS.md", DEMO_MD);
+    repo.commit("an example project");
+    repo.git(&["tag", "with-example"]);
+    repo.ok(&["init", "--yes"]);
+    let rules = |repo: &Repo, args: &[&str]| {
+        let mut all = vec!["lint", "--json"];
+        all.extend(args);
+        let out = repo.run(&all);
+        let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}{}", out.stdout, out.stderr));
+        json["summary"]["rules"].as_u64().unwrap()
+    };
+    // The example's rule is the repository's rule until someone says otherwise.
+    assert!(is_denied(&repo.bash("docker push registry/x")));
+    assert_eq!(rules(&repo, &[]), 4);
+
+    // Listed: the very next hook call no longer has the rule, with no
+    // ratchet command in between.
+    repo.write(".ratchet/ignore", "# Example projects are not this repository's guidance.\nexamples/\n");
+    assert!(!is_denied(&repo.bash("docker push registry/x")));
+    assert_eq!(rules(&repo, &[]), 3);
+    assert_eq!(rules(&repo, &["."]), 3);
+    // Named, the example is still linted.
+    assert_eq!(rules(&repo, &["examples/demo"]), 1);
+    assert_eq!(rules(&repo, &["examples/demo/AGENTS.md"]), 1);
+
+    // Leaving a directory out removes its rules, and CI says so.
+    repo.commit("leave the examples out");
+    let out = repo.run(&["check", "--ci", "--base", "with-example"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("no-docker-push"), "{}", out.stdout);
+
+    // A line that is not a path leaves nothing out, and lint says which.
+    repo.write(".ratchet/ignore", "examples/*\n");
+    assert!(is_denied(&repo.bash("docker push registry/x")));
+    let out = repo.run(&["lint"]);
+    assert!(out.stderr.contains(".ratchet/ignore: `examples/*` is not a path below the repository root"), "{}", out.stderr);
+
+    // Gone: the rule is back.
+    std::fs::remove_file(repo.dir.join(".ratchet/ignore")).unwrap();
+    assert!(is_denied(&repo.bash("docker push registry/x")));
+}

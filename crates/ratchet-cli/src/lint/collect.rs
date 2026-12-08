@@ -261,6 +261,21 @@ fn read_guidance(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())
 }
 
+/// The ignore file of the repository at `root`, with a note on stderr
+/// (when `say`) for each line of it that is not a path.
+fn repo_ignore(root: &Path, say: bool) -> skills::Ignore {
+    let ignore = skills::Ignore::load(root);
+    if say {
+        for line in &ignore.unsupported {
+            eprintln!(
+                "ratchet lint: {}: `{line}` is not a path below the repository root (one directory or file per line, no patterns); it leaves nothing out",
+                skills::IGNORE_FILE
+            );
+        }
+    }
+    ignore
+}
+
 /// Resolves the paths to files and reads them.
 ///
 /// - No path: the repository around the current directory
@@ -301,6 +316,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                 for (path, why) in &discovery.skipped {
                     eprintln!("ratchet lint: {path} is not linted: {why}");
                 }
+                let ignore = repo_ignore(base, !options.json);
                 found.extend(
                     discovery
                         .files
@@ -312,7 +328,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                 // Finding nothing there, lint what `ratchet lint .` at the
                 // root would, and say so.
                 if found.is_empty() {
-                    let elsewhere = walk_guidance(base);
+                    let elsewhere: Vec<String> = walk_guidance(base).into_iter().filter(|rel| !ignore.excludes(rel)).collect();
                     if !elsewhere.is_empty() {
                         let (count, s) = (elsewhere.len(), if elsewhere.len() == 1 { "" } else { "s" });
                         eprintln!(
@@ -338,7 +354,21 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             let meta = std::fs::metadata(&abs).map_err(|e| anyhow!("{}: {e}", arg.display()))?;
             if meta.is_dir() {
                 let dir_root = paths::repo_root(&abs);
-                for rel in walk_guidance(&abs) {
+                // What `.ratchet/ignore` lists is left out of a walk that
+                // starts above it. A walk that starts inside it was asked
+                // for by name.
+                let below_root = dir_root.as_ref().and_then(|root| {
+                    let canonical = abs.canonicalize().ok()?;
+                    let rel = canonical.strip_prefix(root.canonicalize().ok()?).ok()?.to_string_lossy().replace('\\', "/");
+                    Some((repo_ignore(root, !options.json), rel))
+                });
+                let left_out = |rel: &str| {
+                    below_root.as_ref().is_some_and(|(ignore, dir)| {
+                        let from_root = if dir.is_empty() { rel.to_owned() } else { format!("{dir}/{rel}") };
+                        !ignore.excludes(dir) && ignore.excludes(&from_root)
+                    })
+                };
+                for rel in walk_guidance(&abs).into_iter().filter(|rel| !left_out(rel)) {
                     found.push((abs.join(&rel), shown(&arg.join(&rel)), false, dir_root.clone()));
                 }
             } else {
