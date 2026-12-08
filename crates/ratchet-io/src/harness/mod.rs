@@ -730,10 +730,13 @@ impl HarnessAdapter for WindsurfAdapter {
 
 /// Brings the local hooks of `adapter` up to date when another version of
 /// this binary wrote them: the stamp is `expected` (it covers the rules, not
-/// the binary), every handler names `bin`, and the block is still not what
-/// this version writes. Committed `--shared` hooks, a file with another
-/// stamp and handlers that name another binary are left as they are. True
-/// when the file changed; a failure changes nothing and is not an error.
+/// the binary), every handler names the file `bin` is, and the block is
+/// still not what this version writes. The block keeps the spelling of the
+/// binary it already has (a stable link such as Homebrew's `bin/ratchet`
+/// is not replaced by the versioned file it points to). Committed
+/// `--shared` hooks, a file with another stamp and handlers that name
+/// another binary, or more than one, are left as they are. True when the
+/// file changed; a failure changes nothing and is not an error.
 pub fn refresh_local_hooks(
     adapter: &dyn HarnessAdapter,
     root: &Path,
@@ -746,13 +749,11 @@ pub fn refresh_local_hooks(
         return false;
     }
     let installed = adapter.installed_binaries(root);
-    let same_binary = |command: &String| {
-        let path = Path::new(command);
-        path == bin || matches!((path.canonicalize(), bin.canonicalize()), (Ok(a), Ok(b)) if a == b)
-    };
-    !installed.is_empty()
-        && installed.iter().all(same_binary)
-        && adapter.sync_in(root, plan, bin, state_dir).is_ok_and(|report| report.changed)
+    let Some(named) = installed.first().map(Path::new) else { return false };
+    let one_spelling = installed.iter().all(|command| Path::new(command) == named);
+    let same_file =
+        named == bin || matches!((named.canonicalize(), bin.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    one_spelling && same_file && adapter.sync_in(root, plan, named, state_dir).is_ok_and(|report| report.changed)
 }
 
 /// Convenience helper: full path to `id`'s hooks file under `root`.

@@ -4014,6 +4014,39 @@ fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
     ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
     assert_eq!(checked(), ["claude", "codex"]);
 
+    // A hook the harness does not wait for (`--async`) cannot speak: it
+    // still rewrites the block.
+    write_older_block(&binary);
+    leave_older_cache();
+    let quiet = ratchet_hook::Options { stamp: Some(expected.clone()), quiet: true, ..Default::default() };
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-quiet", "pnpm i"), &quiet),
+        HookOutput::silent()
+    );
+    assert!(matchers().iter().any(|m| m == "PowerShell"), "{:?}", matchers());
+    assert_eq!(checked(), ["claude"]);
+
+    // A model-test sandbox (`force_level`) has hooks of its own making.
+    let forced = plan.clone().with_forced_level(ratchet_core::types::Level::Enforce);
+    let forced_stamp = ratchet_io::settings::hook_stamp(&forced);
+    ratchet_io::settings::sync_for_sandbox(&dir, &forced, &binary, &state).unwrap();
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
+    }
+    std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(), Some(forced_stamp.as_str()));
+    leave_older_cache();
+    state::update_overrides(&state, |o| o.force_level = Some(ratchet_core::types::Level::Enforce)).unwrap();
+    let sandbox_block = std::fs::read_to_string(&settings_file).unwrap();
+    let forced_opts = ratchet_hook::Options { stamp: Some(forced_stamp), ..Default::default() };
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-sandbox", "pnpm i"), &forced_opts),
+        HookOutput::silent()
+    );
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), sandbox_block);
+    state::update_overrides(&state, |o| o.force_level = None).unwrap();
+
     // A block that names another binary is somebody else's: left alone.
     write_older_block(Path::new("/opt/elsewhere/ratchet"));
     let other = std::fs::read_to_string(&settings_file).unwrap();
@@ -4040,4 +4073,33 @@ fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
     assert!(ratchet_io::settings::shared_differs(&dir, &plan).unwrap(), "the comparison writes nothing");
     ratchet_io::settings::sync_shared_in(&dir, &plan).unwrap();
     assert!(!ratchet_io::settings::shared_differs(&dir, &plan).unwrap());
+}
+
+/// A block that names the binary through a link (Homebrew's `bin/ratchet`)
+/// keeps naming the link when it is brought up to date.
+#[cfg(unix)]
+#[test]
+fn updating_an_older_block_keeps_the_binary_path_it_names() {
+    let dir = repo("older-version-link", &ENFORCE);
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let expected = ratchet_io::settings::hook_stamp(&plan);
+    let state = state_of(&dir);
+    let link = scratch("older-version-link-bin").join("ratchet");
+    std::os::unix::fs::symlink(paths::hook_binary_path(), &link).unwrap();
+    let settings_file = dir.join(".claude/settings.local.json");
+
+    ratchet_io::settings::sync_hooks_in(&dir, &plan, &link, &state).unwrap();
+    let current = std::fs::read_to_string(&settings_file).unwrap();
+    assert!(current.contains(&*link.to_string_lossy()), "{current}");
+    let mut doc: Value = serde_json::from_str(&current).unwrap();
+    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
+    }
+    std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    ratchet_io::plan::warm_cache(&dir, &state).unwrap();
+
+    let opts = ratchet_hook::Options { stamp: Some(expected), ..Default::default() };
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-link", "pnpm i"), &opts);
+    assert!(system_message(&out).contains("hooks updated for this version of ratchet"));
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), current, "the block is the one a sync through the link writes");
 }
