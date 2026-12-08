@@ -400,7 +400,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn stop_blocks_again_on_execution_num_after_failing_test() {
+    fn stop_keeps_blocking_until_the_current_changes_pass() {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ratchet-agy-unit-{}-{n}", std::process::id()));
@@ -436,10 +436,13 @@ mod tests {
 
         std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
 
-        let record_fail = |step: u64| {
+        let record_test = |step: u64, exit: u8| {
             let out_file = output_path(&artifacts, step);
             std::fs::create_dir_all(out_file.parent().unwrap()).unwrap();
-            std::fs::write(&out_file, "Created At: t\nCompleted At: t\nCommand exited with code 1.\n\nCommand output:\nfail 1\n").unwrap();
+            std::fs::write(
+                &out_file,
+                format!("Created At: t\nCompleted At: t\nCommand exited with code {exit}.\n\nCommand output:\n"),
+            ).unwrap();
             let post = json!({
                 "conversationId": "c1",
                 "cwd": dir,
@@ -459,14 +462,19 @@ mod tests {
         assert!(s1.stdout.contains("\"decision\":\"continue\""), "{s1:?}");
 
         // Failing test run, then Stop #2 with executionNum=1 blocks again with tailored message.
-        record_fail(1);
+        record_test(1, 1);
         let s2 = stop_agy(1);
         assert!(s2.stdout.contains("\"decision\":\"continue\""), "{s2:?}");
         assert!(s2.stdout.contains("the last `pnpm test` run failed"), "{s2:?}");
 
-        // Immediate Stop with executionNum=2 without new test run allows (loop protection).
-        let s3 = stop_agy(2);
-        assert!(s3.stdout.is_empty(), "{s3:?}");
+        // Retrying Stop alone cannot clear the enforced test rule.
+        for execution in 2..6 {
+            let again = stop_agy(execution);
+            assert!(again.stdout.contains("\"decision\":\"continue\""), "{again:?}");
+        }
+        record_test(2, 0);
+        let clean = stop_agy(6);
+        assert!(clean.stdout.is_empty(), "{clean:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

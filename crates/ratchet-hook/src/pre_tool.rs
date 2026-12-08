@@ -15,7 +15,7 @@ use ratchet_io::{paths, state};
 use serde::Deserialize;
 
 use crate::runtime::{log_event, log_finding, user_output, Ctx, ToolExtra};
-use crate::supports_native_ask;
+use crate::{supports_native_ask, Harness};
 use crate::tamper::{looks_like_opaque_self_tamper, self_tamper_command};
 use crate::translate::extract_write_content_from_value;
 
@@ -193,6 +193,14 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// plus the pending label), or silence. Unknown tools and shapes are allowed.
 /// No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+    let output = evaluate_pre_tool_use(ctx, input)?;
+    if ctx.harness == Harness::Codex && !ctx.quiet {
+        return Ok(crate::codex::capture_test_exit(ctx.plan, input, output));
+    }
+    Ok(output)
+}
+
+fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only

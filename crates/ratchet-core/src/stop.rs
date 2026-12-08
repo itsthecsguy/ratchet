@@ -14,8 +14,10 @@ pub const MAX_BLOCKS_PER_KEY: usize = 3;
 /// Recorded inputs of the Stop decision besides the findings.
 #[derive(Debug, Clone, Copy)]
 pub struct StopContext<'a> {
-    /// `stop_hook_active` from the payload: never block again this turn.
+    /// `stop_hook_active` from the payload. Bounds ordinary repeat blocks.
     pub stop_hook_active: bool,
+    /// Keep enforced freshness rules active until tests pass.
+    pub repeat_freshness: bool,
     /// Digest of all current changes (`freshness::scope_digest` with no globs).
     /// Used for a rule that has no entry in `rule_digests`.
     pub digest: &'a str,
@@ -84,13 +86,8 @@ fn still_open_line(findings: &[Finding]) -> String {
 ///
 /// - `shadow` findings are ignored here (the caller records them);
 /// - each `warn` finding's rule gets one user line, once per session;
-/// - `enforce` freshness findings are dropped with one user line when the
-///   turn ends with a question (heuristic);
-/// - the remaining `enforce` findings block once: not when
-///   `stop_hook_active`, and not when every rule with a finding already
-///   blocked in this session with the same digest of its in-scope changes
-///   (changes outside a rule's scope never make it block again). In both
-///   cases the user gets one line instead.
+/// - ordinary findings use the question heuristic and per-digest repeat limits;
+/// - strict enforced freshness findings keep blocking on the current result.
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision {
     decide_stop_with_retries(findings, ctx, &BTreeMap::new(), &BTreeSet::new())
 }
@@ -98,8 +95,8 @@ pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision 
 /// Like `decide_stop`, but allows up to `MAX_BLOCKS_PER_KEY` blocks for a
 /// rule/scope key that is in `retry_keys` (e.g. new failing `TestEvidence`
 /// was recorded since the last stop), even when `ctx.stop_hook_active` is
-/// true. When no key is retryable (or all retryable keys have reached
-/// `MAX_BLOCKS_PER_KEY`), loop protection still allows the turn to finish.
+/// true. Loop protection allows the turn to finish once ordinary retries
+/// are exhausted. Strict enforced freshness remains active.
 pub fn decide_stop_with_retries(
     findings: &[Finding],
     ctx: &StopContext<'_>,
@@ -123,7 +120,7 @@ pub fn decide_stop_with_retries(
     let mut enforce: Vec<Finding> = Vec::new();
     let mut questioned: BTreeSet<&str> = BTreeSet::new();
     for f in sorted.iter().filter(|f| f.level == Level::Enforce) {
-        if question && f.kind == Kind::Freshness {
+        if question && f.kind == Kind::Freshness && !ctx.repeat_freshness {
             if questioned.insert(f.rule_id.as_str()) {
                 user_lines.push(render::render_question_line(&f.rule_id));
             }
@@ -141,10 +138,17 @@ pub fn decide_stop_with_retries(
     let has_retry = keys
         .iter()
         .any(|k| retry_keys.contains(k) && block_counts.get(k).copied().unwrap_or(0) < MAX_BLOCKS_PER_KEY);
-    if (ctx.stop_hook_active || all_seen) && !has_retry {
-        user_lines.push(still_open_line(&enforce));
-        return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
-    }
+    let repeat_freshness = ctx.repeat_freshness && enforce.iter().any(|f| f.kind == Kind::Freshness);
+    let keys = if (ctx.stop_hook_active || all_seen) && !has_retry {
+        if !repeat_freshness {
+            user_lines.push(still_open_line(&enforce));
+            return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
+        }
+        enforce.retain(|f| f.kind == Kind::Freshness);
+        block_keys(&enforce, ctx.rule_digests, ctx.digest)
+    } else {
+        keys
+    };
 
     StopDecision {
         outcome: StopOutcome::Block { message: render::render_stop_block(&enforce) },
@@ -194,6 +198,7 @@ mod tests {
         let mut digests = BTreeMap::new();
         digests.insert("tests-fresh".to_owned(), "scope1".to_owned());
         let ctx = |digest: &'static str, blocked: &'static BTreeSet<String>, digests: &'static BTreeMap<String, String>| StopContext {
+            repeat_freshness: false,
             stop_hook_active: false,
             digest,
             rule_digests: digests,
@@ -231,6 +236,7 @@ mod tests {
         let empty = BTreeSet::new();
         let no_digests = BTreeMap::new();
         let ctx = StopContext {
+            repeat_freshness: false,
             stop_hook_active: false,
             digest: "d",
             rule_digests: &no_digests,
@@ -255,6 +261,7 @@ mod tests {
 
         // 1st stop: normal block (stop_hook_active = false).
         let ctx1 = StopContext {
+            repeat_freshness: false,
             stop_hook_active: false,
             digest: "tree1",
             rule_digests: &digests,
@@ -269,6 +276,7 @@ mod tests {
 
         // Loop protection: stop_hook_active = true without new failing evidence allows.
         let ctx_active = StopContext {
+            repeat_freshness: false,
             stop_hook_active: true,
             digest: "tree1",
             rule_digests: &digests,

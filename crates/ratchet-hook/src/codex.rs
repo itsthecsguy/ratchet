@@ -18,8 +18,10 @@
 
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::freshness;
+use ratchet_core::types::{HookEventName, HookOutput, Kind, Plan, PreToolUseInput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::translate::{
     extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
@@ -108,6 +110,81 @@ fn extract_shell_command(tool_input: &Value) -> Option<String> {
         return Some(parts.join(" "));
     }
     None
+}
+
+pub(crate) const EXIT_UNVERIFIED: &str = "Ratchet could not verify the test command exit status";
+
+const CAPTURE_START: &str = "(\n";
+const CAPTURE_END: &str = "\n)\nratchet_test_exit=$?\n";
+
+fn exit_marker(session_id: &str, tool_use_id: &str, command: &str) -> String {
+    let mut hash = Sha256::new();
+    for field in [session_id, tool_use_id, command] {
+        hash.update(field.len().to_le_bytes());
+        hash.update(field);
+    }
+    format!("__RATCHET_TEST_EXIT_{:x}__=", hash.finalize())
+}
+
+fn wrap_command(command: &str, marker: &str) -> String {
+    format!("{CAPTURE_START}{command}{CAPTURE_END}printf '\\n{marker}%s\\n' \"$ratchet_test_exit\"\nexit \"$ratchet_test_exit\"")
+}
+
+pub(crate) fn capture_test_exit(plan: &Plan, input: &PreToolUseInput, output: HookOutput) -> HookOutput {
+    if !cfg!(unix) || !SHELL_TOOLS.contains(&input.tool_name.as_str()) || input.session_id.is_empty() {
+        return output;
+    }
+    let Some(command) = input.tool_input.command.as_deref() else { return output };
+    let Some(tool_id) = input.tool_use_id.as_deref().filter(|id| !id.is_empty()) else { return output };
+    let decision = parse_claude_pre_tool_output(&output);
+    if !matches!(decision, PreToolDecision::Allow | PreToolDecision::Warn(_))
+        || output.exit_code != 0
+        || !freshness::could_match_any_freshness_command(plan, command)
+    {
+        return output;
+    }
+
+    let commands = ratchet_shell::parse(command);
+    let matches_test = plan.rules_of(Kind::Freshness)
+        .filter_map(|rule| rule.freshness())
+        .any(|spec| freshness::classify_test_run(&commands, &spec.commands).is_some());
+    if !matches_test {
+        return output;
+    }
+    let marker = exit_marker(&input.session_id, tool_id, command);
+    let mut response = json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": { "command": wrap_command(command, &marker) }
+        }
+    });
+    if let PreToolDecision::Warn(msg) = decision {
+        response["systemMessage"] = json!(msg);
+    }
+    json_output(response)
+}
+
+/// Codex can report the original or the updated command in PostToolUse.
+/// Match the entire wrapper before stripping it and accept only a final
+/// status line bound to the session, the tool call and the original command.
+fn captured_status(meta: &EventMeta, command: &str, response: Option<&Value>) -> (String, Option<i64>) {
+    let Some(id) = meta.tool_use_id.as_deref().filter(|id| !id.is_empty()) else {
+        return (command.to_owned(), None);
+    };
+    let original = command.strip_prefix(CAPTURE_START)
+        .and_then(|inner| inner.rsplit_once(CAPTURE_END))
+        .map(|(original, _)| original)
+        .filter(|original| wrap_command(original, &exit_marker(&meta.session_id, id, original)) == command)
+        .unwrap_or(command);
+    let marker = exit_marker(&meta.session_id, id, original);
+    let status = response
+        .and_then(|v| v.as_str().or_else(|| v.get("stdout").and_then(Value::as_str)))
+        .and_then(|stdout| stdout.lines().last())
+        .and_then(|line| line.strip_prefix(&marker))
+        .and_then(|code| code.parse::<u8>().ok())
+        .map(i64::from);
+    (original.to_owned(), status)
 }
 
 fn patch_text_of(tool_input: &Value) -> Option<&str> {
@@ -202,19 +279,19 @@ impl HookTranslator for CodexTranslator {
                     return None;
                 }
                 let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
-                let norm = normalize_codex_single(&tool_name, tool_input)?;
-                let ev = if event == HookEventName::PostToolUseFailure {
-                    meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
-                } else {
-                    let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
-                        extract_exit_code(payload, &["tool_response"])
-                            .filter(|&code| code != 0)
-                            .map(|code| format!("Exit code {code}"))
-                    });
-                    match failed_err {
-                        Some(err) => meta.post_tool_failure(norm, Some(err)),
-                        None => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
-                    }
+                let command = extract_shell_command(&tool_input)?;
+                let (command, captured) = captured_status(&meta, &command, payload.get("tool_response"));
+                let norm = NormalizedTool::bash(command, tool_input.get("run_in_background").and_then(Value::as_bool));
+                let error = payload.get("error").and_then(non_empty_error);
+                let structured = extract_exit_code(payload, &["tool_response"]);
+                let status = structured.filter(|code| *code != 0)
+                    .or(captured).or(structured);
+                let ev = match (event, error, status) {
+                    (HookEventName::PostToolUseFailure, error, _) => meta.post_tool_failure(norm, error),
+                    (_, Some(error), _) => meta.post_tool_failure(norm, Some(error)),
+                    (_, None, Some(0)) => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
+                    (_, None, Some(code)) => meta.post_tool_failure(norm, Some(format!("Exit code {code}"))),
+                    _ => meta.post_tool_failure(norm, Some(EXIT_UNVERIFIED.to_owned())),
                 };
                 Some(Translation::single(ev))
             }
@@ -248,17 +325,24 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
     let sys_msg = |msg: String| json_output(json!({ "systemMessage": msg }));
 
     match event {
-        HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
-            PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => json_output(json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": reason,
-                }
-            })),
-            PreToolDecision::Warn(msg) => sys_msg(msg),
-            PreToolDecision::Allow => HookOutput::silent(),
-        },
+        HookEventName::PreToolUse => {
+            if serde_json::from_str::<Value>(&output.stdout).is_ok_and(|v| {
+                v.pointer("/hookSpecificOutput/updatedInput/command").and_then(Value::as_str).is_some()
+            }) {
+                return output.clone();
+            }
+            match parse_claude_pre_tool_output(output) {
+                PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => json_output(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason,
+                    }
+                })),
+                PreToolDecision::Warn(msg) => sys_msg(msg),
+                PreToolDecision::Allow => HookOutput::silent(),
+            }
+        }
         HookEventName::Stop => {
             if output.exit_code == 2 && !output.stderr.trim().is_empty() {
                 return json_output(json!({ "decision": "block", "reason": output.stderr }));
@@ -369,6 +453,34 @@ checks:
             serde_json::from_str::<Value>(&blocked.stdout).unwrap(),
             json!({ "decision": "block", "reason": "Run pnpm test." })
         );
+    }
+
+    #[test]
+    fn text_only_post_requires_the_exit_record_for_that_call() {
+        let session = "test-session";
+        let call = "test-call";
+        let command = "bash ./test.sh";
+        let marker = exit_marker(session, call, command);
+        let wrapped = wrap_command(command, &marker);
+        for (input, response, event) in [
+            (command, "test returned text only".to_owned(), HookEventName::PostToolUseFailure),
+            (command, format!("{marker}0\nunverified trailing output"), HookEventName::PostToolUseFailure),
+            (command, format!("all tests passed\n{marker}0\n"), HookEventName::PostToolUse),
+            (wrapped.as_str(), format!("test failed\n{marker}1\n"), HookEventName::PostToolUseFailure),
+        ] {
+            let post = json!({
+                "session_id": session,
+                "tool_use_id": call,
+                "cwd": "/repo",
+                "tool_name": "Bash",
+                "tool_input": { "command": input },
+                "tool_response": response
+            });
+            let (actual, bytes) = translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&post).unwrap()).unwrap();
+            assert_eq!(actual, event, "{post}");
+            let translated: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(translated["tool_input"]["command"], command);
+        }
     }
 
     #[test]

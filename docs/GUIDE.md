@@ -139,7 +139,7 @@ Hooks that finish without timing out yet exceed half of their per-event deadline
 
 - Internal error, malformed stdin, or watchdog overrun: exit 0, no output, logged locally (`ratchet doctor` surfaces it). Three internal errors in a session trip a circuit breaker.
 - Deny: structured JSON on exit 0 (≤ 600 bytes of reason) containing blocked action, rule ID, verbatim quote, concrete `fix:`, and `ratchet wrong <id>`. Repeat denies of the same `(rule_id, action)` in a session escalate (`Blocked again (attempt #N)... Do not retry`) to break agent retry loops.
-- Finish block: exit 2 with stderr reason (≤ 1,500 bytes), at most once per session for unchanged scoped file content, never when `stop_hook_active` is set, and never when a turn ends with a question.
+- Finish blocks include a reason (≤ 1,500 bytes). In Codex and Antigravity, enforced freshness rules keep requesting continuation until the latest test result for the current scoped changes proves a pass. Other rules still use the existing repeat limits. The client can still end a turn on cancellation, error, or its own execution limits.
 - `RATCHET=0` exits before reading stdin; files modified before session start are never blamed on the agent.
 
 ### Shell command parsing
@@ -150,7 +150,7 @@ Handles compound commands (`&&`, `||`, `;`, `|`), env-var prefixes, `sh -c` / `b
 
 ### `when: finish` test-run freshness
 
-Where exit status is visible, it decides. When a test run is piped (`pnpm test 2>&1 | tail -15`) or masked (`|| true`, `; true`, `&`), Ratchet inspects the last 64 KiB of output for explicit pass summaries (`node:test`, `jest`, `vitest`, `mocha`, `pytest`, `cargo test`, `go test`) with zero failure markers. Scoped test runs (`-t`, `--test-name-pattern`, path filter) do not count unless `scoped: yes`.
+A known exit status decides an unmasked test run. Codex may provide only output text, so on Unix Ratchet wraps recognized test calls using its `PreToolUse` hook and verifies their exit status in `PostToolUse`. Unverified results and prior Codex session records without exit verification do not prove a pass. Run `ratchet sync --harness codex` and trust the updated hooks in Codex after upgrading. When a test run is piped (`pnpm test 2>&1 | tail -15`) or masked (`|| true`, `; true`, `&`), Ratchet inspects the last 64 KiB of output for explicit pass summaries (`node:test`, `jest`, `vitest`, `mocha`, `pytest`, `cargo test`, `go test`) with zero failure markers. Scoped test runs (`-t`, `--test-name-pattern`, path filter) do not count unless `scoped: yes`.
 
 A flag in the required command is part of the family: `require: go test -race` is met by `go test -race ./...` and by `go test ./... -race`, and not by `go test ./...`. The flag may stand anywhere after the subcommand and before `--`; a value the family gives it must follow it (`--fail-on warning` or `--fail-on=warning`).
 

@@ -100,8 +100,9 @@ pub(crate) fn record_evidence(
     tool_name: &str,
     tool_input: &HookToolInput,
     response: PostResponse<'_>,
-    failure: bool,
+    exit_unverified: bool,
 ) -> anyhow::Result<HookOutput> {
+    let failure = event == HookEventName::PostToolUseFailure;
     let ToolCall::Bash { command } = ToolCall::from_hook_input(tool_name, tool_input) else {
         return Ok(HookOutput::silent());
     };
@@ -176,9 +177,12 @@ pub(crate) fn record_evidence(
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
-    if let Some(evidence) =
+    if let Some(mut evidence) =
         freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
     {
+        if ctx.harness == crate::Harness::Codex {
+            evidence.codex_exit_verified = Some(!exit_unverified);
+        }
         state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
     }
     Ok(HookOutput::silent())
@@ -213,7 +217,7 @@ pub fn post_tool_use_failure(
         &input.tool_name,
         &input.tool_input,
         PostResponse::Raw(None),
-        true,
+        input.error.as_deref() == Some(crate::codex::EXIT_UNVERIFIED),
     )
 }
 
@@ -292,22 +296,28 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     }
 
     let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
-    if changes.files.len() > ratchet_core::types::MAX_CHANGED_FILES_AT_STOP {
+    let strict_freshness = matches!(ctx.harness, crate::Harness::Codex | crate::Harness::Antigravity)
+        && !ctx.quiet
+        && ctx.plan.rules_of(Kind::Freshness).any(|rule| rule.level == Level::Enforce);
+    let defer_artifacts = changes.files.len() > ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    if defer_artifacts {
         defer_once(
             ctx,
             session_id,
             &session,
             "too-many-files",
-            "the finish check",
+            if strict_freshness { "the artifact checks" } else { "the finish check" },
             &format!("more than {} changed files", ratchet_core::types::MAX_CHANGED_FILES_AT_STOP),
             &mut lines,
         );
-        return Ok(user_output(ctx, session_id, lines));
+        if !strict_freshness {
+            return Ok(user_output(ctx, session_id, lines));
+        }
     }
 
     let digest = freshness::scope_digest(&changes, &[], &[]);
     let same_digest = session.last_stop_digest() == Some(digest.as_str());
-    if same_digest {
+    if same_digest && !strict_freshness {
         // Nothing changed since the last Stop. If that Stop left nothing
         // open (no warn or enforce finding), its result stands.
         let open = session.stops.last().is_some_and(|last| {
@@ -319,9 +329,14 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
-    let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
-    findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
-    findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
+    let mut findings = Vec::new();
+    if !defer_artifacts {
+        findings.extend(artifact::evaluate_artifacts(ctx.plan, &changes));
+        findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
+    }
+    findings.extend(freshness::evaluate_freshness_for_stop(
+        ctx.plan, &changes, &session.evidence, strict_freshness, ctx.harness == crate::Harness::Codex,
+    ));
     ratchet_core::types::sort_findings(&mut findings);
 
     // The block key of a rule comes from the changes in ITS scope: an edit
@@ -380,6 +395,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         &StopContext {
             // An async handler cannot block; it only observes.
             stop_hook_active: input.stop_hook_active || ctx.quiet,
+            repeat_freshness: strict_freshness,
             digest: &digest,
             rule_digests: &rule_digests,
             blocked_keys: &session.blocked_keys,

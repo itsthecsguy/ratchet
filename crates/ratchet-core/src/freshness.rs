@@ -562,6 +562,7 @@ pub fn evidence_with_output(
                     command: run.command,
                     family: run.family,
                     success: success && !failed,
+                    codex_exit_verified: None,
                     scoped: run.scoped,
                     masked: run.masked,
                     piped: run.piped,
@@ -599,6 +600,17 @@ fn stale_files(in_scope: &[&FileChange]) -> String {
 /// the message is the plan's scoped form: "the last run was `<cmd>`, which
 /// ran only part of the suite. Run `<family>`." Sorted with `sort_findings`.
 pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding> {
+    evaluate_freshness_for_stop(plan, changes, evidence, false, false)
+}
+
+/// For strict Stop, the latest result on the current digest must prove the pass.
+pub fn evaluate_freshness_for_stop(
+    plan: &Plan,
+    changes: &ChangeSet,
+    evidence: &[TestEvidence],
+    require_latest: bool,
+    verify_codex: bool,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     for rule in plan.rules_of(Kind::Freshness) {
         let Some(spec) = rule.freshness() else { continue };
@@ -609,20 +621,38 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
         }
         let digest = digest_of(in_scope.iter().copied());
         let current = |e: &&TestEvidence| e.digests.get(&rule.id) == Some(&digest);
-        if evidence.iter().filter(current).any(|e| e.proves(spec.accept_scoped)) {
+        let latest_current = evidence.iter().rev().find(current);
+        let require_latest = require_latest && rule.level == crate::types::Level::Enforce;
+        let proves = |e: &TestEvidence| {
+            (!verify_codex || e.codex_exit_verified == Some(true)) && e.proves(spec.accept_scoped)
+        };
+        let passed = if require_latest {
+            latest_current.is_some_and(proves)
+        } else {
+            evidence.iter().filter(current).any(proves)
+        };
+        if passed {
             continue;
         }
-
         let files = stale_files(&in_scope);
         let family = spec.commands.first().cloned().unwrap_or_default();
-        let latest = evidence.iter().rev().find(|e| e.digests.contains_key(&rule.id));
+        let latest = if require_latest {
+            latest_current
+        } else {
+            evidence.iter().rev().find(|e| e.digests.contains_key(&rule.id))
+        };
         // The agent did run the tests on this content, and either they failed
         // or the form proves nothing: say which, rather than claiming files
         // changed after the last passing run.
         let failed_current = latest.filter(current).filter(|e| !e.success);
         let unproven = latest.filter(current).filter(|e| e.success && !e.proves(spec.accept_scoped));
-        let (message, fix) = match (failed_current, unproven) {
-            (Some(run), _) => {
+        let exit_unverified = verify_codex && latest_current.is_some_and(|e| e.codex_exit_verified != Some(true));
+        let (message, fix) = match (exit_unverified, failed_current, unproven) {
+            (true, _, _) => {
+                let full = sanitize(&family).replace('`', "'");
+                (format!("Codex did not supply a verified exit status for the tests. Re-run `{full}` after syncing and trusting the Ratchet hooks."), None)
+            }
+            (false, Some(run), _) => {
                 let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
                 let ran = sanitize(&run.command).replace('`', "'");
                 let full = sanitize(&full).replace('`', "'");
@@ -631,7 +661,7 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
                 );
                 (message, None)
             }
-            (None, Some(run)) => {
+            (false, None, Some(run)) => {
                 let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
                 let ran = sanitize(&run.command).replace('`', "'");
                 let full = sanitize(&full).replace('`', "'");
@@ -649,7 +679,7 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
                 };
                 (message, None)
             }
-            (None, None) => {
+            (false, None, None) => {
                 let mut vars: BTreeMap<&str, String> = BTreeMap::new();
                 vars.insert("stale_files", files.clone());
                 vars.insert("command", family);

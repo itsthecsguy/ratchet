@@ -189,7 +189,7 @@ fn entries_for(
         ));
         count += 1;
     } else {
-        if has(HookEventName::PreToolUse, &["Bash"]) {
+        if has(HookEventName::PreToolUse, &["Bash"]) || has(HookEventName::PostToolUse, &["Bash"]) {
             out.push((
                 "PreToolUse",
                 json!({
