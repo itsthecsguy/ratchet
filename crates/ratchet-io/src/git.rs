@@ -1067,21 +1067,48 @@ pub fn is_ignored(root: &Path, path: &str, deadline: Instant) -> Result<bool> {
     }
 }
 
-/// The paths among `paths` that git ignores, asked with one `git
-/// check-ignore`. A directory that is not on disk matches a directory
-/// pattern (`build/`) only when it is written with its trailing slash.
+/// The paths among `paths` that are not this repository's to track: the
+/// ones git ignores, asked with one `git check-ignore`, and the ones inside
+/// a submodule, which is another repository (and which `check-ignore`
+/// refuses to answer for, failing the whole call). A directory that is not
+/// on disk matches a directory pattern (`build/`) only when it is written
+/// with its trailing slash.
 pub fn ignored_among(root: &Path, paths: &[String], deadline: Instant) -> Result<std::collections::BTreeSet<String>> {
-    if paths.is_empty() {
-        return Ok(std::collections::BTreeSet::new());
+    let submodules = submodule_paths(root);
+    let in_submodule = |path: &String| {
+        let path = path.trim_end_matches('/');
+        submodules.iter().any(|sub| path == sub || path.strip_prefix(sub.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    };
+    let (mut ignored, asked): (std::collections::BTreeSet<String>, Vec<&String>) = {
+        let (inside, outside): (Vec<&String>, Vec<&String>) = paths.iter().partition(|path| in_submodule(path));
+        (inside.into_iter().cloned().collect(), outside)
+    };
+    if asked.is_empty() {
+        return Ok(ignored);
     }
     // `-z` is only for `--stdin`; a path git has to quote comes back quoted.
     let mut args = vec!["check-ignore", "--"];
-    args.extend(paths.iter().map(String::as_str));
+    args.extend(asked.iter().map(|path| path.as_str()));
     let out = run(root, &args, deadline)?;
     match out.code {
-        Some(0) | Some(1) => Ok(out.stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(decode_path).collect()),
+        Some(0) | Some(1) => {
+            ignored.extend(out.stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(decode_path));
+            Ok(ignored)
+        }
         code => bail!("git check-ignore: exit {code:?}"),
     }
+}
+
+/// The `path` of every submodule in `.gitmodules`, without starting git:
+/// most repositories have no such file.
+fn submodule_paths(root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(root.join(".gitmodules")) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("path"))
+        .filter_map(|rest| rest.trim_start().strip_prefix('='))
+        .map(|path| path.trim().trim_matches('"').trim_end_matches('/').to_owned())
+        .filter(|path| !path.is_empty())
+        .collect()
 }
 
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
@@ -1392,6 +1419,26 @@ mod tests {
         assert!(ignored_among(&root, &[], far()).unwrap().is_empty());
         assert!(is_ignored(&root, "a.log", far()).unwrap());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_in_a_submodule_does_not_fail_the_question() {
+        let root = temp_dir("ignored-submodule");
+        git(&root, &["init", "-q"]);
+        let sub = temp_dir("ignored-submodule-source");
+        git(&sub, &["init", "-q"]);
+        write(&sub, "a.txt", "a");
+        git(&sub, &["add", "-A"]);
+        git(&sub, &["-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "a"]);
+        let source = sub.to_string_lossy().into_owned();
+        git(&root, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &source, "vendor/pro"]);
+        write(&root, ".gitignore", "*.log\n");
+        let paths: Vec<String> = ["vendor/pro/", "vendor/pro/src/gone.rs", "vendor/", "vendor/product.rs", "a.log"].iter().map(|p| p.to_string()).collect();
+        // Alone, the submodule's paths make `git check-ignore` fail.
+        let ignored = ignored_among(&root, &paths, far()).unwrap();
+        assert_eq!(ignored.into_iter().collect::<Vec<_>>(), ["a.log", "vendor/pro/", "vendor/pro/src/gone.rs"]);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(sub);
     }
 
     const SAMPLE: &str = "diff --git a/b.bin b/b.bin

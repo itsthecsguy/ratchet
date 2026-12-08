@@ -1846,6 +1846,77 @@ mod tests {
     }
 
     #[test]
+    fn a_files_missing_paths_are_asked_about_together() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingFacts {
+            inner: Fake,
+            questions: AtomicUsize,
+        }
+        impl RepoFacts for CountingFacts {
+            fn path_exists(&self, root: &Path, rel: &str) -> bool {
+                self.inner.path_exists(root, rel)
+            }
+            fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
+                self.inner.package_scripts(root)
+            }
+            fn makefile(&self, root: &Path, dir: &str) -> Makefile {
+                self.inner.makefile(root, dir)
+            }
+            fn is_ignored(&self, root: &Path, rel: &str) -> bool {
+                self.inner.is_ignored(root, rel)
+            }
+            fn exists_somewhere(&self, _root: &Path, _rel: &str) -> bool {
+                false
+            }
+            // One call here is one `git check-ignore`.
+            fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
+                self.questions.fetch_add(1, Ordering::SeqCst);
+                Some(rels.iter().map(|rel| self.inner.is_ignored(root, rel)).collect())
+            }
+        }
+        let text = "# Repo\n\n\
+                    - `scripts/deploy.sh`, `scripts/release.sh` and `scripts/secret.sh` build it.\n\
+                    - See `docs/one.md` and `docs/two.md`.\n\
+                    - [Three](docs/three.md), [four](docs/four.md).\n";
+        let facts = CountingFacts { inner: repo(), questions: AtomicUsize::new(0) };
+        let file = in_repo("CLAUDE.md", text);
+        let cached = Cached::new(&facts);
+        let prose: Vec<ProseLine> = visible_prose(&file.file)
+            .into_iter()
+            .filter_map(|v| match v {
+                Visible::Prose(line) => Some(line.clone()),
+                Visible::FenceOpen(_, _) => None,
+            })
+            .collect();
+        let stale: Vec<String> = stale_references_with_prose(&file, &prose, &cached).into_iter().map(|d| d.message).collect();
+        // The ignored script is not stale; the other four are.
+        assert_eq!(
+            stale,
+            [
+                "`scripts/deploy.sh` does not exist",
+                "`scripts/release.sh` does not exist",
+                "`docs/one.md` does not exist",
+                "`docs/two.md` does not exist"
+            ]
+        );
+        assert_eq!(facts.questions.load(Ordering::SeqCst), 1, "five paths, one question");
+        let broken = check_broken_links_with_prose(&file, &prose, &cached);
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert_eq!(facts.questions.load(Ordering::SeqCst), 2, "two link targets, one more question");
+    }
+
+    #[test]
+    fn columns_count_from_the_last_one_asked() {
+        let line = "é `a` — `b` 日本 `c`";
+        let mut columns = prose::Columns::of(line);
+        for (byte, _) in line.match_indices('`') {
+            assert_eq!(columns.at(byte), prose::col_at(line, byte), "byte {byte}");
+        }
+        // An offset before the last one is counted from the start.
+        assert_eq!(columns.at(3), prose::col_at(line, 3));
+    }
+
+    #[test]
     fn infer_toolchain_matches_detect_for_subpackages_python_java_make() {
         // 2-level subpackage uv Python repo
         let py_facts = Fake {

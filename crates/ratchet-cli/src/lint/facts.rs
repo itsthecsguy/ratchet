@@ -615,6 +615,19 @@ fn is_guidance_or_meta_file(rel: &str) -> bool {
         || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
 }
 
+/// Paths in one `git check-ignore`, at most, and their length together.
+const MAX_IGNORE_ASKS: usize = 200;
+const MAX_IGNORE_ASK_BYTES: usize = 16 * 1024;
+
+/// What to ask git about a path: every directory above it, written with
+/// the slash a directory pattern needs, and the path as it is written.
+fn ignore_asks(rel: &str) -> Vec<String> {
+    let trimmed = rel.trim_end_matches('/');
+    let mut asks: Vec<String> = trimmed.match_indices('/').map(|(at, _)| format!("{}/", &trimmed[..at])).collect();
+    asks.push(rel.to_owned());
+    asks
+}
+
 /// The code under a directory of a root, or `None` for too much to read.
 type CodeCache = BTreeMap<(PathBuf, String), Option<Arc<Vec<String>>>>;
 
@@ -681,9 +694,7 @@ impl<'a> Cached<'a> {
     /// directory above the path: a file that names a hundred paths under
     /// one ignored directory costs one `git check-ignore`, not a hundred.
     pub(super) fn is_ignored(&self, root: &Path, rel: &str) -> bool {
-        let trimmed = rel.trim_end_matches('/');
-        let mut asks: Vec<String> = trimmed.match_indices('/').map(|(at, _)| format!("{}/", &trimmed[..at])).collect();
-        asks.push(rel.to_owned());
+        let asks = ignore_asks(rel);
         let key = |ask: &String| (root.to_path_buf(), ask.clone());
         {
             let memo = self.ignored.lock().unwrap();
@@ -704,6 +715,38 @@ impl<'a> Cached<'a> {
             memo.insert(key(ask), *answer);
         }
         answers.contains(&true)
+    }
+
+    /// Asks about every path in `rels` (and the directories above each)
+    /// that is not known yet, a few hundred to a `git check-ignore`, so the
+    /// `is_ignored` calls that follow are answered from memory. A file that
+    /// names ninety paths under a directory that is not there would
+    /// otherwise start git ninety times.
+    pub(super) fn learn_ignored(&self, root: &Path, rels: &[String]) {
+        let unknown: BTreeSet<String> = {
+            let memo = self.ignored.lock().unwrap();
+            rels.iter().flat_map(|rel| ignore_asks(rel)).filter(|ask| !memo.contains_key(&(root.to_path_buf(), ask.clone()))).collect()
+        };
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        // Short enough for the command line of every platform.
+        let mut from = 0;
+        while from < unknown.len() {
+            let mut to = from;
+            let mut bytes = 0;
+            while to < unknown.len() && to - from < MAX_IGNORE_ASKS && bytes + unknown[to].len() < MAX_IGNORE_ASK_BYTES {
+                bytes += unknown[to].len() + 1;
+                to += 1;
+            }
+            let to = to.max(from + 1);
+            // No answer is not remembered: `is_ignored` will ask again.
+            if let Some(answers) = self.inner.ignored_among(root, &unknown[from..to]) {
+                let mut memo = self.ignored.lock().unwrap();
+                for (ask, answer) in unknown[from..to].iter().zip(&answers) {
+                    memo.insert((root.to_path_buf(), ask.clone()), *answer);
+                }
+            }
+            from = to;
+        }
     }
 
     /// `RepoFacts::list_dir`, remembered.
