@@ -345,14 +345,33 @@ fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
     let dry = repo.run(&["lint", "--fix", "--rules", "--dry-run"]);
     assert_eq!(dry.code, 0, "stdout: {}\nstderr: {}", dry.stdout, dry.stderr);
     assert!(dry.stdout.contains("Would apply 1 fix"), "{}", dry.stdout);
-    assert!(dry.stdout.contains("Would insert"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("Would insert 2 rule blocks across 1 file (dry-run):\n\n  CLAUDE.md:4: rule `pnpm-only`\n      ```rule\n"), "{}", dry.stdout);
+    // A block is shown as it would be written, indentation included.
+    assert!(dry.stdout.contains("\n      tests:\n        match:"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("\n  CLAUDE.md:8: rule `no-verify`\n"), "{}", dry.stdout);
+    assert!(dry.stdout.contains("Next: run `ratchet lint --fix --rules` to write them.\n"), "{}", dry.stdout);
+    assert!(!dry.stdout.contains("to preview enforced rule blocks"), "{}", dry.stdout);
     assert!(!repo.read("CLAUDE.md").contains("```rule"));
+    // The hint names the rule and what it denies, in a line.
+    let plain = repo.run(&["lint"]);
+    assert!(
+        plain.stdout.contains("  hint: enforceable as `pnpm-only` (when: run / deny: npm, npx, yarn): `ratchet lint --fix --rules` writes the rule block\n"),
+        "{}",
+        plain.stdout
+    );
+    assert!(plain.stdout.contains("Next: run `ratchet lint --fix --rules --dry-run` to preview enforced rule blocks.\n"), "{}", plain.stdout);
 
     // 2. Real run fixes W103 case mismatch and inserts enforced ```rule blocks.
     let applied = repo.run(&["lint", "--fix", "--rules"]);
     assert_eq!(applied.code, 0, "stdout: {}\nstderr: {}", applied.stdout, applied.stderr);
     assert!(applied.stdout.contains("Applied 1 fix"), "{}", applied.stdout);
     assert!(applied.stdout.contains("Inserted"), "{}", applied.stdout);
+    // A first run has rule blocks and no hooks: the output says which step is missing.
+    assert!(
+        applied.stdout.ends_with("Next: no hooks are installed here, so nothing enforces the rules yet: run `ratchet sync` (`ratchet try <cmd>` asks the rules about a command first).\n"),
+        "{}",
+        applied.stdout
+    );
     let md = repo.read("CLAUDE.md");
     assert!(md.contains("scripts/build.sh"), "{md}");
     assert!(md.contains("```rule\n"), "{md}");
@@ -366,6 +385,7 @@ fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
     let parsed: serde_json::Value = serde_json::from_str(&lint_json).unwrap();
     assert_eq!(parsed["summary"]["errors"], 0);
     assert_eq!(parsed["rule_fixes"]["rules_inserted"], 0);
+    assert_eq!(parsed["rule_fixes"]["blocks"], serde_json::json!([]));
 }
 
 #[test]

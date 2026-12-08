@@ -26,6 +26,19 @@ pub struct LintFixResult {
     pub files_modified: usize,
     pub fixes_applied: usize,
     pub details: Vec<String>,
+    /// The rule blocks of `--fix --rules`, in the order of `details`.
+    pub blocks: Vec<RuleInsertion>,
+}
+
+/// One rule block `ratchet lint --fix --rules` wrote, or would write.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RuleInsertion {
+    pub file: String,
+    /// The line of the claim; the block goes below its paragraph.
+    pub line: u32,
+    pub id: String,
+    /// The block as it is written, fences included.
+    pub block: String,
 }
 
 fn resolve_fix_path(file: &str) -> Option<PathBuf> {
@@ -408,6 +421,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
         diags.sort_unstable_by_key(|d| (d.line, d.col));
         let mut insertions: Vec<(u32, String)> = Vec::new();
         let mut file_details: Vec<String> = Vec::new();
+        let mut file_blocks: Vec<RuleInsertion> = Vec::new();
 
         for d in diags {
             let Some(prose_line) = prose_by_line.get(&d.line).copied() else { continue };
@@ -448,6 +462,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
                 .filter(|s| !s.is_empty());
             let block = skill::render_rule_block(&rule, heading_slug);
             file_details.push(format!("{}:{}: inserted rule `{}`", display, d.line, rule.id));
+            file_blocks.push(RuleInsertion { file: display.clone(), line: d.line, id: rule.id.clone(), block: block.trim_end().to_owned() });
             insertions.push((d.line, block));
         }
 
@@ -465,7 +480,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
         // Re-lint the resulting markdown in memory BEFORE writing; if any
         // E001–E005 diagnostic appears, skip this file so we never corrupt it.
         let check_lf = LintFile::new(&display, &updated, root.clone(), rel.clone());
-        let mut check_input = LintInput { files: vec![check_lf], sidecars: BTreeMap::new() };
+        let mut check_input = LintInput { files: vec![check_lf], ..LintInput::default() };
         if let Some(r) = &root {
             if !sidecar.is_empty() {
                 check_input.sidecars.insert(r.clone(), sidecar.clone());
@@ -484,6 +499,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
         result.files_modified += 1;
         result.fixes_applied += file_details.len();
         result.details.extend(file_details);
+        result.blocks.extend(file_blocks);
     }
 
     Ok(result)

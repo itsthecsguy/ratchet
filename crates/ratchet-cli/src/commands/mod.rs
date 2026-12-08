@@ -6,6 +6,7 @@
 
 mod approve;
 mod audit;
+mod baseline;
 mod check;
 mod ci;
 mod doctor;
@@ -132,9 +133,16 @@ pub fn run(command: Command) -> Result<i32> {
             force,
             json,
         }),
-        Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
-            ci::lint_cmd(paths, json, strict, all, fix, rules, dry_run, root)
+        Command::Lint { paths, json, format, strict, all, fix, rules, dry_run, root, no_baseline } => {
+            let format = match (json, format) {
+                (true, _) | (_, Some(crate::LintFormat::Json)) => crate::lint::Format::Json,
+                (_, Some(crate::LintFormat::Sarif)) => crate::lint::Format::Sarif,
+                (_, Some(crate::LintFormat::Github)) => crate::lint::Format::Github,
+                (false, Some(crate::LintFormat::Text) | None) => crate::lint::Format::Text,
+            };
+            ci::lint_cmd(paths, format, strict, all, fix, rules, dry_run, root, no_baseline)
         }
+        Command::Baseline { prune, reason, json } => baseline::baseline_cmd(prune, reason.as_deref(), json),
         Command::Test { list_models: true, json, .. } => fixtures::test_list_models(json),
         Command::Test { models, json, .. } if models.is_empty() => fixtures::test(json),
         Command::Test { models, list_models: _, runs, rule, scenario, enforce, jobs, timeout, keep, json } => {

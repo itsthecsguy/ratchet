@@ -8,6 +8,7 @@
 //! runs W106/W107, `frontmatter` runs E006/W108, `render` formats text/JSON,
 //! and `fix` applies deterministic `--fix` rewrites.
 
+pub mod baseline;
 mod collect;
 mod contradictions;
 mod facts;
@@ -15,6 +16,7 @@ mod fix;
 mod frontmatter;
 mod prose;
 mod render;
+mod skillcheck;
 mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +38,7 @@ use crate::detect::{Language, Toolchain, LOCKFILES};
 pub use collect::collect;
 pub use facts::{DiskFacts, Makefile, RepoFacts};
 pub use fix::{apply_rule_fixes, apply_safe_fixes, LintFixResult};
-pub use render::{default_hint, exit_status, render_json, render_text_with_options};
+pub use render::{default_hint, exit_status, gh_escape, render_json, render_text_after_preview, render_text_with_options};
 
 use collect::tree_names;
 use contradictions::{
@@ -47,7 +49,7 @@ use facts::Cached;
 use frontmatter::{check_dead_globs, parse_frontmatter};
 use prose::{check_broken_links_with_prose, check_unchecked_claims_with_prose, stale_references_with_prose};
 use rules::{
-    check_conflicts, check_duplicate_ids, check_examples, check_scenario_targets, check_scenarios,
+    check_conflicts, check_duplicate_ids, check_examples, check_never_run, check_scenario_targets, check_scenarios,
     check_unread_blocks_from_visible, visible_prose, Visible,
 };
 
@@ -72,19 +74,47 @@ pub struct LintOptions {
     /// repository (a workspace folder whose projects are the repositories).
     /// A file inside a repository keeps that repository as its root.
     pub root: Option<PathBuf>,
+    /// `--no-baseline`: report the warnings `.ratchet/lint-baseline.json`
+    /// records too.
+    pub no_baseline: bool,
 }
 
 /// Extended options for `ratchet lint`, including `--all` (`show_all_prose`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LintRunOptions {
     pub paths: Vec<PathBuf>,
-    pub json: bool,
+    pub format: Format,
     pub strict: bool,
     /// See `LintOptions::root`.
     pub root: Option<PathBuf>,
     /// When false (the default), non-enforceable prose W102 warnings are
     /// collapsed into a summary line in text output.
     pub show_all_prose: bool,
+    /// See `LintOptions::no_baseline`.
+    pub no_baseline: bool,
+}
+
+/// How `ratchet lint` prints its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    /// One line per diagnostic, a hint under it, and a summary.
+    #[default]
+    Text,
+    /// `render_json`: every diagnostic and the summary.
+    Json,
+    /// SARIF 2.1.0, for code scanning.
+    Sarif,
+    /// The text, then GitHub Actions workflow commands that put each
+    /// diagnostic on its line of the pull request.
+    Github,
+}
+
+impl Format {
+    /// A document another program reads: nothing else goes to stdout, and
+    /// notes for a person are not printed.
+    fn is_document(self) -> bool {
+        matches!(self, Format::Json | Format::Sarif)
+    }
 }
 
 /// A glob pattern declared in YAML frontmatter (`globs:`, `paths:`, `applyTo:`).
@@ -130,6 +160,10 @@ pub struct LintFile {
     pub raw_bytes: usize,
     /// Validated frontmatter errors (`E006`) and extracted glob patterns (`W108`).
     pub(super) frontmatter: FrontmatterData,
+    /// The frontmatter's `name:` and its line, when it is a plain value.
+    pub(super) skill_name: Option<(String, u32)>,
+    /// The commands in the file's shell fences, with their lines.
+    pub(super) shell_lines: Vec<(u32, String)>,
 }
 
 impl LintFile {
@@ -140,7 +174,9 @@ impl LintFile {
         let tree_names = tree_names(&file, text);
         let raw_bytes = text.len();
         let frontmatter = parse_frontmatter(path, text);
-        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter }
+        let skill_name = skillcheck::frontmatter_name(&file, text);
+        let shell_lines = skillcheck::shell_lines(&file, text);
+        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines }
     }
 }
 
@@ -154,6 +190,12 @@ pub struct LintInput {
     /// (ids for E002, matchers for E005). Their own fixtures are `ratchet
     /// test`'s business, not lint's.
     pub sidecars: BTreeMap<PathBuf, Vec<Rule>>,
+    /// The lint baseline per repository root that has one; empty with
+    /// `--no-baseline`.
+    pub baselines: BTreeMap<PathBuf, baseline::Baseline>,
+    /// No path was named: the run covers every guidance file of its
+    /// repository.
+    pub whole_repo: bool,
 }
 
 /// The last line of the text output and the `summary` of the JSON.
@@ -162,6 +204,10 @@ pub struct Summary {
     pub files: usize,
     /// Rule blocks that compiled.
     pub rules: usize,
+    /// Rules in `.ratchet/checks.yaml` of the repositories linted. They are
+    /// not in `rules`, and `ratchet test` runs their fixtures.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checks_file_rules: usize,
     /// `ok` / `bad` examples evaluated (E003/E004 pass).
     pub examples: usize,
     /// W102 count (enforceable + prose).
@@ -176,6 +222,13 @@ pub struct Summary {
     pub always_loaded_tokens: usize,
     pub errors: usize,
     pub warnings: usize,
+    /// Warnings not reported because the baseline records them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub baselined: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The result of a lint run.
@@ -186,6 +239,10 @@ pub struct LintReport {
     pub summary: Summary,
     /// Positions `(file, line, col)` of W102 diagnostics classified as enforceable.
     pub enforceable_w102: BTreeSet<(String, u32, u32)>,
+    /// Baseline entries no warning matched any more.
+    pub unused_baseline: Vec<baseline::Entry>,
+    /// Claims the baseline holds back that lint can turn into a rule.
+    pub baselined_enforceable: usize,
 }
 
 impl LintReport {
@@ -206,32 +263,28 @@ fn write_stdout(text: &str) {
 
 /// `ratchet lint`: collect, check, print, and return the exit status
 /// (`EXIT_CLEAN` or `EXIT_PROBLEMS`). `Err` (exit 2) only for a path that
-/// does not exist or cannot be read.
-pub fn run(options: &LintOptions) -> Result<i32> {
-    run_with_options(&LintRunOptions {
+/// does not exist or cannot be read, or a baseline that cannot be read.
+pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
+    let base = LintOptions {
         paths: options.paths.clone(),
-        json: options.json,
+        json: options.format.is_document(),
         strict: options.strict,
         root: options.root.clone(),
-        show_all_prose: false,
-    })
-}
-
-/// `ratchet lint` with extended options (`--all` / `show_all_prose`).
-pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
-    let base = LintOptions { paths: options.paths.clone(), json: options.json, strict: options.strict, root: options.root.clone() };
+        no_baseline: options.no_baseline,
+    };
     let input = collect(&base)?;
-    if input.files.is_empty() && !options.json {
+    if input.files.is_empty() && !options.format.is_document() {
         eprintln!(
             "ratchet lint: no guidance files found ({}, {SKILL_FILE_NAME}, .claude/rules/*.md, or .cursor/rules/*.mdc)\n  hint: run `ratchet setup` to configure rules or `ratchet add --list` to browse starter packs",
             ROOT_FILES.join(", ")
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
-    write_stdout(&if options.json {
-        render_json(&report)
-    } else {
-        render_text_with_options(&report, options.show_all_prose)
+    write_stdout(&match options.format {
+        Format::Text => render_text_with_options(&report, options.show_all_prose),
+        Format::Json => render_json(&report),
+        Format::Sarif => render::render_sarif(&report, options.show_all_prose),
+        Format::Github => render::render_github(&report, options.show_all_prose),
     });
     Ok(exit_status(&report, options.strict))
 }
@@ -491,6 +544,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     };
     diagnostics.extend(file.compiled.diagnostics.iter().cloned());
     diagnostics.extend(file.frontmatter.errors.iter().cloned());
+    diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
@@ -525,7 +579,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
     diagnostics.extend(w102_diags);
     diagnostics.extend(stale_references_with_prose(file, &prose_lines, cached));
-    diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached.inner));
+    diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached));
 
     let stances = if multi_file {
         extract_toolchain_stances_from_prose(&file.file.path, &prose_lines, true)
@@ -624,14 +678,17 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         paras_by_ptr.insert(ptr, &res.paragraphs);
     }
 
+    summary.checks_file_rules = groups(input).iter().map(|group| group.sidecar.len()).sum();
     diagnostics.extend(check_duplicate_ids(input));
     diagnostics.extend(check_conflicts(input));
     diagnostics.extend(check_scenario_targets(input));
+    diagnostics.extend(check_never_run(input));
     let scenarios: Vec<Scenario> = input.files.iter().flat_map(|f| f.compiled.scenarios.iter().cloned()).collect();
     diagnostics.extend(check_scenarios(input, &scenarios, strict));
     for group in groups(input) {
         diagnostics.extend(check_cross_file_contradictions(&group, facts, &stances_by_ptr));
         diagnostics.extend(check_duplicate_paragraphs(&group, &paras_by_ptr));
+        diagnostics.extend(skillcheck::check_blocked_instructions(&group.files, group.sidecar));
     }
 
     for d in &mut diagnostics {
@@ -659,7 +716,11 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
             _ => {}
         }
     }
-    LintReport { diagnostics, summary, enforceable_w102 }
+    let mut report = LintReport { diagnostics, summary, enforceable_w102, ..LintReport::default() };
+    let applied = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict);
+    report.unused_baseline = applied.unused;
+    report.baselined_enforceable = applied.enforceable;
+    report
 }
 
 
@@ -734,6 +795,10 @@ mod tests {
         fn read_source_file(&self, _root: &Path, rel: &str) -> Option<String> {
             self.contents.get(rel).cloned()
         }
+        fn code_under(&self, _root: &Path, dir: &str) -> Option<Vec<String>> {
+            let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+            Some(self.contents.iter().filter(|(rel, _)| rel.starts_with(&prefix) && !rel.ends_with(".md")).map(|(_, text)| text.clone()).collect())
+        }
         fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
             let mut primary: Option<String> = None;
             let mut vars = BTreeSet::new();
@@ -784,12 +849,12 @@ mod tests {
     }
 
     fn input(files: Vec<LintFile>) -> LintInput {
-        LintInput { files, sidecars: BTreeMap::new() }
+        LintInput { files, ..LintInput::default() }
     }
 
     fn with_sidecar(files: Vec<LintFile>, checks: &str) -> LintInput {
         let plan = ratchet_syntax::checks::parse_checks(checks.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")).plan;
-        LintInput { files, sidecars: BTreeMap::from([(PathBuf::from(ROOT), plan.rules)]) }
+        LintInput { files, sidecars: BTreeMap::from([(PathBuf::from(ROOT), plan.rules)]), ..LintInput::default() }
     }
 
     fn run_lint(input: &LintInput) -> LintReport {
@@ -1668,6 +1733,34 @@ mod tests {
         assert_eq!(w107[0].file, "CLAUDE.md");
         assert!(w107[0].message.contains("AGENTS.md:3"), "{}", w107[0].message);
         assert!(report.summary.always_loaded_tokens > 40);
+
+        // A CLAUDE.md kept as a copy of AGENTS.md is one finding for the
+        // pair, not one for every paragraph, and says how to stop copying.
+        let second = "Every migration is append-only once it has shipped, so add a new numbered file instead of editing an old one.";
+        let third = "Run the whole test suite before you say the work is finished, and paste the failing output when it is not green.";
+        let body = format!("# API\n\n{para}\n\n{second}\n\n{third}\n");
+        let report = run_lint(&input(vec![in_repo("AGENTS.md", &body), in_repo("CLAUDE.md", &body), in_repo("GEMINI.md", &body)]));
+        let w107: Vec<(&str, &str, Option<&str>)> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Code::W107)
+            .map(|d| (d.file.as_str(), d.message.as_str(), d.hint.as_deref()))
+            .collect();
+        assert_eq!(
+            w107,
+            [
+                (
+                    "CLAUDE.md",
+                    "3 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:3)",
+                    Some("keep them in AGENTS.md and put the line `@AGENTS.md` in CLAUDE.md, so the two cannot drift apart"),
+                ),
+                (
+                    "GEMINI.md",
+                    "3 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:3)",
+                    Some("keep these instructions in one file and refer to it from the other; copies drift apart"),
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -1789,6 +1882,77 @@ mod tests {
         let diags = check_broken_links_and_includes(&file, &facts);
         assert!(diags.is_empty(), "{diags:?}");
         assert_eq!(facts.ignored_calls.load(Ordering::SeqCst), 0, "must not spawn git check-ignore for existing links");
+    }
+
+    #[test]
+    fn a_files_missing_paths_are_asked_about_together() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingFacts {
+            inner: Fake,
+            questions: AtomicUsize,
+        }
+        impl RepoFacts for CountingFacts {
+            fn path_exists(&self, root: &Path, rel: &str) -> bool {
+                self.inner.path_exists(root, rel)
+            }
+            fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
+                self.inner.package_scripts(root)
+            }
+            fn makefile(&self, root: &Path, dir: &str) -> Makefile {
+                self.inner.makefile(root, dir)
+            }
+            fn is_ignored(&self, root: &Path, rel: &str) -> bool {
+                self.inner.is_ignored(root, rel)
+            }
+            fn exists_somewhere(&self, _root: &Path, _rel: &str) -> bool {
+                false
+            }
+            // One call here is one `git check-ignore`.
+            fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
+                self.questions.fetch_add(1, Ordering::SeqCst);
+                Some(rels.iter().map(|rel| self.inner.is_ignored(root, rel)).collect())
+            }
+        }
+        let text = "# Repo\n\n\
+                    - `scripts/deploy.sh`, `scripts/release.sh` and `scripts/secret.sh` build it.\n\
+                    - See `docs/one.md` and `docs/two.md`.\n\
+                    - [Three](docs/three.md), [four](docs/four.md).\n";
+        let facts = CountingFacts { inner: repo(), questions: AtomicUsize::new(0) };
+        let file = in_repo("CLAUDE.md", text);
+        let cached = Cached::new(&facts);
+        let prose: Vec<ProseLine> = visible_prose(&file.file)
+            .into_iter()
+            .filter_map(|v| match v {
+                Visible::Prose(line) => Some(line.clone()),
+                Visible::FenceOpen(_, _) => None,
+            })
+            .collect();
+        let stale: Vec<String> = stale_references_with_prose(&file, &prose, &cached).into_iter().map(|d| d.message).collect();
+        // The ignored script is not stale; the other four are.
+        assert_eq!(
+            stale,
+            [
+                "`scripts/deploy.sh` does not exist",
+                "`scripts/release.sh` does not exist",
+                "`docs/one.md` does not exist",
+                "`docs/two.md` does not exist"
+            ]
+        );
+        assert_eq!(facts.questions.load(Ordering::SeqCst), 1, "five paths, one question");
+        let broken = check_broken_links_with_prose(&file, &prose, &cached);
+        assert_eq!(broken.len(), 2, "{broken:?}");
+        assert_eq!(facts.questions.load(Ordering::SeqCst), 2, "two link targets, one more question");
+    }
+
+    #[test]
+    fn columns_count_from_the_last_one_asked() {
+        let line = "é `a` — `b` 日本 `c`";
+        let mut columns = prose::Columns::of(line);
+        for (byte, _) in line.match_indices('`') {
+            assert_eq!(columns.at(byte), prose::col_at(line, byte), "byte {byte}");
+        }
+        // An offset before the last one is counted from the start.
+        assert_eq!(columns.at(3), prose::col_at(line, 3));
     }
 
     #[test]
@@ -2479,6 +2643,31 @@ after: src/**
         // Prohibition guard on stale symbol.
         let msgs = stale("CLAUDE.md", "Never call `missingHelper()` in `src/core/devalue.ts`.", &facts);
         assert_eq!(msgs, none());
+
+        // The file first, then a verb of definition, a colon or a bracket.
+        for claim in [
+            "`src/core/devalue.ts` exports `missingHelper`.",
+            "`src/core/devalue.ts` defines the helper `missingHelper()` and `parseValue()`.",
+            "- `src/core/devalue.ts`: `parseValue`, `missingHelper`",
+            "`src/core/devalue.ts` (`missingHelper`)",
+            "`missingHelper()` is defined in the file `src/core/devalue.ts`.",
+        ] {
+            let msgs = stale("CLAUDE.md", claim, &facts);
+            assert_eq!(msgs, ["symbol `missingHelper` not found in `src/core/devalue.ts`"], "{claim}");
+        }
+        // A file and a symbol on one line are not a claim that one is in the
+        // other (seen in public guidance files: a paragraph that names a
+        // test file at its end had every earlier symbol reported).
+        for prose in [
+            "`missingHelper()` answers 401 for visitors. The fix is covered by `src/core/devalue.ts`.",
+            "Loaded through `src/core/devalue.ts` by `Bootstrap::missingHelper()`.",
+            "`src/core/devalue.ts` is rendered inside `MissingLayout`.",
+            "Check `src/core/devalue.ts` for `missingHelper`.",
+            "`missingHelper(arg)` — values sharing tags, capped by the setting in `src/core/devalue.ts`.",
+            "`missingHelper()` 。详见 `src/core/devalue.ts`",
+        ] {
+            assert_eq!(stale("CLAUDE.md", prose, &facts), none(), "{prose}");
+        }
 
         // Stale env var vs valid & standard env vars.
         let msgs = stale(

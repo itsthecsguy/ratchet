@@ -140,6 +140,44 @@ pub fn check_scenario_targets(input: &LintInput) -> Vec<Diagnostic> {
 }
 
 // ---------------------------------------------------------------------------
+// W111
+// ---------------------------------------------------------------------------
+
+/// W111: a rule whose check this build parses and does not evaluate (an
+/// `ast` check). It is listed by `ratchet status` and skipped by every
+/// hook and by `ratchet check`, and the sentence it is from counts as
+/// covered, so nothing else says the instruction is unenforced. One
+/// diagnostic per rule, at its block or, for a rule in checks.yaml, against
+/// that file: where it is reported does not depend on which guidance files
+/// were named.
+pub fn check_never_run(input: &LintInput) -> Vec<Diagnostic> {
+    let message = |rule: &Rule| {
+        let RuleSpec::Artifact(ArtifactCheck::Unsupported { check_type }) = &rule.spec else { return None };
+        Some(format!("rule `{}` never runs: this build does not evaluate `{check_type}` checks", rule.id))
+    };
+    let instead = super::default_hint(Code::W111);
+    let mut out = Vec::new();
+    for group in groups(input) {
+        for rule in group.sidecar {
+            let Some(message) = message(rule) else { continue };
+            let claim = match (rule.from.source.as_str(), rule.from.line) {
+                ("", _) => String::new(),
+                (source, Some(line)) => format!("the instruction at {source}:{line} is not enforced: "),
+                (source, None) => format!("the instruction in {source} is not enforced: "),
+            };
+            out.push(diag(Code::W111, paths::CHECKS_FILE, Pos::new(1, 1), message).with_hint(format!("{claim}{instead}")).with_rule(&rule.id));
+        }
+        for file in &group.files {
+            for rule in &file.compiled.rules {
+                let Some(message) = message(&rule.rule) else { continue };
+                out.push(diag(Code::W111, &file.file.path, block_pos(&file.file, rule), message).with_rule(&rule.rule.id));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // E002
 // ---------------------------------------------------------------------------
 

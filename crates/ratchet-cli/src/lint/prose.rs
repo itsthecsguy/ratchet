@@ -519,16 +519,82 @@ const MAKES_THE_PATH: &[&str] = &[
     "save", "saves", "saved", "output", "outputs", "produce", "produces", "emit", "emits", "add", "adds", "new", "named", "called",
 ];
 
-/// Is the path at byte `at` of `line` mentioned as something other than a
-/// file the reader is told exists?
-pub(super) fn illustrative(line: &str, at: usize) -> bool {
-    let lower = line.to_ascii_lowercase();
-    if NOT_A_REFERENCE.iter().any(|w| lower.contains(w)) {
-        return true;
+/// "in the website repo", "from our docs repository": the line is about a
+/// named repository other than this one, and its paths and scripts are
+/// that repository's.
+fn names_another_repo(lower: &str) -> bool {
+    // Most lines do not say "repo" at all, and the pattern is ASCII: no
+    // Unicode tables to build the first time, none to consult afterwards.
+    if !lower.contains(" repo") {
+        return false;
     }
-    let before = &lower[..at.min(lower.len())];
-    let mut words = before.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).rev();
-    words.by_ref().take(3).any(|w| MAKES_THE_PATH.contains(&w))
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?-u)\b(?:in|from|into|to|of) (?:the|our|a) ([a-z0-9_-]+) repo(?:sitory)?\b").expect("another-repo pattern")
+    });
+    const THIS_ONE: &[&str] = &["git", "whole", "entire", "same", "current", "main", "root", "mono", "local", "this"];
+    re.captures_iter(lower).any(|c| !THIS_ONE.contains(&&c[1]))
+}
+
+/// What a line says about the paths in it, worked out once for the line
+/// and not once for each code span: a row of a table can hold hundreds of
+/// spans, and reading the whole row again for each is quadratic.
+pub(super) struct LineSense {
+    lower: String,
+    /// The line is about another repository ("in the website repo").
+    another_repo: bool,
+    /// No path on the line is one the reader is told exists.
+    no_reference: bool,
+}
+
+impl LineSense {
+    pub(super) fn of(line: &str) -> LineSense {
+        let lower = line.to_ascii_lowercase();
+        let another_repo = names_another_repo(&lower);
+        let no_reference = another_repo || NOT_A_REFERENCE.iter().any(|w| lower.contains(w));
+        LineSense { lower, another_repo, no_reference }
+    }
+
+    /// The whole line is an aside ("for example", "in the website repo"):
+    /// what it names is not this repository's, or not meant literally.
+    pub(super) fn is_aside(&self) -> bool {
+        self.no_reference
+    }
+
+    /// Is the path at byte `at` mentioned as something other than a file
+    /// the reader is told exists?
+    pub(super) fn illustrative(&self, at: usize) -> bool {
+        if self.no_reference {
+            return true;
+        }
+        let before = &self.lower[..at.min(self.lower.len())];
+        let mut words = before.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).rev();
+        words.by_ref().take(3).any(|w| MAKES_THE_PATH.contains(&w))
+    }
+}
+
+/// Columns of a line for byte offsets that only grow: each is counted from
+/// the one before, not from the start of the line.
+pub(super) struct Columns<'a> {
+    line: &'a str,
+    byte: usize,
+    col: u32,
+}
+
+impl<'a> Columns<'a> {
+    pub(super) fn of(line: &'a str) -> Columns<'a> {
+        Columns { line, byte: 0, col: 1 }
+    }
+
+    pub(super) fn at(&mut self, byte: usize) -> u32 {
+        let byte = byte.min(self.line.len());
+        if byte < self.byte || !self.line.is_char_boundary(byte) {
+            return col_at(self.line, byte);
+        }
+        self.col += self.line[self.byte..byte].chars().count() as u32;
+        self.byte = byte;
+        self.col
+    }
 }
 
 /// A stale path: no directory from the file's own up to the root resolves
@@ -536,10 +602,22 @@ pub(super) fn illustrative(line: &str, at: usize) -> bool {
 /// Without that anchor the token is a path of some other project, an
 /// import specifier (`next/image`), a MIME type, a branch (`origin/main`)
 /// or an example, and lint stays quiet.
-fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Diagnostic> {
+fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagnostic> {
+    stale_path_asking(file, cached, token, None)
+}
+
+/// `stale_path`, or with `asks` its first half: the path it would ask git
+/// about is noted there and nothing is reported, so that a file's paths
+/// can be asked about together before they are checked one by one.
+fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Option<&mut Vec<String>>) -> Option<Diagnostic> {
+    let facts = cached.inner;
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
     if lead.iter().any(|p| GENERATED_DIRS.contains(p)) {
+        return None;
+    }
+    // `docs/ChapXX/XX.Y.md`, `logs/YYYY-MM-DD.md`: a pattern for many files.
+    if lead.iter().any(|p| p.contains("XX") || p.contains("YYYY")) {
         return None;
     }
     let all = bases(rel);
@@ -574,7 +652,7 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
     if file.tree_names.contains(leaf) {
         return None;
     }
-    let siblings = facts.list_dir(root, &prefix);
+    let siblings = cached.list_dir(root, &prefix);
     // `tools/list`, `docs/my-branch`, `core/devalue` (a module without
     // its extension), `packages/x/native` (where a build puts its output):
     // a name with a slash is a path only when it says so, with a file
@@ -593,11 +671,35 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
     // of a neighbouring skill, written the way that skill writes it.
     if let Some(parent) = join_rel(own, "..") {
         let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
-        if facts.list_dir(root, &parent).iter().any(neighbour) {
+        if cached.list_dir(root, &parent).iter().any(neighbour) {
             return None;
         }
     }
-    if join_rel(base, token).is_some_and(|p| facts.is_ignored(root, &p)) {
+    // A directory pattern of `.gitignore` (`.kb/workspace/`) matches a path
+    // that is not on disk only when the path is asked about with its slash.
+    let as_written = |p: String| if token.ends_with('/') { format!("{p}/") } else { p };
+    let asked = join_rel(base, token).map(as_written);
+    if let Some(asks) = asks {
+        asks.extend(asked);
+        return None;
+    }
+    if asked.is_some_and(|p| cached.is_ignored(root, &p)) {
+        return None;
+    }
+    // A skill's working files (`assets/manifest.json`, which its script
+    // writes when it runs) are named in the skill's own code. Not so a
+    // script or a page missing from a directory that is there: one script
+    // naming another, or a page in a comment, is a second reference to a
+    // file that is gone. (`assets/transcripts/transcript.txt`, whose
+    // directory is missing too, is still something a run creates.)
+    let extension = leaf.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default();
+    let kept_in_the_repository = SOURCE_EXTENSIONS.contains(&extension.as_str()) || super::facts::PROSE_EXTENSIONS.contains(&extension.as_str());
+    let written_at_run_time = !kept_in_the_repository || depth < lead.len() - 1;
+    if written_at_run_time
+        && base == own
+        && rel.rsplit('/').next() == Some(SKILL_FILE_NAME)
+        && cached.named_in_code(root, own, leaf, token.ends_with('/'))
+    {
         return None;
     }
     if !token.starts_with("../") && facts.exists_somewhere(root, token.trim_end_matches('/')) {
@@ -1180,6 +1282,21 @@ fn line_has_env_context(line: &str) -> bool {
         .any(|w| matches!(w, "env" | "environment" | "variable" | "variables" | "vars" | "export"))
 }
 
+/// Files that set variables for a build: one named there (a Dockerfile
+/// `ARG`, a Makefile variable, a workflow's `env:`) is not one the `.env`
+/// template has to declare.
+const BUILD_FILES: &[&str] = &["Makefile", "GNUmakefile", "makefile", "Dockerfile", "justfile", "Justfile"];
+
+fn set_by_build_file(cached: &Cached<'_>, root: &Path, var: &str) -> bool {
+    let workflows = ".github/workflows";
+    let in_workflows = cached.inner.list_dir(root, workflows).into_iter().map(|name| format!("{workflows}/{name}"));
+    BUILD_FILES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(in_workflows)
+        .any(|rel| cached.source_file(root, &rel).is_some_and(|text| contains_word(&text, var)))
+}
+
 fn shares_env_prefix(var: &str, catalog: &BTreeSet<String>) -> bool {
     let Some((prefix, _)) = var.split_once('_') else { return false };
     if prefix.len() < 3 || GENERIC_ENV_PREFIXES.contains(&prefix) {
@@ -1189,13 +1306,74 @@ fn shares_env_prefix(var: &str, catalog: &BTreeSet<String>) -> bool {
     catalog.iter().any(|k| k.starts_with(&with_sep))
 }
 
-/// Extracts `(byte_offset, raw_target)` of markdown link targets on `line` for
-/// local source-file association in W103 symbol checks.
+/// Words that may stand between a symbol and the file it is said to be in
+/// without changing what the sentence claims.
+const SYMBOL_CLAIM_FILLER: &[&str] = &[
+    "and", "or", "the", "a", "an", "its", "also", "both", "is", "are", "lives", "live", "defined", "declared",
+    "exported", "implemented", "found", "located", "file", "module", "function", "functions", "method", "methods",
+    "class", "classes", "type", "types", "hook", "hooks", "helper", "helpers", "constant", "constants", "const",
+    "component", "components", "struct", "trait", "enum", "interface",
+];
+/// "`symbol` in `file`": the word that must stand directly before the file.
+const SYMBOL_CLAIM_LOCATIVES: &[&str] = &["in", "from", "inside", "within", "of"];
+/// "`file` exports `symbol`": one of these must stand between them.
+const SYMBOL_CLAIM_VERBS: &[&str] = &[
+    "exports", "export", "defines", "define", "declares", "declare", "contains", "contain", "provides", "provide",
+    "exposes", "expose", "implements", "implement", "has", "have", "holds", "hold",
+];
+/// The longest run of words between a symbol and its file that is still read
+/// as one claim.
+const SYMBOL_CLAIM_MAX_WORDS: usize = 8;
+
+/// Whether the prose says that the symbol at `symbol` is in the source file
+/// named at `source` (byte ranges of `masked`, a line whose code spans are
+/// blanked). A line that names a file and a symbol does not, by itself, say
+/// that one is in the other: a long paragraph names many of both. Only two
+/// shapes count, with nothing but a few filler words and other code spans in
+/// between: the symbol, a locative, the file ("`parse()` and `load()` in
+/// `src/a.ts`"), or the file, a verb of definition or a `:` / `(`, the symbol
+/// ("`src/a.ts` exports `parse`", "`src/a.ts`: `parse`, `load`").
+fn claims_symbol_in_file(masked: &str, symbol: &std::ops::Range<usize>, source: &std::ops::Range<usize>) -> bool {
+    let symbol_first = symbol.end <= source.start;
+    let gap = if symbol_first {
+        masked.get(symbol.end..source.start)
+    } else if source.end <= symbol.start {
+        masked.get(source.end..symbol.start)
+    } else {
+        None
+    };
+    let Some(gap) = gap else { return false };
+    // The end of a sentence or of a clause ends the claim.
+    if gap.contains(['.', ';', '!', '?', '。', '；', '！', '？', '—', '–', '[', ']']) {
+        return false;
+    }
+    let lower = gap.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.len() > SYMBOL_CLAIM_MAX_WORDS {
+        return false;
+    }
+    if symbol_first {
+        let Some(at) = words.iter().rposition(|w| SYMBOL_CLAIM_LOCATIVES.contains(w)) else { return false };
+        // "in the file `src/a.ts`": only filler after the locative.
+        !gap.contains(':')
+            && words[at + 1..].iter().all(|w| matches!(*w, "the" | "file" | "module"))
+            && words[..at].iter().all(|w| SYMBOL_CLAIM_FILLER.contains(w))
+    } else if words.is_empty() {
+        gap.contains([':', '('])
+    } else {
+        !gap.contains(':')
+            && words.iter().any(|w| SYMBOL_CLAIM_VERBS.contains(w))
+            && words.iter().all(|w| SYMBOL_CLAIM_VERBS.contains(w) || SYMBOL_CLAIM_FILLER.contains(w))
+    }
+}
+
+/// The local source files that markdown links on `line` point to, for the
+/// W103 symbol check: `(byte range of the link, raw target, resolved path)`.
 fn markdown_link_source_files<'a>(
     line: &'a str,
     file: &LintFile,
     facts: &dyn RepoFacts,
-) -> Vec<(usize, &'a str, String)> {
+) -> Vec<(std::ops::Range<usize>, &'a str, String)> {
     let mut out = Vec::new();
     if !line.contains("](") {
         return out;
@@ -1213,7 +1391,10 @@ fn markdown_link_source_files<'a>(
                 let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
                 if let Some(tok) = path_token(path_part) {
                     if let Some(resolved) = resolve_existing_source_file(file, facts, tok) {
-                        out.push((start, tok, resolved));
+                        // The whole `[label](target)`, so the prose around
+                        // the link is read without its label.
+                        let open = masked[..i].rfind('[').unwrap_or(i);
+                        out.push((open..start + close_rel + 1, tok, resolved));
                     }
                 }
                 i = start + close_rel + 1;
@@ -1225,6 +1406,10 @@ fn markdown_link_source_files<'a>(
     out
 }
 
+/// A source file named on a line: where it is named, as it is written, and
+/// its text when it could be read.
+type LoadedSource<'a> = (&'a std::ops::Range<usize>, &'a str, Option<Arc<String>>);
+
 pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
@@ -1234,29 +1419,51 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
         return Vec::new();
     }
     let commands = describes_repo(rel);
+    // One question to git for the file's missing paths, not one for each.
+    let mut asks = Vec::new();
+    for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
+        let sense = LineSense::of(&line.text);
+        for (at, span) in code_spans(&line.text) {
+            if sense.illustrative(at.saturating_sub(1)) {
+                continue;
+            }
+            if span.trim().contains(char::is_whitespace) {
+                for (_, token) in command_script_paths(span) {
+                    stale_path_asking(file, cached, token, Some(&mut asks));
+                }
+            } else if let Some(token) = path_token(span).filter(|token| resolve_existing_source_file(file, facts, token).is_none()) {
+                stale_path_asking(file, cached, token, Some(&mut asks));
+            }
+        }
+    }
+    if asks.len() > 1 {
+        cached.learn_ignored(root, &asks);
+    }
     let mut out = Vec::new();
     for line in prose {
         if !line.text.as_bytes().contains(&b'`') {
             continue;
         }
         let spans = code_spans(&line.text);
-        let mut source_files: Vec<(usize, &str, String)> = Vec::new();
-        let mut path_span_offsets: Vec<usize> = Vec::new();
+        let sense = LineSense::of(&line.text);
+        let mut columns = Columns::of(&line.text);
+        let mut source_files: Vec<(std::ops::Range<usize>, &str, String)> = Vec::new();
+        let mut path_span_offsets: BTreeSet<usize> = BTreeSet::new();
 
         for &(at, span) in &spans {
             let lead = span.len() - span.trim_start().len();
-            let pos = Pos::new(line.line, col_at(&line.text, at + lead));
+            let pos = Pos::new(line.line, columns.at(at + lead));
             if span.trim().contains(char::is_whitespace) {
-                if commands {
+                if commands && !sense.another_repo {
                     for mut d in command_refs(span).iter().filter_map(|r| stale_command(file, cached, r)) {
                         d.line = pos.line;
                         d.col = pos.col;
                         out.push(d);
                     }
                 }
-                if !illustrative(&line.text, at.saturating_sub(1)) {
+                if !sense.illustrative(at.saturating_sub(1)) {
                     for (tok_offset, token) in command_script_paths(span) {
-                        if let Some(mut d) = stale_path(file, facts, token) {
+                        if let Some(mut d) = stale_path(file, cached, token) {
                             d.line = line.line;
                             d.col = col_at(&line.text, at + tok_offset);
                             out.push(d);
@@ -1264,11 +1471,11 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                     }
                 }
             } else if let Some(token) = path_token(span) {
-                path_span_offsets.push(at);
+                path_span_offsets.insert(at);
                 if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
-                    source_files.push((at, token, resolved));
-                } else if !illustrative(&line.text, at.saturating_sub(1)) {
-                    if let Some(mut d) = stale_path(file, facts, token) {
+                    source_files.push((at..at + span.len(), token, resolved));
+                } else if !sense.illustrative(at.saturating_sub(1)) {
+                    if let Some(mut d) = stale_path(file, cached, token) {
                         d.line = pos.line;
                         d.col = pos.col;
                         out.push(d);
@@ -1281,12 +1488,14 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
         source_files.extend(markdown_link_source_files(&line.text, file, facts));
 
         let mut masked_line: Option<String> = None;
+        let mut masked_sense: Option<LineSense> = None;
 
-        // Gap 4a: Stale symbol in an existing local source file mentioned on the same line.
+        // Gap 4a: a symbol the prose says is in an existing local source
+        // file (`claims_symbol_in_file`), which that file does not have.
         if !source_files.is_empty() {
-            let loaded: Vec<(usize, &str, Option<Arc<String>>)> = source_files
+            let loaded: Vec<LoadedSource<'_>> = source_files
                 .iter()
-                .map(|(off, tok, resolved)| (*off, *tok, cached.source_file(root, resolved)))
+                .map(|(range, tok, resolved)| (range, *tok, cached.source_file(root, resolved)))
                 .collect();
             let all_readable = loaded.iter().all(|(_, _, content)| content.is_some());
             if all_readable {
@@ -1295,7 +1504,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                     if path_span_offsets.contains(&at) {
                         continue;
                     }
-                    if illustrative(masked, at.saturating_sub(1))
+                    if masked_sense.get_or_insert_with(|| LineSense::of(masked)).illustrative(at.saturating_sub(1))
                         || prohibited_symbol_context(masked, at.saturating_sub(1))
                     {
                         continue;
@@ -1303,15 +1512,21 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                     let Some((search_ident, display_ident)) = extract_symbol_candidate(span) else {
                         continue;
                     };
+                    let symbol = at..at + span.len();
+                    let Some(nearest_file) = loaded
+                        .iter()
+                        .filter(|(range, _, _)| claims_symbol_in_file(masked, &symbol, range))
+                        .min_by_key(|(range, _, _)| range.start.abs_diff(at))
+                        .map(|(_, tok, _)| *tok)
+                    else {
+                        continue;
+                    };
+                    // A symbol that any file named on the line has is not
+                    // stale, whichever of them the sentence meant.
                     let found_any = loaded
                         .iter()
                         .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, search_ident)));
                     if !found_any {
-                        let nearest_file = loaded
-                            .iter()
-                            .min_by_key(|(off, _, _)| off.abs_diff(at))
-                            .map(|(_, tok, _)| *tok)
-                            .unwrap_or("");
                         let lead = span.len() - span.trim_start().len();
                         let pos = Pos::new(line.line, col_at(&line.text, at + lead));
                         out.push(
@@ -1337,7 +1552,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                     continue;
                 }
                 let masked = masked_line.get_or_insert_with(|| mask_code(&line.text)).as_str();
-                if illustrative(masked, at.saturating_sub(1)) {
+                if masked_sense.get_or_insert_with(|| LineSense::of(masked)).illustrative(at.saturating_sub(1)) {
                     continue;
                 }
                 let Some(catalog_arc) = cached.env_example(root) else { break };
@@ -1348,7 +1563,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                 let has_ctx = explicit
                     || *env_ctx.get_or_insert_with(|| line_has_env_context(&line.text))
                     || shares_env_prefix(var, catalog);
-                if !has_ctx {
+                if !has_ctx || set_by_build_file(cached, root, var) {
                     continue;
                 }
                 let lead = span.len() - span.trim_start().len();
@@ -1379,28 +1594,38 @@ const INCLUDE_EXTENSIONS: &[&str] = &[
     "md", "mdx", "mdc", "txt", "json", "yaml", "yml", "toml", "sh", "ts", "tsx", "js", "jsx", "py", "rs", "go", "java",
 ];
 
-fn link_target_exists(file: &LintFile, facts: &dyn RepoFacts, target: &str) -> bool {
-    let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
-        return true;
-    };
+fn link_target_exists(file: &LintFile, cached: &Cached<'_>, target: &str) -> bool {
+    let Some(root) = file.root.as_deref() else { return true };
+    match missing_link_candidates(file, cached, target) {
+        // Not on disk under any base: a path git ignores is still there
+        // for whoever builds it.
+        Some(candidates) => candidates.iter().any(|joined| cached.is_ignored(root, joined)),
+        None => true,
+    }
+}
+
+/// Where a link target would be, from each base of the file, when it is at
+/// none of them; `None` when it exists or names nothing. `path_exists` is
+/// asked for every base before git is asked about any, so a valid link
+/// never starts `git check-ignore`.
+fn missing_link_candidates(file: &LintFile, cached: &Cached<'_>, target: &str) -> Option<Vec<String>> {
+    let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let clean = target.split(['#', '?']).next().unwrap_or(target).trim();
     if clean.is_empty() {
-        return true;
+        return None;
     }
     let candidates: Vec<String> = bases(rel)
         .into_iter()
         .filter_map(|base| join_rel(&base, clean))
         .filter(|joined| !joined.is_empty())
         .collect();
-    // Check `path_exists` across ALL candidate bases BEFORE calling `is_ignored`
-    // so valid links never spawn `git check-ignore`.
-    if candidates.iter().any(|joined| facts.path_exists(root, joined)) {
-        return true;
+    if candidates.iter().any(|joined| cached.inner.path_exists(root, joined)) {
+        return None;
     }
-    candidates.iter().any(|joined| facts.is_ignored(root, joined))
+    Some(candidates)
 }
 
-fn broken_link_hint(root: &Path, own_dir: &str, rel: &str, path_part: &str, facts: &dyn RepoFacts) -> Option<String> {
+fn broken_link_hint(root: &Path, own_dir: &str, rel: &str, path_part: &str, facts: &Cached<'_>) -> Option<String> {
     if let Some((dir, leaf)) = path_part.rsplit_once('/') {
         if let Some(joined_dir) = join_rel(own_dir, dir) {
             let siblings = facts.list_dir(root, &joined_dir);
@@ -1453,10 +1678,10 @@ pub fn check_broken_links_and_includes(file: &LintFile, facts: &dyn RepoFacts) -
             Visible::FenceOpen(_, _) => None,
         })
         .collect();
-    check_broken_links_with_prose(file, &prose_lines, facts)
+    check_broken_links_with_prose(file, &prose_lines, &Cached::new(facts))
 }
 
-pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &dyn RepoFacts) -> Vec<Diagnostic> {
+pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &Cached<'_>) -> Vec<Diagnostic> {
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };
@@ -1464,7 +1689,9 @@ pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine]
         return Vec::new();
     }
     let own_dir = bases(rel).into_iter().next().unwrap_or_default();
-    let mut out = Vec::new();
+    // Every target of the file first, then one question to git about the
+    // ones that are missing, then the diagnostics.
+    let mut targets: Vec<(Pos, String, String)> = Vec::new();
 
     for line in prose {
         if !line.text.contains("](") && !line.text.as_bytes().contains(&b'@') {
@@ -1495,18 +1722,9 @@ pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine]
                         let generated = path_part.split('/').any(|p| GENERATED_DIRS.contains(&p));
                         let bare_placeholder = (!path_part.contains('/') && !path_part.contains('.'))
                             || path_part.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c == '-');
-                        if !path_part.is_empty() && !generated && !bare_placeholder && !link_target_exists(file, facts, path_part) {
+                        if !path_part.is_empty() && !generated && !bare_placeholder {
                             let pos = Pos::new(line.line, col_at(&line.text, target_start));
-                            let mut d = Diagnostic::new(
-                                Code::W105,
-                                &file.file.path,
-                                pos,
-                                format!("broken link `{clean}` does not exist"),
-                            );
-                            if let Some(hint) = broken_link_hint(root, &own_dir, rel, path_part, facts) {
-                                d = d.with_hint(hint);
-                            }
-                            out.push(d);
+                            targets.push((pos, format!("broken link `{clean}` does not exist"), path_part.to_owned()));
                         }
                     }
                     i = target_start + close_rel + 1;
@@ -1546,20 +1764,25 @@ pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine]
             if token.split('/').any(|p| GENERATED_DIRS.contains(&p)) {
                 continue;
             }
-            if !link_target_exists(file, facts, token) {
-                let pos = Pos::new(line.line, col_at(&line.text, at));
-                let mut d = Diagnostic::new(
-                    Code::W105,
-                    &file.file.path,
-                    pos,
-                    format!("broken include `@{token}` does not exist"),
-                );
-                if let Some(hint) = broken_link_hint(root, &own_dir, rel, token, facts) {
-                    d = d.with_hint(hint);
-                }
-                out.push(d);
-            }
+            let pos = Pos::new(line.line, col_at(&line.text, at));
+            targets.push((pos, format!("broken include `@{token}` does not exist"), token.to_owned()));
         }
+    }
+
+    let asks: Vec<String> = targets.iter().filter_map(|(_, _, target)| missing_link_candidates(file, facts, target)).flatten().collect();
+    if asks.len() > 1 {
+        facts.learn_ignored(root, &asks);
+    }
+    let mut out = Vec::new();
+    for (pos, message, target) in targets {
+        if link_target_exists(file, facts, &target) {
+            continue;
+        }
+        let mut d = Diagnostic::new(Code::W105, &file.file.path, pos, message);
+        if let Some(hint) = broken_link_hint(root, &own_dir, rel, &target, facts) {
+            d = d.with_hint(hint);
+        }
+        out.push(d);
     }
     out
 }

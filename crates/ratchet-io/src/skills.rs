@@ -116,6 +116,73 @@ const SKIP_DIRS: [&str; 17] = [
     "testdata",
 ];
 
+/// The file that names what discovery leaves out, repo-relative.
+pub const IGNORE_FILE: &str = ".ratchet/ignore";
+
+/// The directories (and single files) a repository leaves out of discovery:
+/// `.ratchet/ignore`, one repo-relative path per line, `#` for a comment.
+/// A guidance file at or under a listed path gives the plan no rules and
+/// is not linted unless it is named. Paths, not patterns: an example
+/// project or a vendored tree is a directory, and a file that can remove
+/// rules from the plan should say plainly which.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ignore {
+    paths: Vec<String>,
+    /// Lines that are not a path below the root (a glob, `..`, the root
+    /// itself), as written: they exclude nothing.
+    pub unsupported: Vec<String>,
+}
+
+impl Ignore {
+    pub fn parse(text: &str) -> Ignore {
+        let mut ignore = Ignore::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let path = line.replace('\\', "/");
+            let path = path.trim_start_matches("./").trim_matches('/');
+            let plain = !path.is_empty()
+                && !path.contains(['*', '?', '[', '!'])
+                && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+            if plain {
+                ignore.paths.push(path.to_owned());
+            } else {
+                ignore.unsupported.push(line.to_owned());
+            }
+        }
+        ignore.paths.sort_unstable();
+        ignore.paths.dedup();
+        ignore
+    }
+
+    /// The ignore file of the working tree at `root`; empty without one.
+    pub fn load(root: &Path) -> Ignore {
+        match std::fs::metadata(root.join(IGNORE_FILE)) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_SKILL_BYTES => {
+                std::fs::read_to_string(root.join(IGNORE_FILE)).map(|text| Ignore::parse(&text)).unwrap_or_default()
+            }
+            _ => Ignore::default(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// The listed paths, sorted, without a trailing slash.
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    /// Is the repo-relative `rel` a listed path or below one?
+    pub fn excludes(&self, rel: &str) -> bool {
+        let rel = rel.trim_start_matches("./").trim_end_matches('/');
+        self.paths.iter().any(|path| rel == path || rel.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    }
+}
+
 /// What discovery looked at. The plan cache records exactly this, so a
 /// hook can tell with a few `stat` calls whether a rescan is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -129,6 +196,9 @@ pub struct Discovery {
     pub absent: Vec<String>,
     /// Files left out, with the reason (too large).
     pub skipped: Vec<(String, String)>,
+    /// Guidance files left out because `.ratchet/ignore` lists them or a
+    /// directory above them, sorted.
+    pub ignored: Vec<String>,
 }
 
 fn too_large(size: u64) -> String {
@@ -716,6 +786,10 @@ fn walk_nested_root(
 
 fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputStamp>>) -> Result<Discovery> {
     let mut out = Discovery::default();
+    // Stamped before it is read, present or not: the list appearing,
+    // changing or going away is a different set of rules.
+    record_stamp(&mut stamps, IGNORE_FILE, plan::stamp(root, IGNORE_FILE));
+    let ignore = Ignore::load(root);
     for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
         match std::fs::symlink_metadata(root.join(name)) {
             Ok(meta) if meta.is_file() => {
@@ -757,6 +831,14 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     }
     walk_nested_root(root, &mut out, &mut stamps);
 
+    if !ignore.is_empty() {
+        let (ignored, kept) = std::mem::take(&mut out.files).into_iter().partition(|file| ignore.excludes(file));
+        out.files = kept;
+        out.ignored = ignored;
+        out.skipped.retain(|(file, _)| !ignore.excludes(file));
+    }
+    out.ignored.sort_unstable();
+    out.ignored.dedup();
     out.files.sort_unstable();
     out.files.dedup();
     out.dirs.sort_unstable();
@@ -791,9 +873,16 @@ pub fn is_guidance_path(path: &str) -> bool {
 /// with `classify_guidance`). Used by `ratchet check --ci`.
 pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<String>> {
     let files = git::list_tree(root, rev, &[], deadline)?;
+    // The ignore file of that commit, not of the working tree: a commit
+    // that lists a directory there removes its rules, and the comparison
+    // of two commits has to see that.
+    let ignore = match git::show_file(root, rev, IGNORE_FILE, deadline)? {
+        Some(bytes) => Ignore::parse(&String::from_utf8_lossy(&bytes)),
+        None => Ignore::default(),
+    };
     Ok(files
         .into_iter()
-        .filter(|f| !f.symlink && f.size <= MAX_SKILL_BYTES && classify_guidance(&f.path).is_some())
+        .filter(|f| !f.symlink && f.size <= MAX_SKILL_BYTES && classify_guidance(&f.path).is_some() && !ignore.excludes(&f.path))
         .map(|f| f.path)
         .collect())
 }
@@ -848,6 +937,22 @@ pub fn load_working_tree(root: &Path) -> Result<SkillSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ignore_file_lists_paths_and_nothing_cleverer() {
+        let ignore = Ignore::parse("# examples\nexamples/\n./docs/archive\n\n  vendor/skills/  \nlegacy\\rules\nAGENTS.old.md\nexamples/*\n!keep\n../other\n/\n.\n");
+        assert_eq!(ignore.paths(), ["AGENTS.old.md", "docs/archive", "examples", "legacy/rules", "vendor/skills"]);
+        assert_eq!(ignore.unsupported, ["examples/*", "!keep", "../other", "/", "."]);
+        for inside in ["examples/demo/AGENTS.md", "examples/a/.claude/skills/x/SKILL.md", "docs/archive/CLAUDE.md", "AGENTS.old.md", "examples"] {
+            assert!(ignore.excludes(inside), "{inside}");
+        }
+        // A name that only starts the same way is another directory.
+        for outside in ["AGENTS.md", "examples-old/AGENTS.md", "docs/AGENTS.md", "src/examples/AGENTS.md", "docs/archived/CLAUDE.md"] {
+            assert!(!ignore.excludes(outside), "{outside}");
+        }
+        assert!(Ignore::parse("# nothing\n\n").is_empty());
+        assert!(!Ignore::default().excludes("AGENTS.md"));
+    }
     use crate::testutil::{git as run_git, temp_dir, write};
     use std::time::Duration;
 

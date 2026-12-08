@@ -13,6 +13,8 @@ use ratchet_syntax::weaken;
 
 use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
 use crate::commands::shared::{common_git_dir, find_root, load, plural};
+use crate::lint::baseline::{Baseline, BASELINE_FILE};
+use crate::lint::gh_escape;
 use crate::style::{self, outln};
 
 const EXIT_CLEAN: i32 = 0;
@@ -67,14 +69,6 @@ fn short_rev(rev: &str) -> &str {
     } else {
         rev
     }
-}
-
-fn gh_escape(s: &str, property: bool) -> String {
-    let mut out = s.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A");
-    if property {
-        out = out.replace(':', "%3A").replace(',', "%2C");
-    }
-    out
 }
 
 fn finding_to_json(f: &Finding) -> serde_json::Value {
@@ -311,6 +305,67 @@ fn command_check_finding(rule: &Rule, detail: String, observed: String) -> Findi
     }
 }
 
+/// What the lint baseline at the head commit records that the one at the
+/// base commit did not: `(what, declared)`. Recording a warning instead of
+/// fixing it weakens `ratchet lint --strict` the way lowering a level
+/// weakens a rule, so an entry added without a reason fails the check. A
+/// baseline that is new in the range is reported for review, not failed:
+/// that is how a repository starts using one.
+fn baseline_weakenings(base: Option<&str>, head: Option<&str>) -> Vec<(String, bool)> {
+    let Some(head) = head else { return Vec::new() };
+    let head = match Baseline::parse(head) {
+        Ok(baseline) => baseline,
+        Err(e) => return vec![(format!("at the head commit cannot be read: {e:#}"), false)],
+    };
+    let Some(base) = base.and_then(|text| Baseline::parse(text).ok()) else {
+        return if head.is_empty() {
+            Vec::new()
+        } else {
+            vec![(format!("is added, recording {}", plural(head.len(), "warning", "warnings")), true)]
+        };
+    };
+    head.added_since(&base)
+        .into_iter()
+        .map(|entry| {
+            let more = if entry.count == 1 { String::new() } else { format!(" ({} times)", entry.count) };
+            match &entry.reason {
+                Some(reason) => (format!("records a new {} in {}{more}: {} (reason: {reason})", entry.code, entry.file, entry.message), true),
+                None => (format!("records a new {} in {}{more}: {}", entry.code, entry.file, entry.message), false),
+            }
+        })
+        .collect()
+}
+
+/// Prints the baseline weakenings, adds them to the JSON list and returns
+/// how many are undeclared.
+fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bool, out: &mut Vec<serde_json::Value>) -> usize {
+    let mut undeclared = 0;
+    for (what, declared) in items {
+        out.push(serde_json::json!({ "rule_id": null, "file": BASELINE_FILE, "what": what, "declared": declared }));
+        if !declared {
+            undeclared += 1;
+        }
+        if json {
+            continue;
+        }
+        if *declared {
+            outln!("  {} lint baseline {what} (for human review)", style::warn("no-weaken:"));
+            if annotate {
+                outln!("::notice file={BASELINE_FILE},title=ratchet lint baseline::{}", gh_escape(what, false));
+            }
+        } else {
+            outln!(
+                "  {} lint baseline {what} without a recorded reason (fix the warning, or `ratchet baseline --reason \"...\"`)",
+                style::err("no-weaken:")
+            );
+            if annotate {
+                outln!("::error file={BASELINE_FILE},title=ratchet no-weaken::{}", gh_escape(&format!("lint baseline {what} without a recorded reason"), false));
+            }
+        }
+    }
+    undeclared
+}
+
 fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -350,6 +405,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     let read_at_head = |path: &str| -> Option<String> {
         git::show_file(&root, head, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
     };
+    let baseline_items = baseline_weakenings(read_at_base(BASELINE_FILE).as_deref(), read_at_head(BASELINE_FILE).as_deref());
     let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
     let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
 
@@ -360,6 +416,19 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
         (None, Err(e)) => return Err(e.context("the rules at the head commit")),
         (None, Ok(None)) => {
+            // No rules, but the lint baseline is still held to no-weaken.
+            let mut weakenings_json = Vec::new();
+            if !json && baseline_items.is_empty() {
+                outln!(
+                    "ratchet check: no rules ({} or rule blocks) at {} or {}; nothing to check.",
+                    paths::CHECKS_FILE,
+                    short_rev(&mb),
+                    head
+                );
+            } else if !json {
+                outln!("{} {}..{} · no rules at either commit", style::bold("ratchet check:"), short_rev(&mb), short_rev(head));
+            }
+            let undeclared = report_baseline_weakenings(&baseline_items, json, annotate, &mut weakenings_json);
             if json {
                 outln!(
                     "{}",
@@ -369,19 +438,14 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         "base": mb,
                         "head": head,
                         "findings": [],
-                        "weakenings": [],
-                        "summary": { "enforce": 0, "warn": 0, "shadow": 0, "undeclared_weakenings": 0 },
+                        "weakenings": weakenings_json,
+                        "summary": { "enforce": 0, "warn": 0, "shadow": 0, "undeclared_weakenings": undeclared },
                     }))?
                 );
-            } else {
-                outln!(
-                    "ratchet check: no rules ({} or rule blocks) at {} or {}; nothing to check.",
-                    paths::CHECKS_FILE,
-                    short_rev(&mb),
-                    head
-                );
+            } else if !baseline_items.is_empty() {
+                outln!("Result: 0 findings enforce · 0 warn · 0 shadow · {}", plural(undeclared, "undeclared weakening", "undeclared weakenings"));
             }
-            return Ok(EXIT_CLEAN);
+            return Ok(if undeclared > 0 { EXIT_FINDINGS } else { EXIT_CLEAN });
         }
     };
 
@@ -419,8 +483,8 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         .map(|r| r.id.as_str())
         .collect();
 
-    let mut undeclared = 0usize;
     let mut weakenings_json = Vec::new();
+    let mut undeclared = report_baseline_weakenings(&baseline_items, json, annotate, &mut weakenings_json);
     if let Some(head_loaded) = head_for_weaken {
         let (head_plan, head_origins) = match head_loaded {
             Ok(None) => (None, BTreeMap::new()),

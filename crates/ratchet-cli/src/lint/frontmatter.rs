@@ -1084,8 +1084,25 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
     }
 
     let mut out = Vec::new();
-    let index = cached.repo_files(root);
     let facts = cached.inner;
+    // Where a file a pattern matches has to be: below the directory the
+    // pattern starts with. One pattern that starts with a wildcard, and it
+    // is anywhere.
+    let below = |patterns: &[&str]| -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        for pattern in patterns {
+            match explicit_dir_prefix(pattern) {
+                Some(dir) if !dirs.contains(&dir) => dirs.push(dir),
+                Some(_) => {}
+                None => return Vec::new(),
+            }
+        }
+        dirs
+    };
+    // Every pattern names a directory that does not exist: dead whatever
+    // else is known about the repository.
+    let all_missing_dir =
+        |patterns: &[&str]| patterns.iter().all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
 
     // 1. Frontmatter `globs:`, `paths:`, `applyTo:`.
     for (key, list) in fm_groups {
@@ -1096,29 +1113,18 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
         let compiled: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, true)).collect();
         let first = list[0];
 
-        let matched = match &index {
-            Some(idx) => {
-                idx.files.iter().any(|f| compiled.iter().any(|c| c.matches(f)))
-                    || compiled
-                        .iter()
-                        .filter_map(|c| c.literal.as_deref())
-                        .any(|lit| facts.path_exists(root, lit))
-            }
-            None => {
-                // Repo too large to enumerate: only flag when every glob names
-                // a concrete directory prefix that does not exist on disk.
-                let all_missing_dir = patterns
-                    .iter()
-                    .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
-                !all_missing_dir
-            }
+        let explicit_missing = all_missing_dir(&patterns);
+        let found = if compiled.iter().filter_map(|c| c.literal.as_deref()).any(|lit| facts.path_exists(root, lit)) {
+            Some(true)
+        } else {
+            cached.some_file(root, &below(&patterns), &|f| compiled.iter().any(|c| c.matches(f)))
         };
+        // A repository too large to enumerate: only flag when every glob
+        // names a concrete directory prefix that does not exist on disk.
+        let matched = found.unwrap_or(!explicit_missing);
 
         if !matched {
-            let has_source = index.as_ref().is_none_or(|i| i.has_source_files);
-            let explicit_missing = patterns
-                .iter()
-                .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
+            let has_source = cached.has_source_files(root).unwrap_or(true);
             if has_source || explicit_missing {
                 let verb = if patterns.len() == 1 { "matches" } else { "match" };
                 out.push(
@@ -1150,34 +1156,6 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
         if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p)) {
             continue;
         }
-        let Some(idx) = &index else {
-            // Giant repo: only flag when every pattern names a non-existent dir prefix.
-            let all_missing_dir = patterns
-                .iter()
-                .all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
-            if all_missing_dir {
-                let pos = rule_scope_pos(&file.file, rule);
-                let id = rule.rule.id.as_str();
-                let verb = if patterns.len() == 1 { "matches" } else { "match" };
-                out.push(
-                    Diagnostic::new(
-                        Code::W108,
-                        &file.file.path,
-                        pos,
-                        format!(
-                            "rule `{id}` scope {} {verb} 0 files in this repository",
-                            format_glob_list(&patterns)
-                        ),
-                    )
-                    .with_hint("update `in:` / `after:` / `scope.paths` to match existing files, or remove the stale rule")
-                    .with_rule(id),
-                );
-            }
-            continue;
-        };
-        if !idx.has_source_files {
-            continue;
-        }
         let includes: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, false)).collect();
         let excludes: Vec<CompiledGlob> = rule
             .rule
@@ -1186,10 +1164,19 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
             .iter()
             .map(|p| CompiledGlob::new(p, false))
             .collect();
-        let matched = idx.files.iter().any(|f| {
-            includes.iter().any(|inc| inc.matches(f)) && !excludes.iter().any(|exc| exc.matches(f))
-        });
-        if !matched {
+        let in_scope = |f: &str| includes.iter().any(|inc| inc.matches(f)) && !excludes.iter().any(|exc| exc.matches(f));
+        let dead = match cached.some_file(root, &below(&patterns), &in_scope) {
+            Some(true) => false,
+            // A repository of guidance files only has nothing for a scope
+            // to match yet.
+            Some(false) => match cached.has_source_files(root) {
+                Some(has_source) => has_source,
+                None => all_missing_dir(&patterns),
+            },
+            // Giant repo: only flag when every pattern names a non-existent dir prefix.
+            None => all_missing_dir(&patterns),
+        };
+        if dead {
             let pos = rule_scope_pos(&file.file, rule);
             let id = rule.rule.id.as_str();
             let verb = if patterns.len() == 1 { "matches" } else { "match" };

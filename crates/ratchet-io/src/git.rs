@@ -1067,6 +1067,50 @@ pub fn is_ignored(root: &Path, path: &str, deadline: Instant) -> Result<bool> {
     }
 }
 
+/// The paths among `paths` that are not this repository's to track: the
+/// ones git ignores, asked with one `git check-ignore`, and the ones inside
+/// a submodule, which is another repository (and which `check-ignore`
+/// refuses to answer for, failing the whole call). A directory that is not
+/// on disk matches a directory pattern (`build/`) only when it is written
+/// with its trailing slash.
+pub fn ignored_among(root: &Path, paths: &[String], deadline: Instant) -> Result<std::collections::BTreeSet<String>> {
+    let submodules = submodule_paths(root);
+    let in_submodule = |path: &String| {
+        let path = path.trim_end_matches('/');
+        submodules.iter().any(|sub| path == sub || path.strip_prefix(sub.as_str()).is_some_and(|rest| rest.starts_with('/')))
+    };
+    let (mut ignored, asked): (std::collections::BTreeSet<String>, Vec<&String>) = {
+        let (inside, outside): (Vec<&String>, Vec<&String>) = paths.iter().partition(|path| in_submodule(path));
+        (inside.into_iter().cloned().collect(), outside)
+    };
+    if asked.is_empty() {
+        return Ok(ignored);
+    }
+    // `-z` is only for `--stdin`; a path git has to quote comes back quoted.
+    let mut args = vec!["check-ignore", "--"];
+    args.extend(asked.iter().map(|path| path.as_str()));
+    let out = run(root, &args, deadline)?;
+    match out.code {
+        Some(0) | Some(1) => {
+            ignored.extend(out.stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(decode_path));
+            Ok(ignored)
+        }
+        code => bail!("git check-ignore: exit {code:?}"),
+    }
+}
+
+/// The `path` of every submodule in `.gitmodules`, without starting git:
+/// most repositories have no such file.
+fn submodule_paths(root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(root.join(".gitmodules")) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| line.trim().strip_prefix("path"))
+        .filter_map(|rest| rest.trim_start().strip_prefix('='))
+        .map(|path| path.trim().trim_matches('"').trim_end_matches('/').to_owned())
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
 
 /// Decodes a path as git prints it: plain, or a C-style quoted string.
@@ -1358,6 +1402,41 @@ mod tests {
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn ignored_among_answers_for_each_path_in_one_call() {
+        let root = temp_dir("ignored-among");
+        git(&root, &["init", "-q"]);
+        write(&root, ".gitignore", "build/\n*.log\n");
+        write(&root, "src/a.rs", "");
+        let paths: Vec<String> =
+            ["build/", "build/x/y.txt", "build", "src/", "src/a.rs", "src/gone.rs", "a.log"].iter().map(|p| p.to_string()).collect();
+        let ignored = ignored_among(&root, &paths, far()).unwrap();
+        // `build` without its slash is not on disk, so git cannot tell it
+        // is a directory: the caller writes the slash.
+        assert_eq!(ignored.into_iter().collect::<Vec<_>>(), ["a.log", "build/", "build/x/y.txt"]);
+        assert!(ignored_among(&root, &[], far()).unwrap().is_empty());
+        assert!(is_ignored(&root, "a.log", far()).unwrap());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_in_a_submodule_does_not_fail_the_question() {
+        let root = temp_dir("ignored-submodule");
+        git(&root, &["init", "-q"]);
+        // A submodule as the index and `.gitmodules` record it, without a
+        // clone: `git submodule add` of a local path is refused on Windows.
+        write(&root, ".gitmodules", "[submodule \"vendor/pro\"]\n\tpath = vendor/pro\n\turl = https://example.invalid/pro.git\n");
+        git(&root, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/pro"]);
+        write(&root, ".gitignore", "*.log\n");
+        let paths: Vec<String> = ["vendor/pro/", "vendor/pro/src/gone.rs", "vendor/", "vendor/product.rs", "a.log"].iter().map(|p| p.to_string()).collect();
+        // Asked as they are, the submodule's paths make `git check-ignore` fail.
+        let asked = std::process::Command::new("git").arg("-C").arg(&root).args(["check-ignore", "vendor/pro/src/gone.rs"]).output().unwrap();
+        assert_eq!(asked.status.code(), Some(128), "{}", String::from_utf8_lossy(&asked.stderr));
+        let ignored = ignored_among(&root, &paths, far()).unwrap();
+        assert_eq!(ignored.into_iter().collect::<Vec<_>>(), ["a.log", "vendor/pro/", "vendor/pro/src/gone.rs"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     const SAMPLE: &str = "diff --git a/b.bin b/b.bin

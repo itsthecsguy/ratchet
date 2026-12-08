@@ -154,6 +154,28 @@ pub(super) fn pm_banned_re(pm: &str) -> Option<&'static BytesRegex> {
     }
 }
 
+/// Subcommands that talk to the registry or the account, not to the
+/// project's dependencies: "do not run `npm publish`" says nothing about
+/// which package manager the repository uses.
+const REGISTRY_SUBCOMMANDS: &[&str] = &[
+    "publish", "unpublish", "version", "login", "logout", "adduser", "whoami", "pack", "deprecate", "owner", "token",
+    "dist-tag", "access", "audit", "view", "info", "search", "config", "cache", "link", "unlink",
+];
+
+/// True when `text` names one of the managers `banned_re` matches as a
+/// program in its own right: at least one mention is not followed by a
+/// registry or account subcommand.
+pub(super) fn names_manager_itself(text: &str, banned_re: &BytesRegex) -> bool {
+    banned_re.find_iter(text.as_bytes()).any(|m| {
+        let next: String = text[m.end()..]
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        !REGISTRY_SUBCOMMANDS.contains(&next.to_ascii_lowercase().as_str())
+    })
+}
+
 pub(super) fn pm_own_re(pm: &str) -> Option<&'static BytesRegex> {
     static PNPM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bpnpm\b"));
     static YARN: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\byarn\b"));

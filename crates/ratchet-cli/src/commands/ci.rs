@@ -8,7 +8,7 @@ use ratchet_io::{githook, paths, state};
 
 use crate::commands::harness::Manifest;
 use crate::commands::shared::{find_root, plural};
-use crate::style::{out, outln};
+use crate::style::{self, out, outln};
 use crate::{CiAction, GitHookAction};
 
 pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
@@ -49,7 +49,7 @@ jobs:
           fi
 
       - name: Lint guidance files
-        run: ratchet lint
+        run: ratchet lint --format github
 
       - name: Verify rule examples
         run: ratchet test
@@ -171,31 +171,41 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
     }
 }
 
+/// True when some harness has a Ratchet hooks block in this repository.
+fn hooks_written_here() -> bool {
+    let Ok(cwd) = std::env::current_dir() else { return true };
+    let Some(root) = paths::repo_root(&cwd) else { return true };
+    ratchet_io::harness::all().iter().any(|adapter| matches!(adapter.stamp(&root), Ok(Some(_))))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lint_cmd(
     paths: Vec<PathBuf>,
-    json: bool,
+    format: crate::lint::Format,
     strict: bool,
     all: bool,
     fix: bool,
     rules: bool,
     dry_run: bool,
     root: Option<PathBuf>,
+    no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return if all {
-            crate::lint::run_with_options(&crate::lint::LintRunOptions {
-                paths,
-                json,
-                strict,
-                root,
-                show_all_prose: true,
-            })
-        } else {
-            crate::lint::run(&crate::lint::LintOptions { paths, json, strict, root })
-        };
+        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, format, strict, root, show_all_prose: all, no_baseline });
     }
-    let base = crate::lint::LintOptions { paths, json, strict, root };
+    // A fix prints what it changed before the report; a SARIF document or
+    // a run of annotations has no place for that.
+    let json = match format {
+        crate::lint::Format::Text => false,
+        crate::lint::Format::Json => true,
+        crate::lint::Format::Sarif | crate::lint::Format::Github => {
+            anyhow::bail!("--fix prints text or JSON: run it without --format, then `ratchet lint --format ...` on the result")
+        }
+    };
+    let shown = crate::lint::LintOptions { paths, json, strict, root, no_baseline };
+    // A fix is for every finding, recorded as known or not: the baseline
+    // holds a warning back from the report, not from being fixed.
+    let base = crate::lint::LintOptions { no_baseline: true, ..shown.clone() };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
@@ -210,12 +220,8 @@ pub(crate) fn lint_cmd(
     } else {
         crate::lint::LintFixResult::default()
     };
-    let final_report = if !dry_run && rule_result.fixes_applied > 0 {
-        let refreshed = crate::lint::collect(&base)?;
-        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
-    } else {
-        mid_report
-    };
+    // What is printed is what `ratchet lint` would print now.
+    let final_report = crate::lint::lint(&crate::lint::collect(&shown)?, &crate::lint::DiskFacts, strict);
 
     if json {
         let mut combined_details = safe_result.details.clone();
@@ -234,6 +240,7 @@ pub(crate) fn lint_cmd(
                 "files_modified": rule_result.files_modified,
                 "rules_inserted": rule_result.fixes_applied,
                 "details": rule_result.details,
+                "blocks": rule_result.blocks,
             });
         }
         outln!("{}", serde_json::to_string_pretty(&doc)?);
@@ -259,8 +266,23 @@ pub(crate) fn lint_cmd(
                 plural(rule_result.fixes_applied, "rule block", "rule blocks"),
                 plural(rule_result.files_modified, "file", "files"),
             );
-            for detail in &rule_result.details {
-                outln!("  {detail}");
+            if dry_run {
+                // A preview shows what would be written: an id says which
+                // rule, not what it would deny.
+                for inserted in &rule_result.blocks {
+                    outln!();
+                    outln!("  {}:{}: rule `{}`", inserted.file, inserted.line, inserted.id);
+                    for line in inserted.block.lines() {
+                        // Indentation is part of a YAML block: only what
+                        // could drive the terminal is replaced.
+                        let safe: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        outln!("      {}", safe.trim_end());
+                    }
+                }
+            } else {
+                for detail in &rule_result.details {
+                    outln!("  {detail}");
+                }
             }
             printed_any = true;
         }
@@ -271,7 +293,21 @@ pub(crate) fn lint_cmd(
         } else {
             outln!("No safe automatic fixes available.");
         }
-        out!("{}", crate::lint::render_text_with_options(&final_report, all));
+        if dry_run && rule_result.fixes_applied > 0 {
+            out!("{}", crate::lint::render_text_after_preview(&final_report, all));
+        } else {
+            out!("{}", crate::lint::render_text_with_options(&final_report, all));
+        }
+        // A rule block in a file enforces nothing until a hook reads it.
+        // With hooks installed the next tool call has the rule; without
+        // them this is the step a first run is missing.
+        if !dry_run && rule_result.fixes_applied > 0 && !hooks_written_here() {
+            outln!(
+                "{} no hooks are installed here, so nothing enforces {} yet: run `ratchet sync` (`ratchet try <cmd>` asks the rules about a command first).",
+                style::cyan("Next:"),
+                if rule_result.fixes_applied == 1 { "the rule" } else { "the rules" },
+            );
+        }
     }
     Ok(crate::lint::exit_status(&final_report, strict))
 }

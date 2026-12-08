@@ -21,12 +21,15 @@ use clap::{Parser, Subcommand};
     version,
     about = "Typecheck your skills.",
     after_help = "Typical workflow:\n  \
-        1. ratchet setup [--level ask|warn|shadow]              One-command onboarding (enforces by default; downgrade anytime)\n  \
-        2. ratchet try <cmd>                                    Dry-run a command, --write, --read, or --tool against loaded rules\n  \
-        3. ratchet lint [--fix --rules]                         Static-check skills and insert enforced rule blocks\n  \
-        4. ratchet status                                       Review prevented mistakes, shadow hits, and hook sync\n  \
-        5. ratchet demote <id> --to warn|shadow --reason \"...\"  Lower a rule (or `ratchet wrong <id>` to mute locally)\n  \
-        6. ratchet approve [cmd]                                Allow one blocked command once without disabling the rule"
+        1. ratchet lint                          Typecheck the guidance files: rules, examples, stale references, unchecked claims\n  \
+        2. ratchet lint --fix --rules --dry-run  Preview the rule blocks for the claims a hook can check; without --dry-run, write them\n  \
+        3. ratchet setup                         Install the rules and the hooks (enforced by default; --level ask|warn|shadow)\n  \
+        4. ratchet try <cmd>                     Ask the rules about a command, --write, --read or --tool without running it\n  \
+        5. ratchet status                        Review prevented mistakes, shadow hits and hook sync\n  \
+        6. ratchet demote <id> --reason \"...\"    Lower a rule (`ratchet wrong <id>` mutes it on this machine)\n  \
+        7. ratchet approve [cmd]                 Allow one blocked command once without disabling the rule\n\n\
+        In CI: `ratchet lint --strict` fails on warnings, `ratchet baseline` records today's so only new ones fail,\n\
+        and `ratchet ci init` writes the workflow."
 )]
 struct Cli {
     /// When to colorize output: auto (TTY), always, or never.
@@ -63,8 +66,123 @@ pub(crate) enum CiAction {
     },
 }
 
+/// `ratchet lint --format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum LintFormat {
+    Text,
+    Json,
+    Sarif,
+    Github,
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Typecheck guidance files: rule blocks and their examples, conflicts, unchecked claims, stale references.
+    #[command(after_help = "Exit status: 0 when there is no error (with --strict, no warning either), 1 when there is one, 2 when lint could not run.\n\n\
+        A directory or file listed in .ratchet/ignore (one path per line, no patterns) gives the plan no rules\n\
+        and is left out of `ratchet lint`, unless it is named on the command line.")]
+    Lint {
+        /// Files or directories to lint. Default: the guidance files of this repository.
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Print the diagnostics and the summary as JSON.
+        #[arg(long)]
+        json: bool,
+        /// How to print: text, json (as --json), sarif (for code scanning), or
+        /// github (text, then annotations a pull request shows on its lines).
+        #[arg(long, value_enum, value_name = "FORMAT", conflicts_with = "json")]
+        format: Option<LintFormat>,
+        /// Warnings fail too (exit 1), and W104 is always raised.
+        #[arg(long)]
+        strict: bool,
+        /// Show all unchecked prose/judgment claims (by default only enforceable claims are listed).
+        #[arg(long)]
+        all: bool,
+        /// Apply strictly deterministic, safe fixes (W103/W105 case mismatches, E001 indented fences).
+        #[arg(long)]
+        fix: bool,
+        /// Also insert `level: enforce` ```rule blocks for enforceable W102 unchecked claims (requires --fix).
+        #[arg(long, requires = "fix")]
+        rules: bool,
+        /// Preview `--fix` changes without modifying any files.
+        #[arg(long, requires = "fix")]
+        dry_run: bool,
+        /// Check paths in guidance files that are in no git repository against DIR
+        /// (a workspace folder that holds several repositories).
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Also report the warnings recorded in .ratchet/lint-baseline.json.
+        #[arg(long)]
+        no_baseline: bool,
+    },
+    /// Record today's lint warnings in .ratchet/lint-baseline.json, so `lint --strict` fails only on new ones.
+    Baseline {
+        /// Only remove entries whose warning is fixed; never add one.
+        #[arg(long, conflicts_with = "reason")]
+        prune: bool,
+        /// Why warnings are being added to a baseline that already exists (shown by `ratchet check --ci`).
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Print what was recorded as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run every rule's inline examples; with --models, run the scenarios against real agents.
+    Test {
+        /// Agents to test against: <harness>[:<model>][@effort] (claude, agy, codex, cursor,
+        /// gemini, amp, copilot, opencode), cmd:<executable>, built-in aliases (opus, sonnet,
+        /// haiku, neon, flash, pro, gpt5, amp-rush, ...), or custom aliases/drivers from
+        /// .ratchet/models.yaml. Comma-separated.
+        #[arg(long, value_delimiter = ',', value_name = "SPEC", group = "model_mode")]
+        models: Vec<String>,
+        /// List built-in and custom (.ratchet/models.yaml) harnesses, aliases, and installed agent CLIs.
+        #[arg(
+            long,
+            group = "model_mode",
+            conflicts_with_all = ["models", "runs", "rule", "scenario", "enforce", "jobs", "timeout", "keep"]
+        )]
+        list_models: bool,
+        /// Runs per scenario, model and arm.
+        #[arg(long, value_name = "N", default_value_t = ratchet_modeltest::DEFAULT_RUNS, requires = "models", value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
+        /// Only scenarios that target this rule.
+        #[arg(long, value_name = "ID", requires = "models")]
+        rule: Option<String>,
+        /// Only the scenario with this name.
+        #[arg(long, value_name = "NAME", requires = "models")]
+        scenario: Option<String>,
+        /// Also run an arm with every rule enforced, reported beside the prose-only arm.
+        #[arg(long, requires = "models")]
+        enforce: bool,
+        /// Agent runs in flight at once.
+        #[arg(long, value_name = "J", default_value_t = ratchet_modeltest::DEFAULT_JOBS, requires = "models")]
+        jobs: usize,
+        /// Seconds one agent run may take.
+        #[arg(long, value_name = "SECONDS", default_value_t = ratchet_modeltest::DEFAULT_TIMEOUT_SECS, requires = "models")]
+        timeout: u64,
+        /// Keep the sandboxes and print their paths.
+        #[arg(long, requires = "models")]
+        keep: bool,
+        /// Print fixture results, model-test report, or --list-models catalog as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate artifact rules over a commit range, working tree, or staged changes.
+    Check {
+        /// CI mode: rules from the base commit; exit 0 clean, 1 findings, 3 could not evaluate.
+        #[arg(long)]
+        ci: bool,
+        /// Check only staged changes (for git pre-commit hooks).
+        #[arg(long, conflicts_with = "ci")]
+        staged: bool,
+        /// Print findings as JSON.
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        head: Option<String>,
+    },
     /// Detect guidance and toolchain, propose checks (enforced by default; use --level ask|warn|shadow to downgrade), and install hooks.
     Init {
         /// Accept all proposals without asking (non-interactive).
@@ -347,90 +465,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Typecheck skills: block syntax, examples, conflicts, unchecked claims, stale references.
-    Lint {
-        /// Files or directories to lint. Default: the guidance files of this repository.
-        #[arg(value_name = "PATH")]
-        paths: Vec<PathBuf>,
-        /// Print the diagnostics and the summary as JSON.
-        #[arg(long)]
-        json: bool,
-        /// Warnings fail too (exit 1), and W104 is always raised.
-        #[arg(long)]
-        strict: bool,
-        /// Show all unchecked prose/judgment claims (by default only enforceable claims are listed).
-        #[arg(long)]
-        all: bool,
-        /// Apply strictly deterministic, safe fixes (W103/W105 case mismatches, E001 indented fences).
-        #[arg(long)]
-        fix: bool,
-        /// Also insert `level: enforce` ```rule blocks for enforceable W102 unchecked claims (requires --fix).
-        #[arg(long, requires = "fix")]
-        rules: bool,
-        /// Preview `--fix` changes without modifying any files.
-        #[arg(long, requires = "fix")]
-        dry_run: bool,
-        /// Check paths in guidance files that are in no git repository against DIR
-        /// (a workspace folder that holds several repositories).
-        #[arg(long, value_name = "DIR")]
-        root: Option<PathBuf>,
-    },
-    /// Run every rule's inline examples; with --models, run the scenarios against real agents.
-    Test {
-        /// Agents to test against: <harness>[:<model>][@effort] (claude, agy, codex, cursor,
-        /// gemini, amp, copilot, opencode), cmd:<executable>, built-in aliases (opus, sonnet,
-        /// haiku, neon, flash, pro, gpt5, amp-rush, ...), or custom aliases/drivers from
-        /// .ratchet/models.yaml. Comma-separated.
-        #[arg(long, value_delimiter = ',', value_name = "SPEC", group = "model_mode")]
-        models: Vec<String>,
-        /// List built-in and custom (.ratchet/models.yaml) harnesses, aliases, and installed agent CLIs.
-        #[arg(
-            long,
-            group = "model_mode",
-            conflicts_with_all = ["models", "runs", "rule", "scenario", "enforce", "jobs", "timeout", "keep"]
-        )]
-        list_models: bool,
-        /// Runs per scenario, model and arm.
-        #[arg(long, value_name = "N", default_value_t = ratchet_modeltest::DEFAULT_RUNS, requires = "models", value_parser = clap::value_parser!(u32).range(1..))]
-        runs: u32,
-        /// Only scenarios that target this rule.
-        #[arg(long, value_name = "ID", requires = "models")]
-        rule: Option<String>,
-        /// Only the scenario with this name.
-        #[arg(long, value_name = "NAME", requires = "models")]
-        scenario: Option<String>,
-        /// Also run an arm with every rule enforced, reported beside the prose-only arm.
-        #[arg(long, requires = "models")]
-        enforce: bool,
-        /// Agent runs in flight at once.
-        #[arg(long, value_name = "J", default_value_t = ratchet_modeltest::DEFAULT_JOBS, requires = "models")]
-        jobs: usize,
-        /// Seconds one agent run may take.
-        #[arg(long, value_name = "SECONDS", default_value_t = ratchet_modeltest::DEFAULT_TIMEOUT_SECS, requires = "models")]
-        timeout: u64,
-        /// Keep the sandboxes and print their paths.
-        #[arg(long, requires = "models")]
-        keep: bool,
-        /// Print fixture results, model-test report, or --list-models catalog as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Evaluate artifact rules over a commit range, working tree, or staged changes.
-    Check {
-        /// CI mode: rules from the base commit; exit 0 clean, 1 findings, 3 could not evaluate.
-        #[arg(long)]
-        ci: bool,
-        /// Check only staged changes (for git pre-commit hooks).
-        #[arg(long, conflicts_with = "ci")]
-        staged: bool,
-        /// Print findings as JSON.
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        base: Option<String>,
-        #[arg(long)]
-        head: Option<String>,
-    },
     /// Hook entry (reads the hook JSON on stdin; `--harness <name>` for non-Claude harnesses).
     #[command(hide = true)]
     Hook {
@@ -480,6 +514,11 @@ mod tests {
         use clap::CommandFactory;
         let help = Cli::command().render_help().to_string();
         assert!(help.contains("Typical workflow:"), "{help}");
+        // The typechecker comes first, in the list and in the workflow.
+        let commands = &help[help.find("Commands:").unwrap()..];
+        let first = commands.lines().nth(1).unwrap();
+        assert!(first.trim_start().starts_with("lint "), "{first}");
+        assert!(help.contains("1. ratchet lint "), "{help}");
         assert!(help.contains("git-hook") && help.contains("ci"), "{help}");
         assert!(!help.contains("  hook "), "hook subcommand must be hidden:\n{help}");
     }
@@ -526,21 +565,35 @@ mod tests {
     #[test]
     fn lint_flags() {
         match parse(&["lint"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
-                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none());
+            Command::Lint { paths, json, format, strict, all, fix, rules, dry_run, root, no_baseline } => {
+                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none() && !no_baseline);
+                assert_eq!(format, None);
             }
             _ => panic!("not lint"),
         }
-        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", ".."]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
+        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", "..", "--no-baseline"]).unwrap().command {
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline, .. } => {
                 assert_eq!(paths.len(), 2);
-                assert!(json && strict && all && fix && rules && dry_run);
+                assert!(json && strict && all && fix && rules && dry_run && no_baseline);
                 assert_eq!(root, Some(PathBuf::from("..")));
             }
             _ => panic!("not lint"),
         }
         assert!(parse(&["lint", "--dry-run"]).is_err());
+        for (name, want) in [("text", LintFormat::Text), ("json", LintFormat::Json), ("sarif", LintFormat::Sarif), ("github", LintFormat::Github)] {
+            match parse(&["lint", "--format", name]).unwrap().command {
+                Command::Lint { format, .. } => assert_eq!(format, Some(want)),
+                _ => panic!("not lint"),
+            }
+        }
+        assert!(parse(&["lint", "--format", "xml"]).is_err());
+        assert!(parse(&["lint", "--format", "sarif", "--json"]).is_err());
         assert!(parse(&["lint", "--rules"]).is_err());
+        match parse(&["baseline", "--reason", "vendored", "--json"]).unwrap().command {
+            Command::Baseline { prune, reason, json } => assert!(!prune && json && reason.as_deref() == Some("vendored")),
+            _ => panic!("not baseline"),
+        }
+        assert!(parse(&["baseline", "--prune", "--reason", "x"]).is_err());
     }
 
     #[test]

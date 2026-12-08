@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, SKILL_FILE_NAME};
 use ratchet_io::{paths, plan as plan_io, skills};
 
+use super::baseline::Baseline;
 use super::{LintFile, LintInput, LintOptions, PARALLEL_FILE_THRESHOLD};
 
 pub(super) fn tree_names(file: &SkillFile, text: &str) -> BTreeSet<String> {
@@ -260,6 +261,21 @@ fn read_guidance(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "not UTF-8".to_owned())
 }
 
+/// The ignore file of the repository at `root`, with a note on stderr
+/// (when `say`) for each line of it that is not a path.
+fn repo_ignore(root: &Path, say: bool) -> skills::Ignore {
+    let ignore = skills::Ignore::load(root);
+    if say {
+        for line in &ignore.unsupported {
+            eprintln!(
+                "ratchet lint: {}: `{line}` is not a path below the repository root (one directory or file per line, no patterns); it leaves nothing out",
+                skills::IGNORE_FILE
+            );
+        }
+    }
+    ignore
+}
+
 /// Resolves the paths to files and reads them.
 ///
 /// - No path: the repository around the current directory
@@ -270,6 +286,10 @@ fn read_guidance(path: &Path) -> Result<String, String> {
 ///   (`ROOT_FILES` names and `SKILL.md`), recursively, sorted; hidden
 ///   directories other than `.claude` and `.agents`, `node_modules` and
 ///   `target` are not entered.
+///
+/// With no paths, a repository whose scanned locations hold nothing (its
+/// only guidance is a `SKILL.md` at the top, say) is walked from its root
+/// the same way, with a note on stderr.
 ///
 /// Each file's `root` is the repository that contains it, if any. A file
 /// named explicitly that cannot be read is an error; one found in a
@@ -296,12 +316,27 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                 for (path, why) in &discovery.skipped {
                     eprintln!("ratchet lint: {path} is not linted: {why}");
                 }
+                let ignore = repo_ignore(base, !options.json);
                 found.extend(
                     discovery
                         .files
                         .into_iter()
                         .map(|rel| (base.join(&rel), rel, false, Some(base.clone()))),
                 );
+                // A repository that is itself a skill keeps its SKILL.md at
+                // the top, which is not a location hooks read rules from.
+                // Finding nothing there, lint what `ratchet lint .` at the
+                // root would, and say so.
+                if found.is_empty() {
+                    let elsewhere: Vec<String> = walk_guidance(base).into_iter().filter(|rel| !ignore.excludes(rel)).collect();
+                    if !elsewhere.is_empty() {
+                        let (count, s) = (elsewhere.len(), if elsewhere.len() == 1 { "" } else { "s" });
+                        eprintln!(
+                            "ratchet lint: no guidance where hooks read rules from; linting the {count} guidance file{s} found in this repository (as `ratchet lint .` does)"
+                        );
+                    }
+                    found.extend(elsewhere.into_iter().map(|rel| (base.join(&rel), rel, false, Some(base.clone()))));
+                }
             }
             // No repository, so no plan to mirror: the guidance names below
             // the current directory (a skill folder has its SKILL.md at
@@ -319,10 +354,48 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             let meta = std::fs::metadata(&abs).map_err(|e| anyhow!("{}: {e}", arg.display()))?;
             if meta.is_dir() {
                 let dir_root = paths::repo_root(&abs);
-                for rel in walk_guidance(&abs) {
+                // What `.ratchet/ignore` lists is left out of a walk that
+                // starts above it. A walk that starts inside it was asked
+                // for by name.
+                let below_root = dir_root.as_ref().and_then(|root| {
+                    let canonical = abs.canonicalize().ok()?;
+                    let rel = canonical.strip_prefix(root.canonicalize().ok()?).ok()?.to_string_lossy().replace('\\', "/");
+                    Some((repo_ignore(root, !options.json), rel))
+                });
+                let left_out = |rel: &str| {
+                    below_root.as_ref().is_some_and(|(ignore, dir)| {
+                        let from_root = if dir.is_empty() { rel.to_owned() } else { format!("{dir}/{rel}") };
+                        !ignore.excludes(dir) && ignore.excludes(&from_root)
+                    })
+                };
+                let mut rels = walk_guidance(&abs);
+                // A file is guidance by where it is in its repository:
+                // `ts.md` is nothing, `.claude/rules/ts.md` is a rule file.
+                // The walk above names files from the directory it was
+                // given, so below the root it is asked again from the root.
+                if let Some((_, dir)) = below_root.as_ref().filter(|(_, dir)| !dir.is_empty()) {
+                    let mut from_root = Vec::new();
+                    walk_guidance_dfs(&mut abs.clone(), &mut dir.clone(), 0, &mut from_root);
+                    let prefix = format!("{dir}/");
+                    rels.extend(from_root.into_iter().filter_map(|rel| rel.strip_prefix(&prefix).map(str::to_owned)));
+                    rels.sort_unstable();
+                    rels.dedup();
+                }
+                for rel in rels.into_iter().filter(|rel| !left_out(rel)) {
                     found.push((abs.join(&rel), shown(&arg.join(&rel)), false, dir_root.clone()));
                 }
             } else {
+                // checks.yaml holds rules, not guidance: linted as markdown
+                // it is a page of prose with no rules in it.
+                let is_checks_file = abs.parent().and_then(paths::repo_root).is_some_and(|root| {
+                    matches!((abs.canonicalize(), paths::checks_path(&root).canonicalize()), (Ok(named), Ok(checks)) if named == checks)
+                });
+                if is_checks_file {
+                    return Err(anyhow!(
+                        "{} is not a guidance file. Its rules are read with the guidance files of the repository: run `ratchet lint`. `ratchet test` runs their fixtures.",
+                        arg.display()
+                    ));
+                }
                 found.push((abs, shown(arg), true, None));
             }
         }
@@ -363,7 +436,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
         Ok(Some(LintFile::new(&display, &text, root, rel)))
     };
 
-    let mut input = LintInput::default();
+    let mut input = LintInput { whole_repo: options.paths.is_empty(), ..LintInput::default() };
     let outcomes: Vec<Result<Option<LintFile>, (String, String, bool)>> = if unique.len() >= PARALLEL_FILE_THRESHOLD {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -409,6 +482,13 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
 
     let roots: BTreeSet<&PathBuf> = input.files.iter().filter_map(|f| f.root.as_ref()).collect();
     for root in roots {
+        // A baseline that cannot be read is an error, not "no baseline":
+        // every warning it records would come back without a word.
+        if !options.no_baseline {
+            if let Some(baseline) = Baseline::load(root)? {
+                input.baselines.insert(root.clone(), baseline);
+            }
+        }
         match plan_io::load_sidecar(root) {
             Ok(Some(loaded)) => {
                 input.sidecars.insert(root.clone(), loaded.plan.rules);

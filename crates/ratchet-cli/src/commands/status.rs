@@ -387,6 +387,9 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
     let demote_suggestions = suggested_demotions(plan, &hits, &overrides);
     let count = |l: Level| plan.rules.iter().filter(|r| r.level == l).count();
     let harness_states = collect_harness_states(&root, plan, overrides.disabled);
+    // Guidance files `.ratchet/ignore` leaves out give the plan no rules:
+    // say so here, where someone looks when a rule has stopped firing.
+    let left_out = ratchet_io::skills::discover(&root).map(|found| found.ignored).unwrap_or_default();
 
     if json {
         let rules_json: Vec<serde_json::Value> = plan
@@ -477,6 +480,7 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
                 "enforce": count(Level::Enforce),
             },
             "active_waivers": active_waivers.len(),
+            "ignored": left_out,
             "hooks": hook_state_lines(&harness_states, overrides.disabled, false),
             "harnesses": harnesses_json,
             "rules": rules_json,
@@ -514,6 +518,16 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
         count(Level::Warn),
         count(Level::Enforce),
     );
+    if !left_out.is_empty() {
+        let shown: Vec<&str> = left_out.iter().take(3).map(String::as_str).collect();
+        let more = if left_out.len() > shown.len() { format!(" and {} more", left_out.len() - shown.len()) } else { String::new() };
+        outln!(
+            "{} left out by {}: {}{more}",
+            plural(left_out.len(), "guidance file", "guidance files"),
+            ratchet_io::skills::IGNORE_FILE,
+            ratchet_core::render::sanitize(&shown.join(", ")),
+        );
+    }
     outln!("{}", hook_state_lines(&harness_states, overrides.disabled, true));
     if slow_hooks > 0 {
         let max_part = max_slow_hook_ms.map(|ms| format!(" (max {ms} ms)")).unwrap_or_default();

@@ -246,6 +246,8 @@ Files scanned, relative to the repository root:
 
 A file with no blocks contributes no rules. Files are ordered by path.
 
+**Left out: `.ratchet/ignore`.** One directory or file per line, relative to the repository root; blank lines and lines that start with `#` are skipped, a leading `./` and a trailing `/` are dropped, and `\` is read as `/`. A scanned file at a listed path, or below a listed directory, is not part of the plan (`Discovery.ignored` names it, and `ratchet status` prints the list). A path matches whole components: `examples` leaves out `examples/demo/AGENTS.md` and not `examples-old/AGENTS.md`. It is a list of paths and not of patterns: a line with `*`, `?`, `[`, `!` or a `..` component, and a line that names the root, leaves nothing out (`Ignore::unsupported`; `ratchet lint` prints each on stderr). `load_plan_at(rev)` reads the file of that commit, so `ratchet check --ci` sees a directory that was newly listed as rules that were removed.
+
 **Opt-in user-wide guidance.** Rule blocks that should apply in every repository on a machine (for example "use Bun, never npm or pnpm") can live in a personal guidance file instead of being copied into each repository. Nothing outside the repository is read unless it is listed in `~/.config/ratchet/user-guidance` (`$XDG_CONFIG_HOME/ratchet/user-guidance` when that is set; `$RATCHET_CONFIG_DIR/user-guidance` overrides both; a relative value is taken from the current directory): one path per line, `#` comments and blank lines ignored, `~/` and relative paths resolved against the home directory.
 
 ```text
@@ -287,9 +289,9 @@ This is the existing rule: fail open in session, fail closed in CI.
 Budget: PreToolUse p50 at most 5 ms. A hook never parses markdown or YAML when the cache is fresh.
 
 - **File.** `<state_dir>/plan.cache.json` (`plan_io::PlanCache`), JSON through the existing `serde_json` (no new dependency). The state directory is per repository and per machine and is never committed.
-- **Content.** `v` (cache format, 4), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins, replaced }` with quote lines already filled (`replaced`: one line per user-wide rule that a repository rule replaced, left out when empty). Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read. `hooks_checked` (left out when empty) is not part of the plan: see the last point.
+- **Content.** `v` (cache format, 5), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins, replaced }` with quote lines already filled (`replaced`: one line per user-wide rule that a repository rule replaced, left out when empty). Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read. `hooks_checked` (left out when empty) is not part of the plan: see the last point.
 - **Inputs and key.** Each input is a path with a stamp, repo-relative unless it carries `user: true`:
-  - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
+  - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, `.ratchet/ignore` (`absent` when there is none), every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
   - `dir { mtime_ns }` for every directory that discovery listed (the three skill roots and their subdirectories), so a `SKILL.md` that appears or disappears is seen;
   - `absent` for a root file or skill root that does not exist, so its appearing is seen;
   - the opt-in user-wide list and every file it names (`file` or `absent`), keyed by `~/<path>` or the absolute path and marked `user: true` (stamped outside the repository), so opting in, opting out or editing a personal file is seen.
@@ -312,7 +314,9 @@ A static checker. It works on plain skills with no blocks, on explicit files and
 - Each file is resolved against the repository that contains it, if any. Checks that need a root (W103, and the checks.yaml rules for E002 and E005) are skipped for files outside a repository, unless `--root <DIR>` names one for them: a file under `DIR` that is in no repository is then resolved against `DIR`, and nothing there counts as git-ignored.
 - Rules are compared with each other (E002, E005, W104, scenario targets) inside one repository. A file outside any repository is compared only with itself; two repositories linted in one run share nothing.
 - Paths are printed repo-relative for files of the repository around the current directory, and as given on the command line for any other file.
-- A `.ratchet/checks.yaml` that does not parse is noted on stderr and its rules are left out; lint still checks the markdown.
+- A `.ratchet/checks.yaml` that does not parse is noted on stderr and its rules are left out; lint still checks the markdown. Named as a path, `.ratchet/checks.yaml` is a usage error (exit 2): it is not a guidance file, and its rules are read whenever a guidance file of its repository is linted.
+- A path listed in `.ratchet/ignore` (section 5) is skipped by a run without a path and by a walk of a directory above it. Named itself, or walked from inside, it is linted.
+- A directory below the root is walked twice: for the guidance names above, and for the files that are guidance by their place in the repository (`ratchet lint .claude/rules` lints `.claude/rules/*.md`).
 
 Output, sorted by file, line, column, code:
 
@@ -323,7 +327,11 @@ CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg
 3 rules, 7 examples run, 1 unchecked claim, 0 stale references.
 ```
 
-`--json` prints `{"version": 1, "diagnostics": [{"file", "line", "col", "code", "severity", "message", "hint", "rule"}], "summary": {"files", "rules", "examples", "unchecked_claims", "stale_references", "errors", "warnings"}}`. `hint` and `rule` are `null` when absent.
+`--json` prints `{"version": 1, "diagnostics": [{"file", "line", "col", "code", "severity", "message", "hint", "rule"}], "summary": {"files", "rules", "examples", "unchecked_claims", "stale_references", "errors", "warnings"}}`. `hint` and `rule` are `null` when absent. `summary.rules` counts rule blocks; `summary.checks_file_rules` (left out when zero) counts the rules of `.ratchet/checks.yaml`, and the text summary adds the two: `8 rules (6 in .ratchet/checks.yaml)`. `summary.baselined` (left out when zero) counts the warnings a baseline held back. With `--fix --rules`, `rule_fixes.blocks` lists `{file, line, id, block}` for each block written, or with `--dry-run` each block that would be.
+
+`--format` chooses the output: `text`, `json` (as `--json`), `github` (the text report, then one `::error` or `::warning` workflow command per finding; at most ten of a level, the tenth saying how many more there are) and `sarif` (a SARIF 2.1.0 document: one rule per code, `partialFingerprints.ratchetFinding/v1` from the file, the code and the recorded message, columns in Unicode code points). `--fix` prints text or JSON only.
+
+**Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; two codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>` and W110 records ``commands denied by rule `<id>` ``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/v020_baseline.rs` holds one of each code.
 
 Exit status: 1 when there is any error; with `--strict` also when there is any warning; else 0. A path that does not exist is a usage error (exit 2).
 
@@ -432,6 +440,29 @@ CLAUDE.md:40:14: warning[W103]: `scripts/release.sh` does not exist
 CLAUDE.md:18:1: warning[W104]: rule `tests-before-done` has no scenario
   hint: add a ```scenario block with `rule:` and `task:`
 ```
+
+**W109: a skill's name.** At the `name:` line of the frontmatter. A name is 1 to 64 characters, lowercase letters, digits and hyphens, with no hyphen at either end and no two in a row. For a `SKILL.md` directly under a `skills/` directory the name must also be the name of its directory, which is how a harness finds the skill.
+
+```text
+.claude/skills/gosec-fix/SKILL.md:2:1: warning[W109]: skill name `Fix Gosec Bug` has characters other than lowercase letters, digits and hyphens
+  hint: a skill name is lowercase letters, digits and single hyphens, at most 64 characters, and the name of its directory
+```
+
+**W110: an instruction the repository's own rules deny.** A command in a backticked span of an instruction ("run", "use", "execute", ...) or in a shell fence under a heading or lead-in that tells the agent to run it, which a `when: run` rule at `level: enforce` of the same repository denies. One warning per file and rule, at the first command. Not reported: a command the prose forbids, quotes as an example or describes as what something else runs; a command with a placeholder; a rule below `enforce`.
+
+```text
+AGENTS.md:17:24: warning[W110]: `npm publish --access public` is denied by rule `no-publish`
+  hint: an agent that follows this file is stopped by the rule at AGENTS.md:19: change the instruction, or narrow the rule
+```
+
+**W111: a rule that never runs.** A rule whose check this build parses and does not evaluate (`check: { ast }`). At the block; for a rule in `.ratchet/checks.yaml`, at `1:1` of that file, with the line of the instruction it is from in the hint. Its `from` sentence still counts as covered for W102, so this is the only word that the instruction is not enforced.
+
+```text
+.ratchet/checks.yaml:1:1: warning[W111]: rule `inject-clock` never runs: this build does not evaluate `ast` checks
+  hint: the instruction at .claude/skills/ts-service/SKILL.md:11 is not enforced: write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated
+```
+
+W105 to W108 are described in [GUIDE.md](GUIDE.md).
 
 ## 8. `ratchet test --models <spec,...>`
 

@@ -178,7 +178,7 @@ fn e006_false_positive_guards() {
     dir.write(".claude/skills/bare/SKILL.md", "# Bare Skill\n\nUse clean helpers.\n");
     // Valid SKILL.md with block scalar description, nested metadata, and URL with `:`.
     dir.write(
-        ".claude/skills/valid/SKILL.md",
+        ".claude/skills/pdf-tools/SKILL.md",
         "---\nname: pdf-tools\ndescription: >-\n  Extract and merge PDF files safely.\nhomepage: https://example.com/docs\nmetadata:\n  author: acme\n  version: \"1.2\"\n---\n# PDF Tools\n",
     );
     // Non-SKILL.md files with frontmatter do NOT require `name` or `description`.
@@ -347,7 +347,7 @@ export function createBillingClient(apiKey: string) {
 - Call `createLegacyClient()` in `src/billing.ts` for checkout.
 - Read auth state with `useAuthSession` from `src/auth.ts`.
 - Load settings via `load_missing_config` in `src/lib.rs`.
-- See [billing](src/billing.ts) and `MissingBillingType` for invoice models.
+- [billing](src/billing.ts) exports `MissingBillingType` for invoice models.
 ",
     );
 
@@ -387,6 +387,10 @@ export function createBillingClient() { return new BillingClient(); }
 - `oldChargeFn()` in `src/billing.ts` was removed in v2.
 - Check `src/billing.ts` for `GET`, `POST`, `HashMap`, `TypeScript`, `console.log()`, `main()`, `--strict`, `build`.
 - See `docs/guide.md` for `someUnrelatedSymbol` and `package.json` for `otherSymbol`.
+- See [billing](src/billing.ts) and `InvoiceModel` for invoice models.
+- Loaded through `src/billing.ts` by `Bootstrap::ensure()`.
+- [billing](src/billing.ts) is rendered inside `CheckoutLayout`; do not wire it by hand.
+- The `rest_pre_dispatch` hook answers 401 for visitors. The exemption clears it on the public routes; `src/billing.ts` covers the paid ones.
 ",
     );
 

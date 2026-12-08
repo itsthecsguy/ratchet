@@ -68,6 +68,12 @@ pub trait RepoFacts: Sync {
     fn is_ignored(&self, _root: &Path, _rel: &str) -> bool {
         false
     }
+    /// `is_ignored` for several paths at once, in their order. One child
+    /// process on disk, however many paths. `None` when git could not
+    /// answer this time.
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
+        Some(rels.iter().map(|rel| self.is_ignored(root, rel)).collect())
+    }
     /// Does some directory of the repository hold this relative path? A
     /// guidance file sometimes writes a path relative to a directory it
     /// has just named ("the plugin's `assets/logo.png`"); such a path
@@ -84,9 +90,24 @@ pub trait RepoFacts: Sync {
     fn repo_files(&self, _root: &Path) -> Option<Vec<String>> {
         None
     }
+    /// Looks below `dir` (repo-relative, `""` for the root) for a file
+    /// `wanted` accepts, among the files `repo_files` would list there, and
+    /// reads at most `limit` file names doing so. `Some(true)` at the first
+    /// one; `Some(false)` when every file below `dir` was seen and none
+    /// was; `None` when the limit ran out or it cannot tell. W108 asks this
+    /// before it pays for a list of every file in the repository.
+    fn probe_files(&self, _root: &Path, _dir: &str, _limit: &mut usize, _wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        None
+    }
     /// Reads a local source file (capped at 256 KiB) for W103 symbol checks.
     fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
         None
+    }
+    /// The text of every file under `dir` that is not prose (a script, a
+    /// config, a test), for asking whether a skill's own code names a path.
+    /// `None` when there is more than a lint run should read.
+    fn code_under(&self, _root: &Path, _dir: &str) -> Option<Vec<String>> {
+        Some(Vec::new())
     }
     /// Environment variable names declared in `.env.example`, `.env.sample`,
     /// or `.env.template` at `root`, paired with the primary template name.
@@ -130,6 +151,13 @@ pub(super) const REPO_INDEX_SKIP_DIRS: [&str; 17] = [
 
 /// Directories a repository walk never enters.
 const WALK_SKIP_DIRS: [&str; 3] = ["node_modules", "target", ".git"];
+/// Files read, at most, to see whether a skill's own code names a path.
+const MAX_CODE_SEARCH_FILES: usize = 400;
+/// And their size together.
+const MAX_CODE_SEARCH_BYTES: usize = 8 * 1024 * 1024;
+/// Extensions of prose: a path named there is a reference like the one
+/// being checked, not evidence that some code writes the file.
+pub(super) const PROSE_EXTENSIONS: [&str; 6] = ["md", "mdx", "mdc", "markdown", "rst", "txt"];
 /// Directories pruned when scanning workspace `package.json` files (non-workspace
 /// test fixtures, examples, build outputs). Note: `docs` is intentionally NOT
 /// pruned because monorepos often have workspace apps like `apps/docs/package.json`.
@@ -335,6 +363,15 @@ impl RepoFacts for DiskFacts {
         ratchet_io::git::is_ignored(root, rel, deadline).unwrap_or(true)
     }
 
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Option<Vec<bool>> {
+        if root.join(".git").symlink_metadata().is_err() {
+            return Some(vec![false; rels.len()]);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let ignored = ratchet_io::git::ignored_among(root, rels, deadline).ok()?;
+        Some(rels.iter().map(|rel| ignored.contains(rel)).collect())
+    }
+
     fn exists_somewhere(&self, root: &Path, rel: &str) -> bool {
         if under_root(root, rel).is_none() {
             return true;
@@ -381,6 +418,30 @@ impl RepoFacts for DiskFacts {
         Some(out)
     }
 
+    fn probe_files(&self, root: &Path, dir: &str, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let dir = dir.trim_matches('/');
+        let mut path = root.to_path_buf();
+        let mut rel = String::new();
+        if !dir.is_empty() {
+            under_root(root, dir)?;
+            // The index lists nothing below a directory it skips, and
+            // nothing below one that is not there under this very name.
+            if dir.split('/').any(|seg| REPO_INDEX_SKIP_DIRS.contains(&seg)) || !path_exists_exact(root, dir) {
+                return Some(false);
+            }
+            // Below a symlink it lists nothing either, but a file of this
+            // name is one it lists: leave both to the index.
+            for seg in dir.split('/') {
+                path.push(seg);
+                if !path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                    return None;
+                }
+            }
+            rel.push_str(dir);
+        }
+        probe_files_dfs(&mut path, &mut rel, limit, wanted)
+    }
+
     fn read_source_file(&self, root: &Path, rel: &str) -> Option<String> {
         let path = under_root(root, rel)?;
         let meta = std::fs::metadata(&path).ok()?;
@@ -388,6 +449,42 @@ impl RepoFacts for DiskFacts {
             return None;
         }
         std::fs::read_to_string(path).ok()
+    }
+
+    fn code_under(&self, root: &Path, dir: &str) -> Option<Vec<String>> {
+        let mut dirs = std::collections::VecDeque::from([under_root(root, dir)?]);
+        let mut texts = Vec::new();
+        let (mut read, mut bytes) = (0usize, 0usize);
+        while let Some(dir) = dirs.pop_front() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if kind.is_dir() {
+                    if !WALK_SKIP_DIRS.contains(&name.as_ref()) {
+                        dirs.push_back(entry.path());
+                    }
+                    continue;
+                }
+                let prose = name.rsplit_once('.').is_some_and(|(_, ext)| PROSE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()));
+                if !kind.is_file() || prose || entry.metadata().is_ok_and(|m| m.len() > MAX_SYMBOL_FILE_BYTES) {
+                    continue;
+                }
+                read += 1;
+                if read > MAX_CODE_SEARCH_FILES {
+                    return None;
+                }
+                // A file that is not UTF-8 (an image, an archive) names nothing.
+                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                bytes += text.len();
+                if bytes > MAX_CODE_SEARCH_BYTES {
+                    return None;
+                }
+                texts.push(text);
+            }
+        }
+        Some(texts)
     }
 
     fn env_example_vars(&self, root: &Path) -> Option<(String, BTreeSet<String>)> {
@@ -407,6 +504,65 @@ impl RepoFacts for DiskFacts {
         }
         primary.map(|name| (name, vars))
     }
+}
+
+/// Is `leaf` in `text` as a whole path component? What stands before it is
+/// not part of a name; what follows a directory is its slash or the quote
+/// that closes it, and what follows a file is not more of the name.
+fn names_path(text: &str, leaf: &str, is_dir: bool) -> bool {
+    let part_of_a_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.match_indices(leaf).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + leaf.len()..].chars().next();
+        if before.is_some_and(part_of_a_name) {
+            return false;
+        }
+        if is_dir {
+            matches!(after, Some('/' | '"' | '\'' | '`'))
+        } else {
+            !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        }
+    })
+}
+
+/// `walk_repo_files_dfs` that stops at the first file `wanted` accepts
+/// (`Some(true)`), or when it has read `limit` file names (`None`).
+fn probe_files_dfs(path: &mut PathBuf, rel: &mut String, limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+    let Ok(entries) = std::fs::read_dir(&*path) else { return Some(false) };
+    let mut subdirs: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if kind.is_dir() {
+            if !REPO_INDEX_SKIP_DIRS.contains(&name.as_str()) {
+                subdirs.push(name);
+            }
+        } else if kind.is_file() {
+            if *limit == 0 {
+                return None;
+            }
+            *limit -= 1;
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if wanted(&child) {
+                return Some(true);
+            }
+        }
+    }
+    for name in subdirs {
+        path.push(&name);
+        let prev_len = rel.len();
+        if !rel.is_empty() {
+            rel.push('/');
+        }
+        rel.push_str(&name);
+        let found = probe_files_dfs(path, rel, limit, wanted);
+        rel.truncate(prev_len);
+        path.pop();
+        if found != Some(false) {
+            return found;
+        }
+    }
+    Some(false)
 }
 
 /// Depth-first repo file walk for W108. Returns `false` if `MAX_REPO_INDEX_FILES`
@@ -510,6 +666,8 @@ pub fn parse_make_targets(text: &str) -> Option<BTreeSet<String>> {
 
 type PackageInfo = (Option<BTreeSet<String>>, BTreeSet<String>);
 type EnvExampleInfo = (String, BTreeSet<String>);
+/// Directory listings by `(root, repo-relative directory)`.
+type DirCache = BTreeMap<(PathBuf, String), Arc<Vec<String>>>;
 type SourceFileCache = BTreeMap<(PathBuf, String), Option<Arc<String>>>;
 
 /// Cached file index for one repository (used by W108).
@@ -530,6 +688,26 @@ fn is_guidance_or_meta_file(rel: &str) -> bool {
         || matches!(name, ".gitignore" | ".gitattributes" | ".gitkeep")
 }
 
+/// File names `Cached::some_file` reads before it has the whole repository
+/// listed instead.
+const PROBE_FILES: usize = 512;
+
+/// Paths in one `git check-ignore`, at most, and their length together.
+const MAX_IGNORE_ASKS: usize = 200;
+const MAX_IGNORE_ASK_BYTES: usize = 16 * 1024;
+
+/// What to ask git about a path: every directory above it, written with
+/// the slash a directory pattern needs, and the path as it is written.
+fn ignore_asks(rel: &str) -> Vec<String> {
+    let trimmed = rel.trim_end_matches('/');
+    let mut asks: Vec<String> = trimmed.match_indices('/').map(|(at, _)| format!("{}/", &trimmed[..at])).collect();
+    asks.push(rel.to_owned());
+    asks
+}
+
+/// The code under a directory of a root, or `None` for too much to read.
+type CodeCache = BTreeMap<(PathBuf, String), Option<Arc<Vec<String>>>>;
+
 /// `RepoFacts` answers kept for the run: a guidance file asks the same
 /// questions about its repository many times. Thread-safe so per-file checks
 /// can run in parallel via `std::thread::scope`.
@@ -543,6 +721,9 @@ pub(super) struct Cached<'a> {
     repo_files: Mutex<BTreeMap<PathBuf, Option<Arc<RepoFileIndex>>>>,
     source_files: Mutex<SourceFileCache>,
     env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
+    ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
+    dirs: Mutex<DirCache>,
+    code: Mutex<CodeCache>,
 }
 
 impl<'a> Cached<'a> {
@@ -557,7 +738,102 @@ impl<'a> Cached<'a> {
             repo_files: Mutex::default(),
             source_files: Mutex::default(),
             env_examples: Mutex::default(),
+            ignored: Mutex::default(),
+            dirs: Mutex::default(),
+            code: Mutex::default(),
         }
+    }
+
+    /// Does a file under `dir` that is not prose name `leaf`, as a whole
+    /// file name (`manifest.json`, not the end of `old-manifest.json`) or,
+    /// for a directory, as `leaf/` or a quoted `leaf`? A skill names the
+    /// files its own scripts write at run time; those are absent from a
+    /// clean checkout without being stale. More code than a run should read
+    /// counts as yes: the check stays quiet when it cannot tell.
+    pub(super) fn named_in_code(&self, root: &Path, dir: &str, leaf: &str, is_dir: bool) -> bool {
+        let key = (root.to_path_buf(), dir.to_owned());
+        let cached = self.code.lock().unwrap().get(&key).cloned();
+        let texts = match cached {
+            Some(texts) => texts,
+            None => {
+                let texts = self.inner.code_under(root, dir).map(Arc::new);
+                self.code.lock().unwrap().insert(key, texts.clone());
+                texts
+            }
+        };
+        match texts {
+            Some(texts) => texts.iter().any(|text| names_path(text, leaf, is_dir)),
+            None => true,
+        }
+    }
+
+    /// `RepoFacts::is_ignored`, remembered, and asked together with every
+    /// directory above the path: a file that names a hundred paths under
+    /// one ignored directory costs one `git check-ignore`, not a hundred.
+    pub(super) fn is_ignored(&self, root: &Path, rel: &str) -> bool {
+        let asks = ignore_asks(rel);
+        let key = |ask: &String| (root.to_path_buf(), ask.clone());
+        {
+            let memo = self.ignored.lock().unwrap();
+            let known: Vec<Option<bool>> = asks.iter().map(|ask| memo.get(&key(ask)).copied()).collect();
+            if known.contains(&Some(true)) {
+                return true;
+            }
+            if known.iter().all(Option::is_some) {
+                return false;
+            }
+        }
+        // Git could not answer (a timeout, say): the path counts as
+        // ignored, quiet when in doubt, but only this once. Remembering
+        // it would silence every path under the same directories.
+        let Some(answers) = self.inner.ignored_among(root, &asks) else { return true };
+        let mut memo = self.ignored.lock().unwrap();
+        for (ask, answer) in asks.iter().zip(&answers) {
+            memo.insert(key(ask), *answer);
+        }
+        answers.contains(&true)
+    }
+
+    /// Asks about every path in `rels` (and the directories above each)
+    /// that is not known yet, a few hundred to a `git check-ignore`, so the
+    /// `is_ignored` calls that follow are answered from memory. A file that
+    /// names ninety paths under a directory that is not there would
+    /// otherwise start git ninety times.
+    pub(super) fn learn_ignored(&self, root: &Path, rels: &[String]) {
+        let unknown: BTreeSet<String> = {
+            let memo = self.ignored.lock().unwrap();
+            rels.iter().flat_map(|rel| ignore_asks(rel)).filter(|ask| !memo.contains_key(&(root.to_path_buf(), ask.clone()))).collect()
+        };
+        let unknown: Vec<String> = unknown.into_iter().collect();
+        // Short enough for the command line of every platform.
+        let mut from = 0;
+        while from < unknown.len() {
+            let mut to = from;
+            let mut bytes = 0;
+            while to < unknown.len() && to - from < MAX_IGNORE_ASKS && bytes + unknown[to].len() < MAX_IGNORE_ASK_BYTES {
+                bytes += unknown[to].len() + 1;
+                to += 1;
+            }
+            let to = to.max(from + 1);
+            // No answer is not remembered: `is_ignored` will ask again.
+            if let Some(answers) = self.inner.ignored_among(root, &unknown[from..to]) {
+                let mut memo = self.ignored.lock().unwrap();
+                for (ask, answer) in unknown[from..to].iter().zip(&answers) {
+                    memo.insert((root.to_path_buf(), ask.clone()), *answer);
+                }
+            }
+            from = to;
+        }
+    }
+
+    /// `RepoFacts::list_dir`, remembered.
+    pub(super) fn list_dir(&self, root: &Path, rel: &str) -> Arc<Vec<String>> {
+        let key = (root.to_path_buf(), rel.to_owned());
+        if let Some(hit) = self.dirs.lock().unwrap().get(&key) {
+            return hit.clone();
+        }
+        let listed = Arc::new(self.inner.list_dir(root, rel));
+        self.dirs.lock().unwrap().entry(key).or_insert(listed).clone()
     }
 
     pub(super) fn repo_files(&self, root: &Path) -> Option<Arc<RepoFileIndex>> {
@@ -573,6 +849,50 @@ impl<'a> Cached<'a> {
         });
         let mut guard = self.repo_files.lock().unwrap();
         guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+    }
+
+    /// Is there a file in the repository that `wanted` accepts? Every such
+    /// file is below one of `below` (repo-relative directories; none means
+    /// anywhere). `None` when the repository is too large to say.
+    ///
+    /// The answer is that of the file index. A glob that matches is usually
+    /// matched by one of the first files below its directory, so a short
+    /// look there comes first, and the index of the whole repository is
+    /// built only when that look runs out: on a repository of 35,000 files
+    /// the index is most of what `ratchet lint` spends.
+    pub(super) fn some_file(&self, root: &Path, below: &[String], wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+        let indexed = self.repo_files.lock().unwrap().get(root).cloned();
+        if let Some(Some(index)) = indexed {
+            return Some(index.files.iter().any(|f| wanted(f)));
+        }
+        let whole = [String::new()];
+        let dirs = if below.is_empty() { &whole[..] } else { below };
+        let mut limit = PROBE_FILES;
+        let mut seen_all = true;
+        for dir in dirs {
+            match self.inner.probe_files(root, dir, &mut limit, wanted) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => {
+                    seen_all = false;
+                    break;
+                }
+            }
+        }
+        if seen_all {
+            return Some(false);
+        }
+        let index = self.repo_files(root)?;
+        Some(index.files.iter().any(|f| wanted(f)))
+    }
+
+    /// Does the repository hold a file that is not guidance or metadata?
+    pub(super) fn has_source_files(&self, root: &Path) -> Option<bool> {
+        let indexed = self.repo_files.lock().unwrap().get(root).cloned();
+        if let Some(Some(index)) = indexed {
+            return Some(index.has_source_files);
+        }
+        self.some_file(root, &[], &|f| !is_guidance_or_meta_file(f))
     }
 
     pub(super) fn source_file(&self, root: &Path, rel: &str) -> Option<Arc<String>> {
@@ -675,3 +995,91 @@ impl<'a> Cached<'a> {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::{names_path, Cached, DiskFacts, RepoFacts, PROBE_FILES};
+
+    fn tree(name: &str, files: &[&str]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("ratchet-lint-facts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for rel in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x\n").unwrap();
+        }
+        root
+    }
+
+    /// The look that comes before the index gives the index's answer, and
+    /// says when it cannot.
+    #[test]
+    fn a_probe_answers_as_the_file_index_would() {
+        let root = tree("probe", &["src/a.ts", "src/deep/b.ts", "src/node_modules/x/c.ts", "docs/guide.md", "dist/out.js", "README.md", "legacy"]);
+        let facts = DiskFacts;
+        let index = facts.repo_files(&root).unwrap();
+        let ends = |suffix: &'static str| move |f: &str| f.ends_with(suffix);
+        let cases: [(&str, &'static str); 9] = [
+            ("", ".ts"),
+            ("", ".rb"),
+            ("src", ".ts"),
+            ("src/deep", "b.ts"),
+            ("src", "c.ts"),              // only below a directory the index skips
+            ("docs", ".ts"),
+            ("lib", ".ts"),               // no such directory
+            ("dist", ".js"),              // a directory the index skips
+            ("src/node_modules/x", ".ts"),
+        ];
+        for (dir, suffix) in cases {
+            let wanted = ends(suffix);
+            let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+            let indexed = index.iter().any(|f| f.starts_with(&prefix) && wanted(f));
+            assert_eq!(facts.probe_files(&root, dir, &mut 100, &wanted), Some(indexed), "{dir} {suffix}");
+        }
+        // A file where a directory was expected is the index's to judge:
+        // `legacy/**` matches a file named `legacy`.
+        assert_eq!(facts.probe_files(&root, "legacy", &mut 100, &|_| true), None);
+        // Out of file names before the end: no answer, and not "none".
+        assert_eq!(facts.probe_files(&root, "", &mut 1, &ends(".rb")), None);
+        let mut limit = 100;
+        assert_eq!(facts.probe_files(&root, "docs", &mut limit, &ends(".rb")), Some(false));
+        assert_eq!(limit, 99);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_glob_that_matches_early_does_not_list_the_repository() {
+        let mut files: Vec<String> = (0..PROBE_FILES + 40).map(|n| format!("packages/p{:03}/src/m{n}.ts", n / 50)).collect();
+        files.push("README.md".to_owned());
+        let root = tree("probe-index", &files.iter().map(String::as_str).collect::<Vec<_>>());
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        let listed = |cached: &Cached<'_>| cached.repo_files.lock().unwrap().contains_key(&root);
+        let packages = ["packages".to_owned()];
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".ts")), Some(true));
+        assert_eq!(cached.some_file(&root, &["lib".to_owned()], &|f| f.ends_with(".rb")), Some(false));
+        assert_eq!(cached.has_source_files(&root), Some(true));
+        assert!(!listed(&cached), "none of these needs every file of the repository");
+        // A glob nothing matches in a large directory does, and the answer
+        // is the same from then on.
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".rb")), Some(false));
+        assert!(listed(&cached));
+        assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".ts")), Some(true));
+        assert_eq!(cached.some_file(&root, &[], &|f| f == "README.md"), Some(true));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_is_named_as_a_whole_component() {
+        assert!(names_path("out = work / \"manifest.json\"", "manifest.json", false));
+        assert!(names_path("cp build/manifest.json dist/", "manifest.json", false));
+        assert!(!names_path("write(\"old-manifest.json\")", "manifest.json", false));
+        assert!(!names_path("read tsconfig.json", "config.json", false));
+        assert!(!names_path("read config.json5", "config.json", false));
+        assert!(names_path("mkdir -p assets/comments/", "comments", true));
+        assert!(names_path("out = work / 'comments'", "comments", true));
+        assert!(!names_path("mkdir old-comments/", "comments", true));
+        // The word alone, in a sentence or a variable, is not the directory.
+        assert!(!names_path("# strip comments from the source", "comments", true));
+    }
+}
