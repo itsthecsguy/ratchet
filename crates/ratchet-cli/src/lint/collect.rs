@@ -271,6 +271,10 @@ fn read_guidance(path: &Path) -> Result<String, String> {
 ///   directories other than `.claude` and `.agents`, `node_modules` and
 ///   `target` are not entered.
 ///
+/// With no paths, a repository whose scanned locations hold nothing (its
+/// only guidance is a `SKILL.md` at the top, say) is walked from its root
+/// the same way, with a note on stderr.
+///
 /// Each file's `root` is the repository that contains it, if any. A file
 /// named explicitly that cannot be read is an error; one found in a
 /// directory is left out with a note on stderr.
@@ -302,6 +306,20 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                         .into_iter()
                         .map(|rel| (base.join(&rel), rel, false, Some(base.clone()))),
                 );
+                // A repository that is itself a skill keeps its SKILL.md at
+                // the top, which is not a location hooks read rules from.
+                // Finding nothing there, lint what `ratchet lint .` at the
+                // root would, and say so.
+                if found.is_empty() {
+                    let elsewhere = walk_guidance(base);
+                    if !elsewhere.is_empty() {
+                        let (count, s) = (elsewhere.len(), if elsewhere.len() == 1 { "" } else { "s" });
+                        eprintln!(
+                            "ratchet lint: no guidance where hooks read rules from; linting the {count} guidance file{s} found in this repository (as `ratchet lint .` does)"
+                        );
+                    }
+                    found.extend(elsewhere.into_iter().map(|rel| (base.join(&rel), rel, false, Some(base.clone()))));
+                }
             }
             // No repository, so no plan to mirror: the guidance names below
             // the current directory (a skill folder has its SKILL.md at

@@ -142,3 +142,45 @@ fn a_line_about_another_repository_is_not_checked_against_this_one() {
     );
     assert_eq!(dir.stale(), ["`npm run build:docs`: no script `build:docs` in package.json", "`scripts/build-docs.ts` does not exist"]);
 }
+
+fn lint(cwd: &Path, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+        .arg("lint")
+        .args(args)
+        .current_dir(cwd)
+        .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// 29 of the 80 corpus repositories are a skill with its `SKILL.md` at the
+/// top; `ratchet lint` there said "no guidance files found".
+#[test]
+fn a_repository_that_is_a_skill_is_linted_without_a_path() {
+    let dir = Dir::repo("root-skill");
+    dir.write("scripts/run.py", "print('ok')\n");
+    dir.write(
+        "SKILL.md",
+        "---\nname: deck\ndescription: Builds a slide deck from an outline.\n---\n\n# Deck\n\nRun `scripts/render.py` first.\n",
+    );
+    let (code, stdout, stderr) = lint(&dir.path, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("SKILL.md:8:6: warning[W103]: `scripts/render.py` does not exist"), "{stdout}");
+    assert!(stderr.contains("linting the 1 guidance file found in this repository"), "{stderr}");
+    assert!(!stderr.contains("no guidance files found"), "{stderr}");
+    // The same findings as naming the directory.
+    assert_eq!(lint(&dir.path, &["."]).1, stdout);
+
+    // A repository with guidance where hooks read it is linted as before:
+    // the files of the plan, without the note.
+    dir.write("AGENTS.md", "# Notes\n\nKeep changes small.\n");
+    let (code, stdout, stderr) = lint(&dir.path, &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stdout.contains("W103") && !stderr.contains("linting the"), "{stdout}{stderr}");
+}
