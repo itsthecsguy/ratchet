@@ -552,3 +552,40 @@ fn a_note_on_stderr_in_actions_holds_no_workflow_command() {
     assert_eq!(run.code, Some(2), "{}", run.stderr);
     assert!(run.stderr.starts_with("ratchet: gone\n: :error::forged # #[error]x.md"), "{}", run.stderr);
 }
+
+#[test]
+fn the_rules_of_the_target_branch_are_found_when_ci_names_the_merge_base() {
+    // GitLab gives the merge-base itself, and the target branch beside it.
+    let dir = Dir::repo("ci-gitlab");
+    let first = repo_that_adopted_rules(&dir);
+    dir.git(&["checkout", "-q", "-b", "old", &first]);
+    dir.write("src/b.rs", "// TODO later\n");
+    dir.commit("change");
+    let ci = |target: Option<&str>| {
+        let mut cmd = dir.command(&["check", "--ci"]);
+        for var in [
+            "GITHUB_BASE_REF",
+            "GITHUB_EVENT_BEFORE",
+            "CI_COMMIT_BEFORE_SHA",
+            "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            "BUILDKITE_PULL_REQUEST_BASE_BRANCH",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("CI_MERGE_REQUEST_DIFF_BASE_SHA", &first);
+        if let Some(target) = target {
+            cmd.env("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", target);
+        }
+        Ran::of(cmd.output().unwrap())
+    };
+    let out = ci(Some("main"));
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("from the tip of main: this range starts before the rules"), "{}", out.stdout);
+    assert!(out.stdout.contains("no-todo") && out.stdout.contains("src/b.rs"), "{}", out.stdout);
+    // A target branch this clone does not have is passed over, not an error.
+    let out = ci(Some("release-9"));
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("no rules"), "{}", out.stdout);
+    let out = ci(None);
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+}

@@ -40,6 +40,31 @@ fn is_zero_sha(s: &str) -> bool {
 }
 
 /// Candidate base revisions, most specific first.
+/// The variables a CI system names the target branch of a change in.
+const TARGET_BRANCH_VARS: [&str; 3] =
+    ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"];
+
+/// Where the rules of the base are read when the merge-base has none: the
+/// revision the merge-base was found from, then the target branch of the
+/// change. The first is not always a tip. GitLab names the merge-base
+/// itself (`CI_MERGE_REQUEST_DIFF_BASE_SHA`), and beside it the branch.
+/// An explicit `--base` is the only place looked at.
+fn tip_candidates(resolved: &str, explicit: Option<&str>) -> Vec<String> {
+    let mut out = vec![resolved.to_owned()];
+    if explicit.is_none() {
+        for var in TARGET_BRANCH_VARS {
+            if let Some(branch) = env_nonempty(var) {
+                for tip in [format!("origin/{branch}"), branch] {
+                    if !out.contains(&tip) {
+                        out.push(tip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn base_candidates(explicit: Option<&str>) -> Vec<String> {
     if let Some(b) = explicit {
         return vec![b.to_string()];
@@ -48,7 +73,7 @@ fn base_candidates(explicit: Option<&str>) -> Vec<String> {
     if let Some(sha) = env_nonempty("CI_MERGE_REQUEST_DIFF_BASE_SHA") {
         out.push(sha);
     }
-    for var in ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"] {
+    for var in TARGET_BRANCH_VARS {
         if let Some(branch) = env_nonempty(var) {
             out.push(format!("origin/{branch}"));
             out.push(branch);
@@ -419,15 +444,26 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     // A branch cut before the base had rules has none at its merge-base.
     // The rules it is held to are then the ones the base has now: taking
     // them from the head would let the range under check choose its own.
-    let tip_loaded = if base_loaded.is_none() {
-        let read_at_tip = |path: &str| -> Option<String> {
-            git::show_file(&root, &base_name, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
-        };
-        plan_io::load_plan_at(&root, &base_name, &read_at_tip, deadline)
-            .with_context(|| format!("the rules at the tip of {base_name}"))?
-    } else {
-        None
-    };
+    let mut tip_loaded = None;
+    if base_loaded.is_none() {
+        for tip in tip_candidates(&base_name, base) {
+            // A branch this clone does not have is no place to read rules.
+            let known = tip == base_name
+                || git::merge_base(&root, &tip, head, deadline).is_ok_and(|mb| !mb.trim().is_empty());
+            if !known {
+                continue;
+            }
+            let read_at_tip = |path: &str| -> Option<String> {
+                git::show_file(&root, &tip, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+            };
+            let loaded = plan_io::load_plan_at(&root, &tip, &read_at_tip, deadline)
+                .with_context(|| format!("the rules at the tip of {tip}"))?;
+            if let Some(loaded) = loaded {
+                tip_loaded = Some((tip, loaded));
+                break;
+            }
+        }
+    }
 
     let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, tip_loaded, head_loaded) {
         (Some(loaded), _, head_loaded) => {
@@ -435,10 +471,10 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
         // Nothing is weakened here: the range starts where there were no
         // rules, and a merge brings in the base's own.
-        (None, Some(loaded), _) => (
+        (None, Some((tip, loaded)), _) => (
             loaded.plan,
             loaded.origins,
-            format!("tip of {base_name}: this range starts before the rules"),
+            format!("tip of {tip}: this range starts before the rules"),
             loaded.warnings,
             None,
         ),
