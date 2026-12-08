@@ -732,7 +732,7 @@ fn run_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<D
         }
     }
     if let Some(entry) = block.first("pattern") {
-        match checks::regex_problem(&entry.value) {
+        match checks::action_pattern_problem(&entry.value) {
             Some(why) => errors.push(e001(file, entry.value_pos, format!("`pattern` does not compile: {why}"))),
             None => matcher.pattern = Some(entry.value.clone()),
         }
@@ -768,7 +768,7 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
     }
     let mut content_pattern = None;
     if let Some(entry) = block.first("pattern") {
-        match checks::regex_problem(&entry.value) {
+        match checks::action_pattern_problem(&entry.value) {
             Some(why) => errors.push(e001(file, entry.value_pos, format!("`pattern` does not compile: {why}"))),
             None => content_pattern = Some(entry.value.clone()),
         }
@@ -817,7 +817,7 @@ fn tool_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<
     }
     let mut pattern = None;
     if let Some(entry) = block.first("pattern") {
-        match checks::regex_problem(&entry.value) {
+        match checks::action_pattern_problem(&entry.value) {
             Some(why) => errors.push(e001(file, entry.value_pos, format!("`pattern` does not compile: {why}"))),
             None => pattern = Some(entry.value.clone()),
         }

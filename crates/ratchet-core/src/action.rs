@@ -4,11 +4,9 @@
 //! and write paths already made repo-relative.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
-
-use regex::{Regex, RegexBuilder};
 
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
+use crate::pattern::{self, Pattern};
 use crate::render;
 use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
@@ -55,8 +53,6 @@ pub const WRAPPER_PROGRAMS: &[&str] = &[
     "pwsh",
     "wsl",
 ];
-/// Compiled regex size cap (bytes); a larger pattern skips its rule.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// Global options that take a separate value, per program: they are skipped
 /// when looking for the subcommand (`git -c k=v commit` -> `commit`).
@@ -483,7 +479,7 @@ const MAX_PATTERN_CANDIDATES: usize = 64;
 /// known prose argument (commit message `-m`/`--message`, PR `--body`, or
 /// `echo`/`printf` arguments). `prefix` is text put before `cmd.text` (the
 /// `NAME=value` assignments).
-fn pattern_hits(re: &Regex, cmd: &SimpleCommand, prefix: &str) -> bool {
+fn pattern_hits(pattern: &Pattern, raw: &str, cmd: &SimpleCommand, prefix: &str) -> bool {
     let mut prose: Vec<(usize, usize)> = Vec::new();
     let is_printer = PRINTERS.contains(&cmd.program.as_str());
     let mut offset = cmd.program.len();
@@ -509,8 +505,8 @@ fn pattern_hits(re: &Regex, cmd: &SimpleCommand, prefix: &str) -> bool {
     };
     let mut from = 0;
     for _ in 0..MAX_PATTERN_CANDIDATES {
-        let Some(found) = re.find_at(text, from) else { return false };
-        let at = found.start();
+        let Some(found) = pattern.find_at(raw, text, from) else { return false };
+        let at = found.start;
         match prose.iter().find(|(s, e)| *s <= at && at < *e) {
             None => return true,
             // Nothing valid can start before the end of this argument.
@@ -1005,14 +1001,10 @@ fn prefilter_matches(prefilter: &[String], cmd: &SimpleCommand) -> bool {
     false
 }
 
-fn compile_regex(pattern: &str) -> Option<Regex> {
-    RegexBuilder::new(pattern).size_limit(REGEX_SIZE_LIMIT).build().ok()
-}
-
 fn command_matches(
     m: &ActionMatch,
     prefilter: Option<&[String]>,
-    pattern_cell: &OnceLock<Option<Regex>>,
+    pattern_cell: &Pattern,
     cmd: &SimpleCommand,
 ) -> bool {
     if !m.program.is_empty() && !m.program.contains(&cmd.program) {
@@ -1038,11 +1030,9 @@ fn command_matches(
                         return false;
                     }
                 }
-                let Some(re) = pattern_cell.get_or_init(|| compile_regex(raw_pat)).as_ref() else {
-                    return false;
-                };
-                pattern_hits(re, candidate, "")
-                    || (!candidate.env.is_empty() && pattern_hits(re, candidate, &env_prefix(candidate)))
+                pattern_hits(pattern_cell, raw_pat, candidate, "")
+                    || (!candidate.env.is_empty()
+                        && pattern_hits(pattern_cell, raw_pat, candidate, &env_prefix(candidate)))
             };
             if !try_cmd(cmd) && !strip_git_global_flags(cmd).is_some_and(|norm| try_cmd(&norm)) {
                 return false;
@@ -1060,7 +1050,7 @@ fn command_matches(
 struct CommandMatcher<'a> {
     m: &'a ActionMatch,
     prefilter: Option<Vec<String>>,
-    pattern: OnceLock<Option<Regex>>,
+    pattern: Pattern,
 }
 
 impl<'a> CommandMatcher<'a> {
@@ -1075,7 +1065,7 @@ impl<'a> CommandMatcher<'a> {
             return None;
         }
         let prefilter = m.pattern.as_deref().and_then(extract_required_literals);
-        Some(CommandMatcher { m, prefilter, pattern: OnceLock::new() })
+        Some(CommandMatcher { m, prefilter, pattern: Pattern::new() })
     }
 
     /// Validates that `m` is a non-empty command rule and its regex (if any) compiles.
@@ -1086,7 +1076,7 @@ impl<'a> CommandMatcher<'a> {
         if m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none() {
             return false;
         }
-        m.pattern.as_deref().is_none_or(|p| compile_regex(p).is_some())
+        m.pattern.as_deref().is_none_or(pattern::usable)
     }
 
     fn matches(&self, cmd: &SimpleCommand) -> bool {
@@ -1203,7 +1193,7 @@ struct ToolMatcher<'a> {
     tool: GlobList,
     raw_pattern: Option<&'a str>,
     prefilter: Option<Vec<String>>,
-    pattern: OnceLock<Option<Regex>>,
+    pattern: Pattern,
 }
 
 impl<'a> ToolMatcher<'a> {
@@ -1217,7 +1207,7 @@ impl<'a> ToolMatcher<'a> {
             tool,
             raw_pattern: m.pattern.as_deref(),
             prefilter,
-            pattern: OnceLock::new(),
+            pattern: Pattern::new(),
         })
     }
 
@@ -1225,7 +1215,7 @@ impl<'a> ToolMatcher<'a> {
         if !m.is_tool_match() {
             return false;
         }
-        GlobList::new(&m.tool).is_some() && m.pattern.as_deref().is_none_or(|p| compile_regex(p).is_some())
+        GlobList::new(&m.tool).is_some() && m.pattern.as_deref().is_none_or(pattern::usable)
     }
 
     fn matches(&self, tool_name: &str, raw_args_json: &str) -> bool {
@@ -1242,10 +1232,7 @@ impl<'a> ToolMatcher<'a> {
                 return false;
             }
         }
-        let Some(re) = self.pattern.get_or_init(|| compile_regex(raw_pat)).as_ref() else {
-            return false;
-        };
-        re.is_match(raw_args_json)
+        self.pattern.is_match(raw_pat, raw_args_json)
     }
 }
 
@@ -1253,7 +1240,7 @@ struct CompiledCommandRule {
     rule: Rule,
     spec: ActionSpec,
     prefilter: Option<Vec<String>>,
-    pattern: OnceLock<Option<Regex>>,
+    pattern: Pattern,
 }
 
 struct CompiledWriteRule {
@@ -1290,7 +1277,7 @@ impl CompiledActionSet {
                     rule: rule.clone(),
                     spec: spec.clone(),
                     prefilter: cm.prefilter,
-                    pattern: OnceLock::new(),
+                    pattern: Pattern::new(),
                 });
             }
         }
@@ -1385,7 +1372,7 @@ pub fn rule_matches_write_content(rule: &Rule, path: &str, content: &str) -> boo
             }
         }
     }
-    compile_regex(raw_pat).is_some_and(|re| re.is_match(content))
+    Pattern::new().is_match(raw_pat, content)
 }
 
 /// True when the action PATH-READ rule matches the repo-relative `path`.
@@ -1634,9 +1621,8 @@ pub fn evaluate_write_content(plan: &Plan, tool: &str, rel_path: &str, content: 
                 }
             }
         }
-        let Some(re) = compile_regex(raw_pat) else { continue };
-        let Some(found) = re.find(content) else { continue };
-        let line_num = u32::try_from(content[..found.start()].bytes().filter(|&b| b == b'\n').count() + 1)
+        let Some(found) = Pattern::new().find(raw_pat, content) else { continue };
+        let line_num = u32::try_from(content[..found.start].bytes().filter(|&b| b == b'\n').count() + 1)
             .unwrap_or(u32::MAX);
         let observed = format!("{tool} {rel_path}");
         let mut vars: BTreeMap<&str, String> = BTreeMap::new();
@@ -2217,7 +2203,7 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
                 continue;
             }
             if let Some(pat) = &m.content_pattern {
-                if compile_regex(pat).is_none() {
+                if !pattern::usable(pat) {
                     continue;
                 }
             }
@@ -2764,19 +2750,19 @@ mod tests {
             ..ActionMatch::default()
         };
         let matcher = CommandMatcher::new(&m).unwrap();
-        assert!(matcher.pattern.get().is_none());
+        assert!(!matcher.pattern.compiled());
         // Program mismatch -> regex stays uncompiled.
         assert!(!matcher.matches(&cmd("ls", &["-la"])));
-        assert!(matcher.pattern.get().is_none());
+        assert!(!matcher.pattern.compiled());
         // Subcommand mismatch -> regex stays uncompiled.
         assert!(!matcher.matches(&cmd("git", &["status"])));
-        assert!(matcher.pattern.get().is_none());
+        assert!(!matcher.pattern.compiled());
         // Program + subcommand match, but literal prefilter misses -> regex stays uncompiled!
         assert!(!matcher.matches(&cmd("git", &["commit", "-m", "fix"])));
-        assert!(matcher.pattern.get().is_none());
+        assert!(!matcher.pattern.compiled());
         // Prefilters pass -> regex compiles once and matches.
         assert!(matcher.matches(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])));
-        assert!(matcher.pattern.get().is_some());
+        assert!(matcher.pattern.compiled());
     }
 
     #[test]
@@ -2873,7 +2859,7 @@ mod tests {
             ] {
                 assert!(!matcher.matches(&safe_cmd));
                 assert!(
-                    matcher.pattern.get().is_none(),
+                    !matcher.pattern.compiled(),
                     "regex compiled unexpectedly for {:?} on {:?}",
                     m.pattern,
                     safe_cmd.text
@@ -2902,7 +2888,7 @@ mod tests {
         let status_cmd = cmd("git", &["status"]);
         for matcher in &matchers {
             assert!(!matcher.matches(&status_cmd));
-            assert!(matcher.pattern.get().is_none(), "regex compiled on git status for {:?}", matcher.m.pattern);
+            assert!(!matcher.pattern.compiled(), "regex compiled on git status for {:?}", matcher.m.pattern);
         }
     }
 
@@ -3042,7 +3028,7 @@ mod tests {
 
         for (m, cmds) in &cases {
             let matcher = CommandMatcher::new(m).unwrap();
-            let raw_cell = OnceLock::new();
+            let raw_cell = Pattern::new();
             for c in cmds {
                 let with_prefilter = matcher.matches(c);
                 let without_prefilter = command_matches(m, None, &raw_cell, c);

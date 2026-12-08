@@ -315,6 +315,19 @@ fn check_regex(pattern: &str, at: &str, p: &mut Problems) {
     }
 }
 
+/// `regex_problem` for the pattern of an action rule, which the hook
+/// compiles within `ratchet_core::pattern::SIZE_LIMIT`: the function that
+/// compiles it there decides here.
+pub(crate) fn action_pattern_problem(pattern: &str) -> Option<String> {
+    ratchet_core::pattern::problem(pattern)
+}
+
+fn check_action_pattern(pattern: &str, at: &str, p: &mut Problems) {
+    if let Some(detail) = action_pattern_problem(pattern) {
+        p.error(format!("`{at}` does not compile: {detail}"));
+    }
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -368,10 +381,10 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
         content_pattern: m.get("content_pattern").and_then(|v| non_empty_string(v, "match.content_pattern", p)),
     };
     if let Some(pattern) = &matcher.pattern {
-        check_regex(pattern, "match.pattern", p);
+        check_action_pattern(pattern, "match.pattern", p);
     }
     if let Some(pattern) = &matcher.content_pattern {
-        check_regex(pattern, "match.content_pattern", p);
+        check_action_pattern(pattern, "match.content_pattern", p);
     }
     if let Some(flag) = matcher.flags.iter().find(|flag| !flag.starts_with('-')) {
         p.error(format!("`match.flags`: `{flag}` must start with `-`"));

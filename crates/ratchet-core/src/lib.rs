@@ -5,6 +5,7 @@ pub mod action;
 pub mod artifact;
 pub mod freshness;
 pub mod glob;
+pub mod pattern;
 pub mod render;
 pub mod skill;
 pub mod stop;
