@@ -36,7 +36,8 @@ use serde_json::{json, Map, Value};
 
 use crate::harness::json_store::{
     extract_binary_from_command, extract_stamp_from_command, file_has_shared_hooks, format_hook_command,
-    format_shared_command, read_json_object, remove_json_file, sync_json_file, sync_shared_json_file,
+    format_shared_command, read_json_object, remove_json_file, shared_json_file_differs, sync_json_file,
+    sync_shared_json_file,
     target_path, FileMarkers,
 };
 use crate::paths;
@@ -294,6 +295,15 @@ pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
     let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
     let entry_val = entry.map(|(v, _)| v);
     sync_shared_json_file(root, HOOKS_FILE, stamp, |old| (apply_entry(old, entry_val), handlers, handlers))
+}
+
+/// Whether [`sync_shared`] would change the committed file. Writes nothing.
+pub fn shared_differs(root: &Path, plan: &Plan) -> Result<bool> {
+    let stamp = hook_stamp(plan);
+    let entry = shared_hooks_entry(plan, &stamp);
+    let handlers = entry.as_ref().map_or(0, |(_, n)| *n);
+    let entry_val = entry.map(|(v, _)| v);
+    shared_json_file_differs(root, HOOKS_FILE, |old| (apply_entry(old, entry_val), handlers, handlers))
 }
 
 /// True when `<root>/.agents/hooks.json` currently has team-shared Ratchet hooks.

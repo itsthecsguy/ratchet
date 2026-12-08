@@ -244,6 +244,8 @@ Appends are single `O_APPEND` writes of at most 4 KB, no locks; a torn last line
 
 Plain JSON has no comments, so the marker and the stamp are carried in `args`. A handler is Ratchet's when `type == "command"`, `args[0] == "hook"` and `args` contains `--stamp`; the stamp is the first 16 hex of `Plan.source_hash` (the `checks.yaml` SHA-256 when no file has a rule block; otherwise a hash over `checks.yaml` and every file with a rule block). Other keys and handlers are left untouched.
 
+The stamp covers the rules, not the binary. A hook whose `--stamp` is not the plan's re-syncs the local block (`auto_resync_hooks`). A block with the right stamp that an older version of Ratchet wrote is compared once per harness per plan cache with what this version writes and rewritten when it differs (`harness::refresh_local_hooks`, `PlanCache::hooks_checked`; docs/SKILL-FORMAT.md section 6). Neither rewrites committed `--shared` hooks.
+
 ```json
 {
   "hooks": {

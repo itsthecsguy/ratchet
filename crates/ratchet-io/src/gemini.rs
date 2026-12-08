@@ -58,7 +58,7 @@ use crate::harness::json_store::{
     extract_binary_from_command, extract_stamp_from_command, find_nested_binaries,
     find_nested_stamp, format_hook_command, format_shared_command, insert_event_entries,
     is_ratchet_command, read_json_object, remove_json_file, strip_nested_handlers, sync_json_file,
-    sync_shared_json_file, target_path, FileMarkers,
+    shared_json_file_differs, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::paths;
 use crate::settings::{handlers_for, hook_stamp, SyncReport};
@@ -338,6 +338,15 @@ pub fn sync_for_sandbox(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &P
 pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
     let stamp = hook_stamp(plan);
     sync_shared_json_file(root, HOOKS_PATH, stamp.clone(), |old| {
+        let (new_val, count) = apply_shared_hooks_block(old, plan, &stamp);
+        (new_val, count, count)
+    })
+}
+
+/// Whether [`sync_shared`] would change the committed file. Writes nothing.
+pub fn shared_differs(root: &Path, plan: &Plan) -> Result<bool> {
+    let stamp = hook_stamp(plan);
+    shared_json_file_differs(root, HOOKS_PATH, |old| {
         let (new_val, count) = apply_shared_hooks_block(old, plan, &stamp);
         (new_val, count, count)
     })

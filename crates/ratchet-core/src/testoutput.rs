@@ -328,7 +328,13 @@ fn scan_line(line: &str, seen: &mut Seen) {
             seen.fail = true;
         }
     }
-    if line.starts_with("error: test failed") || (line.starts_with("test ") && line.ends_with("... FAILED")) {
+    // `--no-fail-fast` ends with `error: 2 targets failed:` and the targets.
+    let targets_failed =
+        line.starts_with("error: ") && (line.ends_with(" target failed:") || line.ends_with(" targets failed:"));
+    if line.starts_with("error: test failed")
+        || targets_failed
+        || (line.starts_with("test ") && line.ends_with("... FAILED"))
+    {
         seen.fail = true;
     }
 
@@ -566,6 +572,23 @@ mod tests {
         assert_eq!(one(&grep(fail, &["test result"]), Filtered), Fail);
         assert_eq!(recognise(&["test result: ok. 5 passed; 0 failed;", "error: test failed, to rerun pass `-p core`"], Tail), Fail);
         assert_eq!(one("test a::subtracts ... FAILED", Filtered), Fail);
+    }
+
+    /// Codex hands a hook the output with its middle left out once it is
+    /// long (`codex-rs/core/src/unified_exec/output.rs`): the start and the
+    /// end are whole, so the end decides, as it does for our own cap.
+    #[test]
+    fn output_with_its_middle_left_out_is_decided_by_its_end() {
+        let head = "Warning: truncated output (original token count: 51234)\n... 181234 bytes omitted ...\n\n   Compiling demo v0.1.0\n";
+        let ok = "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        assert_eq!(one(&format!("{head}{ok}"), Tail), Pass);
+        // A failing target is named at the end, even when its own result
+        // line was in the part left out (`cargo test --no-fail-fast`).
+        let one_failed = format!("{head}{ok}error: 1 target failed:\n    `-p demo --lib`\n");
+        assert_eq!(one(&one_failed, Tail), Fail);
+        let two_failed = format!("{head}{ok}error: 2 targets failed:\n    `-p demo --lib`\n    `-p demo --test api`\n");
+        assert_eq!(one(&two_failed, Tail), Fail);
+        assert_eq!(one(&format!("{head}{ok}error: test failed, to rerun pass `--lib`\n"), Tail), Fail);
     }
 
     #[test]

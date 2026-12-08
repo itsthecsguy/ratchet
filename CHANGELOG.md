@@ -4,6 +4,17 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-07
+
+### Fixed
+- **Hooks written by an older version are updated without `ratchet sync`**: the stamp in a hooks file covers the rules, not the binary, so after the upgrade to 0.1.6 an existing block kept its stamp and had no `PowerShell` entries until someone ran `ratchet sync`. The first `SessionStart`, `Stop` or `PreToolUse` hook of each harness after an upgrade now compares the local block with what this version writes, rewrites it when it differs, and says so once when the harness waits for that hook (an `--async` hook has no way to speak, and rewrites the block all the same; the harness reads it from the next session). The block keeps the binary path it already names. The comparison is recorded in the plan cache, which another binary always rebuilds, so it runs once per harness and a warm hook does nothing extra. `ratchet status` and `ratchet doctor --fix` do the same. Committed `--shared` hooks are never rewritten by a hook or by `status`: `ratchet doctor` (a warning) and `ratchet status` say when another version wrote them, and `ratchet sync --shared` or `ratchet doctor --fix` rewrites them for you to commit. A block whose handlers name another binary is left alone, and plain `ratchet doctor` does not tell a local block of an older version from a current one (the next hook or `ratchet status` updates it either way). One case still needs a command: a plan with only `when: run` rules in a session that uses nothing but the `PowerShell` tool starts no hook at all, so run `ratchet status` (or `ratchet sync`) once there.
+- **A plan cache on Windows could be stale the moment it was written**: a Windows directory listing carries its own copy of each entry's size and times, and NTFS brings it up to date lazily. The cache recorded its stamps from the listing and checked them against the file itself, so now and then the next hook compiled the plan again for nothing (and a test failed at random on Windows CI). Stamps are now read from the file itself on Windows.
+- **`cargo test --no-fail-fast` with a failing target far back in a long output**: such a run ends with `error: 2 targets failed:`, not `error: test failed`. When the failing result line was further back than the part of the output that is read (the last 64 KiB, or less under Codex CLI, which leaves the middle out of a long output), the passing result lines at the end counted as a pass for a piped run or one without an exit status. The line is now read as a failed run.
+- **Homebrew tap**: the release workflow could not push the formula (the token was refused), so `brew install itsthecsguy/tap/ratchet` stayed on 0.1.5 through the 0.1.6 release. The tap now has 0.1.6, and the workflow pushes with a deploy key of the tap repository.
+
+### Changed
+- **Codex CLI evidence, checked against Codex's source**: for a shell call Codex 0.174 hands `PostToolUse` the output as one string with no exit status, for a passing and a failing command alike (`ExecCommandToolOutput` in its `core/src/tools/context.rs`, and its own hook tests). That is the case 0.1.6 already decides by the test output; nothing changed in the adapter. Not yet confirmed against a live Codex session.
+
 ## [0.1.6] - 2026-12-07
 
 ### Added

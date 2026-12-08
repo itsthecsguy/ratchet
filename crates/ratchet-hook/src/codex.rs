@@ -224,9 +224,12 @@ impl HookTranslator for CodexTranslator {
                 } else {
                     // Codex runs `PostToolUse` after a failing command too, and
                     // `tool_response` is any JSON value: an exit status is not
-                    // promised. Without one (and without an error) nothing says
-                    // the command passed, so the event is marked and the test
-                    // output decides, as it does for a piped run.
+                    // promised. For a shell call Codex 0.174 sends the output
+                    // as one string and nothing else (`ExecCommandToolOutput`
+                    // in its `core/src/tools/context.rs`). Without a status
+                    // (and without an error) nothing says the command passed,
+                    // so the event is marked and the test output decides, as
+                    // it does for a piped run.
                     let exit_code = codex_exit_code(payload);
                     let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
                         exit_code.filter(|&code| code != 0).map(|code| format!("Exit code {code}"))

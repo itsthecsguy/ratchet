@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use crate::harness::json_store::{
     extract_binary_from_command, extract_stamp_from_command, find_flat_binaries, find_flat_stamp,
     format_hook_command, format_shared_command, insert_event_entries, is_ratchet_command,
-    read_json_object, remove_json_file, strip_flat_entries, sync_json_file, sync_shared_json_file,
+    read_json_object, remove_json_file, strip_flat_entries, sync_json_file, shared_json_file_differs, sync_shared_json_file,
     target_path, FileMarkers,
 };
 use crate::paths;
@@ -225,6 +225,15 @@ pub fn sync_in(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> R
 pub fn sync_shared(root: &Path, plan: &Plan) -> Result<SyncReport> {
     let stamp = hook_stamp(plan);
     sync_shared_json_file(root, HOOKS_PATH, stamp.clone(), |old| {
+        let (new_val, count) = apply_shared_hooks_block(old, plan, &stamp);
+        (new_val, count, count)
+    })
+}
+
+/// Whether [`sync_shared`] would change the committed file. Writes nothing.
+pub fn shared_differs(root: &Path, plan: &Plan) -> Result<bool> {
+    let stamp = hook_stamp(plan);
+    shared_json_file_differs(root, HOOKS_PATH, |old| {
         let (new_val, count) = apply_shared_hooks_block(old, plan, &stamp);
         (new_val, count, count)
     })
