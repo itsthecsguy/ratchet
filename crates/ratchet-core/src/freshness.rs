@@ -525,6 +525,36 @@ pub fn evidence_with_output(
     changes: &ChangeSet,
     ts: u64,
 ) -> Option<TestEvidence> {
+    evidence_inner(plan, commands, success, streams, changes, ts, false)
+}
+
+/// `evidence_with_output` for a call whose exit status the harness did not
+/// report (Codex sends a Bash `PostToolUse` after a failing command too, and
+/// its `tool_response` may be output text with no status). Nothing was seen
+/// that says the run passed, so every run of the line is treated as masked
+/// and the output decides, exactly as for a piped run: a passing summary
+/// counts, a failure marker is a failed run, anything else proves nothing.
+/// `success` is false only when the call was interrupted.
+pub fn evidence_with_unknown_exit(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    streams: &[&str],
+    changes: &ChangeSet,
+    ts: u64,
+) -> Option<TestEvidence> {
+    evidence_inner(plan, commands, success, streams, changes, ts, true)
+}
+
+fn evidence_inner(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    streams: &[&str],
+    changes: &ChangeSet,
+    ts: u64,
+    exit_unknown: bool,
+) -> Option<TestEvidence> {
     let mut evidence: Option<TestEvidence> = None;
     // Every masked run was inferred as a pass / some masked run was not.
     let mut inferred = false;
@@ -534,7 +564,8 @@ pub fn evidence_with_output(
         let Some(run) = classify_test_run(commands, &spec.commands) else { continue };
         let digest = scope_digest(changes, &spec.changed, &[]);
         let mut failed = false;
-        if run.masked {
+        let masked = run.masked || exit_unknown;
+        if masked {
             let verdict = if success && !run.may_not_run && !streams.is_empty() {
                 recognise(streams, run.capture)
             } else {
@@ -549,7 +580,7 @@ pub fn evidence_with_output(
         match &mut evidence {
             Some(e) => {
                 e.scoped |= run.scoped;
-                e.masked |= run.masked;
+                e.masked |= masked;
                 e.piped |= run.piped;
                 e.success &= !failed;
                 e.digests.insert(rule.id.clone(), digest);
@@ -563,9 +594,10 @@ pub fn evidence_with_output(
                     family: run.family,
                     success: success && !failed,
                     scoped: run.scoped,
-                    masked: run.masked,
+                    masked,
                     piped: run.piped,
                     inferred_from_output: false,
+                    exit_unknown,
                     head: changes.head.clone(),
                     digests,
                 });
@@ -639,6 +671,10 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
                 let message = if masked && run.piped {
                     format!(
                         "the last `{ran}` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `{full}` on its own, or keep the whole summary line with its failure count (`{full} 2>&1 | tail -20`)."
+                    )
+                } else if masked && run.exit_unknown {
+                    format!(
+                        "the harness reported no exit status for the last `{ran}` run, and its output did not show a complete passing summary, so the run proves nothing. Re-run `{full}` so that its summary line with the failure count is in the output."
                     )
                 } else if masked {
                     format!(
@@ -1041,6 +1077,50 @@ mod tests {
     }
 
     const NODE_PASS: &str = "ℹ tests 9\nℹ suites 0\nℹ pass 9\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71\n";
+
+    /// A harness that reports no exit status (Codex, output text only) used
+    /// to count every finished test command as a pass, failing ones included.
+    #[test]
+    fn a_run_without_an_exit_status_is_decided_by_its_output() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let with = |line: &str, ok: bool, streams: &[&str]| {
+            evidence_with_unknown_exit(&p, &lex(line), ok, streams, &current, 1).unwrap()
+        };
+        let findings = |e: &TestEvidence| evaluate_freshness(&p, &current, std::slice::from_ref(e));
+
+        // A passing summary is evidence, recorded as inferred.
+        let pass = with("pnpm test", true, &[NODE_PASS, ""]);
+        assert!(pass.success && pass.masked && pass.exit_unknown && pass.inferred_from_output && !pass.piped);
+        assert!(pass.proves(false) && findings(&pass).is_empty());
+
+        // A failure marker is a failed run.
+        let fail = with("pnpm test", true, &["ℹ pass 8\nℹ fail 1\n"]);
+        assert!(!fail.success && !fail.proves(true));
+        assert_eq!(
+            findings(&fail)[0].message,
+            "the last `pnpm test` run failed. Fix the failing tests and re-run `pnpm test` until it passes."
+        );
+
+        // Output that shows neither proves nothing, and the message says why.
+        for streams in [&["done\n"][..], &[][..], &["", ""][..]] {
+            let unknown = with("pnpm test", true, streams);
+            assert!(unknown.success && unknown.masked && unknown.exit_unknown && !unknown.inferred_from_output);
+            assert!(!unknown.proves(true));
+            let message = &findings(&unknown)[0].message;
+            assert!(message.starts_with("the harness reported no exit status for the last `pnpm test` run"), "{message}");
+        }
+
+        // An interrupted call is a failed run, and a pipe keeps its own message.
+        assert!(!with("pnpm test", false, &[NODE_PASS]).proves(true));
+        let piped = with("pnpm test | grep ok", true, &["ok"]);
+        assert!(findings(&piped)[0].message.contains("was piped into another command"));
+
+        // Where the exit status was seen, nothing changes.
+        let seen = evidence_with_output(&p, &lex("pnpm test"), true, &[], &current, 1).unwrap();
+        assert!(!seen.masked && !seen.exit_unknown && seen.proves(false));
+        assert!(!serde_json::to_string(&seen).unwrap().contains("exit_unknown"));
+    }
 
     /// Live finding: 8 of 8 sessions were blocked after `pnpm test 2>&1 |
     /// tail -15` had shown a passing summary.

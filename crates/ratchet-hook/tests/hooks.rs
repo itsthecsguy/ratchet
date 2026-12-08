@@ -1811,6 +1811,62 @@ fn antigravity_warn_delivery_via_post_invocation_user_markdown() {
     assert_eq!((out2.code, out2.stdout.as_str(), out2.stderr.as_str()), (Some(0), "{}", ""));
 }
 
+/// Codex runs `PostToolUse` after a failing command too, and its
+/// `tool_response` may be output text with no exit status. Such a run used to
+/// be recorded as a pass, so a failing suite let the turn finish.
+#[test]
+fn codex_post_tool_use_without_an_exit_status_is_decided_by_the_test_output() {
+    let dir = repo("codex-text-only", &ENFORCE);
+    let codex_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() };
+    let start = serde_json::to_vec(&json!({ "session_id": "cx-text", "cwd": dir })).unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start, &codex_opts), HookOutput::silent());
+    std::thread::sleep(Duration::from_millis(60));
+
+    let ran = |tool_response: Value| {
+        let post = serde_json::to_vec(&json!({
+            "session_id": "cx-text",
+            "cwd": dir,
+            "tool_name": "Bash",
+            "tool_use_id": "call-1",
+            "tool_input": { "command": "pnpm test" },
+            "tool_response": tool_response
+        }))
+        .unwrap();
+        assert_eq!(ratchet_hook::handle_with(HookEventName::PostToolUse, &post, &codex_opts), HookOutput::silent());
+    };
+    let stop = || {
+        let payload = serde_json::to_vec(&json!({ "session_id": "cx-text", "cwd": dir })).unwrap();
+        ratchet_hook::handle_with(HookEventName::Stop, &payload, &codex_opts)
+    };
+    let block_reason = |out: HookOutput| {
+        let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("expected a block, got {out:?}"));
+        assert_eq!(v["decision"], "block", "{v}");
+        v["reason"].as_str().unwrap().to_owned()
+    };
+
+    // A failing run reported as text: a failed run, not a pass.
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    ran(json!("ℹ tests 9\nℹ pass 8\nℹ fail 1\n"));
+    let failed = block_reason(stop());
+    assert!(failed.contains("the last `pnpm test` run failed"), "{failed}");
+
+    // Text that shows no summary proves nothing either way.
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    ran(json!("done\n"));
+    let unknown = block_reason(stop());
+    assert!(unknown.contains("reported no exit status for the last `pnpm test` run"), "{unknown}");
+
+    // A complete passing summary is evidence.
+    write(&dir, "src/a.ts", "export const a = 4;\n");
+    ran(json!("ℹ tests 9\nℹ pass 9\nℹ fail 0\n"));
+    assert_eq!(stop(), HookOutput::silent());
+
+    // A reported exit status still decides on its own, as before.
+    write(&dir, "src/a.ts", "export const a = 5;\n");
+    ran(json!({ "stdout": "ok", "exit_code": 0 }));
+    assert_eq!(stop(), HookOutput::silent());
+}
+
 #[test]
 fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
     let dir = repo("codex-e2e", &ENFORCE);

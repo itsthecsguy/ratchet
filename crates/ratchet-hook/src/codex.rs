@@ -110,6 +110,22 @@ fn extract_shell_command(tool_input: &Value) -> Option<String> {
     None
 }
 
+/// The exit status of a finished shell call, where the payload has one: at
+/// the top level, in `tool_response`, or in `tool_response.metadata`.
+fn codex_exit_code(payload: &Value) -> Option<i64> {
+    extract_exit_code(payload, &["tool_response"])
+        .or_else(|| payload.pointer("/tool_response/metadata/exit_code").and_then(Value::as_i64))
+}
+
+/// Sets `EXIT_STATUS_UNKNOWN` on the translated response (an empty object
+/// when the payload had no usable `tool_response`).
+fn mark_exit_unknown(response: &mut Option<Value>) {
+    let value = response.get_or_insert_with(|| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert(crate::stop::EXIT_STATUS_UNKNOWN.to_owned(), Value::Bool(true));
+    }
+}
+
 fn patch_text_of(tool_input: &Value) -> Option<&str> {
     match tool_input {
         Value::String(s) if !s.is_empty() => Some(s.as_str()),
@@ -206,14 +222,24 @@ impl HookTranslator for CodexTranslator {
                 let ev = if event == HookEventName::PostToolUseFailure {
                     meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
                 } else {
+                    // Codex runs `PostToolUse` after a failing command too, and
+                    // `tool_response` is any JSON value: an exit status is not
+                    // promised. Without one (and without an error) nothing says
+                    // the command passed, so the event is marked and the test
+                    // output decides, as it does for a piped run.
+                    let exit_code = codex_exit_code(payload);
                     let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
-                        extract_exit_code(payload, &["tool_response"])
-                            .filter(|&code| code != 0)
-                            .map(|code| format!("Exit code {code}"))
+                        exit_code.filter(|&code| code != 0).map(|code| format!("Exit code {code}"))
                     });
                     match failed_err {
                         Some(err) => meta.post_tool_failure(norm, Some(err)),
-                        None => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
+                        None => {
+                            let mut response = take_post_response(payload, &["tool_response"]);
+                            if exit_code.is_none() {
+                                mark_exit_unknown(&mut response);
+                            }
+                            meta.post_tool(norm, response)
+                        }
                     }
                 };
                 Some(Translation::single(ev))
@@ -394,6 +420,41 @@ checks:
         });
         let (ev, _) = translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&post_fail).unwrap()).unwrap();
         assert_eq!(ev, HookEventName::PostToolUseFailure);
+    }
+
+    #[test]
+    fn a_post_without_an_exit_status_is_marked_and_a_known_status_is_not() {
+        let post = |tool_response: Value| {
+            let payload = json!({
+                "session_id": "s1",
+                "cwd": "/repo",
+                "tool_name": "Bash",
+                "tool_input": { "command": "pnpm test" },
+                "tool_response": tool_response
+            });
+            let (event, bytes) =
+                translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&payload).unwrap()).unwrap();
+            (event, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let key = crate::stop::EXIT_STATUS_UNKNOWN;
+
+        // Output text only: still a `PostToolUse`, marked, with the text kept.
+        let (event, text_only) = post(json!("# pass 2\n# fail 1\n"));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert_eq!(text_only["tool_response"][key], true);
+        assert_eq!(text_only["tool_response"]["stdout"], "# pass 2\n# fail 1\n");
+        // An object without a status, and no usable response at all.
+        assert_eq!(post(json!({ "stdout": "ok" })).1["tool_response"][key], true);
+        assert_eq!(post(Value::Null).1["tool_response"][key], true);
+
+        // A status that was reported decides, wherever the payload has it.
+        let (event, zero) = post(json!({ "stdout": "ok", "exit_code": 0 }));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert!(zero["tool_response"].get(key).is_none());
+        let (event, nested_zero) = post(json!({ "output": "ok", "metadata": { "exit_code": 0 } }));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert!(nested_zero["tool_response"].get(key).is_none());
+        assert_eq!(post(json!({ "output": "FAIL", "metadata": { "exit_code": 1 } })).0, HookEventName::PostToolUseFailure);
     }
 
     #[test]

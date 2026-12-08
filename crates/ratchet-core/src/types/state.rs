@@ -63,6 +63,12 @@ pub struct TestEvidence {
     /// with no failure marker (`testoutput::recognise`). Such a run counts.
     #[serde(default)]
     pub inferred_from_output: bool,
+    /// The harness reported no exit status for the call (a Codex
+    /// `PostToolUse` that carries output text only). The run is `masked`
+    /// like a piped one, so only its output can prove a pass; this flag
+    /// picks the message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exit_unknown: bool,
     /// HEAD at the time of the run.
     pub head: String,
     /// Freshness rule id -> digest of that rule's in-scope changes at the
