@@ -2166,33 +2166,63 @@ bad: yarn add ms
         assert_eq!(read_source(&root, ""), None);
     }
 
+    /// Why `read_cache` would refuse the cache on disk: every repository
+    /// input whose stamp now differs from the recorded one, with both values.
+    fn stale_inputs(root: &Path, state_dir: &Path) -> String {
+        let Ok(bytes) = std::fs::read(cache_path(state_dir)) else { return "no cache file".to_owned() };
+        let Ok(cache) = serde_json::from_slice::<PlanCache>(&bytes) else { return "cache does not parse".to_owned() };
+        let stale: Vec<String> = cache
+            .inputs
+            .iter()
+            .filter(|input| !input.user && stamp(root, &input.path) != input.stamp)
+            .map(|input| format!("{}: recorded {:?}, now {:?}", input.path, input.stamp, stamp(root, &input.path)))
+            .collect();
+        if stale.is_empty() { "no stale input".to_owned() } else { stale.join("; ") }
+    }
+
+    /// Repeated, because a cache that is stale the moment it is written shows
+    /// up only some of the time (first seen on Windows, where a directory
+    /// listing can report a subdirectory's times later than the subdirectory
+    /// itself does).
     #[test]
     fn nested_agent_skill_and_rule_additions_invalidate_warm_cache() {
-        let root = temp_dir("plan-nested-agent-cache");
-        let state_dir = root.join("state");
-        std::fs::create_dir_all(&state_dir).unwrap();
-        write(&root, "packages/app/.agent/skills/s1/SKILL.md", PNPM);
-        write(&root, "packages/app/.claude/rules/r1.md", "# r1\n```rule\nwhen: write\ndeny: secret/**\n```\n");
+        for round in 0..25 {
+            let root = temp_dir("plan-nested-agent-cache");
+            let state_dir = root.join("state");
+            std::fs::create_dir_all(&state_dir).unwrap();
+            write(&root, "packages/app/.agent/skills/s1/SKILL.md", PNPM);
+            write(&root, "packages/app/.claude/rules/r1.md", "# r1\n```rule\nwhen: write\ndeny: secret/**\n```\n");
 
-        let (first, _) = ready(&root, &state_dir);
-        assert_eq!(ids(&first), ["pnpm-only", "r1"]);
-        assert!(read_cache(&root, &state_dir).is_some(), "warm cache present");
+            let (first, _) = ready(&root, &state_dir);
+            assert_eq!(ids(&first), ["pnpm-only", "r1"]);
+            assert!(
+                read_cache(&root, &state_dir).is_some(),
+                "round {round}: a cache just written must be fresh ({})",
+                stale_inputs(&root, &state_dir)
+            );
 
-        // Adding a sibling skill under `packages/app/.agent/skills/` must invalidate the cache.
-        write(
-            &root,
-            "packages/app/.agent/skills/s2/SKILL.md",
-            "# no-yarn\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n",
-        );
-        assert!(read_cache(&root, &state_dir).is_none(), "nested .agent/skills addition must invalidate cache");
-        let (second, _) = ready(&root, &state_dir);
-        assert_eq!(ids(&second), ["pnpm-only", "no-yarn", "r1"]);
+            // Adding a sibling skill under `packages/app/.agent/skills/` must invalidate the cache.
+            write(
+                &root,
+                "packages/app/.agent/skills/s2/SKILL.md",
+                "# no-yarn\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n",
+            );
+            assert!(read_cache(&root, &state_dir).is_none(), "nested .agent/skills addition must invalidate cache");
+            let (second, _) = ready(&root, &state_dir);
+            assert_eq!(ids(&second), ["pnpm-only", "no-yarn", "r1"]);
+            assert!(
+                read_cache(&root, &state_dir).is_some(),
+                "round {round}: the rebuilt cache must be fresh ({})",
+                stale_inputs(&root, &state_dir)
+            );
 
-        // Adding a sibling rule under `packages/app/.claude/rules/` must also invalidate the cache.
-        write(&root, "packages/app/.claude/rules/r2.md", "# r2\n```rule\nwhen: write\ndeny: dist/**\n```\n");
-        assert!(read_cache(&root, &state_dir).is_none(), "nested .claude/rules addition must invalidate cache");
-        let (third, _) = ready(&root, &state_dir);
-        assert_eq!(ids(&third), ["pnpm-only", "no-yarn", "r1", "r2"]);
+            // Adding a sibling rule under `packages/app/.claude/rules/` must also invalidate the cache.
+            write(&root, "packages/app/.claude/rules/r2.md", "# r2\n```rule\nwhen: write\ndeny: dist/**\n```\n");
+            assert!(read_cache(&root, &state_dir).is_none(), "nested .claude/rules addition must invalidate cache");
+            let (third, _) = ready(&root, &state_dir);
+            assert_eq!(ids(&third), ["pnpm-only", "no-yarn", "r1", "r2"]);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
