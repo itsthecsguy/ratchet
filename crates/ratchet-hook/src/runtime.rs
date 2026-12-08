@@ -194,6 +194,8 @@ static WATCHDOG_TARGET: Mutex<Option<FailTarget>> = Mutex::new(None);
 static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 /// True once a loaded plan opts into `fail_closed: true` on any active non-shadow rule.
 static WATCHDOG_FAIL_CLOSED: AtomicBool = AtomicBool::new(false);
+/// True once a loaded plan has an active non-shadow rule with `on_opaque: deny`.
+static WATCHDOG_OPAQUE_DENY: AtomicBool = AtomicBool::new(false);
 /// Active `(event, harness)` for formatting watchdog / panic fail-closed or fail-open output.
 static WATCHDOG_CONTEXT: Mutex<(HookEventName, Harness)> =
     Mutex::new((HookEventName::PreToolUse, Harness::Claude));
@@ -268,29 +270,103 @@ pub(crate) fn fail_closed_output(event: HookEventName, harness: Harness, reason:
     translate_harness_output(harness, event, &claude)
 }
 
-/// Best-effort check whether the repository at `hint_cwd` (or `current_dir`)
-/// has an active non-shadow rule with `fail_closed: true`. Returns `false`
-/// when there is no repo, no Ratchet config, or Ratchet is disabled.
-pub(crate) fn repo_has_fail_closed(hint_cwd: Option<&Path>) -> bool {
+/// Builds the deny for a `PreToolUse` that could not be evaluated in a
+/// repository where a rule sets `on_opaque: deny`. Other events stay silent:
+/// the key is about a command that cannot be read.
+pub(crate) fn opaque_deny_output(event: HookEventName, harness: Harness, reason: &str) -> HookOutput {
+    if event != HookEventName::PreToolUse {
+        return HookOutput::silent();
+    }
+    let clean = render::sanitize(reason);
+    let msg = format!(
+        "ratchet: blocked (not checked: {clean})\n  why    A rule sets `on_opaque: deny`, and this call could not be checked. Run a shorter command, or split it into several."
+    );
+    translate_harness_output(harness, event, &HookOutput::deny(&render::truncate_bytes(&msg, DENY_MAX_BYTES)))
+}
+
+/// What a repository asks of a hook that could not evaluate a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Strictness {
+    /// An active non-shadow rule has `fail_closed: true`.
+    pub(crate) fail_closed: bool,
+    /// An active non-shadow rule has `on_opaque: deny`.
+    pub(crate) opaque_deny: bool,
+}
+
+impl Strictness {
+    fn of(plan: &ratchet_core::types::Plan) -> Self {
+        Strictness {
+            fail_closed: plan.has_fail_closed(),
+            opaque_deny: plan.effective_opaque_policy() == ratchet_core::types::OpaquePolicy::Deny,
+        }
+    }
+
+    /// The output for a call that was not evaluated because of `reason`, or
+    /// `None` to fail open. `fail_closed` covers every blocking event;
+    /// `on_opaque: deny` covers `PreToolUse` only.
+    pub(crate) fn unevaluated(self, event: HookEventName, harness: Harness, reason: &str) -> Option<HookOutput> {
+        if self.fail_closed {
+            Some(fail_closed_output(event, harness, reason))
+        } else if self.opaque_deny && event == HookEventName::PreToolUse {
+            Some(opaque_deny_output(event, harness, reason))
+        } else {
+            None
+        }
+    }
+}
+
+/// The state directory of the repository at `hint_cwd` (or `current_dir`),
+/// unless there is no repository or Ratchet is switched off in it.
+fn active_repo(hint_cwd: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
     let cwd = match hint_cwd {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => match std::env::current_dir() {
-            Ok(p) => p,
-            Err(_) => return false,
-        },
+        _ => std::env::current_dir().ok()?,
     };
-    let Some(root) = paths::repo_root(&cwd) else { return false };
+    let root = paths::repo_root(&cwd)?;
     let state_dir = paths::state_dir(&root);
-    if state::disabled(&state_dir) {
-        return false;
-    }
+    (!state::disabled(&state_dir)).then_some((root, state_dir))
+}
+
+/// Best-effort `Strictness` of the repository at `hint_cwd` (or
+/// `current_dir`); nothing is asked when there is no repo, no Ratchet
+/// config, or Ratchet is disabled. Compiles the plan on a cache miss.
+pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
+    let Some((root, state_dir)) = active_repo(hint_cwd) else { return Strictness::default() };
     let Ok(loaded) = plan::load_effective_session(&root, &state_dir, None, || {}) else {
-        return false;
+        return Strictness::default();
     };
-    let plan::SessionPlan::Ready { plan, .. } = loaded.session_plan else {
-        return false;
-    };
-    plan.has_fail_closed()
+    match loaded.session_plan {
+        plan::SessionPlan::Ready { plan, .. } => Strictness::of(&plan),
+        _ => Strictness::default(),
+    }
+}
+
+/// How many more deadlines the watchdog waits for a plan of its own. With
+/// the deadline already spent, the process is gone within five of them:
+/// 500 ms for `PreToolUse`, under the 1 s the harness gives it.
+const WATCHDOG_LOAD_FACTOR: u32 = 4;
+
+/// `repo_strictness(None)` for the watchdog, which runs once the deadline
+/// has passed: the answer has to come within `limit`, or nothing is asked.
+/// A plan that has to be compiled may be the very thing that overran the
+/// deadline, so the compile runs on a thread of its own and is not waited
+/// for beyond `limit`; the process exits either way.
+fn strictness_within(limit: Duration) -> Strictness {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let strict = catch_unwind(AssertUnwindSafe(|| repo_strictness(None))).unwrap_or_default();
+        let _ = tx.send(strict);
+    });
+    if spawned.is_err() {
+        return Strictness::default();
+    }
+    rx.recv_timeout(limit).unwrap_or_default()
+}
+
+/// Whether the repository at `hint_cwd` (or `current_dir`) has an active
+/// non-shadow rule with `fail_closed: true` (see `repo_strictness`).
+pub(crate) fn repo_has_fail_closed(hint_cwd: Option<&Path>) -> bool {
+    repo_strictness(hint_cwd).fail_closed
 }
 
 /// Returns `Some(fail_closed_output)` if `stdin` failed to parse as JSON and
@@ -338,13 +414,19 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
                     target.record("internal deadline exceeded");
                 }
             }
-            let fc = WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst)
-                || catch_unwind(AssertUnwindSafe(|| repo_has_fail_closed(None))).unwrap_or(false);
-            if !fc {
-                return 0;
-            }
             let (ev, h) = WATCHDOG_CONTEXT.try_lock().map(|g| *g).unwrap_or((event, harness));
-            let mut out = fail_closed_output(ev, h, "internal deadline exceeded");
+            // What the main thread stored, when it got as far as loading the
+            // plan; otherwise the plan is loaded here, within a bound.
+            let mut strict = Strictness {
+                fail_closed: WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst),
+                opaque_deny: WATCHDOG_OPAQUE_DENY.load(Ordering::SeqCst),
+            };
+            if strict == Strictness::default() {
+                strict = strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR);
+            }
+            let Some(mut out) = strict.unevaluated(ev, h, "internal deadline exceeded") else {
+                return 0;
+            };
             if h == Harness::Copilot {
                 out.exit_code = 0;
             }
@@ -503,8 +585,12 @@ fn run_entry(raw_event: &str, options: &Options, parsed_event: Option<HookEventN
     let mut stdin = Vec::new();
     let read = std::io::stdin().lock().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut stdin);
     if read.is_err() || stdin.len() > MAX_STDIN_BYTES {
-        if !options.quiet && repo_has_fail_closed(None) {
-            return fail_closed_output(event, options.harness, "unreadable or oversized hook payload");
+        if !options.quiet {
+            if let Some(out) =
+                repo_strictness(None).unevaluated(event, options.harness, "unreadable or oversized hook payload")
+            {
+                return out;
+            }
         }
         return HookOutput::silent();
     }
@@ -943,6 +1029,7 @@ fn prepare_session_run(
     *fail_closed = plan.has_fail_closed();
     if arm_watchdog {
         WATCHDOG_FAIL_CLOSED.store(*fail_closed, Ordering::SeqCst);
+        WATCHDOG_OPAQUE_DENY.store(plan.effective_opaque_policy() == ratchet_core::types::OpaquePolicy::Deny, Ordering::SeqCst);
         if event == HookEventName::Stop {
             let cmd_budget_secs: u32 = plan
                 .rules_of(Kind::Artifact)

@@ -52,6 +52,10 @@ pub enum Opaque {
     Syntax,
     /// A shell reading its script from a pipe (`curl ... | sh`).
     StdinScript,
+    /// More assignments than `MAX_SHELL_ENV`, or more carried text than
+    /// `CARRY_BUDGET`, in one scope: the commands after that point are
+    /// listed without the assignments made before them.
+    CarryLimit,
 }
 
 /// Result of `lex`: the simple commands plus what could not be followed.
@@ -105,6 +109,7 @@ pub fn lex(command_line: &str) -> Lexed {
         return Lexed { commands: out, opaque };
     }
     let mut budget = NESTED_BUDGET_BYTES;
+    let mut carry = Carry::new();
     let mut frames = vec![Frame::new(command_line, 0, false, false, false, Vec::new(), 0, &mut opaque)];
     let mut nested: Vec<Nested> = Vec::new();
     while let Some(frame) = frames.last_mut() {
@@ -118,7 +123,7 @@ pub fn lex(command_line: &str) -> Lexed {
             break;
         }
         nested.clear();
-        if frame.step(&mut out, &mut opaque, &mut nested) {
+        if frame.step(&mut out, &mut opaque, &mut nested, &mut carry) {
             frames.pop();
         }
         for n in nested.drain(..).rev() {
@@ -881,23 +886,67 @@ impl<'a> Tokenizer<'a> {
 /// Maximum number of frame-scoped shell variable assignments carried forward.
 const MAX_SHELL_ENV: usize = 64;
 
-fn set_env(env: &mut Vec<(String, String)>, name: String, value: String) {
+/// What one line may spend copying carried assignments onto its commands:
+/// the bytes of every name and value, plus `CARRY_ENTRY_COST` an entry, for
+/// each copy. Every command carries its own copy of the assignments in
+/// scope, so without a bound the work is assignments times commands.
+const CARRY_BUDGET: usize = 512 * 1024;
+
+/// The fixed charge for one carried assignment (two allocations).
+const CARRY_ENTRY_COST: usize = 48;
+
+/// The allowance of `CARRY_BUDGET` left for the line being lexed.
+struct Carry {
+    left: usize,
+}
+
+impl Carry {
+    fn new() -> Self {
+        Carry { left: CARRY_BUDGET }
+    }
+
+    /// A copy of `env` to put on a command or hand to a nested script.
+    /// Once the allowance is spent the copy is empty and the line is opaque:
+    /// a rule that reads an assignment can no longer be answered.
+    fn copy(&mut self, env: &[(String, String)], opaque: &mut BTreeSet<Opaque>) -> Vec<(String, String)> {
+        if env.is_empty() {
+            return Vec::new();
+        }
+        let cost: usize = env.iter().map(|(k, v)| k.len() + v.len() + CARRY_ENTRY_COST).sum();
+        if cost > self.left {
+            self.left = 0;
+            opaque.insert(Opaque::CarryLimit);
+            return Vec::new();
+        }
+        self.left -= cost;
+        env.to_vec()
+    }
+}
+
+/// Sets `name` in `env`. An assignment past `MAX_SHELL_ENV` is not kept, and
+/// the line is opaque from there on.
+fn set_env(env: &mut Vec<(String, String)>, name: String, value: String, opaque: &mut BTreeSet<Opaque>) {
     if let Some(pair) = env.iter_mut().find(|(k, _)| k == &name) {
         pair.1 = value;
     } else if env.len() < MAX_SHELL_ENV {
         env.push((name, value));
+    } else {
+        opaque.insert(Opaque::CarryLimit);
     }
 }
 
-fn merge_env(base: &[(String, String)], overlay: Vec<(String, String)>) -> Vec<(String, String)> {
+fn merge_env(
+    mut base: Vec<(String, String)>,
+    overlay: Vec<(String, String)>,
+    opaque: &mut BTreeSet<Opaque>,
+) -> Vec<(String, String)> {
     if base.is_empty() {
         return overlay;
     }
-    let mut merged = base.to_vec();
     for (k, v) in overlay {
-        set_env(&mut merged, k, v);
+        set_env(&mut base, k, v, opaque);
     }
-    merged
+    base
 }
 
 struct Nested {
@@ -1245,7 +1294,13 @@ impl Frame {
 
     /// Advances until the frame is finished (returns true) or nested scripts
     /// must be walked first (returns false with `nested` filled).
-    fn step(&mut self, out: &mut Vec<SimpleCommand>, opaque: &mut BTreeSet<Opaque>, nested: &mut Vec<Nested>) -> bool {
+    fn step(
+        &mut self,
+        out: &mut Vec<SimpleCommand>,
+        opaque: &mut BTreeSet<Opaque>,
+        nested: &mut Vec<Nested>,
+        carry: &mut Carry,
+    ) -> bool {
         if self.extend_last {
             self.top().last.1 = out.len();
             self.extend_last = false;
@@ -1256,7 +1311,7 @@ impl Frame {
             }
             if self.pos >= self.toks.len() {
                 if self.cur.started {
-                    self.finish(out, opaque, nested);
+                    self.finish(out, opaque, nested, carry);
                     if !nested.is_empty() {
                         return false;
                     }
@@ -1286,7 +1341,7 @@ impl Frame {
                         opaque.insert(Opaque::Syntax);
                         self.fn_pending = true;
                     }
-                    self.finish(out, opaque, nested);
+                    self.finish(out, opaque, nested, carry);
                     if !nested.is_empty() {
                         return false;
                     }
@@ -1419,7 +1474,13 @@ impl Frame {
 
     /// Emits the collected simple command, the commands it wraps, and the
     /// scripts to walk next.
-    fn finish(&mut self, out: &mut Vec<SimpleCommand>, opaque: &mut BTreeSet<Opaque>, nested: &mut Vec<Nested>) {
+    fn finish(
+        &mut self,
+        out: &mut Vec<SimpleCommand>,
+        opaque: &mut BTreeSet<Opaque>,
+        nested: &mut Vec<Nested>,
+        carry: &mut Carry,
+    ) {
         let mut cur = std::mem::take(&mut self.cur);
         let in_compound = self.compound > 0;
         let ctx = self.top();
@@ -1428,7 +1489,13 @@ impl Frame {
         let later_member = ctx.members > 1;
         let conditional = ctx.conditional || ctx.after_or || in_compound;
         let first = out.len();
-        let base_env = ctx.shell_env.clone();
+        // A statement that only assigns (`A=1; B=2`) runs nothing that could
+        // carry the assignments before it, so it takes no copy of them.
+        let runs = !cur.words.is_empty()
+            || !cur.subs.is_empty()
+            || !cur.write_targets.is_empty()
+            || !cur.input_files.is_empty();
+        let base_env = if runs { carry.copy(&ctx.shell_env, opaque) } else { Vec::new() };
         for script in cur.subs.drain(..) {
             nested.push(Nested {
                 script,
@@ -1436,7 +1503,7 @@ impl Frame {
                 force_masked: true,
                 conditional,
                 pipefail: false,
-                shell_env: base_env.clone(),
+                shell_env: carry.copy(&base_env, opaque),
             });
         }
         let words = &cur.words;
@@ -1446,7 +1513,7 @@ impl Frame {
         if words.is_empty() && !cur.env.is_empty() {
             for ctx in self.ctxs.iter_mut().rev() {
                 for (k, v) in &cur.env {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone());
+                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
                 }
                 if ctx.kind == Group::Paren {
                     break;
@@ -1458,7 +1525,7 @@ impl Frame {
                 program: String::new(),
                 program_raw: String::new(),
                 args: Vec::new(),
-                env: merge_env(&base_env, std::mem::take(&mut cur.env)),
+                env: merge_env(carry.copy(&base_env, opaque), std::mem::take(&mut cur.env), opaque),
                 text: String::new(),
                 depth,
                 piped: false,
@@ -1470,7 +1537,7 @@ impl Frame {
             });
         }
         let mut queue: VecDeque<(WrappedRange, bool)> = VecDeque::new();
-        queue.push_back(((0, words.len(), merge_env(&base_env, std::mem::take(&mut cur.env))), conditional));
+        queue.push_back(((0, words.len(), merge_env(base_env, std::mem::take(&mut cur.env), opaque)), conditional));
         let mut emitted = 0;
         let mut exported: Vec<(String, String)> = Vec::new();
         let mut unset_names: Vec<String> = Vec::new();
@@ -1508,7 +1575,6 @@ impl Frame {
                 text.push(' ');
                 text.push_str(arg);
             }
-            let cmd_env = env.clone();
             let mut write_targets = if emitted == 1 {
                 std::mem::take(&mut cur.write_targets)
             } else {
@@ -1530,6 +1596,7 @@ impl Frame {
                 write_targets,
                 input_files,
             });
+            let cmd_env = &out[out.len() - 1].env;
             let rest = &words[a + 1..b];
             // These run their command zero or many times, or forever.
             let inner_conditional = conditional || matches!(program.as_str(), "find" | "watch" | "xargs");
@@ -1537,7 +1604,8 @@ impl Frame {
                 Unwrap::None => {}
                 Unwrap::Wrapped(ranges) => {
                     for (s, e, wrap_env) in ranges {
-                        queue.push_back(((a + 1 + s, a + 1 + e, merge_env(&cmd_env, wrap_env)), inner_conditional));
+                        let env = merge_env(carry.copy(cmd_env, opaque), wrap_env, opaque);
+                        queue.push_back(((a + 1 + s, a + 1 + e, env), inner_conditional));
                     }
                 }
                 Unwrap::Script { script, pipefail } => {
@@ -1547,7 +1615,7 @@ impl Frame {
                         force_masked: false,
                         conditional,
                         pipefail,
-                        shell_env: cmd_env,
+                        shell_env: carry.copy(cmd_env, opaque),
                     });
                     self.extend_last = true;
                 }
@@ -1559,7 +1627,7 @@ impl Frame {
                             force_masked: false,
                             conditional,
                             pipefail,
-                            shell_env: cmd_env,
+                            shell_env: carry.copy(cmd_env, opaque),
                         });
                         self.extend_last = true;
                     }
@@ -1573,7 +1641,7 @@ impl Frame {
         if !exported.is_empty() {
             for ctx in self.ctxs.iter_mut().rev() {
                 for (k, v) in &exported {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone());
+                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
                 }
                 if ctx.kind == Group::Paren {
                     break;

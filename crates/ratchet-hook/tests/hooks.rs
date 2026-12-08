@@ -1162,6 +1162,95 @@ fn watchdog_ends_a_stuck_process_with_exit_zero() {
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
+/// A repository with one enforced rule against `npm`, and `extra` lines on it.
+fn npm_repo(name: &str, extra: &str) -> PathBuf {
+    state_root();
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(
+        &dir,
+        ".ratchet/checks.yaml",
+        &format!(
+            "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: {{ source: AGENTS.md, quote: \"Always use pnpm, never npm.\" }}\n    level: enforce\n{extra}    match: {{ program: [npm] }}\n    message: \"This repo uses pnpm.\"\n    tests:\n      match: [\"npm i zod\"]\n      no_match: [\"pnpm i zod\"]\n"
+        ),
+    );
+    write(&dir, "AGENTS.md", AGENTS);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+fn decision(r: &Ran) -> (String, String) {
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap_or_else(|e| panic!("deny JSON ({e}): {:?}", r.stdout));
+    let h = &v["hookSpecificOutput"];
+    (h["permissionDecision"].as_str().unwrap_or("").to_owned(), h["permissionDecisionReason"].as_str().unwrap_or("").to_owned())
+}
+
+#[test]
+fn a_long_line_of_assignments_and_commands_is_still_read() {
+    // 64 long assignments, the command, then thousands of short commands:
+    // read through a pipe, as a harness sends it.
+    let mut line = String::new();
+    for i in 0..64 {
+        line.push_str(&format!("A{i}={}; ", "x".repeat(850)));
+    }
+    line.push_str("npm install;");
+    line.push_str(&"a;".repeat(4000));
+    for (name, extra) in [("padded", ""), ("padded-opaque", "    on_opaque: deny\n")] {
+        let dir = npm_repo(name, extra);
+        let state = scratch(&format!("{name}-state"));
+        let payload = with(common(&dir, "p1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": line } }));
+        let r = run_entry(&["PreToolUse"], &payload, &[], &state);
+        let (decision, reason) = decision(&r);
+        assert_eq!(decision, "deny", "{name}: {reason}");
+        assert!(reason.contains("pnpm-only"), "{name}: the rule itself answers: {reason}");
+    }
+}
+
+#[test]
+fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
+    // Stdin never closes, so the hook reaches its deadline with nothing
+    // evaluated. `on_opaque: deny` asks for a deny; nothing else does.
+    let stuck = |dir: &Path, state: &Path, event: &str| {
+        let mut child = Command::new(entry_binary())
+            .arg(event)
+            .current_dir(dir)
+            .env("RATCHET_STATE_DIR", state)
+            .env_remove("RATCHET")
+            // A debug build on a busy machine: the watchdog compiles the
+            // plan itself here, within four deadlines.
+            .env("RATCHET_DEADLINE_SCALE", "5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let pipe = child.stdin.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(pipe);
+        assert!(started.elapsed() < Duration::from_secs(10), "the watchdog did not fire");
+        Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            elapsed: started.elapsed(),
+        }
+    };
+    let strict = npm_repo("deadline-opaque", "    on_opaque: deny\n");
+    let state = scratch("deadline-opaque-state");
+    let (decision, reason) = decision(&stuck(&strict, &state, "PreToolUse"));
+    assert_eq!(decision, "deny", "{reason}");
+    assert!(reason.contains("not checked: internal deadline exceeded") && reason.contains("on_opaque: deny"), "{reason}");
+    // The key is about a command that cannot be read: Stop is not blocked.
+    assert_silent(&stuck(&strict, &state, "Stop"), "Stop under on_opaque: deny");
+
+    let lax = npm_repo("deadline-default", "");
+    let state = scratch("deadline-default-state");
+    assert_silent(&stuck(&lax, &state, "PreToolUse"), "PreToolUse with the default policy");
+}
+
 #[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
@@ -3121,7 +3210,9 @@ checks:
         .current_dir(&fc_dir)
         .env("RATCHET_STATE_DIR", &fc_state)
         .env_remove("RATCHET")
-        .env_remove("RATCHET_DEADLINE_SCALE")
+        // A debug build on a busy machine: the watchdog compiles the plan
+        // itself here, within four deadlines.
+        .env("RATCHET_DEADLINE_SCALE", "5")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

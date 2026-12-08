@@ -448,6 +448,71 @@ fn launcher_chain_cap() {
     assert_eq!(l.commands.len(), MAX_UNWRAP);
 }
 
+/// 64 assignments of 850 bytes, then `mid`, then `tail` short commands.
+fn padded(mid: &str, tail: usize) -> String {
+    let mut s = String::new();
+    for i in 0..64 {
+        s.push_str(&format!("A{i}={}; ", "x".repeat(850)));
+    }
+    s.push_str(mid);
+    s.push(';');
+    s.push_str(&"a;".repeat(tail));
+    s
+}
+
+#[test]
+fn carried_assignments_are_copied_within_a_budget() {
+    // Every command carries the assignments made before it. With 55 KB of
+    // them and thousands of commands that was 200 MB of copying; now the
+    // line has an allowance, and the command in the middle is still listed.
+    let line = padded("npm install", 4000);
+    assert!(line.len() < MAX_COMMAND_BYTES);
+    let l = lex(&line);
+    assert!(l.commands.iter().any(|c| c.program == "npm" && c.args == ["install"]), "the command is listed");
+    assert!(l.opaque.contains(&Opaque::CarryLimit));
+    let copied: usize =
+        l.commands.iter().flat_map(|c| &c.env).map(|(k, v)| k.len() + v.len() + CARRY_ENTRY_COST).sum();
+    assert!(copied <= CARRY_BUDGET, "{copied} carried over {} commands", l.commands.len());
+    // The commands lexed before the allowance ran out carry everything.
+    let npm = l.commands.iter().find(|c| c.program == "npm").unwrap();
+    assert_eq!(npm.env.len(), 64);
+    // Once it has run out, a command is listed without them.
+    assert!(l.commands.last().unwrap().env.is_empty());
+
+    // A nested script and a wrapped command each take a copy: both count.
+    for tail in ["echo $(a);", "env B=1 a;"] {
+        let line = padded("true", 0) + &tail.repeat(600);
+        assert!(line.len() < MAX_COMMAND_BYTES);
+        assert!(lex(&line).opaque.contains(&Opaque::CarryLimit), "{tail}");
+    }
+
+    // An ordinary line is nowhere near it.
+    let l = lex("HUSKY=0; export CI=1; git commit -m x && git push");
+    assert!(l.opaque.is_empty(), "{:?}", l.opaque);
+    let push = l.commands.last().unwrap();
+    assert_eq!(push.env, [("HUSKY".to_owned(), "0".to_owned()), ("CI".to_owned(), "1".to_owned())]);
+    let l = lex(&("A=1; B=2; C=3; ".to_owned() + &"make test;".repeat(500)));
+    assert!(l.opaque.is_empty(), "{:?}", l.opaque);
+    assert!(l.commands.iter().filter(|c| c.program == "make").all(|c| c.env.len() == 3));
+}
+
+#[test]
+fn an_assignment_past_the_carried_limit_makes_the_line_opaque() {
+    let many = |n: usize| (0..n).map(|i| format!("A{i}=1; ")).collect::<String>() + "HUSKY=0; git commit";
+    // 63 and one more fit, and the last one reaches the command.
+    let l = lex(&many(MAX_SHELL_ENV - 1));
+    assert!(l.opaque.is_empty(), "{:?}", l.opaque);
+    assert!(l.commands.last().unwrap().env.iter().any(|(k, v)| k == "HUSKY" && v == "0"));
+    // One past the limit is not carried: say so instead of dropping it.
+    let l = lex(&many(MAX_SHELL_ENV));
+    assert!(!l.commands.last().unwrap().env.iter().any(|(k, _)| k == "HUSKY"));
+    assert!(l.opaque.contains(&Opaque::CarryLimit));
+    // The same for assignments in front of one command.
+    let prefix = (0..=MAX_SHELL_ENV).map(|i| format!("A{i}=1 ")).collect::<String>();
+    let l = lex(&format!("B=1; {prefix}git commit"));
+    assert!(l.opaque.contains(&Opaque::CarryLimit));
+}
+
 #[test]
 fn command_count_cap() {
     let s = "a;".repeat(MAX_COMMANDS + 50);
