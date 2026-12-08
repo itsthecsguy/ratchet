@@ -96,7 +96,9 @@ references() {
     local base
     base="$(dirname "$file")"
     { grep -oE '`[A-Za-z0-9_.@/-]+`' "$file" || true; } | tr -d '`' | LC_ALL=C sort -u | while IFS= read -r token; do
-      case "$token" in /* | *..* | */) continue ;; esac
+      # `.git/` is the clone's own, not the repository's: whether
+      # `.git/info/exclude` exists depends on the git that made the clone.
+      case "$token" in /* | *..* | */ | .git/*) continue ;; esac
       case "$token" in */* | *.*) ;; *) continue ;; esac
       local target
       for target in "$base/$token" "$token"; do
