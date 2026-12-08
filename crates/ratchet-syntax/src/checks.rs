@@ -65,7 +65,17 @@ pub fn hash_checks(bytes: &[u8]) -> String {
 // Strict subset: anchors, aliases and tags
 // ---------------------------------------------------------------------------
 
-/// Finds the first anchor (`&a`), alias (`*a`) or tag (`!t`) in the text:
+/// The deepest nesting of flow collections (`[[..]]`, `{a: {..}}`) the text
+/// may have. The YAML parser refuses a document nested deeper than this in
+/// total, but only after its scanner has read all of it, and the scanner's
+/// time grows with the square of the flow depth: 30,000 `[` take seconds.
+/// Refusing here first costs no document that parses.
+pub(crate) const MAX_FLOW_DEPTH: usize = 128;
+
+const TOO_DEEP: &str = "flow collections nested more than 128 deep";
+
+/// Finds the first anchor (`&a`), alias (`*a`) or tag (`!t`) in the text, or
+/// the first flow collection nested deeper than `MAX_FLOW_DEPTH`:
 /// `(1-based line, what)`. A line scanner, not a YAML parser: it tracks
 /// quotes, comments, flow collections and block scalars, which is enough
 /// because those indicators cannot start a plain scalar.
@@ -122,7 +132,12 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                             key_col = i + 2;
                         }
                     }
-                    '[' | '{' => flow_depth += 1,
+                    '[' | '{' => {
+                        flow_depth += 1;
+                        if flow_depth > MAX_FLOW_DEPTH {
+                            return Some((number + 1, TOO_DEEP));
+                        }
+                    }
                     ']' | '}' => flow_depth = flow_depth.saturating_sub(1),
                     '"' => {
                         in_double = true;
@@ -150,6 +165,9 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                     ',' | '[' | '{' if flow_depth > 0 => {
                         if c != ',' {
                             flow_depth += 1;
+                            if flow_depth > MAX_FLOW_DEPTH {
+                                return Some((number + 1, TOO_DEEP));
+                            }
                         }
                         token_start = true;
                     }
@@ -1754,6 +1772,40 @@ checks:
         assert!(parse_checks(&[0xff, 0xfe]).is_err());
         assert!(parse("ratchet: 1\nchecks: []\n").plan.rules.is_empty());
         assert!(parse("ratchet: 1\nchecks:\n").plan.rules.is_empty());
+    }
+
+    #[test]
+    fn flow_collections_nested_past_the_parser_limit_are_refused_before_parsing() {
+        let nested = |open: &str, close: &str, n: usize| {
+            action(&format!("    fix: {}x{}\n", open.repeat(n), close.repeat(n)))
+        };
+        // Whatever parses today still reaches the parser: the deepest flow
+        // collection it takes in a rule is well inside the limit.
+        for yaml in [nested("[", "]", 100), nested("{a: ", "}", 100)] {
+            let errors = parse_checks(yaml.as_bytes()).unwrap_err();
+            assert!(errors.iter().all(|d| !d.message.contains("nested more than")), "{errors:?}");
+        }
+        // Past the limit the scan answers, in time that does not depend on
+        // the depth: these would each take the parser seconds.
+        for yaml in [
+            nested("[", "]", 30_000),
+            nested("{a: ", "}", 30_000),
+            nested("[", "", 60_000),
+            nested("[a", "]", 30_000),
+            nested("[a, {b: ", "}]", 20_000),
+        ] {
+            let started = std::time::Instant::now();
+            assert_error(&yaml, "line 9: YAML flow collections nested more than 128 deep are not allowed");
+            assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+        }
+        let block = format!("id: r\nkind: action\nlevel: shadow\nmatch: {}", "[".repeat(30_000));
+        let errors = parse_rule_text(&block, None).unwrap_err();
+        assert!(errors[0].message.contains("nested more than 128 deep"), "{errors:?}");
+        // Brackets inside a quoted or a plain block scalar open nothing.
+        let quoted = action(&format!("    fix: \"{}\"\n", "[".repeat(500)));
+        assert!(parse_checks(quoted.as_bytes()).is_ok(), "{:?}", parse_checks(quoted.as_bytes()).err());
+        let plain = action(&format!("    fix: run a{}\n", "[".repeat(500)));
+        assert!(parse_checks(plain.as_bytes()).is_ok(), "{:?}", parse_checks(plain.as_bytes()).err());
     }
 
     #[test]
