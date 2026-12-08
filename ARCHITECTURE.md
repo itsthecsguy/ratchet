@@ -79,6 +79,7 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
 pub fn scope_digest(changes: &ChangeSet, include: &[String], exclude: &[String]) -> String;
 pub fn evidence_for(plan: &Plan, commands: &[SimpleCommand], success: bool, changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
 pub fn evidence_with_output(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
+pub fn evidence_with_unknown_exit(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>; // the harness reported no exit status: every run is masked, the output decides
 pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding>;
 pub fn trace_fails(rule: &Rule, fixture: &TraceFixture, lex: &dyn Fn(&str) -> Vec<SimpleCommand>) -> bool;
 pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec>;
@@ -206,7 +207,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 ## Data flow
 
 - PreToolUse: `HookEvent::parse` -> `ToolCall::from_payload` -> Bash: `ratchet_shell::parse` -> `action::evaluate_command`; write tools: `paths::repo_relative` -> `action::evaluate_write` -> `action::decide_action` -> `HookOutput`.
-- PostToolUse / PostToolUseFailure (Bash): `ratchet_shell::parse` -> `git::session_changes` -> `freshness::evidence_with_output` (streams: `tool_response.stdout`, `stderr`; none on failure) -> `state::append_session(Evidence)`.
+- PostToolUse / PostToolUseFailure (Bash): `ratchet_shell::parse` -> `git::session_changes` -> `freshness::evidence_with_output` (streams: `tool_response.stdout`, `stderr`; none on failure), or `freshness::evidence_with_unknown_exit` when an adapter set `ratchet_exit_status_unknown` on the translated response (Codex, a `PostToolUse` with neither an error nor an exit status) -> `state::append_session(Evidence)`.
 - Stop: `state::load_session` -> `git::session_changes` -> `artifact::evaluate_artifacts` + `freshness::evaluate_freshness` -> `stop::decide_stop` (digest = `freshness::scope_digest(changes, &[], &[])`) -> `HookOutput`, then `append_session(Stop)`.
 - Every hook: `plan::load_session_plan` reads `<state_dir>/plan.cache.json`, stats each recorded input, and rebuilds (discover, scan, compile leniently) only when one changed; then `overrides.json` is applied (`ratchet wrong`, `force_level`).
 - CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git show`); `git::range_changes(merge_base, head)` -> `artifact::evaluate_artifacts` with the base plan; `weaken::weakenings(base, head)`.
