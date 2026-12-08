@@ -157,6 +157,7 @@ A flag in the required command is part of the family: `require: go test -race` i
 ### Harness-specific notes
 
 - **Antigravity**: No argument filter on `run_command`; PreToolUse fails closed on non-JSON/non-zero output (Ratchet exits 0 silently on allow/error); PostToolUse reads `Command exited with code N.` from the step's `output.txt`.
+- **Claude Code on Windows**: shell commands arrive through the `PowerShell` tool as well as `Bash`, so every shell handler is registered under both names. A PowerShell command is read by the same lexer as a Bash command. Forms only PowerShell has are not all followed: a `.\` relative path (`Get-Content .\.env`), an alias (`gc`, `type`, `iex`), a program named in other letter case (`NPM install`), a backtick-escaped quote. To keep an agent on `Bash`, turn the tool off with a `when: tool` rule whose `deny:` is `PowerShell`.
 - **Codex CLI**: Approve repo hooks via `/hooks` on first run.
 - **OpenCode & Windsurf**: Enforce pre/post tool calls natively; finish/commit rules are checked via `ratchet check` and CI because neither exposes a synchronous stop-blocking hook yet.
 

@@ -135,6 +135,25 @@ mod tests {
             HookEvent::Stop(i) => assert!(i.stop_hook_active),
             _ => panic!(),
         }
+        // Claude Code's `PowerShell` tool is a shell call like `Bash`.
+        let pwsh = br#"{"session_id":"s","cwd":"/r","hook_event_name":"PreToolUse","tool_name":"PowerShell","tool_input":{"command":"npm i","description":"install"},"tool_use_id":"t"}"#;
+        match HookEvent::parse(HookEventName::PreToolUse, pwsh).unwrap() {
+            HookEvent::PreToolUse(i) => {
+                assert_eq!(
+                    ToolCall::from_hook_input(&i.tool_name, &i.tool_input),
+                    ToolCall::Bash { command: "npm i".into() }
+                );
+            }
+            _ => panic!(),
+        }
+        assert_eq!(
+            ToolCall::from_payload("PowerShell", &serde_json::json!({ "command": "npm i" })),
+            ToolCall::Bash { command: "npm i".into() }
+        );
+        assert_eq!(
+            ToolCall::from_payload("PowerShell", &serde_json::json!({})),
+            ToolCall::Other { tool: "PowerShell".into() }
+        );
         // Legacy Value-based classifier remains available.
         assert_eq!(
             ToolCall::from_payload("Bash", &serde_json::json!({ "command": "pnpm i" })),

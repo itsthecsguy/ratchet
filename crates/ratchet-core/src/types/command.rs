@@ -85,6 +85,12 @@ pub enum ToolCall {
     Other { tool: String },
 }
 
+/// Claude Code's second shell tool. On Windows it sends shell commands through
+/// `PowerShell` as well as `Bash`, with the same `tool_input.command` shape.
+pub const POWERSHELL_TOOL: &str = "PowerShell";
+/// Claude Code tools whose `tool_input.command` is a shell command line. Both
+/// are checked by the same rules.
+pub const CLAUDE_SHELL_TOOLS: [&str; 2] = ["Bash", POWERSHELL_TOOL];
 /// Tools treated as writes to a path.
 pub const WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
 /// Tools treated as reads of a path.
@@ -112,7 +118,7 @@ impl ToolCall {
     pub fn from_payload(tool_name: &str, tool_input: &serde_json::Value) -> ToolCall {
         let field = |k: &str| tool_input.get(k).and_then(|v| v.as_str()).map(str::to_owned);
         match tool_name {
-            "Bash" => match field("command") {
+            t if CLAUDE_SHELL_TOOLS.contains(&t) => match field("command") {
                 Some(command) => ToolCall::Bash { command },
                 None => ToolCall::Other { tool: tool_name.to_owned() },
             },
@@ -132,7 +138,7 @@ impl ToolCall {
     /// Classifies a `tool_name` / typed `HookToolInput` pair from a hook payload.
     pub fn from_hook_input(tool_name: &str, tool_input: &HookToolInput) -> ToolCall {
         match tool_name {
-            "Bash" => match &tool_input.command {
+            t if CLAUDE_SHELL_TOOLS.contains(&t) => match &tool_input.command {
                 Some(command) => ToolCall::Bash { command: command.clone() },
                 None => ToolCall::Other { tool: tool_name.to_owned() },
             },

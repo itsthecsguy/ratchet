@@ -8,7 +8,7 @@ use std::path::Path;
 
 use ratchet_core::types::{
     Decision, EventKind, Finding, HookEventName, HookOutput, Kind, Level, OpaquePolicy,
-    PreToolUseInput, SessionEntry, SessionState, SimpleCommand, ToolCall, DENY_MAX_BYTES,
+    PreToolUseInput, SessionEntry, SessionState, SimpleCommand, ToolCall, DENY_MAX_BYTES, POWERSHELL_TOOL,
 };
 use ratchet_core::{action, render};
 use ratchet_io::{paths, state};
@@ -194,11 +194,20 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
-    let tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
+    let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only
     // evaluates `ToolCall::Tool` so Bash/Write/Read handlers never double-fire.
-    if ctx.pattern == Some("@tool") && !matches!(tool_call, ToolCall::Tool { .. }) {
-        return Ok(HookOutput::silent());
+    if ctx.pattern == Some("@tool") {
+        match tool_call {
+            ToolCall::Tool { .. } => {}
+            // `PowerShell` is a shell call for its own handler. For this one
+            // it stays a tool, so a `when: tool` rule that names it (say, to
+            // turn the tool off) fires as it did before its commands were read.
+            ToolCall::Bash { .. } if input.tool_name == POWERSHELL_TOOL => {
+                tool_call = ToolCall::Tool { tool: input.tool_name.clone() };
+            }
+            _ => return Ok(HookOutput::silent()),
+        }
     }
     let tool_kind = match &tool_call {
         ToolCall::Bash { .. } => "bash",
