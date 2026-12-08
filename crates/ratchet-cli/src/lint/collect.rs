@@ -372,6 +372,17 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                     found.push((abs.join(&rel), shown(&arg.join(&rel)), false, dir_root.clone()));
                 }
             } else {
+                // checks.yaml holds rules, not guidance: linted as markdown
+                // it is a page of prose with no rules in it.
+                let is_checks_file = abs.parent().and_then(paths::repo_root).is_some_and(|root| {
+                    matches!((abs.canonicalize(), paths::checks_path(&root).canonicalize()), (Ok(named), Ok(checks)) if named == checks)
+                });
+                if is_checks_file {
+                    return Err(anyhow!(
+                        "{} is not a guidance file. Its rules are read with the guidance files of the repository: run `ratchet lint`. `ratchet test` runs their fixtures.",
+                        arg.display()
+                    ));
+                }
                 found.push((abs, shown(arg), true, None));
             }
         }

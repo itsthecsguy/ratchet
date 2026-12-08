@@ -38,7 +38,7 @@ use crate::detect::{Language, Toolchain, LOCKFILES};
 pub use collect::collect;
 pub use facts::{DiskFacts, Makefile, RepoFacts};
 pub use fix::{apply_rule_fixes, apply_safe_fixes, LintFixResult};
-pub use render::{default_hint, exit_status, gh_escape, render_json, render_text_with_options};
+pub use render::{default_hint, exit_status, gh_escape, render_json, render_text_after_preview, render_text_with_options};
 
 use collect::tree_names;
 use contradictions::{
@@ -49,7 +49,7 @@ use facts::Cached;
 use frontmatter::{check_dead_globs, parse_frontmatter};
 use prose::{check_broken_links_with_prose, check_unchecked_claims_with_prose, stale_references_with_prose};
 use rules::{
-    check_conflicts, check_duplicate_ids, check_examples, check_scenario_targets, check_scenarios,
+    check_conflicts, check_duplicate_ids, check_examples, check_never_run, check_scenario_targets, check_scenarios,
     check_unread_blocks_from_visible, visible_prose, Visible,
 };
 
@@ -204,6 +204,10 @@ pub struct Summary {
     pub files: usize,
     /// Rule blocks that compiled.
     pub rules: usize,
+    /// Rules in `.ratchet/checks.yaml` of the repositories linted. They are
+    /// not in `rules`, and `ratchet test` runs their fixtures.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub checks_file_rules: usize,
     /// `ok` / `bad` examples evaluated (E003/E004 pass).
     pub examples: usize,
     /// W102 count (enforceable + prose).
@@ -674,9 +678,11 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         paras_by_ptr.insert(ptr, &res.paragraphs);
     }
 
+    summary.checks_file_rules = groups(input).iter().map(|group| group.sidecar.len()).sum();
     diagnostics.extend(check_duplicate_ids(input));
     diagnostics.extend(check_conflicts(input));
     diagnostics.extend(check_scenario_targets(input));
+    diagnostics.extend(check_never_run(input));
     let scenarios: Vec<Scenario> = input.files.iter().flat_map(|f| f.compiled.scenarios.iter().cloned()).collect();
     diagnostics.extend(check_scenarios(input, &scenarios, strict));
     for group in groups(input) {

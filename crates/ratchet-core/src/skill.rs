@@ -452,10 +452,12 @@ pub enum Code {
     W109,
     /// The guidance tells the agent to run a command one of its own rules denies.
     W110,
+    /// A rule with a check this build does not evaluate: it never runs.
+    W111,
 }
 
 impl Code {
-    pub const ALL: [Code; 16] = [
+    pub const ALL: [Code; 17] = [
         Code::E001,
         Code::E002,
         Code::E003,
@@ -472,6 +474,7 @@ impl Code {
         Code::W108,
         Code::W109,
         Code::W110,
+        Code::W111,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -492,6 +495,7 @@ impl Code {
             Code::W108 => "W108",
             Code::W109 => "W109",
             Code::W110 => "W110",
+            Code::W111 => "W111",
         }
     }
 
@@ -508,7 +512,8 @@ impl Code {
             | Code::W107
             | Code::W108
             | Code::W109
-            | Code::W110 => Severity::Warning,
+            | Code::W110
+            | Code::W111 => Severity::Warning,
         }
     }
 }

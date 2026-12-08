@@ -250,7 +250,12 @@ fn a_recorded_claim_can_still_become_a_rule() {
     assert!(!quiet.stdout.contains("Never force push"), "{}", quiet.stdout);
 
     let preview = dir.ratchet(&["lint", "--fix", "--rules", "--dry-run"]);
-    assert!(preview.stdout.contains("AGENTS.md:3: inserted rule `no-force-push`"), "{}", preview.stdout);
+    // The preview shows the block it would write, and its next step is
+    // to write it, not to preview it again.
+    assert!(preview.stdout.contains("\n  AGENTS.md:3: rule `no-force-push`\n      ```rule\n"), "{}", preview.stdout);
+    assert!(preview.stdout.contains("\n      bad: git push --force origin main\n"), "{}", preview.stdout);
+    assert!(preview.stdout.contains("1 of them can become a rule: run `ratchet lint --fix --rules`."), "{}", preview.stdout);
+    assert!(!preview.stdout.contains("--dry-run`"), "{}", preview.stdout);
     assert!(!dir.read("AGENTS.md").contains("```rule"));
 
     let fixed = dir.ratchet(&["lint", "--fix", "--rules"]);

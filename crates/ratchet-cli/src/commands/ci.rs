@@ -8,7 +8,7 @@ use ratchet_io::{githook, paths, state};
 
 use crate::commands::harness::Manifest;
 use crate::commands::shared::{find_root, plural};
-use crate::style::{out, outln};
+use crate::style::{self, out, outln};
 use crate::{CiAction, GitHookAction};
 
 pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
@@ -171,6 +171,13 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
     }
 }
 
+/// True when some harness has a Ratchet hooks block in this repository.
+fn hooks_written_here() -> bool {
+    let Ok(cwd) = std::env::current_dir() else { return true };
+    let Some(root) = paths::repo_root(&cwd) else { return true };
+    ratchet_io::harness::all().iter().any(|adapter| matches!(adapter.stamp(&root), Ok(Some(_))))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lint_cmd(
     paths: Vec<PathBuf>,
@@ -233,6 +240,7 @@ pub(crate) fn lint_cmd(
                 "files_modified": rule_result.files_modified,
                 "rules_inserted": rule_result.fixes_applied,
                 "details": rule_result.details,
+                "blocks": rule_result.blocks,
             });
         }
         outln!("{}", serde_json::to_string_pretty(&doc)?);
@@ -258,8 +266,23 @@ pub(crate) fn lint_cmd(
                 plural(rule_result.fixes_applied, "rule block", "rule blocks"),
                 plural(rule_result.files_modified, "file", "files"),
             );
-            for detail in &rule_result.details {
-                outln!("  {detail}");
+            if dry_run {
+                // A preview shows what would be written: an id says which
+                // rule, not what it would deny.
+                for inserted in &rule_result.blocks {
+                    outln!();
+                    outln!("  {}:{}: rule `{}`", inserted.file, inserted.line, inserted.id);
+                    for line in inserted.block.lines() {
+                        // Indentation is part of a YAML block: only what
+                        // could drive the terminal is replaced.
+                        let safe: String = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        outln!("      {}", safe.trim_end());
+                    }
+                }
+            } else {
+                for detail in &rule_result.details {
+                    outln!("  {detail}");
+                }
             }
             printed_any = true;
         }
@@ -270,7 +293,21 @@ pub(crate) fn lint_cmd(
         } else {
             outln!("No safe automatic fixes available.");
         }
-        out!("{}", crate::lint::render_text_with_options(&final_report, all));
+        if dry_run && rule_result.fixes_applied > 0 {
+            out!("{}", crate::lint::render_text_after_preview(&final_report, all));
+        } else {
+            out!("{}", crate::lint::render_text_with_options(&final_report, all));
+        }
+        // A rule block in a file enforces nothing until a hook reads it.
+        // With hooks installed the next tool call has the rule; without
+        // them this is the step a first run is missing.
+        if !dry_run && rule_result.fixes_applied > 0 && !hooks_written_here() {
+            outln!(
+                "{} no hooks are installed here, so nothing enforces {} yet: run `ratchet sync` (`ratchet try <cmd>` asks the rules about a command first).",
+                style::cyan("Next:"),
+                if rule_result.fixes_applied == 1 { "the rule" } else { "the rules" },
+            );
+        }
     }
     Ok(crate::lint::exit_status(&final_report, strict))
 }

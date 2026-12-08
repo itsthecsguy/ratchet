@@ -37,6 +37,16 @@ pub fn render_text(report: &LintReport) -> String {
 /// W102 diagnostics are omitted and summarized; then one blank line and the
 /// summary line.
 pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> String {
+    render_text_inner(report, show_all_prose, false)
+}
+
+/// The text output under a `--fix --rules --dry-run` preview: the next step
+/// is to write the blocks, not to preview them a second time.
+pub fn render_text_after_preview(report: &LintReport, show_all_prose: bool) -> String {
+    render_text_inner(report, show_all_prose, true)
+}
+
+fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool) -> String {
     let mut out = String::new();
     let mut printed = 0usize;
     let mut omitted_prose = 0usize;
@@ -79,10 +89,12 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
         out.push('\n');
     }
     if s.enforceable_claims > 0 {
-        out.push_str(&format!(
-            "{} run `ratchet lint --fix --rules --dry-run` to preview enforced rule blocks.\n\n",
-            style::cyan("Next:"),
-        ));
+        let step = if previewed {
+            "run `ratchet lint --fix --rules` to write them."
+        } else {
+            "run `ratchet lint --fix --rules --dry-run` to preview enforced rule blocks."
+        };
+        out.push_str(&format!("{} {step}\n\n", style::cyan("Next:")));
     }
     if s.baselined > 0 {
         let line = format!(
@@ -93,10 +105,11 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
         out.push('\n');
         if report.baselined_enforceable > 0 {
             out.push_str(&format!(
-                "{} {} can become {}: run `ratchet lint --fix --rules --dry-run`.\n",
+                "{} {} can become {}: run `ratchet lint --fix --rules{}`.\n",
                 style::cyan("Next:"),
                 count(report.baselined_enforceable, "of them", "of them"),
                 if report.baselined_enforceable == 1 { "a rule" } else { "rules" },
+                if previewed { "" } else { " --dry-run" },
             ));
         }
     }
@@ -118,9 +131,16 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
     } else {
         String::new()
     };
+    // Rules kept in checks.yaml are rules too: "0 rules" for a repository
+    // that has six there reads as "nothing is enforced".
+    let in_checks_file = if s.checks_file_rules > 0 {
+        format!(" ({} in {})", s.checks_file_rules, ratchet_io::paths::CHECKS_FILE)
+    } else {
+        String::new()
+    };
     let summary_line = format!(
-        "{}, {} run, {}, {}{}.",
-        count(s.rules, "rule", "rules"),
+        "{}{in_checks_file}, {} run, {}, {}{}.",
+        count(s.rules + s.checks_file_rules, "rule", "rules"),
         count(s.examples, "example", "examples"),
         count(s.unchecked_claims, "unchecked claim", "unchecked claims"),
         count(s.stale_references, "stale reference", "stale references"),
@@ -194,6 +214,7 @@ pub fn code_summary(code: Code) -> &'static str {
         Code::W108 => "A glob in frontmatter or in a rule matches no file.",
         Code::W109 => "A skill's name is not a valid skill name, or is not the name of its directory.",
         Code::W110 => "The guidance tells the agent to run a command that one of its own rules denies.",
+        Code::W111 => "A rule has a check this build does not evaluate, so it never runs.",
     }
 }
 
@@ -364,6 +385,7 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::W108 => "update the glob pattern to match existing files, or remove the dead rule",
         Code::W109 => "a skill name is lowercase letters, digits and single hyphens, at most 64 characters, and the name of its directory",
         Code::W110 => "change the instruction, or narrow the rule so it allows the command",
+        Code::W111 => "write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated",
     }
 }
 

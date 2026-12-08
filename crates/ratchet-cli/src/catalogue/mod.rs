@@ -138,26 +138,24 @@ pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Tool
     None
 }
 
-/// Renders a short, copy-pasteable ` ```rule ` suggestion (or `ratchet init`
-/// hint) for an enforceable W102 diagnostic.
+/// The hint of an enforceable W102: the id the rule would have, what it
+/// would catch when that fits in a few words, and the command that writes
+/// it. A rule that is one long pattern is named and not described: the
+/// pattern is what `ratchet lint --fix --rules --dry-run` shows.
 pub fn format_rule_hint(rule: &Rule) -> String {
+    /// Longer than this and the hint is a wall of text under every claim.
+    const SNIPPET_MAX: usize = 72;
+    let words = |parts: &[&[String]]| parts.iter().filter(|p| !p.is_empty()).map(|p| p.join("|")).collect::<Vec<_>>().join(" ");
     let snippet = match &rule.spec {
         RuleSpec::Action(spec) if spec.matcher.is_path_write() => {
             format!("when: write / deny: {}", spec.matcher.write.join(", "))
         }
+        RuleSpec::Action(spec) if spec.matcher.pattern.is_some() || spec.matcher.program.is_empty() => String::new(),
+        RuleSpec::Action(spec) if spec.matcher.subcommand.is_empty() && spec.matcher.flags.is_empty() => {
+            format!("when: run / deny: {}", spec.matcher.program.join(", "))
+        }
         RuleSpec::Action(spec) => {
-            if !spec.matcher.program.is_empty() && spec.matcher.subcommand.is_empty() && spec.matcher.flags.is_empty() && spec.matcher.pattern.is_none() {
-                format!("when: run / deny: {}", spec.matcher.program.join(", "))
-            } else if !spec.matcher.program.is_empty() && !spec.matcher.subcommand.is_empty() && !spec.matcher.flags.is_empty() {
-                format!(
-                    "when: run / deny: {} {} {}",
-                    spec.matcher.program[0], spec.matcher.subcommand[0], spec.matcher.flags[0]
-                )
-            } else if let Some(pat) = &spec.matcher.pattern {
-                format!("when: run / pattern: {pat}")
-            } else {
-                format!("when: run / deny: {}", spec.matcher.program.join(", "))
-            }
+            format!("when: run / deny: {}", words(&[&spec.matcher.program, &spec.matcher.subcommand, &spec.matcher.flags]))
         }
         RuleSpec::Artifact(ArtifactCheck::Line(line)) => {
             format!("when: commit / pattern: {}", line.pattern)
@@ -167,11 +165,8 @@ pub fn format_rule_hint(rule: &Rule) -> String {
         }
         _ => String::new(),
     };
-    if snippet.is_empty() {
-        format!("enforceable as `{}`; run `ratchet init` or add a ```rule block", rule.id)
-    } else {
-        format!("enforceable as `{}` (run `ratchet init` or add a ```rule block: {snippet})", rule.id)
-    }
+    let what = if snippet.is_empty() || snippet.chars().count() > SNIPPET_MAX { String::new() } else { format!(" ({snippet})") };
+    format!("enforceable as `{}`{what}: `ratchet lint --fix --rules` writes the rule block", rule.id)
 }
 
 #[cfg(test)]

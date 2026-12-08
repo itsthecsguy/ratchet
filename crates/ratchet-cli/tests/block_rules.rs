@@ -431,6 +431,12 @@ fn a_directory_in_the_ignore_file_gives_the_plan_no_rules() {
     // Named, the example is still linted.
     assert_eq!(rules(&repo, &["examples/demo"]), 1);
     assert_eq!(rules(&repo, &["examples/demo/AGENTS.md"]), 1);
+    // `ratchet status` is where someone looks when a rule stops firing.
+    let out = repo.run(&["status"]);
+    assert!(out.stdout.contains("1 guidance file left out by .ratchet/ignore: examples/demo/AGENTS.md\n"), "{}", out.stdout);
+    let out = repo.run(&["status", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(json["ignored"], serde_json::json!(["examples/demo/AGENTS.md"]));
 
     // Leaving a directory out removes its rules, and CI says so.
     repo.commit("leave the examples out");

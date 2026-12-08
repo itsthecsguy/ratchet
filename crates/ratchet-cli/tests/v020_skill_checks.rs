@@ -1,5 +1,6 @@
-//! W109 (a skill's name) and W110 (an instruction the repository's own
-//! rules deny), each next to the shapes that must stay quiet.
+//! W109 (a skill's name), W110 (an instruction the repository's own rules
+//! deny) and W111 (a rule that never runs), each next to the shapes that
+//! must stay quiet.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -172,4 +173,92 @@ fn only_a_rule_that_denies_a_command_outright_can_block_one() {
     }
     dir.write("AGENTS.md", &format!("# Project\n\n## Rule\n\n{RULE}\n{told}"));
     assert_eq!(dir.found("W110", &[]).len(), 1);
+}
+
+const CLOCK: &str = "---\nname: clock\ndescription: Conventions for time in domain code. Use when editing services.\n---\n# Time\n\n## Clock\n\nDomain code must never read the system clock.\n";
+
+fn checks(check: &str) -> String {
+    format!(
+        "ratchet: 1\nchecks:\n  - id: inject-clock\n    kind: artifact\n    from: {{ source: .claude/skills/clock/SKILL.md, quote: \"Domain code must never read the system clock.\" }}\n    level: enforce\n    scope: {{ paths: [\"src/**/*.ts\"] }}\n    check: {check}\n    message: \"{{{{file}}}}:{{{{line}}}} reads the system clock.\"\n    tests:\n      invalid: [\"const t = Date.now();\"]\n      valid: [\"const t = clock.now();\"]\n"
+    )
+}
+
+#[test]
+fn a_rule_with_a_check_this_build_does_not_evaluate_is_reported() {
+    let dir = Dir::repo("never-runs");
+    dir.write(".claude/skills/clock/SKILL.md", CLOCK);
+    dir.write("src/a.ts", "export const a = 1;\n");
+    dir.write(".ratchet/checks.yaml", &checks("{ ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }"));
+    // The sentence counts as covered by the rule, so without W111 nothing
+    // says it is not enforced.
+    assert_eq!(dir.found("W102", &[]), []);
+    let want = [(
+        ".ratchet/checks.yaml:1:1: rule `inject-clock` never runs: this build does not evaluate `ast` checks".to_owned(),
+        "the instruction at .claude/skills/clock/SKILL.md:9 is not enforced: write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated".to_owned(),
+    )];
+    assert_eq!(dir.found("W111", &[]), want);
+    // The same wherever lint is pointed: the baseline and SARIF key on it.
+    assert_eq!(dir.found("W111", &[".claude/skills/clock/SKILL.md"]), want);
+
+    // In a rule block, it is reported at the block.
+    dir.write(".ratchet/checks.yaml", "ratchet: 1\nchecks: []\n");
+    dir.write(
+        "AGENTS.md",
+        "# Project\n\n## Clock\n\nNever read the system clock in domain code.\n\n```rule\nid: no-clock\nkind: artifact\nlevel: enforce\nscope: { paths: [\"src/**/*.ts\"] }\ncheck: { ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }\nmessage: \"{{file}}:{{line}} reads the system clock.\"\n```\n",
+    );
+    assert_eq!(
+        dir.found("W111", &[]),
+        [(
+            "AGENTS.md:7:1: rule `no-clock` never runs: this build does not evaluate `ast` checks".to_owned(),
+            "write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated".to_owned(),
+        )]
+    );
+}
+
+#[test]
+fn a_rule_with_a_check_that_is_evaluated_is_not() {
+    let dir = Dir::repo("runs");
+    dir.write(".claude/skills/clock/SKILL.md", CLOCK);
+    dir.write("src/a.ts", "export const a = 1;\n");
+    for check in ["{ line: { pattern: 'Date\\.now\\(\\)' } }", "{ command: \"grep -rL 'Date.now()' src\" }"] {
+        dir.write(".ratchet/checks.yaml", &checks(check));
+        assert_eq!(dir.found("W111", &[]), [], "{check}");
+    }
+}
+
+#[test]
+fn rules_in_the_checks_file_are_counted_and_the_file_is_not_guidance() {
+    let dir = Dir::repo("checks-file");
+    dir.write(".claude/skills/clock/SKILL.md", CLOCK);
+    dir.write("src/a.ts", "export const a = 1;\n");
+    dir.write(".ratchet/checks.yaml", &checks("{ line: { pattern: 'Date\\.now\\(\\)' } }"));
+    let lint = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+            .arg("lint")
+            .args(args)
+            .current_dir(&dir.path)
+            .env("RATCHET_STATE_DIR", dir.path.join("no-such-state"))
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // "0 rules" would read as "nothing is enforced here".
+    let (code, stdout, _) = lint(&[]);
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.ends_with("1 rule (1 in .ratchet/checks.yaml), 0 examples run, 0 unchecked claims, 0 stale references.\n"), "{stdout}");
+    // The count of rule blocks keeps its meaning in the JSON.
+    let (_, json, _) = lint(&["--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((&json["summary"]["rules"], &json["summary"]["checks_file_rules"]), (&serde_json::json!(0), &serde_json::json!(1)));
+    // Linted as markdown, the file would be a page of prose without a rule.
+    let (code, stdout, stderr) = lint(&[".ratchet/checks.yaml"]);
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+    assert!(stderr.contains(".ratchet/checks.yaml is not a guidance file") && stderr.contains("run `ratchet lint`"), "{stderr}");
+    // Without a checks file the summary is what it was.
+    std::fs::remove_file(dir.path.join(".ratchet/checks.yaml")).unwrap();
+    let (_, stdout, _) = lint(&[]);
+    assert!(stdout.ends_with("\n0 rules, 0 examples run, 1 unchecked claim, 0 stale references.\n"), "{stdout}");
+    let (_, json, _) = lint(&["--json"]);
+    assert!(!json.contains("checks_file_rules"), "{json}");
 }

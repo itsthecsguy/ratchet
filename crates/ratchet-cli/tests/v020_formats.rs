@@ -111,7 +111,7 @@ fn sarif_is_one_run_with_every_code_as_a_rule() {
     assert_eq!(run["columnKind"], "unicodeCodePoints");
     let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
     let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["E001", "E002", "E003", "E004", "E005", "E006", "W101", "W102", "W103", "W104", "W105", "W106", "W107", "W108", "W109", "W110"]);
+    assert_eq!(ids, ["E001", "E002", "E003", "E004", "E005", "E006", "W101", "W102", "W103", "W104", "W105", "W106", "W107", "W108", "W109", "W110", "W111"]);
     for rule in rules {
         assert!(!rule["shortDescription"]["text"].as_str().unwrap().is_empty());
         assert!(!rule["help"]["text"].as_str().unwrap().is_empty());
