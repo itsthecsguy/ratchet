@@ -287,3 +287,92 @@ fn fewer_repeated_paragraphs_is_not_a_new_warning() {
     assert_eq!(after.code, 0, "{}", after.stdout);
     assert!(!after.stdout.contains("Fixed:"), "{}", after.stdout);
 }
+
+/// One warning of every code, as `.ratchet/lint-baseline.json` records it.
+///
+/// A committed baseline holds these messages. Reword one and every warning
+/// of that code a repository has recorded is new again, and its `lint
+/// --strict` in CI fails on an upgrade. A change here is a change to a file
+/// format: keep matching what older versions wrote.
+#[test]
+fn the_recorded_form_of_every_warning_code_is_pinned() {
+    let dir = repo_of_every_warning();
+    let recorded = dir.ratchet(&["baseline"]);
+    assert_eq!(recorded.code, 0, "{}{}", recorded.stdout, recorded.stderr);
+    let want = r#"{
+  "version": 1,
+  "entries": [
+    {"file":".claude/rules/ruby.md","code":"W108","message":"frontmatter `paths` pattern `lib/**/*.rb` matches 0 files in this repository"},
+    {"file":".claude/skills/pdf-tools/SKILL.md","code":"W109","message":"skill name `PDF Tools` has characters other than lowercase letters, digits and hyphens"},
+    {"file":".ratchet/checks.yaml","code":"W111","message":"rule `inject-clock` never runs: this build does not evaluate `ast` checks"},
+    {"file":"AGENTS.md","code":"W101","message":"rule `no-docker-push` has no examples"},
+    {"file":"AGENTS.md","code":"W102","message":"unchecked claim: \"Always use npm for installs in this repository, never anything else at all.\""},
+    {"file":"AGENTS.md","code":"W103","message":"`src/main.ts` does not exist"},
+    {"file":"AGENTS.md","code":"W104","message":"rule `no-docker-push` has no scenario"},
+    {"file":"AGENTS.md","code":"W104","message":"rule `no-publish` has no scenario"},
+    {"file":"AGENTS.md","code":"W105","message":"broken link `docs/guide.md` does not exist"},
+    {"file":"AGENTS.md","code":"W106","message":"contradiction: `AGENTS.md` says to use `npm`, but `pnpm-lock.yaml` implies `pnpm`"},
+    {"file":"AGENTS.md","code":"W110","message":"commands denied by rule `no-publish`"},
+    {"file":"CLAUDE.md","code":"W102","message":"unchecked claim: \"Always use pnpm for installs in this repository, never anything else at all.\""},
+    {"file":"CLAUDE.md","code":"W106","message":"contradiction: `CLAUDE.md` says to use `pnpm`, but `AGENTS.md` says `npm`"},
+    {"file":"CLAUDE.md","code":"W107","message":"repeats AGENTS.md"}
+  ]
+}
+"#;
+    assert_eq!(dir.read(BASELINE), want);
+    // Every code is in it: a new code has to be added to the fixture.
+    let codes: std::collections::BTreeSet<&str> = want.match_indices("\"code\":\"").map(|(at, pat)| &want[at + pat.len()..at + pat.len() + 4]).collect();
+    assert_eq!(codes.into_iter().collect::<Vec<_>>(), ["W101", "W102", "W103", "W104", "W105", "W106", "W107", "W108", "W109", "W110", "W111"]);
+
+    // And what is recorded is held back, the checks.yaml warning included:
+    // it is reported against a file that is no guidance file.
+    let strict = dir.ratchet(&["lint", "--strict"]);
+    assert_eq!(strict.code, 0, "{}{}", strict.stdout, strict.stderr);
+    assert!(strict.stdout.contains("14 known warnings in .ratchet/lint-baseline.json not shown"), "{}", strict.stdout);
+    let named = dir.ratchet(&["lint", "--strict", "AGENTS.md"]);
+    assert_eq!(named.code, 0, "{}{}", named.stdout, named.stderr);
+    assert!(!named.stdout.contains("W111"), "{}", named.stdout);
+    let all = dir.ratchet(&["lint", "--strict", "--no-baseline"]);
+    assert_eq!(all.code, 1, "{}", all.stdout);
+    assert!(all.stdout.contains(".ratchet/checks.yaml:1:1: warning[W111]"), "{}", all.stdout);
+
+    // The rule is rewritten as a check that runs: its entry is unused.
+    let checks = dir.read(".ratchet/checks.yaml").replace("check: { ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }", "check: { line: { pattern: 'Date\\.now\\(\\)' } }");
+    dir.write(".ratchet/checks.yaml", &checks);
+    let fixed = dir.ratchet(&["lint", "--strict"]);
+    assert!(fixed.stdout.contains("Fixed: 1 warning in .ratchet/lint-baseline.json no longer fires"), "{}", fixed.stdout);
+}
+
+fn repo_of_every_warning() -> Dir {
+    let dir = Dir::repo("every-code");
+    dir.write("src/a.ts", "export const a = 1;\n");
+    dir.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    let shared = "This paragraph is long enough to be an instruction that two files carry word for word, and it says to keep generated files out of commits.";
+    dir.write(
+        "AGENTS.md",
+        &format!(
+            "# Project\n\n## Tooling\n\nAlways use npm for installs in this repository, never anything else at all.\n\n\
+             ## Style\n\nAlways write small functions.\n\n\
+             ## Layout\n\nThe entry point is `src/main.ts`. See [the guide](docs/guide.md).\n\n\
+             ## Publishing\n\nTo cut a release, run `npm publish --access public`.\n\n\
+             ```rule\nid: no-publish\nwhen: run\nlevel: enforce\ndeny: npm publish *\nok: npm test\nbad: npm publish --tag next\n```\n\n\
+             ## Docker\n\nNever push images from a laptop.\n\n\
+             ```rule\nid: no-docker-push\nwhen: run\ndeny: docker push *\n```\n\n\
+             ## Shared\n\n{shared}\n"
+        ),
+    );
+    dir.write(
+        "CLAUDE.md",
+        &format!("# Project\n\n## Tooling\n\nAlways use pnpm for installs in this repository, never anything else at all.\n\n## Shared\n\n{shared}\n"),
+    );
+    dir.write(
+        ".claude/skills/pdf-tools/SKILL.md",
+        "---\nname: PDF Tools\ndescription: Fills PDF forms. Use when a PDF form has to be filled.\n---\n# PDF\n\nFill the form.\n",
+    );
+    dir.write(".claude/rules/ruby.md", "---\npaths: [\"lib/**/*.rb\"]\n---\n# Ruby\n\nKeep methods short.\n");
+    dir.write(
+        ".ratchet/checks.yaml",
+        "ratchet: 1\nchecks:\n  - id: inject-clock\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Always write small functions.\" }\n    level: enforce\n    scope: { paths: [\"src/**/*.ts\"] }\n    check: { ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }\n    message: \"{{file}}:{{line}} reads the system clock.\"\n",
+    );
+    dir
+}

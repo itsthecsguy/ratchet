@@ -2,7 +2,7 @@
 //! today, so lint fails only on a new one.
 
 use anyhow::{Context, Result};
-use ratchet_io::state;
+use ratchet_io::{paths, state};
 
 use crate::commands::shared::{find_root, plural};
 use crate::lint::baseline::{Baseline, BASELINE_FILE};
@@ -21,6 +21,11 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
     let input = lint::collect(&LintOptions { strict: true, no_baseline: true, ..LintOptions::default() })?;
     let report = lint::lint(&input, &DiskFacts, true);
     let place = |d: &ratchet_core::skill::Diagnostic| {
+        // A warning about a rule in checks.yaml is reported against that
+        // file, which is not one of the guidance files.
+        if d.file == paths::CHECKS_FILE && input.sidecars.contains_key(&root) {
+            return Some(paths::CHECKS_FILE.to_owned());
+        }
         input.files.iter().find(|f| f.file.path == d.file && f.root.as_deref() == Some(root.as_path())).and_then(|f| f.rel.clone())
     };
     let current = Baseline::of_warnings(&report, place);

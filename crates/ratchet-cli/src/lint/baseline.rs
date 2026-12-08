@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use ratchet_core::skill::{Code, Diagnostic, Severity};
+use ratchet_io::paths::CHECKS_FILE;
 use serde::{Deserialize, Serialize};
 
 use super::{LintInput, LintReport};
@@ -297,13 +298,27 @@ pub fn apply(
         .map(|(root, baseline)| (root, baseline.entries.iter().map(|(key, (count, _))| (key.clone(), *count)).collect()))
         .collect();
 
+    // A warning about a rule in checks.yaml is reported against that file,
+    // which is no guidance file: it belongs to the repository whose
+    // checks.yaml has the rule.
+    let checks_file_of = |d: &Diagnostic| -> Option<(&PathBuf, &str)> {
+        if d.file != CHECKS_FILE {
+            return None;
+        }
+        let mut roots = input.sidecars.iter().filter(|(_, rules)| d.rule_id.as_ref().is_none_or(|id| rules.iter().any(|r| &r.id == id)));
+        match (roots.next(), roots.next()) {
+            (Some((root, _)), None) => Some((root, CHECKS_FILE)),
+            _ => None,
+        }
+    };
+
     let mut suppressed = 0usize;
     let mut enforceable = 0usize;
     let mut kept = Vec::with_capacity(report.diagnostics.len());
     for d in std::mem::take(&mut report.diagnostics) {
         let recorded = d.severity() == Severity::Warning
-            && place.get(d.file.as_str()).is_some_and(|(root, rel)| {
-                let key = ((*rel).to_owned(), d.code.as_str().to_owned(), recorded_message(&d));
+            && place.get(d.file.as_str()).copied().or_else(|| checks_file_of(&d)).is_some_and(|(root, rel)| {
+                let key = (rel.to_owned(), d.code.as_str().to_owned(), recorded_message(&d));
                 match left.get_mut(root).and_then(|entries| entries.get_mut(&key)) {
                     Some(count) if *count > 0 => {
                         *count -= 1;
