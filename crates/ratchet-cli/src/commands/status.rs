@@ -82,6 +82,18 @@ pub(crate) fn collect_harness_states(root: &Path, plan: &Plan, disabled: bool) -
         }
 
         let (state_str, stamp_opt, plain, styled) = match stamp_res {
+            // Same rules, but not the block this version writes.
+            Ok(Some(s))
+                if s == expected && is_shared && matches!(adapter.shared_hooks_differ(root, plan), Ok(Some(true))) =>
+            {
+                let note = "written by another version of ratchet; `ratchet sync --shared` updates it";
+                (
+                    "in_sync",
+                    Some(s.clone()),
+                    format!("{label}: in sync (shared, stamp {s}); {note}"),
+                    format!("{label}: {} (shared, stamp {s}); {}", style::green("in sync"), style::warn(note)),
+                )
+            }
             Ok(Some(s)) if s == expected && is_shared => (
                 "in_sync",
                 Some(s.clone()),

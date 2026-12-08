@@ -714,6 +714,8 @@ fn peek_cwd(stdin: &[u8]) -> Option<PathBuf> {
 
 const STALE_UPDATED_MSG: &str =
     "ratchet: rules changed; hooks updated (new patterns apply from the next session).";
+const UPGRADED_MSG: &str =
+    "ratchet: hooks updated for this version of ratchet (they apply from the next session).";
 const STALE_MANUAL_MSG: &str =
     "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session.";
 const STALE_SHARED_MSG: &str =
@@ -857,6 +859,9 @@ fn prepare_session_run(
     })?;
     let has_waivers = loaded.has_waivers;
     let cached_stamp = loaded.hook_stamp;
+    // Hooks this binary has not yet compared with what it writes (see
+    // `PlanCache::hooks_checked`); never under the model-test sandbox.
+    let hooks_unchecked = !loaded.sandboxed && !loaded.hooks_checked.contains(options.harness.as_str());
     fn load_warned<'a>(
         cache: &'a mut Option<BTreeSet<String>>,
         state_dir: &Path,
@@ -973,6 +978,23 @@ fn prepare_session_run(
                 &expected,
                 load_warned(&mut warned_cache, &state_dir, session_id),
             );
+        } else if hooks_unchecked
+            && state_dir.is_dir()
+            && matches!(event, HookEventName::SessionStart | HookEventName::Stop | HookEventName::PreToolUse)
+        {
+            // The stamp covers the rules, not the binary: after an upgrade
+            // the installed block can lack what this version writes (the
+            // `PowerShell` matchers of 0.1.6, for one) with the stamp
+            // unchanged. Looked at once per harness per plan cache.
+            arm_watchdog_if_needed(arm_watchdog, event, options.harness, started);
+            let adapter = ratchet_io::harness::adapter(options.harness);
+            let binary = paths::hook_binary_path();
+            let updated =
+                ratchet_io::harness::refresh_local_hooks(adapter, &root, &plan, &binary, &state_dir, &expected);
+            plan::mark_hooks_checked(&root, &state_dir, options.harness.as_str());
+            if updated && !options.quiet {
+                stale_line = Some(UPGRADED_MSG.to_owned());
+            }
         }
     }
 

@@ -507,13 +507,23 @@ pub(crate) fn sync_preserving_mode(
 }
 
 /// Re-syncs every installed harness whose structural stamp differs from
-/// `settings::hook_stamp(plan)`, preserving committed `--shared` mode.
+/// `settings::hook_stamp(plan)`, preserving committed `--shared` mode, and
+/// brings local hooks that an older version of this binary wrote up to date
+/// (`harness::refresh_local_hooks`).
 pub(crate) fn resync_if_stale(root: &Path, plan: &Plan, quiet: bool) -> Result<()> {
     let expected = settings::hook_stamp(plan);
+    let state_dir = paths::state_dir(root);
+    let binary = paths::hook_binary_path();
     let mut stale = BTreeSet::new();
     for &adapter in harness::all() {
-        if adapter.stamp(root)?.is_some_and(|stamp| stamp != expected) {
+        let Some(stamp) = adapter.stamp(root)? else { continue };
+        if stamp != expected {
             stale.insert(adapter.id());
+        } else if harness::refresh_local_hooks(adapter, root, plan, &binary, &state_dir, &expected) && !quiet {
+            outln!(
+                "{} hooks updated for this version of ratchet (they apply from the next session).",
+                adapter.id().display_name()
+            );
         }
     }
     if !stale.is_empty() {

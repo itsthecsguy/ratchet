@@ -53,7 +53,7 @@ use sha2::{Digest, Sha256};
 
 use crate::harness::json_store::{
     find_nested_binaries, find_nested_stamp, read_json_object, remove_json_file,
-    strip_nested_handlers, sync_json_file, sync_shared_json_file, target_path, FileMarkers,
+    shared_json_file_differs, strip_nested_handlers, sync_json_file, sync_shared_json_file, target_path, FileMarkers,
 };
 use crate::{git, paths, state};
 
@@ -515,6 +515,16 @@ pub fn sync_shared_in(root: &Path, plan: &Plan) -> Result<SyncReport> {
     let stamp = hook_stamp(plan);
     let (total, sync_count) = written_counts(&handlers);
     sync_shared_json_file(root, SETTINGS_SHARED_FILE, stamp.clone(), |old| {
+        (apply_shared_hooks_block(old, &handlers, &stamp), total, sync_count)
+    })
+}
+
+/// Whether [`sync_shared_in`] would change the committed file. Writes nothing.
+pub fn shared_differs(root: &Path, plan: &Plan) -> Result<bool> {
+    let handlers = handlers_for(plan);
+    let stamp = hook_stamp(plan);
+    let (total, sync_count) = written_counts(&handlers);
+    shared_json_file_differs(root, SETTINGS_SHARED_FILE, |old| {
         (apply_shared_hooks_block(old, &handlers, &stamp), total, sync_count)
     })
 }

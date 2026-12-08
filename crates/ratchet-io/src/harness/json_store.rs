@@ -392,6 +392,25 @@ pub fn sync_shared_json_file(
     stamp: String,
     apply: impl FnOnce(&Value) -> (Value, usize, usize),
 ) -> Result<SyncReport> {
+    shared_json_file(root, rel_path, stamp, apply, true)
+}
+
+/// Whether [`sync_shared_json_file`] would change the file. Writes nothing.
+pub fn shared_json_file_differs(
+    root: &Path,
+    rel_path: &str,
+    apply: impl FnOnce(&Value) -> (Value, usize, usize),
+) -> Result<bool> {
+    Ok(shared_json_file(root, rel_path, String::new(), apply, false)?.changed)
+}
+
+fn shared_json_file(
+    root: &Path,
+    rel_path: &str,
+    stamp: String,
+    apply: impl FnOnce(&Value) -> (Value, usize, usize),
+    write: bool,
+) -> Result<SyncReport> {
     let path = target_path(root.join(rel_path));
     let existing = read_json_object(&path)?;
     let (old_text, old_value) = match &existing {
@@ -406,13 +425,15 @@ pub fn sync_shared_json_file(
     if existing.is_none() && handlers == 0 {
         return Ok(report);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
     let new_text = render_json(&new_value)?;
     if old_text != Some(new_text.as_str()) {
-        state::write_atomic(&path, new_text.as_bytes())?;
+        if write {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            state::write_atomic(&path, new_text.as_bytes())?;
+        }
         report.changed = true;
     }
     Ok(report)

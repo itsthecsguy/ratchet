@@ -636,6 +636,7 @@ impl Gathered {
             hook_stamp,
             inputs,
             result,
+            hooks_checked: BTreeSet::new(),
         }
     }
 }
@@ -679,15 +680,15 @@ pub fn load_with(root: &Path, scope: PlanScope) -> Result<Option<Loaded>> {
                 },
                 None => CachedPlan::Missing,
             };
-            let next = gathered.into_cache(result);
+            let mut next = gathered.into_cache(result);
             // Skip redundant rewrite when the cache on disk is already fresh and identical.
-            let already_fresh = read_cache_with(
-                root,
-                &state_dir,
-                next.user_list.as_deref(),
-                next.user_home.as_deref(),
-            )
-            .is_some_and(|existing| existing == next);
+            let existing =
+                read_cache_with(root, &state_dir, next.user_list.as_deref(), next.user_home.as_deref());
+            // What the hooks have checked is theirs: a fresh cache keeps it.
+            if let Some(existing) = &existing {
+                next.hooks_checked.clone_from(&existing.hooks_checked);
+            }
+            let already_fresh = existing.is_some_and(|existing| existing == next);
             if !already_fresh {
                 // Best effort: a cache that cannot be written is rebuilt by a hook.
                 let _ = write_cache(&state_dir, &next);
@@ -756,6 +757,11 @@ pub struct LoadedSessionPlan {
     /// True when `overrides.json` contains active/pending waivers or recent
     /// waiver calls (so hooks can skip waiver checking when false).
     pub has_waivers: bool,
+    /// `PlanCache::hooks_checked` of the cache this plan came from.
+    pub hooks_checked: BTreeSet<String>,
+    /// True under the model-test sandbox switch (`force_level`): its hooks
+    /// are written by `sync_for_sandbox` and must stay as they are.
+    pub sandboxed: bool,
 }
 
 /// Loads the effective session plan, reusing a `preloaded` warm [`PlanCache`]
@@ -782,12 +788,15 @@ pub fn load_effective_session(
         }
     };
     let cached_stamp = cached.cached_hook_stamp().map(str::to_owned);
+    let hooks_checked = cached.hooks_checked;
     let (plan, skipped, replaced, locked_overrides) = match cached.result {
         CachedPlan::Missing => {
             return Ok(LoadedSessionPlan {
                 session_plan: SessionPlan::Missing,
                 hook_stamp: None,
                 has_waivers: false,
+                hooks_checked: BTreeSet::new(),
+                sandboxed: false,
             });
         }
         CachedPlan::Invalid { why } => {
@@ -795,6 +804,8 @@ pub fn load_effective_session(
                 session_plan: SessionPlan::Invalid(why),
                 hook_stamp: None,
                 has_waivers: false,
+                hooks_checked: BTreeSet::new(),
+                sandboxed: false,
             });
         }
         CachedPlan::Ready { plan, skipped, replaced, locked_overrides } => {
@@ -821,6 +832,8 @@ pub fn load_effective_session(
         session_plan: SessionPlan::Ready { plan, skipped, replaced, locked_overrides },
         hook_stamp,
         has_waivers,
+        hooks_checked,
+        sandboxed: overrides.force_level.is_some(),
     })
 }
 
@@ -1193,6 +1206,14 @@ pub struct PlanCache {
     /// each file it names (`user: true`, see `user_guidance`).
     pub inputs: Vec<CacheInput>,
     pub result: CachedPlan,
+    /// The harnesses whose local hooks file a hook of this binary has
+    /// compared with what it writes since this cache was built
+    /// (`mark_hooks_checked`). Every rebuild starts it empty, and another
+    /// binary always rebuilds: hooks written by an older version are
+    /// brought up to date by the first hook of each harness after an
+    /// upgrade, at no cost to a hook served from a cache that has the name.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hooks_checked: BTreeSet<String>,
 }
 
 impl PlanCache {
@@ -1326,6 +1347,20 @@ pub fn warm_cache(root: &Path, state_dir: &Path) -> Result<()> {
         return Ok(());
     }
     write_cache(state_dir, &build_cache(root)?)
+}
+
+/// Records that `harness`'s local hooks were compared with what this binary
+/// writes (`PlanCache::hooks_checked`). The comparison may itself have moved
+/// an input (a hooks file written next to the rules), so a cache that is no
+/// longer fresh is rebuilt first. Best effort, and nothing is written into
+/// a state directory that does not exist.
+pub fn mark_hooks_checked(root: &Path, state_dir: &Path, harness: &str) {
+    if !state_dir.is_dir() {
+        return;
+    }
+    let Some(mut cache) = read_cache(root, state_dir).or_else(|| build_cache(root).ok()) else { return };
+    cache.hooks_checked.insert(harness.to_owned());
+    let _ = write_cache(state_dir, &cache);
 }
 
 /// Writes the cache atomically (`state::write_atomic_nosync`), creating the

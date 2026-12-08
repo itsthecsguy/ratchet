@@ -3923,3 +3923,121 @@ fn locked_personal_rule_override_notifies_once_per_session() {
     assert!(system_message(&second).contains(note));
     assert_eq!(bash(&dir, "s2", "pnpm i"), HookOutput::silent());
 }
+
+/// The stamp covers the rules, not the binary: a hooks block written by an
+/// older version (here one from before the `PowerShell` matchers of 0.1.6)
+/// has the right stamp and is still not what this version writes. The first
+/// hook of the harness after the upgrade brings it up to date, whoever
+/// refreshed the shared plan cache first.
+#[test]
+fn hooks_written_by_an_older_version_are_updated_by_the_first_hook() {
+    let dir = repo("older-version-hooks", &ENFORCE);
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let expected = ratchet_io::settings::hook_stamp(&plan);
+    let state = state_of(&dir);
+    let binary = paths::hook_binary_path();
+    let settings_file = dir.join(".claude/settings.local.json");
+    let matchers = || -> Vec<String> {
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        let mut found: Vec<String> = doc["hooks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|groups| groups.as_array().unwrap().iter())
+            .filter_map(|group| group["matcher"].as_str().map(str::to_owned))
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    };
+    // What 0.1.5 wrote: the same block without the `PowerShell` groups.
+    let write_older_block = |binary: &Path| {
+        ratchet_io::settings::sync_hooks_in(&dir, &plan, binary, &state).unwrap();
+        assert!(matchers().iter().any(|m| m == "PowerShell"), "{:?}", matchers());
+        let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&settings_file).unwrap()).unwrap();
+        for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+            groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
+        }
+        std::fs::write(&settings_file, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        assert!(!matchers().iter().any(|m| m == "PowerShell"));
+        assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(), Some(expected.as_str()));
+    };
+    // The cache the older binary left behind.
+    let leave_older_cache = || {
+        ratchet_io::plan::warm_cache(&dir, &state).unwrap();
+        let path = ratchet_io::plan::cache_path(&state);
+        let mut cache: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        cache["binary"] = json!("0.1.5+1.1");
+        cache.as_object_mut().unwrap().remove("hooks_checked");
+        std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        assert!(ratchet_io::plan::read_cache(&dir, &state).is_none());
+    };
+    let checked = || -> Vec<String> {
+        ratchet_io::plan::read_cache(&dir, &state).expect("a fresh cache").hooks_checked.into_iter().collect()
+    };
+    let claude = ratchet_hook::Options { stamp: Some(expected.clone()), ..Default::default() };
+    let pre = |session: &str| {
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, session, "pnpm i"), &claude)
+    };
+
+    write_older_block(&binary);
+    leave_older_cache();
+    // A command of the new binary and another harness's hook both refresh
+    // the cache before Claude Code's first hook runs.
+    ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
+    assert!(checked().is_empty());
+    let codex = ratchet_hook::Options {
+        harness: ratchet_hook::Harness::Codex,
+        stamp: Some(expected.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "cx-up", "pnpm i"), &codex),
+        HookOutput::silent()
+    );
+    assert_eq!(checked(), ["codex"]);
+    assert!(!dir.join(ratchet_io::codex::HOOKS_PATH).exists(), "a harness without hooks is not given any");
+    assert!(!matchers().iter().any(|m| m == "PowerShell"), "another harness's hook leaves this file alone");
+
+    // Claude Code's first hook: the block is rewritten, and it says so once.
+    assert_eq!(
+        system_message(&pre("s-up")),
+        "ratchet: hooks updated for this version of ratchet (they apply from the next session)."
+    );
+    assert!(matchers().iter().any(|m| m == "PowerShell"), "{:?}", matchers());
+    assert_eq!(checked(), ["claude", "codex"]);
+    let written = std::fs::read(&settings_file).unwrap();
+    assert_eq!(pre("s-up"), HookOutput::silent());
+    assert_eq!(pre("s-next"), HookOutput::silent());
+    assert_eq!(std::fs::read(&settings_file).unwrap(), written);
+    // A command that loads the plan keeps what the hooks have checked.
+    ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
+    assert_eq!(checked(), ["claude", "codex"]);
+
+    // A block that names another binary is somebody else's: left alone.
+    write_older_block(Path::new("/opt/elsewhere/ratchet"));
+    let other = std::fs::read_to_string(&settings_file).unwrap();
+    leave_older_cache();
+    assert_eq!(pre("s-other"), HookOutput::silent());
+    assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), other);
+    assert_eq!(checked(), ["claude"]);
+
+    // Committed `--shared` hooks are never rewritten by a hook.
+    std::fs::remove_file(&settings_file).unwrap();
+    ratchet_io::settings::sync_shared_in(&dir, &plan).unwrap();
+    let shared_file = dir.join(".claude/settings.json");
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&shared_file).unwrap()).unwrap();
+    for groups in doc["hooks"].as_object_mut().unwrap().values_mut() {
+        groups.as_array_mut().unwrap().retain(|group| group["matcher"] != "PowerShell");
+    }
+    let shared_older = serde_json::to_string_pretty(&doc).unwrap();
+    std::fs::write(&shared_file, &shared_older).unwrap();
+    assert!(ratchet_io::settings::shared_differs(&dir, &plan).unwrap());
+    leave_older_cache();
+    assert_eq!(pre("s-shared"), HookOutput::silent());
+    assert_eq!(std::fs::read_to_string(&shared_file).unwrap(), shared_older);
+    assert!(!settings_file.exists());
+    assert!(ratchet_io::settings::shared_differs(&dir, &plan).unwrap(), "the comparison writes nothing");
+    ratchet_io::settings::sync_shared_in(&dir, &plan).unwrap();
+    assert!(!ratchet_io::settings::shared_differs(&dir, &plan).unwrap());
+}

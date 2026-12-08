@@ -273,6 +273,11 @@ pub trait HarnessAdapter: Sync {
     fn has_shared_hooks(&self, _root: &Path) -> bool {
         false
     }
+    /// Whether `sync_shared` would change the committed file: `None` when
+    /// this harness has no `--shared` mode. Writes nothing.
+    fn shared_hooks_differ(&self, _root: &Path, _plan: &Plan) -> Result<Option<bool>> {
+        Ok(None)
+    }
     /// Re-syncs hooks while preserving committed `--shared` mode when active:
     /// calls `sync_shared` if `has_shared_hooks(root)` is true, else `sync_in`.
     fn resync_preserving_mode(
@@ -405,6 +410,9 @@ impl HarnessAdapter for ClaudeAdapter {
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         settings::sync_shared_in(root, plan).map(Some)
     }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        settings::shared_differs(root, plan).map(Some)
+    }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         settings::has_shared_hooks(root)
     }
@@ -442,6 +450,9 @@ impl HarnessAdapter for AntigravityAdapter {
     }
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         antigravity::sync_shared(root, plan).map(Some)
+    }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        antigravity::shared_differs(root, plan).map(Some)
     }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         antigravity::has_shared_hooks(root)
@@ -484,6 +495,9 @@ impl HarnessAdapter for CodexAdapter {
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         codex::sync_shared(root, plan).map(Some)
     }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        codex::shared_differs(root, plan).map(Some)
+    }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         file_has_shared_hooks(&codex::hooks_path(root))
     }
@@ -522,6 +536,9 @@ impl HarnessAdapter for CursorAdapter {
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         cursor::sync_shared(root, plan).map(Some)
     }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        cursor::shared_differs(root, plan).map(Some)
+    }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         file_has_shared_hooks(&cursor::hooks_path(root))
     }
@@ -559,6 +576,9 @@ impl HarnessAdapter for GeminiAdapter {
     }
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         gemini::sync_shared(root, plan).map(Some)
+    }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        gemini::shared_differs(root, plan).map(Some)
     }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         file_has_shared_hooks(&gemini::hooks_path(root))
@@ -700,9 +720,39 @@ impl HarnessAdapter for WindsurfAdapter {
     fn sync_shared(&self, root: &Path, plan: &Plan) -> Result<Option<SyncReport>> {
         windsurf::sync_shared(root, plan).map(Some)
     }
+    fn shared_hooks_differ(&self, root: &Path, plan: &Plan) -> Result<Option<bool>> {
+        windsurf::shared_differs(root, plan).map(Some)
+    }
     fn has_shared_hooks(&self, root: &Path) -> bool {
         file_has_shared_hooks(&windsurf::hooks_path(root))
     }
+}
+
+/// Brings the local hooks of `adapter` up to date when another version of
+/// this binary wrote them: the stamp is `expected` (it covers the rules, not
+/// the binary), every handler names `bin`, and the block is still not what
+/// this version writes. Committed `--shared` hooks, a file with another
+/// stamp and handlers that name another binary are left as they are. True
+/// when the file changed; a failure changes nothing and is not an error.
+pub fn refresh_local_hooks(
+    adapter: &dyn HarnessAdapter,
+    root: &Path,
+    plan: &Plan,
+    bin: &Path,
+    state_dir: &Path,
+    expected: &str,
+) -> bool {
+    if adapter.has_shared_hooks(root) || adapter.stamp(root).ok().flatten().as_deref() != Some(expected) {
+        return false;
+    }
+    let installed = adapter.installed_binaries(root);
+    let same_binary = |command: &String| {
+        let path = Path::new(command);
+        path == bin || matches!((path.canonicalize(), bin.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    !installed.is_empty()
+        && installed.iter().all(same_binary)
+        && adapter.sync_in(root, plan, bin, state_dir).is_ok_and(|report| report.changed)
 }
 
 /// Convenience helper: full path to `id`'s hooks file under `root`.

@@ -163,7 +163,9 @@ fn apply_doctor_fixes(
                 continue;
             }
             if is_shared {
-                if adapter.stamp(root).ok().flatten().as_deref() != Some(expected.as_str()) {
+                if adapter.stamp(root).ok().flatten().as_deref() != Some(expected.as_str())
+                    || matches!(adapter.shared_hooks_differ(root, plan), Ok(Some(true)))
+                {
                     shared_sync_targets.insert(id);
                 }
                 continue;
@@ -173,6 +175,8 @@ fn apply_doctor_fixes(
                 || bin_stale(&cmds);
             if needs_sync {
                 sync_targets.insert(id);
+            } else if harness::refresh_local_hooks(adapter, root, plan, binary, state_dir, &expected) {
+                fixes_applied.push(format!("updated {} hooks for this version of ratchet", id.as_str()));
             }
         }
         if !sync_targets.is_empty() && sync_now(root, plan, &sync_targets, None, true).is_ok() {
@@ -241,6 +245,16 @@ fn check_plan_and_harnesses(
                 Ok(Some(s)) if *s == expected => {
                     if is_shared {
                         report.record("ok", format!("{prefix} in sync (shared, stamp {s}, {hooks_file_label})"));
+                        // Same rules, but not the block this version writes:
+                        // a teammate's hooks lack whatever was added since.
+                        if matches!(adapter.shared_hooks_differ(root, plan), Ok(Some(true))) {
+                            report.record(
+                                "warn",
+                                format!(
+                                    "{prefix} in {hooks_file_label} were written by another version of ratchet; run `ratchet sync --shared` and commit the result"
+                                ),
+                            );
+                        }
                     } else if id == HarnessId::Claude {
                         report.record("ok", format!("hooks block in sync (stamp {s})"));
                     } else {
