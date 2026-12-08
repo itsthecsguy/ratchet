@@ -210,7 +210,7 @@ A flag in the required command is part of the family: `require: go test -race` i
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.2.0
+      rev: v0.2.1
       hooks:
         - id: ratchet-check
           args: [--staged]

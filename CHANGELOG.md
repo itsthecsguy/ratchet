@@ -4,6 +4,40 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+A hardening release, from an audit of the hook, the CLI and the release pipeline. No new rule kinds and no new lint codes. Upgrade when you can: several of the fixes below are for cases where a rule did not apply.
+
+### Security
+- **A long command line is read in full, or handled as one that could not be read.** Each command on a line carried a copy of the variable assignments made before it, so a line of many assignments and many commands cost the hook their product: 63 KB could take it past its 100 ms deadline, and a hook that reaches its deadline lets the call through. The copies now come out of a fixed allowance. The same line is read in 6 ms (it took 111 ms), and a line that spends the allowance, or makes more than 64 assignments, is *opaque* from that point: what was read is still matched, and `on_opaque` decides the rest.
+- **`on_opaque: deny` also covers a call the hook cannot finish.** With that key on any rule, a `PreToolUse` that reaches its deadline, or whose payload is too large to read, is denied. It was allowed. Without the key nothing changes: a call that cannot be checked is let through and recorded, as documented. `fail_closed: true` behaves as before.
+- **A rule `pattern:` that lint accepted is a pattern the hook loads.** Lint compiled a pattern with a larger size limit than the hook, so a pattern such as `sk-\w{24}` passed `ratchet lint` and was then dropped by the hook: its rule never fired. Both now compile it in one place (`ratchet_core::pattern`). A pattern written in ASCII is matched with ASCII classes on ASCII text, where the answer is the same and the compiled form is a fraction of the size, so `sk-\w{24}` loads and blocks. A pattern that still cannot fit in 1 MiB is `E001`, and the message says so.
+- **A command behind more launchers is read**: `strace`, `ltrace`, `flock`, `taskset`, `chrt`, `chroot`, `nsenter`, `unshare`, `systemd-run`, `pkexec`, `fakeroot`, `unbuffer`, `busybox`, `toybox`, `coproc`, `runuser -u`, and the script of `trap`, `parallel`, `su -c`, `runuser -c`, `script -c` and `flock -c`. `deny: npm *` did not see `flock x npm install`. The human-only guard, which stops an agent from running `ratchet off`, `approve`, `demote`, `wrong` or `uninstall`, also reads the words of a package runner (`npx`, `pnpm exec`, `yarn`, `bunx`, `npm exec`, `corepack`). The list is finite and [SECURITY.md](SECURITY.md) says what is outside it.
+- **Ratchet does not read or write through a symbolic link that leaves the repository.** A cloned repository can carry a link where Ratchet expects a file of its own: a harness's hooks file, `.ratchet/`, a guidance directory, the lint baseline. `ratchet sync`, `lint --fix`, `baseline` and `ci init` followed it. They now refuse, naming the link, and such a guidance directory is not read. A link to another file of the same repository is followed as before. Temporary files are created, never opened, so a name that is already taken is not written through.
+- **`ratchet check --ci` holds a branch cut before the rules to the rules of the base.** When the merge-base had no rules, they were read at the head, so a pull request from an old enough branch brought its own. They are now read at the tip of the base (for GitLab, the target branch), and at the head only for the first rules of a repository. A workflow that checks out GitHub's default merge ref was not affected.
+- **A report cannot write to your terminal or to the CI runner.** Text output shows control characters (`\u001b`) where it used to send them, so a file name or a quoted line cannot move the cursor or rewrite a line. In GitHub Actions the text reports of `lint`, `test` and `check` are printed with workflow commands stopped (`::stop-commands::` and a token drawn for each run), so a quoted line cannot add an annotation or a mask; `--format github` does this wherever it runs, and its own annotations stand outside. Notes on stderr are written so that the runner reads no command in them. `--json` and `--format sarif` are unchanged.
+- **`.ratchet/checks.yaml` with deeply nested flow collections is refused early.** More than 128 levels of `[` or `{` cost the YAML scanner time that grows with the square of the depth, on every hook that had to compile the plan. It is an error before the scanner runs.
+- **`ratchet update` downloads into a directory only you can enter**, created new with mode 0700. It used a name in the shared temporary directory that another user of the machine could work out and make first.
+- **`serde_json` 1.0.157**, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
+### Fixed
+- **A hook with many `pattern:` rules was slow enough to reach its deadline.** With 20 pattern rules that have no literal text to prefilter on, a `PreToolUse` took 89 ms; it takes 1.7 ms. Recomputing the hook stamp after `ratchet wrong` cost 250 ms on that plan and is no longer measurable.
+- **The watchdog could keep a hook alive.** At the deadline it loaded the plan to learn whether a rule is `fail_closed`, with no limit of its own. It now gives that four deadlines and then exits.
+
+### Changed
+- **The release pipeline.** Every action in the workflows is pinned to a commit, and Dependabot keeps the pins and the crates current. CI and release builds use `--locked`, and the release build uses no cache. A release starts only for a tag whose commit is on `main` and passed every `Test` job (`scripts/release-preflight.sh`). Release archives carry a build provenance attestation: `gh attestation verify <archive> --repo itsthecsguy/ratchet`. A weekly job runs `cargo audit`. The workflow `ratchet ci init` writes pins `actions/checkout` to a commit.
+- **The declared Rust version is 1.85.** It said 1.82, and the locked dependencies need 1.85, so `cargo install --locked` already failed below it. CI now builds with the declared version.
+- **SECURITY.md says what Ratchet protects and what it does not**: rules are code, the agent runs as you, what cannot be read is allowed unless you say otherwise, and CI is the backstop.
+- **Hook latency is unchanged.** On a copy of `examples/ts-service`, 400 `ratchet hook PreToolUse` processes per series, run in turn with 0.2.0: an allowed command 1.25 ms before and 1.27 ms after at the median, a denied one 2.83 ms and 2.84 ms.
+
+### Upgrading
+- `ratchet lint` can report `E001` for a `pattern:` that no hook was able to load. The rule was not being enforced; shorten the repetition or use an explicit class.
+- In GitHub Actions, the text output of `lint`, `test` and `check` has a `::stop-commands::` line before the report and a token line after it. A step that reads that text should read `--json`.
+- If a harness's hooks file, `.ratchet/` or a guidance directory is a link to somewhere outside the repository, `ratchet sync` now stops and names it. Replace the link with a file or a directory of the repository.
+- A rule with `on_opaque: deny` now also denies a call the hook could not finish checking. That is what the key asks for, and on a machine slow enough to reach the hook deadline it shows up as a deny where there was none.
+- A `when: run` rule now also reads the command inside `trap '...' EXIT`, `flock`, `parallel`, `strace`, `systemd-run` and the other launchers listed in the guide. A `deny: rm -rf *` rule, for example, now denies `trap 'rm -rf "$tmp"' EXIT`, which it let through before. If the rule did not mean that form, narrow its `deny:` pattern.
+- `ratchet check --ci --base <rev>`: give the base branch or its tip. Rules that the base adopted after the branch was cut are found there.
+
 ## [0.2.0] - 2026-12-07
 
 The typechecker release: `ratchet lint` was measured against 80 public repositories with agent guidance files, most of what it got wrong there is fixed, and it gained what a team needs to turn it on for a repository that already has warnings.
