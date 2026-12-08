@@ -548,7 +548,8 @@ pub(super) fn illustrative(line: &str, at: usize) -> bool {
 /// Without that anchor the token is a path of some other project, an
 /// import specifier (`next/image`), a MIME type, a branch (`origin/main`)
 /// or an example, and lint stays quiet.
-fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Diagnostic> {
+fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagnostic> {
+    let facts = cached.inner;
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
     if lead.iter().any(|p| GENERATED_DIRS.contains(p)) {
@@ -590,7 +591,7 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
     if file.tree_names.contains(leaf) {
         return None;
     }
-    let siblings = facts.list_dir(root, &prefix);
+    let siblings = cached.list_dir(root, &prefix);
     // `tools/list`, `docs/my-branch`, `core/devalue` (a module without
     // its extension), `packages/x/native` (where a build puts its output):
     // a name with a slash is a path only when it says so, with a file
@@ -609,14 +610,14 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
     // of a neighbouring skill, written the way that skill writes it.
     if let Some(parent) = join_rel(own, "..") {
         let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
-        if facts.list_dir(root, &parent).iter().any(neighbour) {
+        if cached.list_dir(root, &parent).iter().any(neighbour) {
             return None;
         }
     }
     // A directory pattern of `.gitignore` (`.kb/workspace/`) matches a path
     // that is not on disk only when the path is asked about with its slash.
     let as_written = |p: String| if token.ends_with('/') { format!("{p}/") } else { p };
-    if join_rel(base, token).is_some_and(|p| facts.is_ignored(root, &as_written(p))) {
+    if join_rel(base, token).is_some_and(|p| cached.is_ignored(root, &as_written(p))) {
         return None;
     }
     // A skill's working files (`assets/manifest.json`, which its script
@@ -1370,7 +1371,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                 }
                 if !illustrative(&line.text, at.saturating_sub(1)) {
                     for (tok_offset, token) in command_script_paths(span) {
-                        if let Some(mut d) = stale_path(file, facts, token) {
+                        if let Some(mut d) = stale_path(file, cached, token) {
                             d.line = line.line;
                             d.col = col_at(&line.text, at + tok_offset);
                             out.push(d);
@@ -1382,7 +1383,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                 if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
                     source_files.push((at..at + span.len(), token, resolved));
                 } else if !illustrative(&line.text, at.saturating_sub(1)) {
-                    if let Some(mut d) = stale_path(file, facts, token) {
+                    if let Some(mut d) = stale_path(file, cached, token) {
                         d.line = pos.line;
                         d.col = pos.col;
                         out.push(d);
@@ -1500,7 +1501,8 @@ const INCLUDE_EXTENSIONS: &[&str] = &[
     "md", "mdx", "mdc", "txt", "json", "yaml", "yml", "toml", "sh", "ts", "tsx", "js", "jsx", "py", "rs", "go", "java",
 ];
 
-fn link_target_exists(file: &LintFile, facts: &dyn RepoFacts, target: &str) -> bool {
+fn link_target_exists(file: &LintFile, cached: &Cached<'_>, target: &str) -> bool {
+    let facts = cached.inner;
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return true;
     };
@@ -1518,10 +1520,10 @@ fn link_target_exists(file: &LintFile, facts: &dyn RepoFacts, target: &str) -> b
     if candidates.iter().any(|joined| facts.path_exists(root, joined)) {
         return true;
     }
-    candidates.iter().any(|joined| facts.is_ignored(root, joined))
+    candidates.iter().any(|joined| cached.is_ignored(root, joined))
 }
 
-fn broken_link_hint(root: &Path, own_dir: &str, rel: &str, path_part: &str, facts: &dyn RepoFacts) -> Option<String> {
+fn broken_link_hint(root: &Path, own_dir: &str, rel: &str, path_part: &str, facts: &Cached<'_>) -> Option<String> {
     if let Some((dir, leaf)) = path_part.rsplit_once('/') {
         if let Some(joined_dir) = join_rel(own_dir, dir) {
             let siblings = facts.list_dir(root, &joined_dir);
@@ -1574,10 +1576,10 @@ pub fn check_broken_links_and_includes(file: &LintFile, facts: &dyn RepoFacts) -
             Visible::FenceOpen(_, _) => None,
         })
         .collect();
-    check_broken_links_with_prose(file, &prose_lines, facts)
+    check_broken_links_with_prose(file, &prose_lines, &Cached::new(facts))
 }
 
-pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &dyn RepoFacts) -> Vec<Diagnostic> {
+pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &Cached<'_>) -> Vec<Diagnostic> {
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };

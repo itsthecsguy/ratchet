@@ -525,7 +525,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
     diagnostics.extend(w102_diags);
     diagnostics.extend(stale_references_with_prose(file, &prose_lines, cached));
-    diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached.inner));
+    diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached));
 
     let stances = if multi_file {
         extract_toolchain_stances_from_prose(&file.file.path, &prose_lines, true)

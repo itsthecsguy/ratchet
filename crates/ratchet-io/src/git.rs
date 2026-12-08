@@ -1067,6 +1067,23 @@ pub fn is_ignored(root: &Path, path: &str, deadline: Instant) -> Result<bool> {
     }
 }
 
+/// The paths among `paths` that git ignores, asked with one `git
+/// check-ignore`. A directory that is not on disk matches a directory
+/// pattern (`build/`) only when it is written with its trailing slash.
+pub fn ignored_among(root: &Path, paths: &[String], deadline: Instant) -> Result<std::collections::BTreeSet<String>> {
+    if paths.is_empty() {
+        return Ok(std::collections::BTreeSet::new());
+    }
+    // `-z` is only for `--stdin`; a path git has to quote comes back quoted.
+    let mut args = vec!["check-ignore", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = run(root, &args, deadline)?;
+    match out.code {
+        Some(0) | Some(1) => Ok(out.stdout.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(decode_path).collect()),
+        code => bail!("git check-ignore: exit {code:?}"),
+    }
+}
+
 const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
 
 /// Decodes a path as git prints it: plain, or a C-style quoted string.
@@ -1358,6 +1375,23 @@ mod tests {
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn ignored_among_answers_for_each_path_in_one_call() {
+        let root = temp_dir("ignored-among");
+        git(&root, &["init", "-q"]);
+        write(&root, ".gitignore", "build/\n*.log\n");
+        write(&root, "src/a.rs", "");
+        let paths: Vec<String> =
+            ["build/", "build/x/y.txt", "build", "src/", "src/a.rs", "src/gone.rs", "a.log"].iter().map(|p| p.to_string()).collect();
+        let ignored = ignored_among(&root, &paths, far()).unwrap();
+        // `build` without its slash is not on disk, so git cannot tell it
+        // is a directory: the caller writes the slash.
+        assert_eq!(ignored.into_iter().collect::<Vec<_>>(), ["a.log", "build/", "build/x/y.txt"]);
+        assert!(ignored_among(&root, &[], far()).unwrap().is_empty());
+        assert!(is_ignored(&root, "a.log", far()).unwrap());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     const SAMPLE: &str = "diff --git a/b.bin b/b.bin

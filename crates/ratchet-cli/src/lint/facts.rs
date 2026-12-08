@@ -68,6 +68,11 @@ pub trait RepoFacts: Sync {
     fn is_ignored(&self, _root: &Path, _rel: &str) -> bool {
         false
     }
+    /// `is_ignored` for several paths at once, in their order. One child
+    /// process on disk, however many paths.
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Vec<bool> {
+        rels.iter().map(|rel| self.is_ignored(root, rel)).collect()
+    }
     /// Does some directory of the repository hold this relative path? A
     /// guidance file sometimes writes a path relative to a directory it
     /// has just named ("the plugin's `assets/logo.png`"); such a path
@@ -347,6 +352,18 @@ impl RepoFacts for DiskFacts {
         ratchet_io::git::is_ignored(root, rel, deadline).unwrap_or(true)
     }
 
+    fn ignored_among(&self, root: &Path, rels: &[String]) -> Vec<bool> {
+        if root.join(".git").symlink_metadata().is_err() {
+            return vec![false; rels.len()];
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        match ratchet_io::git::ignored_among(root, rels, deadline) {
+            Ok(ignored) => rels.iter().map(|rel| ignored.contains(rel)).collect(),
+            // Quiet when in doubt, as in `is_ignored`.
+            Err(_) => vec![true; rels.len()],
+        }
+    }
+
     fn exists_somewhere(&self, root: &Path, rel: &str) -> bool {
         if under_root(root, rel).is_none() {
             return true;
@@ -556,6 +573,8 @@ pub fn parse_make_targets(text: &str) -> Option<BTreeSet<String>> {
 
 type PackageInfo = (Option<BTreeSet<String>>, BTreeSet<String>);
 type EnvExampleInfo = (String, BTreeSet<String>);
+/// Directory listings by `(root, repo-relative directory)`.
+type DirCache = BTreeMap<(PathBuf, String), Arc<Vec<String>>>;
 type SourceFileCache = BTreeMap<(PathBuf, String), Option<Arc<String>>>;
 
 /// Cached file index for one repository (used by W108).
@@ -589,6 +608,8 @@ pub(super) struct Cached<'a> {
     repo_files: Mutex<BTreeMap<PathBuf, Option<Arc<RepoFileIndex>>>>,
     source_files: Mutex<SourceFileCache>,
     env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
+    ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
+    dirs: Mutex<DirCache>,
 }
 
 impl<'a> Cached<'a> {
@@ -603,7 +624,45 @@ impl<'a> Cached<'a> {
             repo_files: Mutex::default(),
             source_files: Mutex::default(),
             env_examples: Mutex::default(),
+            ignored: Mutex::default(),
+            dirs: Mutex::default(),
         }
+    }
+
+    /// `RepoFacts::is_ignored`, remembered, and asked together with every
+    /// directory above the path: a file that names a hundred paths under
+    /// one ignored directory costs one `git check-ignore`, not a hundred.
+    pub(super) fn is_ignored(&self, root: &Path, rel: &str) -> bool {
+        let trimmed = rel.trim_end_matches('/');
+        let mut asks: Vec<String> = trimmed.match_indices('/').map(|(at, _)| format!("{}/", &trimmed[..at])).collect();
+        asks.push(rel.to_owned());
+        let key = |ask: &String| (root.to_path_buf(), ask.clone());
+        {
+            let memo = self.ignored.lock().unwrap();
+            let known: Vec<Option<bool>> = asks.iter().map(|ask| memo.get(&key(ask)).copied()).collect();
+            if known.contains(&Some(true)) {
+                return true;
+            }
+            if known.iter().all(Option::is_some) {
+                return false;
+            }
+        }
+        let answers = self.inner.ignored_among(root, &asks);
+        let mut memo = self.ignored.lock().unwrap();
+        for (ask, answer) in asks.iter().zip(&answers) {
+            memo.insert(key(ask), *answer);
+        }
+        answers.contains(&true)
+    }
+
+    /// `RepoFacts::list_dir`, remembered.
+    pub(super) fn list_dir(&self, root: &Path, rel: &str) -> Arc<Vec<String>> {
+        let key = (root.to_path_buf(), rel.to_owned());
+        if let Some(hit) = self.dirs.lock().unwrap().get(&key) {
+            return hit.clone();
+        }
+        let listed = Arc::new(self.inner.list_dir(root, rel));
+        self.dirs.lock().unwrap().entry(key).or_insert(listed).clone()
     }
 
     pub(super) fn repo_files(&self, root: &Path) -> Option<Arc<RepoFileIndex>> {
