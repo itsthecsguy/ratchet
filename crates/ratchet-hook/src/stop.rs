@@ -17,6 +17,11 @@ use serde_json::Value;
 use crate::cmd_runner::evaluate_artifact_commands;
 use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output, Ctx};
 
+/// Key an adapter sets to `true` on the translated `tool_response` when the
+/// harness reported neither an error nor an exit status for a shell call.
+/// `record_evidence` then lets the output decide instead of assuming a pass.
+pub(crate) const EXIT_STATUS_UNKNOWN: &str = "ratchet_exit_status_unknown";
+
 /// Source of a `PostToolUse` response payload.
 pub(crate) enum PostResponse<'a> {
     /// Claude path: unparsed `RawValue` JSON slice (deserialized lazily).
@@ -131,8 +136,15 @@ pub(crate) fn record_evidence(
     // About to spawn git: arm the deferred watchdog now.
     arm_watchdog_if_needed(ctx.arm_watchdog(), event, ctx.harness, ctx.started());
 
+    // No exit status came with this call (see `EXIT_STATUS_UNKNOWN`): the
+    // output is all there is, so it is read as for a masked run.
+    let exit_unknown = !failure
+        && matches!(&response, PostResponse::Value(Some(val))
+            if val.get(EXIT_STATUS_UNKNOWN).and_then(Value::as_bool) == Some(true));
+
     let needs_streams = !failure
-        && (primary_run.masked
+        && (exit_unknown
+            || primary_run.masked
             || ctx.plan.rules_of(Kind::Freshness).any(|r| {
                 r.freshness()
                     .and_then(|spec| freshness::classify_test_run(&commands, &spec.commands))
@@ -151,7 +163,13 @@ pub(crate) fn record_evidence(
             }
             PostResponse::Value(Some(val)) => {
                 let interrupted = val.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
-                let out = val.get("stdout").and_then(Value::as_str).unwrap_or("").to_owned();
+                // A harness without an exit status may name its text `output`.
+                let out = val
+                    .get("stdout")
+                    .and_then(Value::as_str)
+                    .or_else(|| val.get("output").and_then(Value::as_str).filter(|_| exit_unknown))
+                    .unwrap_or("")
+                    .to_owned();
                 let err = val.get("stderr").and_then(Value::as_str).unwrap_or("").to_owned();
                 (!interrupted, out, err)
             }
@@ -176,9 +194,12 @@ pub(crate) fn record_evidence(
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
-    if let Some(evidence) =
+    let evidence = if exit_unknown {
+        freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    } else {
         freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
-    {
+    };
+    if let Some(evidence) = evidence {
         state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
     }
     Ok(HookOutput::silent())
