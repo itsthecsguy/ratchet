@@ -734,6 +734,13 @@ mod tests {
         fn read_source_file(&self, _root: &Path, rel: &str) -> Option<String> {
             self.contents.get(rel).cloned()
         }
+        fn named_in_code(&self, _root: &Path, dir: &str, needles: &[String]) -> bool {
+            let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+            self.contents
+                .iter()
+                .filter(|(rel, _)| rel.starts_with(&prefix) && !rel.ends_with(".md"))
+                .any(|(_, text)| needles.iter().any(|needle| text.contains(needle.as_str())))
+        }
         fn env_example_vars(&self, _root: &Path) -> Option<(String, BTreeSet<String>)> {
             let mut primary: Option<String> = None;
             let mut vars = BTreeSet::new();
@@ -1668,6 +1675,34 @@ mod tests {
         assert_eq!(w107[0].file, "CLAUDE.md");
         assert!(w107[0].message.contains("AGENTS.md:3"), "{}", w107[0].message);
         assert!(report.summary.always_loaded_tokens > 40);
+
+        // A CLAUDE.md kept as a copy of AGENTS.md is one finding for the
+        // pair, not one for every paragraph, and says how to stop copying.
+        let second = "Every migration is append-only once it has shipped, so add a new numbered file instead of editing an old one.";
+        let third = "Run the whole test suite before you say the work is finished, and paste the failing output when it is not green.";
+        let body = format!("# API\n\n{para}\n\n{second}\n\n{third}\n");
+        let report = run_lint(&input(vec![in_repo("AGENTS.md", &body), in_repo("CLAUDE.md", &body), in_repo("GEMINI.md", &body)]));
+        let w107: Vec<(&str, &str, Option<&str>)> = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == Code::W107)
+            .map(|d| (d.file.as_str(), d.message.as_str(), d.hint.as_deref()))
+            .collect();
+        assert_eq!(
+            w107,
+            [
+                (
+                    "CLAUDE.md",
+                    "3 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:3)",
+                    Some("keep them in AGENTS.md and put the line `@AGENTS.md` in CLAUDE.md, so the two cannot drift apart"),
+                ),
+                (
+                    "GEMINI.md",
+                    "3 instruction paragraphs repeat AGENTS.md (the first is at AGENTS.md:3)",
+                    Some("keep these instructions in one file and refer to it from the other; copies drift apart"),
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -2479,6 +2514,31 @@ after: src/**
         // Prohibition guard on stale symbol.
         let msgs = stale("CLAUDE.md", "Never call `missingHelper()` in `src/core/devalue.ts`.", &facts);
         assert_eq!(msgs, none());
+
+        // The file first, then a verb of definition, a colon or a bracket.
+        for claim in [
+            "`src/core/devalue.ts` exports `missingHelper`.",
+            "`src/core/devalue.ts` defines the helper `missingHelper()` and `parseValue()`.",
+            "- `src/core/devalue.ts`: `parseValue`, `missingHelper`",
+            "`src/core/devalue.ts` (`missingHelper`)",
+            "`missingHelper()` is defined in the file `src/core/devalue.ts`.",
+        ] {
+            let msgs = stale("CLAUDE.md", claim, &facts);
+            assert_eq!(msgs, ["symbol `missingHelper` not found in `src/core/devalue.ts`"], "{claim}");
+        }
+        // A file and a symbol on one line are not a claim that one is in the
+        // other (seen in public guidance files: a paragraph that names a
+        // test file at its end had every earlier symbol reported).
+        for prose in [
+            "`missingHelper()` answers 401 for visitors. The fix is covered by `src/core/devalue.ts`.",
+            "Loaded through `src/core/devalue.ts` by `Bootstrap::missingHelper()`.",
+            "`src/core/devalue.ts` is rendered inside `MissingLayout`.",
+            "Check `src/core/devalue.ts` for `missingHelper`.",
+            "`missingHelper(arg)` — values sharing tags, capped by the setting in `src/core/devalue.ts`.",
+            "`missingHelper()` 。详见 `src/core/devalue.ts`",
+        ] {
+            assert_eq!(stale("CLAUDE.md", prose, &facts), none(), "{prose}");
+        }
 
         // Stale env var vs valid & standard env vars.
         let msgs = stale(

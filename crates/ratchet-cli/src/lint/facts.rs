@@ -88,6 +88,13 @@ pub trait RepoFacts: Sync {
     fn read_source_file(&self, _root: &Path, _rel: &str) -> Option<String> {
         None
     }
+    /// Does a file under `dir` that is not prose (a script, a config, a
+    /// test) contain one of `needles`? A skill names the files its own
+    /// scripts write at run time; those are absent from a clean checkout
+    /// without being stale. Too many files to read counts as yes.
+    fn named_in_code(&self, _root: &Path, _dir: &str, _needles: &[String]) -> bool {
+        false
+    }
     /// Environment variable names declared in `.env.example`, `.env.sample`,
     /// or `.env.template` at `root`, paired with the primary template name.
     /// `None` when none of those template files exist.
@@ -130,6 +137,11 @@ pub(super) const REPO_INDEX_SKIP_DIRS: [&str; 17] = [
 
 /// Directories a repository walk never enters.
 const WALK_SKIP_DIRS: [&str; 3] = ["node_modules", "target", ".git"];
+/// Files read, at most, to see whether a skill's own code names a path.
+const MAX_CODE_SEARCH_FILES: usize = 400;
+/// Extensions of prose: a path named there is a reference like the one
+/// being checked, not evidence that some code writes the file.
+const PROSE_EXTENSIONS: [&str; 6] = ["md", "mdx", "mdc", "markdown", "rst", "txt"];
 /// Directories pruned when scanning workspace `package.json` files (non-workspace
 /// test fixtures, examples, build outputs). Note: `docs` is intentionally NOT
 /// pruned because monorepos often have workspace apps like `apps/docs/package.json`.
@@ -388,6 +400,40 @@ impl RepoFacts for DiskFacts {
             return None;
         }
         std::fs::read_to_string(path).ok()
+    }
+
+    fn named_in_code(&self, root: &Path, dir: &str, needles: &[String]) -> bool {
+        let Some(start) = under_root(root, dir) else { return true };
+        let mut stack = vec![start];
+        let mut read = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if kind.is_dir() {
+                    if !WALK_SKIP_DIRS.contains(&name.as_ref()) {
+                        stack.push(entry.path());
+                    }
+                    continue;
+                }
+                let prose = name.rsplit_once('.').is_some_and(|(_, ext)| PROSE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()));
+                if !kind.is_file() || prose || entry.metadata().is_ok_and(|m| m.len() > MAX_SYMBOL_FILE_BYTES) {
+                    continue;
+                }
+                read += 1;
+                if read > MAX_CODE_SEARCH_FILES {
+                    return true;
+                }
+                // A file that is not UTF-8 (an image, an archive) names nothing.
+                let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+                if needles.iter().any(|needle| text.contains(needle.as_str())) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn env_example_vars(&self, root: &Path) -> Option<(String, BTreeSet<String>)> {

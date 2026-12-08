@@ -1335,4 +1335,58 @@ mod tests {
             );
         }
     }
+
+    /// Sentences from public guidance files that `ratchet lint --fix --rules`
+    /// turned into a rule the sentence does not ask for, each next to a
+    /// sentence the template is for.
+    #[test]
+    fn rules_proposed_from_public_guidance_say_what_the_sentence_says() {
+        fn ids(text: &str, tc: &Toolchain) -> Vec<String> {
+            propose(&[sentence(1, text)], tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
+        }
+        let none: Vec<String> = Vec::new();
+        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, language, migration_dirs: vec![] };
+        let yarn = Toolchain { package_manager: Some("yarn".into()), lockfile: Some("yarn.lock".into()), ..bare(Language::Node) };
+
+        // What is removed is the assertions, not the tests.
+        assert_eq!(ids("NEVER weaken or remove assertions to make tests pass", &bare(Language::Java)), none);
+        assert_eq!(ids("Never remove or skip failing tests.", &bare(Language::Java)), ["no-skipped-tests"]);
+
+        // One registry command of a manager is not the manager.
+        let p = propose(&[sentence(1, "Do not run `npm publish` or push `v*` tags.")], &yarn);
+        assert_eq!(p.proposals.len(), 1, "{:?}", p.proposals);
+        assert_eq!(p.proposals[0].rule.id, "no-npm-publish");
+        let RuleSpec::Action(spec) = &p.proposals[0].rule.spec else { panic!("not an action rule") };
+        assert_eq!((spec.matcher.program.as_slice(), spec.matcher.subcommand.as_slice()), (&["npm".to_string()][..], &["publish".to_string()][..]));
+        assert_eq!(ids("Always use yarn, never npm.", &yarn), ["yarn-only", "no-second-lockfile"]);
+        assert_eq!(ids("Never run `npm install`; this repo uses yarn.", &yarn), ["yarn-only", "no-second-lockfile"]);
+
+        // The lock file of a running process.
+        assert_eq!(ids("Do not delete lock files while inherited delivery handles are open.", &bare(Language::Python)), none);
+        assert_eq!(ids("Never edit the lock files your package manager writes.", &bare(Language::Python)), ["no-lockfile-edits"]);
+        assert_eq!(ids("Never edit lock files by hand.", &yarn), ["no-lockfile-edits"]);
+        assert_eq!(ids("Never edit the lockfile by hand.", &bare(Language::Python)), ["no-lockfile-edits"]);
+
+        // "disabled" and "hook" far apart in one long sentence.
+        let long = "Two tools ship here (writes ship disabled, defaults v56): the editor preview answers anyone, \
+                    and you must re-read every row after a write because the `save_post` hook runs later.";
+        assert_eq!(ids(long, &bare(Language::Node)), none);
+        assert_eq!(ids("Never skip the pre-commit hooks.", &bare(Language::Node))[0], "no-verify");
+
+        // Ignoring what a tool reports is not a suppression comment.
+        assert_eq!(ids("NEVER ignore HIGH or CRITICAL risk warnings from impact analysis.", &bare(Language::Rust)), none);
+        assert_eq!(ids("Use checked conversions; never suppress warnings to retain the cast.", &bare(Language::Rust)), ["no-new-suppressions"]);
+        assert_eq!(ids("Never disable clippy lints to get a build through.", &bare(Language::Rust)), ["no-new-suppressions"]);
+
+        // Two words in backticks after "never" are a command when the
+        // program is a known one or a flag follows.
+        assert_eq!(ids("Never `lat msec` — write **latency**, and put **msec** in `()`.", &bare(Language::Python)), none);
+        assert_eq!(ids("Never `git stash drop`.", &bare(Language::Python)), ["no-git-stash-drop"]);
+        assert_eq!(ids("Never `mytool sync --all`.", &bare(Language::Python)), ["no-mytool-sync-all"]);
+
+        // Flags are matched one at a time, so two of them are two rules.
+        let p = propose(&[sentence(1, "Do not call `claude -p --resume` yourself.")], &bare(Language::Python));
+        assert!(p.proposals.is_empty(), "{:?}", p.proposals);
+        assert!(p.left_as_prose[0].reason.contains("several flags"), "{:?}", p.left_as_prose);
+    }
 }

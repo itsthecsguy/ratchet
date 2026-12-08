@@ -32,6 +32,18 @@ cargo build --release
 bash scripts/e2e.sh target/release/ratchet
 ```
 
+## Precision corpus
+
+`tests/corpus/manifest.tsv` pins 80 public repositories that have agent guidance files, and `tests/corpus/snapshot.tsv` records how many diagnostics of each code `ratchet lint .` reports in each. The repositories are fetched into a cache and never committed; `cargo test` does not use them and needs no network.
+
+```sh
+bash scripts/corpus.sh fetch                          # once: clone each repository at its pinned commit
+bash scripts/corpus.sh check target/release/ratchet   # fail when a count differs from the snapshot
+bash scripts/corpus.sh update target/release/ratchet  # rewrite the snapshot
+```
+
+Run `check` after a change to a lint check or to the rules lint proposes. A changed count is not a failure in itself: read the output in `~/.cache/ratchet-corpus/results/`, decide whether each new or lost finding is right, and run `update`. A false positive found this way gets a test built from the sentence that caused it (see `crates/ratchet-cli/tests/v020_precision.rs`).
+
 ## Guidelines
 
 - Keep changes focused, deterministic (`BTreeMap`/`BTreeSet`), and warning-free.

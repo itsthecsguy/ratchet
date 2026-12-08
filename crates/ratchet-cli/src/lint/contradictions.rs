@@ -606,13 +606,16 @@ fn is_skill_sibling_agents(a: &str, b: &str) -> bool {
 
 /// W107: exact duplicate instruction paragraphs across guidance files where at
 /// least one file is always-loaded, or a skill's `SKILL.md` duplicates its own
-/// sibling `AGENTS.md`.
+/// sibling `AGENTS.md`. One diagnostic for each pair of files, at the first
+/// paragraph they share: a `CLAUDE.md` kept as a copy of `AGENTS.md` is one
+/// finding, not one for every paragraph.
 pub(super) fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTreeMap<usize, &[(u32, String)]>) -> Vec<Diagnostic> {
     if group.files.len() < 2 {
         return Vec::new();
     }
     let mut seen: BTreeMap<&str, Vec<(&str, u32)>> = BTreeMap::new();
-    let mut out = Vec::new();
+    // (file, the file it repeats) -> (line here, line there, paragraphs).
+    let mut pairs: BTreeMap<(&str, &str), (u32, u32, usize)> = BTreeMap::new();
     for lf in &group.files {
         if lf.rel.as_deref().is_some_and(is_specimen) {
             continue;
@@ -626,16 +629,27 @@ pub(super) fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTree
                 other_file != cur_path
                     && (cur_always || is_always_loaded(other_file) || is_skill_sibling_agents(cur_path, other_file))
             }) {
-                out.push(Diagnostic::new(
-                    Code::W107,
-                    cur_path,
-                    Pos::new(*line, 1),
-                    format!("duplicate instruction paragraph (also in {other_file}:{other_line})"),
-                ));
+                pairs.entry((cur_path, other_file)).or_insert((*line, other_line, 0)).2 += 1;
             }
             entry.push((cur_path, *line));
         }
     }
-    out
+    pairs
+        .into_iter()
+        .map(|((cur_path, other_file), (line, other_line, count))| {
+            let message = if count == 1 {
+                format!("duplicate instruction paragraph (also in {other_file}:{other_line})")
+            } else {
+                format!("{count} instruction paragraphs repeat {other_file} (the first is at {other_file}:{other_line})")
+            };
+            let d = Diagnostic::new(Code::W107, cur_path, Pos::new(line, 1), message);
+            // Claude Code reads `@path` lines of CLAUDE.md as imports.
+            match (cur_path.rsplit_once('/').unwrap_or(("", cur_path)), other_file.rsplit_once('/').unwrap_or(("", other_file))) {
+                ((dir, "CLAUDE.md"), (other_dir, "AGENTS.md")) if dir == other_dir => {
+                    d.with_hint("keep them in AGENTS.md and put the line `@AGENTS.md` in CLAUDE.md, so the two cannot drift apart")
+                }
+                _ => d,
+            }
+        })
+        .collect()
 }
-

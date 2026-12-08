@@ -1,0 +1,144 @@
+//! False positives found by running `ratchet lint` over public guidance
+//! files (`scripts/corpus.sh`), each reduced to the smallest repository
+//! that shows it, next to a reference of the same shape that is stale.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Dir {
+    path: PathBuf,
+}
+
+impl Dir {
+    fn repo(name: &str) -> Dir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ratchet-v020-precision-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let dir = Dir { path };
+        let out = Command::new("git").arg("-C").arg(&dir.path).args(["init", "-q", "-b", "main"]).output().unwrap();
+        assert!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
+        dir
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.path.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The W103 messages of `ratchet lint .`.
+    fn stale(&self) -> Vec<String> {
+        stale_in(&self.path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn stale_in(cwd: &Path) -> Vec<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+        .args(["lint", "--json", "."])
+        .current_dir(cwd)
+        .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON ({e}): {stdout:?} {:?}", String::from_utf8_lossy(&out.stderr)));
+    json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["code"] == "W103")
+        .map(|d| d["message"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_directory_ignored_by_a_directory_pattern_is_not_stale() {
+    let dir = Dir::repo("ignored-dir");
+    dir.write(".gitignore", ".kb/workspace/\n/src/data/\n");
+    dir.write(".kb/config.toml", "");
+    dir.write("src/lib/main.ts", "");
+    dir.write(
+        "AGENTS.md",
+        "# Notes\n\n\
+         - Documents are materialized to `.kb/workspace/` for editing.\n\
+         - Do not edit the `src/data/` exports directly.\n\
+         - Shared helpers are in `src/helpers/`.\n",
+    );
+    assert_eq!(dir.stale(), ["`src/helpers/` does not exist"]);
+}
+
+#[test]
+fn a_path_pattern_is_not_a_file() {
+    let dir = Dir::repo("pattern");
+    dir.write("docs/Chap01/1.1.md", "");
+    dir.write("logs/2026-01-01.md", "");
+    dir.write(
+        "AGENTS.md",
+        "# Layout\n\n\
+         - `docs/ChapXX/XX.Y.md`: exercises of section XX.Y.\n\
+         - `docs/ChapXX/Problems/XX-Z.md`: end-of-chapter problems.\n\
+         - `logs/YYYY-MM-DD.md`: one file a day.\n\
+         - `docs/Chap02/2.1.md`: the next section.\n",
+    );
+    assert_eq!(dir.stale(), ["`docs/Chap02/2.1.md` does not exist"]);
+}
+
+#[test]
+fn a_file_the_skills_own_script_writes_is_not_stale() {
+    let dir = Dir::repo("skill-output");
+    dir.write("assets/logo.png", "");
+    dir.write(
+        "scripts/make_assets.py",
+        "man_path = work / \"assets\" / \"manifest.json\"\nout = work / \"assets\" / \"comments\"\n",
+    );
+    dir.write(
+        "SKILL.md",
+        "---\nname: deck\ndescription: Builds a slide deck from an outline.\n---\n\n# Deck\n\n\
+         - When a picture fails, `assets/manifest.json` records the error.\n\
+         - Fetched comments are archived under `assets/comments/`.\n\
+         - Then read `assets/outline.json` and `scripts/render.py`.\n",
+    );
+    assert_eq!(dir.stale(), ["`assets/outline.json` does not exist", "`scripts/render.py` does not exist"]);
+}
+
+#[test]
+fn a_variable_the_build_files_set_is_not_an_env_var() {
+    let dir = Dir::repo("build-var");
+    dir.write(".env.example", "ACME_API_KEY=\nACME_BASE_URL=\n");
+    dir.write("Makefile", "GO_VERSION ?= 1.24\n\nbuild:\n\tgo build ./...\n");
+    dir.write(".github/workflows/ci.yml", "env:\n  NODE_MAJOR: 22\n");
+    dir.write(
+        "AGENTS.md",
+        "# Versions\n\n\
+         - `GO_VERSION=<major.minor>` style values should use the latest minor.\n\
+         - `NODE_MAJOR=22` is what CI installs.\n\
+         - Set `ACME_SECRET_KEY=...` in your `.env` before running.\n",
+    );
+    assert_eq!(dir.stale(), ["env var `ACME_SECRET_KEY` is not declared in `.env.example`"]);
+}
+
+#[test]
+fn a_line_about_another_repository_is_not_checked_against_this_one() {
+    let dir = Dir::repo("other-repo");
+    dir.write("package.json", "{ \"scripts\": { \"build\": \"tsc\" } }\n");
+    dir.write("scripts/release.ts", "");
+    dir.write(
+        "AGENTS.md",
+        "# Catalog\n\n\
+         - When a tool lands, run `npm run build:catalog` in the website repo (`scripts/build-catalog.ts`).\n\
+         - After that, run `npm run build:docs` here (`scripts/build-docs.ts`).\n",
+    );
+    assert_eq!(dir.stale(), ["`npm run build:docs`: no script `build:docs` in package.json", "`scripts/build-docs.ts` does not exist"]);
+}

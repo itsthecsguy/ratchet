@@ -157,7 +157,7 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::W104 => "add a ```scenario block with `rule:` and `task:`",
         Code::W105 => "fix the path or remove the broken link/include",
         Code::W106 => "reconcile the conflicting guidance so every file agrees",
-        Code::W107 => "keep this instruction in one file and reference it from the other to save context tokens",
+        Code::W107 => "keep these instructions in one file and refer to it from the other; copies drift apart",
         Code::W108 => "update the glob pattern to match existing files, or remove the dead rule",
     }
 }

@@ -15,8 +15,8 @@ use regex::Regex as UnicodeRegex;
 use crate::detect::{Language, Toolchain, LOCKFILES};
 
 use super::pm::{
-    is_pm_policy_sentence, ja_pm_negated_in_sentence, ja_pm_prohibition_re, manager_table, pm_banned_re,
-    pm_negated_in_sentence,
+    is_pm_policy_sentence, ja_pm_negated_in_sentence, ja_pm_prohibition_re, manager_table, names_manager_itself,
+    pm_banned_re, pm_negated_in_sentence,
 };
 use super::{any_ascii_ci, compile_re, strs, LeftAsProse, Proposal, Proposals};
 
@@ -222,8 +222,14 @@ fn ja_secrets_match(text: &str, has_real_dotenv: bool) -> bool {
     false
 }
 
+/// Words that end a verb's object: what follows says why, when or where
+/// ("remove assertions *to* make tests pass"), not what the verb acts on.
+const OBJECT_ENDS: &[&str] =
+    &["to", "so", "until", "unless", "when", "while", "because", "if", "for", "from", "in", "on", "with", "by", "after", "before"];
+
 /// True when `NEG` appears before a verb match in the same clause (no `.`, `;`, `:`, `(`, `)`)
-/// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause.
+/// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause,
+/// before any word that ends the verb's object (`OBJECT_ENDS`).
 fn neg_verb_then_target(
     text: &str,
     neg_re: &BytesRegex,
@@ -253,7 +259,7 @@ fn neg_verb_then_target(
                 return true;
             }
             count += 1;
-            if count > max_words {
+            if count > max_words || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
                 break;
             }
         }
@@ -507,7 +513,7 @@ impl<'a> Builder<'a> {
                         && !ja_pm_negated_in_sentence(t, &pm)
                 } else {
                     NEGATIVE.is_match(t.as_bytes())
-                        && banned_re.is_match(t.as_bytes())
+                        && names_manager_itself(t, banned_re)
                         && !pm_negated_in_sentence(t, &pm)
                 }
             })
@@ -595,12 +601,25 @@ impl<'a> Builder<'a> {
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid|forbid|ban)\b")
         });
+        // "lock file" is also what a process leaves to say it is running.
+        // Without a lockfile in the repository, the two-word form counts
+        // only next to a word about dependencies.
+        static TWO_WORDS: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\block files?\b"));
+        static ONE_WORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\blockfiles?\b"));
+        static DEPENDENCY_CTX: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:dependenc\w*|packages?|install\w*|manifest|npm|pnpm|yarn|bun|cargo|uv|poetry|pip|composer|bundler?|gemfile|generated)\b|[\w-]+\.lock\b|\bgo\.sum\b|-lock\.")
+        });
+        let has_lockfile = self.tc.lockfile.is_some();
         // Require the negation and `lockfile` to appear in the same `;`-delimited clause,
         // avoiding FPs like "Install using the existing lockfile; do not upgrade Wrangler."
         let hits: Vec<usize> = self
             .matching(&KEYWORD)
             .into_iter()
             .filter(|&i| {
+                let text = self.sentences[i].text.as_bytes();
+                if !has_lockfile && TWO_WORDS.is_match(text) && !ONE_WORD.is_match(text) && !DEPENDENCY_CTX.is_match(text) {
+                    return false;
+                }
                 self.sentences[i]
                     .text
                     .split(';')
@@ -700,7 +719,7 @@ impl<'a> Builder<'a> {
 
     pub(super) fn git_hygiene(&mut self) {
         if self.any_eligible_contains(&[b"verify", b"hook", b"pre-commit", b"pre-push", "フック".as_bytes()]) {
-            static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b.*\bhooks?\b"));
+            static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b[^.;:()]{0,40}\bhooks?\b"));
             let hits: Vec<usize> = (0..self.sentences.len())
                 .filter(|&i| {
                     if !self.eligible(i) {
@@ -1183,8 +1202,11 @@ impl<'a> Builder<'a> {
         if self.any_eligible_contains(&[
             b"suppress", b"ignore", b"disabl", b"noqa", b"nolint", b"nocheck", b"expect-error", b"silenc",
         ]) {
+            // `suppress`/`silence` take any kind of warning; `disable` and
+            // `ignore` are everyday verbs ("never ignore HIGH risk warnings
+            // from impact analysis") and need a lint or type word as object.
             static SUPPRESS: LazyLock<BytesRegex> = LazyLock::new(|| {
-                compile_re(r"(?i)ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|\bnoqa\b|type: ?ignore|\bnolint\b|SuppressWarnings|\b(suppress|disabl|silenc|ignor)\w*\b.*\b(lint\w*|type ?check\w*|warnings?|type errors?|rules?|diagnostics?)\b|\b(lint\w*|type ?check\w*|warnings?|type errors?)\b.*\bsuppress\w*\b")
+                compile_re(r"(?i)ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|\bnoqa\b|type: ?ignore|\bnolint\b|SuppressWarnings|\b(suppress|silenc)\w*\b[^.;]*\b(lint\w*|type ?check\w*|warnings?|type errors?|rules?|diagnostics?)\b|\b(disabl|ignor)\w*\b[^.;]*\b(lint\w*|type ?check\w*|type errors?|compiler warnings?|clippy|eslint|diagnostics?)\b|\b(lint\w*|type ?check\w*|warnings?|type errors?)\b[^.;]*\bsuppress\w*\b")
             });
             static CODE_SUPPRESS_TOKEN: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)ts-ignore|ts-nocheck|ts-expect-error|eslint-disable|\bnoqa\b|type: ?ignore|\bnolint\b|SuppressWarnings|#!?\[allow\(|clippy")
@@ -1449,6 +1471,19 @@ impl<'a> Builder<'a> {
         ];
         // Known dangerous single-word commands permitted with verb `use` (e.g. "Never use `sudo`").
         const DANGEROUS_SINGLE_COMMANDS: &[&str] = &["sudo", "rm", "gh"];
+        // Programs a prohibition may quote without a verb ("Never `git push
+        // --force`"). Without a verb, two lowercase words in backticks are as
+        // often a phrase to avoid in writing ("Never `lat msec`, write
+        // latency") as a command.
+        const KNOWN_PROGRAMS: &[&str] = &[
+            "git", "gh", "npm", "npx", "pnpm", "yarn", "bun", "bunx", "node", "deno", "cargo", "rustup", "go", "python",
+            "python3", "pip", "pip3", "uv", "poetry", "pytest", "ruby", "bundle", "rake", "rails", "php", "composer",
+            "mvn", "gradle", "dotnet", "swift", "xcodebuild", "flutter", "dart", "mix", "make", "just", "task", "nx",
+            "turbo", "bazel", "cmake", "docker", "podman", "kubectl", "helm", "terraform", "tofu", "pulumi", "aws",
+            "gcloud", "az", "rm", "mv", "cp", "chmod", "chown", "sudo", "curl", "wget", "ssh", "scp", "rsync", "sed",
+            "kill", "pkill", "killall", "psql", "mysql", "sqlite3", "redis-cli", "brew", "apt", "apt-get", "yum", "dnf",
+            "pacman", "systemctl", "wrangler", "vercel", "netlify", "supabase", "prisma", "drizzle-kit", "alembic",
+        ];
 
         static TEMPLATE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|do not|don't|must not|mustn't)[*_]*\s+(?:ever\s+)?(?:(run|use|call|invoke|execute|start)\s+)?`([^`]+)`")
@@ -1538,8 +1573,13 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let prog_ok = match verb.as_deref() {
-                    // Verbless prohibition (`Never `git push``): require multi-word lowercase POSIX command.
-                    None => words.len() > 1 && POSIX_PROGRAM_RE.is_match(words[0].as_bytes()),
+                    // Verbless prohibition (`Never `git push``): require a multi-word lowercase POSIX
+                    // command whose program is a known one, or which passes a flag.
+                    None => {
+                        words.len() > 1
+                            && POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
+                            && (KNOWN_PROGRAMS.contains(&words[0]) || words[1..].iter().any(|w| w.starts_with('-')))
+                    }
                     // `use`/`call`/`invoke`: require lowercase POSIX program name; single-word allowed only for dangerous commands
                     // (prevents MCP/agent tool names like `ask_user` or `create_goal` from becoming shell rules).
                     Some("use" | "call" | "invoke") => {
@@ -1558,6 +1598,13 @@ impl<'a> Builder<'a> {
                 }
                 let program = words[0].to_string();
                 let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
+                // A rule matches when any one of its flags is passed, so
+                // "do not call `claude -p --resume`" would also block
+                // `claude -p`, which the sentence does not forbid.
+                if flags.len() > 1 {
+                    last_defer = Some("quotes several flags together; a rule would block each of them alone");
+                    continue;
+                }
                 let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
                 // The other spelling of a quoted flag means the same thing:
                 // "never use `git add -A`" also covers `git add --all`.

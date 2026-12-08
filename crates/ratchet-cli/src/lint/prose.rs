@@ -519,11 +519,23 @@ const MAKES_THE_PATH: &[&str] = &[
     "save", "saves", "saved", "output", "outputs", "produce", "produces", "emit", "emits", "add", "adds", "new", "named", "called",
 ];
 
+/// "in the website repo", "from our docs repository": the line is about a
+/// named repository other than this one, and its paths and scripts are
+/// that repository's.
+fn names_another_repo(lower: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\b(?:in|from|into|to|of) (?:the|our|a) ([a-z0-9_-]+) repo(?:sitory)?\b").expect("another-repo pattern")
+    });
+    const THIS_ONE: &[&str] = &["git", "whole", "entire", "same", "current", "main", "root", "mono", "local", "this"];
+    re.captures_iter(lower).any(|c| !THIS_ONE.contains(&&c[1]))
+}
+
 /// Is the path at byte `at` of `line` mentioned as something other than a
 /// file the reader is told exists?
 pub(super) fn illustrative(line: &str, at: usize) -> bool {
     let lower = line.to_ascii_lowercase();
-    if NOT_A_REFERENCE.iter().any(|w| lower.contains(w)) {
+    if NOT_A_REFERENCE.iter().any(|w| lower.contains(w)) || names_another_repo(&lower) {
         return true;
     }
     let before = &lower[..at.min(lower.len())];
@@ -540,6 +552,10 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
     if lead.iter().any(|p| GENERATED_DIRS.contains(p)) {
+        return None;
+    }
+    // `docs/ChapXX/XX.Y.md`, `logs/YYYY-MM-DD.md`: a pattern for many files.
+    if lead.iter().any(|p| p.contains("XX") || p.contains("YYYY")) {
         return None;
     }
     let all = bases(rel);
@@ -597,8 +613,23 @@ fn stale_path(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<Dia
             return None;
         }
     }
-    if join_rel(base, token).is_some_and(|p| facts.is_ignored(root, &p)) {
+    // A directory pattern of `.gitignore` (`.kb/workspace/`) matches a path
+    // that is not on disk only when the path is asked about with its slash.
+    let as_written = |p: String| if token.ends_with('/') { format!("{p}/") } else { p };
+    if join_rel(base, token).is_some_and(|p| facts.is_ignored(root, &as_written(p))) {
         return None;
+    }
+    // A skill's working files (`assets/manifest.json`, which its script
+    // writes when it runs) are named in the skill's own code.
+    if base == own && rel.rsplit('/').next() == Some(SKILL_FILE_NAME) {
+        let needles = if token.ends_with('/') {
+            vec![format!("\"{leaf}\""), format!("'{leaf}'"), format!("{leaf}/")]
+        } else {
+            vec![leaf.to_owned()]
+        };
+        if facts.named_in_code(root, own, &needles) {
+            return None;
+        }
     }
     if !token.starts_with("../") && facts.exists_somewhere(root, token.trim_end_matches('/')) {
         return None;
@@ -1180,6 +1211,21 @@ fn line_has_env_context(line: &str) -> bool {
         .any(|w| matches!(w, "env" | "environment" | "variable" | "variables" | "vars" | "export"))
 }
 
+/// Files that set variables for a build: one named there (a Dockerfile
+/// `ARG`, a Makefile variable, a workflow's `env:`) is not one the `.env`
+/// template has to declare.
+const BUILD_FILES: &[&str] = &["Makefile", "GNUmakefile", "makefile", "Dockerfile", "justfile", "Justfile"];
+
+fn set_by_build_file(cached: &Cached<'_>, root: &Path, var: &str) -> bool {
+    let workflows = ".github/workflows";
+    let in_workflows = cached.inner.list_dir(root, workflows).into_iter().map(|name| format!("{workflows}/{name}"));
+    BUILD_FILES
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(in_workflows)
+        .any(|rel| cached.source_file(root, &rel).is_some_and(|text| contains_word(&text, var)))
+}
+
 fn shares_env_prefix(var: &str, catalog: &BTreeSet<String>) -> bool {
     let Some((prefix, _)) = var.split_once('_') else { return false };
     if prefix.len() < 3 || GENERIC_ENV_PREFIXES.contains(&prefix) {
@@ -1189,13 +1235,74 @@ fn shares_env_prefix(var: &str, catalog: &BTreeSet<String>) -> bool {
     catalog.iter().any(|k| k.starts_with(&with_sep))
 }
 
-/// Extracts `(byte_offset, raw_target)` of markdown link targets on `line` for
-/// local source-file association in W103 symbol checks.
+/// Words that may stand between a symbol and the file it is said to be in
+/// without changing what the sentence claims.
+const SYMBOL_CLAIM_FILLER: &[&str] = &[
+    "and", "or", "the", "a", "an", "its", "also", "both", "is", "are", "lives", "live", "defined", "declared",
+    "exported", "implemented", "found", "located", "file", "module", "function", "functions", "method", "methods",
+    "class", "classes", "type", "types", "hook", "hooks", "helper", "helpers", "constant", "constants", "const",
+    "component", "components", "struct", "trait", "enum", "interface",
+];
+/// "`symbol` in `file`": the word that must stand directly before the file.
+const SYMBOL_CLAIM_LOCATIVES: &[&str] = &["in", "from", "inside", "within", "of"];
+/// "`file` exports `symbol`": one of these must stand between them.
+const SYMBOL_CLAIM_VERBS: &[&str] = &[
+    "exports", "export", "defines", "define", "declares", "declare", "contains", "contain", "provides", "provide",
+    "exposes", "expose", "implements", "implement", "has", "have", "holds", "hold",
+];
+/// The longest run of words between a symbol and its file that is still read
+/// as one claim.
+const SYMBOL_CLAIM_MAX_WORDS: usize = 8;
+
+/// Whether the prose says that the symbol at `symbol` is in the source file
+/// named at `source` (byte ranges of `masked`, a line whose code spans are
+/// blanked). A line that names a file and a symbol does not, by itself, say
+/// that one is in the other: a long paragraph names many of both. Only two
+/// shapes count, with nothing but a few filler words and other code spans in
+/// between: the symbol, a locative, the file ("`parse()` and `load()` in
+/// `src/a.ts`"), or the file, a verb of definition or a `:` / `(`, the symbol
+/// ("`src/a.ts` exports `parse`", "`src/a.ts`: `parse`, `load`").
+fn claims_symbol_in_file(masked: &str, symbol: &std::ops::Range<usize>, source: &std::ops::Range<usize>) -> bool {
+    let symbol_first = symbol.end <= source.start;
+    let gap = if symbol_first {
+        masked.get(symbol.end..source.start)
+    } else if source.end <= symbol.start {
+        masked.get(source.end..symbol.start)
+    } else {
+        None
+    };
+    let Some(gap) = gap else { return false };
+    // The end of a sentence or of a clause ends the claim.
+    if gap.contains(['.', ';', '!', '?', '。', '；', '！', '？', '—', '–', '[', ']']) {
+        return false;
+    }
+    let lower = gap.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.len() > SYMBOL_CLAIM_MAX_WORDS {
+        return false;
+    }
+    if symbol_first {
+        let Some(at) = words.iter().rposition(|w| SYMBOL_CLAIM_LOCATIVES.contains(w)) else { return false };
+        // "in the file `src/a.ts`": only filler after the locative.
+        !gap.contains(':')
+            && words[at + 1..].iter().all(|w| matches!(*w, "the" | "file" | "module"))
+            && words[..at].iter().all(|w| SYMBOL_CLAIM_FILLER.contains(w))
+    } else if words.is_empty() {
+        gap.contains([':', '('])
+    } else {
+        !gap.contains(':')
+            && words.iter().any(|w| SYMBOL_CLAIM_VERBS.contains(w))
+            && words.iter().all(|w| SYMBOL_CLAIM_VERBS.contains(w) || SYMBOL_CLAIM_FILLER.contains(w))
+    }
+}
+
+/// The local source files that markdown links on `line` point to, for the
+/// W103 symbol check: `(byte range of the link, raw target, resolved path)`.
 fn markdown_link_source_files<'a>(
     line: &'a str,
     file: &LintFile,
     facts: &dyn RepoFacts,
-) -> Vec<(usize, &'a str, String)> {
+) -> Vec<(std::ops::Range<usize>, &'a str, String)> {
     let mut out = Vec::new();
     if !line.contains("](") {
         return out;
@@ -1213,7 +1320,10 @@ fn markdown_link_source_files<'a>(
                 let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
                 if let Some(tok) = path_token(path_part) {
                     if let Some(resolved) = resolve_existing_source_file(file, facts, tok) {
-                        out.push((start, tok, resolved));
+                        // The whole `[label](target)`, so the prose around
+                        // the link is read without its label.
+                        let open = masked[..i].rfind('[').unwrap_or(i);
+                        out.push((open..start + close_rel + 1, tok, resolved));
                     }
                 }
                 i = start + close_rel + 1;
@@ -1224,6 +1334,10 @@ fn markdown_link_source_files<'a>(
     }
     out
 }
+
+/// A source file named on a line: where it is named, as it is written, and
+/// its text when it could be read.
+type LoadedSource<'a> = (&'a std::ops::Range<usize>, &'a str, Option<Arc<String>>);
 
 pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
@@ -1240,14 +1354,14 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
             continue;
         }
         let spans = code_spans(&line.text);
-        let mut source_files: Vec<(usize, &str, String)> = Vec::new();
+        let mut source_files: Vec<(std::ops::Range<usize>, &str, String)> = Vec::new();
         let mut path_span_offsets: Vec<usize> = Vec::new();
 
         for &(at, span) in &spans {
             let lead = span.len() - span.trim_start().len();
             let pos = Pos::new(line.line, col_at(&line.text, at + lead));
             if span.trim().contains(char::is_whitespace) {
-                if commands {
+                if commands && !names_another_repo(&line.text.to_ascii_lowercase()) {
                     for mut d in command_refs(span).iter().filter_map(|r| stale_command(file, cached, r)) {
                         d.line = pos.line;
                         d.col = pos.col;
@@ -1266,7 +1380,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
             } else if let Some(token) = path_token(span) {
                 path_span_offsets.push(at);
                 if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
-                    source_files.push((at, token, resolved));
+                    source_files.push((at..at + span.len(), token, resolved));
                 } else if !illustrative(&line.text, at.saturating_sub(1)) {
                     if let Some(mut d) = stale_path(file, facts, token) {
                         d.line = pos.line;
@@ -1282,11 +1396,12 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
 
         let mut masked_line: Option<String> = None;
 
-        // Gap 4a: Stale symbol in an existing local source file mentioned on the same line.
+        // Gap 4a: a symbol the prose says is in an existing local source
+        // file (`claims_symbol_in_file`), which that file does not have.
         if !source_files.is_empty() {
-            let loaded: Vec<(usize, &str, Option<Arc<String>>)> = source_files
+            let loaded: Vec<LoadedSource<'_>> = source_files
                 .iter()
-                .map(|(off, tok, resolved)| (*off, *tok, cached.source_file(root, resolved)))
+                .map(|(range, tok, resolved)| (range, *tok, cached.source_file(root, resolved)))
                 .collect();
             let all_readable = loaded.iter().all(|(_, _, content)| content.is_some());
             if all_readable {
@@ -1303,15 +1418,21 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                     let Some((search_ident, display_ident)) = extract_symbol_candidate(span) else {
                         continue;
                     };
+                    let symbol = at..at + span.len();
+                    let Some(nearest_file) = loaded
+                        .iter()
+                        .filter(|(range, _, _)| claims_symbol_in_file(masked, &symbol, range))
+                        .min_by_key(|(range, _, _)| range.start.abs_diff(at))
+                        .map(|(_, tok, _)| *tok)
+                    else {
+                        continue;
+                    };
+                    // A symbol that any file named on the line has is not
+                    // stale, whichever of them the sentence meant.
                     let found_any = loaded
                         .iter()
                         .any(|(_, _, content)| content.as_deref().is_some_and(|text| contains_word(text, search_ident)));
                     if !found_any {
-                        let nearest_file = loaded
-                            .iter()
-                            .min_by_key(|(off, _, _)| off.abs_diff(at))
-                            .map(|(_, tok, _)| *tok)
-                            .unwrap_or("");
                         let lead = span.len() - span.trim_start().len();
                         let pos = Pos::new(line.line, col_at(&line.text, at + lead));
                         out.push(
@@ -1348,7 +1469,7 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
                 let has_ctx = explicit
                     || *env_ctx.get_or_insert_with(|| line_has_env_context(&line.text))
                     || shares_env_prefix(var, catalog);
-                if !has_ctx {
+                if !has_ctx || set_by_build_file(cached, root, var) {
                     continue;
                 }
                 let lead = span.len() - span.trim_start().len();

@@ -616,7 +616,11 @@ fn migration_walk(root: &Path, rel: &str, depth: usize, budget: &mut usize, out:
         }
         let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if name == "migrations" {
-            out.push(path);
+            // A skill that is about migrations (`skills/migrations/SKILL.md`)
+            // is not a directory of them.
+            if !root.join(&path).join("SKILL.md").is_file() {
+                out.push(path);
+            }
         } else if depth < 5 {
             migration_walk(root, &path, depth + 1, budget, out);
         }
@@ -810,6 +814,9 @@ mod tests {
         assert_eq!(a.len(), 12);
         assert_eq!(a[0].path, "packages/p00/CLAUDE.md");
         assert_eq!(a[11].path, "packages/p11/CLAUDE.md");
+
+        // A skill about migrations is not a directory of them.
+        write(&root, "skills/migrations/SKILL.md", "---\nname: migrations\ndescription: Writing migrations.\n---\n");
 
         let migs = find_migration_dirs(&root);
         assert_eq!(migs, ["services/api/migrations"]);
