@@ -17,7 +17,8 @@
 
 **Typecheck your skills.** Turn `CLAUDE.md`, `AGENTS.md`, and `SKILL.md` guardrails into deterministic rules that lint in milliseconds and enforce at tool-call time (~1.8 ms) — across every coding agent you use.
 
-- **Typecheck skills (`ratchet lint`)** — catches bad frontmatter (`E006`), dead globs (`W108`), unchecked claims (`W102`), stale paths/scripts/symbols/env vars (`W103`), broken links (`W105`), and cross-file or lockfile contradictions (`E005`, `W106`) in ~36 ms on a 35k-file repo.
+- **Typecheck skills (`ratchet lint`)** — catches bad frontmatter (`E006`), a skill name its directory does not carry (`W109`), dead globs (`W108`), unchecked claims (`W102`), stale paths/scripts/symbols/env vars (`W103`), broken links (`W105`), cross-file or lockfile contradictions (`E005`, `W106`), an instruction one of your own rules denies (`W110`), and a rule that never runs (`W111`) in ~22 ms on a 35k-file repo.
+- **Adopt it on a repo that already has warnings** — `ratchet baseline` records today's warnings so `ratchet lint --strict` fails only on a new one, `.ratchet/ignore` leaves example and vendored directories out, and `--format github` or `--format sarif` puts the findings on the lines of a pull request.
 - **Enforce deterministically (`~1.8 ms`)** — blocks forbidden shell commands, shell/tool file writes (including pre-write `pattern:` content scans), reads of protected files through the read tool and the usual shell readers (`when: read`), MCP/tool calls (`when: tool`), diff/command checks (`check: { command: ... }`), and skipped test runs *before* they happen, with opt-in `on_opaque` and `fail_closed` hardening.
 - **Zero lock-in, zero API keys** — single ~4 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
 
@@ -94,13 +95,18 @@ ratchet update
 ```console
 $ ratchet lint
 CLAUDE.md:3:3: warning[W102]: unchecked claim: "Always use `pnpm`, never `npm` or `yarn`."
-  hint: enforceable as `pnpm-only` (when: run / deny: npm, npx, yarn)
-CLAUDE.md:5:21: warning[W105]: broken link `docs/legacy-auth.md` does not exist
+  hint: enforceable as `pnpm-only` (when: run / deny: npm, npx, yarn): `ratchet lint --fix --rules` writes the rule block
+CLAUDE.md:5:35: warning[W105]: broken link `docs/legacy-auth.md` does not exist
   hint: fix the path or remove the broken link/include
 
-Claim split: 1 enforceable (deterministic hooks), 2 prose/judgment (keep as prose; eval with `ratchet test --models`).
-0 rules, 0 examples run, 1 unchecked claim, 0 stale references, ~41 always-loaded tokens.
+1 judgment claim omitted; pass --all to list.
+Claim split: 1 enforceable (deterministic hooks), 1 prose/judgment (keep as prose; eval with `ratchet test --models`).
+Next: run `ratchet lint --fix --rules --dry-run` to preview enforced rule blocks.
+
+0 rules, 0 examples run, 2 unchecked claims, 0 stale references, ~40 always-loaded tokens.
 ```
+
+`ratchet lint --fix --rules --dry-run` prints each rule block it would write, and without `--dry-run` writes them.
 
 ### 2. One-command setup (enforces by default)
 
@@ -128,6 +134,19 @@ deny (dry-run — would block tool call; command not executed; 1 rule matched: 1
 $ ratchet try "pnpm add lodash"
 allow (no rules matched) [dry-run — command not executed]
 ```
+
+### 4. Keep it green in CI
+
+```console
+$ ratchet baseline
+Recorded 14 warnings in .ratchet/lint-baseline.json. Commit this file.
+`ratchet lint --strict` now fails only on a warning that is not in it.
+
+$ ratchet lint --strict --format github     # in a workflow: annotations on the pull request's lines
+$ ratchet lint --format sarif > ratchet.sarif   # for GitHub code scanning
+```
+
+A baseline entry is a file, a code and a message, with no line number, so editing above a known warning does not make it a new one. `ratchet baseline --prune` drops entries that no longer fire, and `ratchet check --ci` reports a baseline that grew without a `--reason`. To leave a directory of examples or vendored skills out altogether, list it in `.ratchet/ignore` (one path per line): it gives the plan no rules and `ratchet lint` skips it unless you name it. `ratchet ci init` writes the workflow.
 
 ---
 
@@ -177,7 +196,8 @@ allow (no rules matched) [dry-run — command not executed]
 |---|---|
 | `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
 | `ratchet sync [--harness <NAME>] [--shared]` | Write or refresh harness hooks (`--shared` writes commit-safe hooks with graceful missing-binary fallback for Claude Code, Antigravity, Cursor, Codex, Windsurf, and Gemini CLI). |
-| `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E006`, `W101–W108`) including frontmatter, dead globs, stale symbols/env vars, and auto-fix. |
+| `ratchet lint [PATH...] [--fix [--rules] [--dry-run]] [--strict] [--all] [--format text\|json\|sarif\|github] [--no-baseline]` | Typecheck skills (`E001–E006`, `W101–W111`) including frontmatter, skill names, dead globs, stale symbols/env vars, rules that never run, and auto-fix. |
+| `ratchet baseline [--prune] [--reason "..."] [--json]` | Record today's lint warnings in `.ratchet/lint-baseline.json` so `lint --strict` fails only on new ones; `--prune` only removes entries that no longer fire. |
 | `ratchet try [--write <PATH> [--content <TEXT>] \| --read <PATH> \| --tool <NAME> [--args <JSON>]] [--json] [COMMAND]` | Instant dry-run (~2 ms) against loaded rules (including shell write targets and `on_opaque`) without executing anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |
 | `ratchet test [--models <spec,...> --runs N --enforce]` | Run inline `ok:`/`bad:` fixtures or benchmark scenarios against real coding agents. |
@@ -198,7 +218,7 @@ allow (no rules matched) [dry-run — command not executed]
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 750 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # 796 unit & integration tests
 cargo build --release                            # target/release/ratchet (~4 MB)
 bash scripts/e2e.sh target/release/ratchet       # 549 end-to-end checks across all 9 harnesses
 ```

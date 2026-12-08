@@ -4,6 +4,40 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+The typechecker release: `ratchet lint` was measured against 80 public repositories with agent guidance files, most of what it got wrong there is fixed, and it gained what a team needs to turn it on for a repository that already has warnings.
+
+### Added
+- **`ratchet baseline`: fail only on new warnings.** It records the warnings `ratchet lint --strict` reports today in `.ratchet/lint-baseline.json`. With that file committed, lint holds those warnings back and `--strict` fails only on one that is not in it. An entry is a file, a code and a message, never a line, so an edit above a known warning does not make it new. `--prune` drops entries that no longer fire, `--no-baseline` on `lint` shows everything, and `ratchet check --ci` reports a baseline that grew without `ratchet baseline --reason "..."` as a weakening. `lint --fix --rules` still turns a recorded claim into a rule.
+- **`ratchet lint --format sarif` and `--format github`.** SARIF 2.1.0 for GitHub code scanning, with a fingerprint per finding that does not depend on the line. `--format github` prints the text report and then annotations a pull request shows on its lines; GitHub shows ten annotations of a level per step, so the tenth says how many more are in the log. `ratchet ci init` writes a workflow that uses it.
+- **`.ratchet/ignore`: leave directories out.** One directory or file per line (no patterns). A listed path gives the plan no rules, picked up by the hooks on the next call, and `ratchet lint` skips it unless it is named. `ratchet status` lists the guidance files it leaves out, and `ratchet check --ci` shows a newly ignored directory as rules removed.
+- **`W109`: a skill's name.** The frontmatter `name` of a skill has to be a valid skill name (lowercase letters, digits and single hyphens, at most 64 characters) and, under a `skills/` directory, the name of its directory.
+- **`W110`: an instruction your own rules deny.** A guidance file that tells the agent to run a command that an enforced `when: run` rule of the same repository blocks (a skill that says `npx` in a pnpm-only repository) is reported once per file and rule.
+- **`W111`: a rule that never runs.** A `check: { ast }` rule is parsed and skipped by every hook and by `ratchet check`, while the sentence it is from counted as covered. Lint now says the instruction is not enforced.
+- **Precision corpus** (`scripts/corpus.sh`, `tests/corpus/`): 80 pinned public repositories, a snapshot of the count of every diagnostic code, and a recall measurement that renames files the guidance names and counts how many of the now-stale references lint reports. See CONTRIBUTING.md.
+
+### Fixed
+- **W103 was wrong most of the time on real repositories.** On the corpus, 0.1.7 reported 172 stale references; reading them, 2 were right. "Symbol not found in file" fired for any symbol on a line that also named a source file (143 findings, none right); it now needs the sentence to say the symbol is in the file. "Does not exist" fired for paths under a directory a `.gitignore` directory pattern ignores, path patterns such as `docs/ChapXX/XX.Y.md`, files a skill's own scripts write at run time, variables set by a Makefile or a workflow, and lines about another repository. 0.2.0 reports 3 on the same corpus, 2 of them right.
+- **Rules `lint --fix --rules` proposed that did not say what the sentence said**: 10 of the 18 it would have inserted on the corpus. "Do not run `npm publish`" became a rule denying all of `npm`, a process lock file became a lockfile rule, "disabled" and "hook" 2,000 characters apart became `no-verify`, and two quoted flags became a rule that blocked each alone. It now proposes 8.
+- **W107 for a `CLAUDE.md` kept as a copy of `AGENTS.md`** was reported once per paragraph. It is one finding for the pair.
+- **`ratchet lint` in a repository that is itself a skill** (a `SKILL.md` at the top and nothing in the scanned locations) said "no guidance files found": 29 of the 80 corpus repositories. It now lints what `ratchet lint .` would and says so.
+- **`ratchet lint .claude/rules`** (a rules directory named as a path) found no guidance files; **`ratchet lint .ratchet/checks.yaml`** linted the YAML as a page of prose and now exits 2 with what reads that file.
+- **A path inside a git submodule made every ignore check of its batch fail**, so paths that `.gitignore` covers were reported as missing.
+- **The summary line said "0 rules"** for a repository whose rules are all in `.ratchet/checks.yaml`. It reads `6 rules (6 in .ratchet/checks.yaml)`; `--json` keeps `summary.rules` as the count of rule blocks and adds `summary.checks_file_rules`.
+
+### Changed
+- **Lint is faster where it was slow.** The largest guidance file of the corpus (1,222 lines, more than a hundred paths under ignored directories): 233 ms to 76 ms, and 116 `git check-ignore` processes to 2. A bare `ratchet lint` on a synthetic repository of 35,007 files with `paths:` rule files: 40 ms to 22 ms, because a glob that matches is now found by looking below its directory instead of listing every file first. Small repositories were 5 to 7 ms and still are.
+- **The hint of an enforceable `W102`** names the rule, what it denies when that fits in a line, and the command that writes it, in place of the rule's whole pattern (700 characters for `no-force-push`).
+- **`ratchet lint --fix --rules --dry-run` shows each rule block it would write**, and its next step is to write them. `--json` lists them in `rule_fixes.blocks`. After blocks are written in a repository with no hooks, the output says nothing enforces them yet and names `ratchet sync`.
+- **`ratchet --help` starts with `lint`, `baseline`, `test` and `check`**, and its workflow starts at `ratchet lint`. `ratchet lint --help` ends with the exit statuses and `.ratchet/ignore`.
+- **Recall is measured, and three stale references are no longer reported by design**: on the corpus 0.2.0 finds 438 of 851 planted stale references and 0.1.7 found 441. The three are data files that the skill's own code names. Roughly half are missed by both versions on purpose: a bare file name and a path whose first directory does not exist are not checked, which is what keeps W103 quiet on paths of other projects.
+- **Plan cache format 5** (`.ratchet/ignore` is an input). An older cache is rebuilt by the first hook, as after any upgrade. Measured before and after on a copy of `examples/ts-service`, 200 `ratchet hook PreToolUse` processes per series: the p50 of an allowed command was 1.2 to 1.5 ms and of a denied one 1.8 to 2.1 ms both before and after, the difference inside the noise between rounds.
+
+### Upgrading
+- `ratchet lint --strict` in CI can fail on an upgrade where it passed: `W109`, `W110` and `W111` are new warnings. Fix them, or run `ratchet baseline` once and commit the file.
+- A baseline or a script that matched the old `W102` hint text (`enforceable as ... (run \`ratchet init\` or add ...)`) needs the new form. Messages, which a baseline records, did not change.
+
 ## [0.1.7] - 2026-12-07
 
 ### Fixed

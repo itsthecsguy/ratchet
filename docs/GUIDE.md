@@ -53,7 +53,7 @@ Details: [SKILL-FORMAT.md section 5](SKILL-FORMAT.md#5-scanned-files-and-the-pla
 
 ## `ratchet lint [PATH...]` diagnostics
 
-Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the paths of a guidance file that is in no git repository against `DIR`, for a workspace folder that holds several repositories), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing). Exit 1 on errors, 2 on missing path.
+Flags: `--all`, `--json`, `--format text|json|sarif|github`, `--no-baseline`, `--strict` (warnings fail), `--root <DIR>` (check the paths of a guidance file that is in no git repository against `DIR`, for a workspace folder that holds several repositories), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing). `--fix --rules --dry-run` prints each block it would write. Exit 1 on errors, 2 on a missing path or when `.ratchet/checks.yaml` itself is named (it is read with the guidance files; `ratchet test` runs its fixtures).
 
 | Code | Meaning |
 |---|---|
@@ -71,6 +71,43 @@ Flags: `--all`, `--json`, `--strict` (warnings fail), `--root <DIR>` (check the 
 | `W106` | Cross-file or lockfile contradiction across 6 toolchain domains (`npm`/`pnpm`/`yarn`/`bun`, `uv`/`poetry`/`pip`/`pipenv`, `pytest`/`unittest`, `ruff`/`flake8`, `biome`/`eslint`, `vitest`/`jest`). |
 | `W107` | Exact duplicate instruction paragraph across guidance files. Summary also estimates `~N always-loaded tokens`. |
 | `W108` | Dead glob pattern: a frontmatter `globs:` / `paths:` / `applyTo:` pattern or ` ```rule ` scope glob that matches zero files in the repository. |
+| `W109` | A skill's frontmatter `name` is not a valid skill name (lowercase letters, digits and single hyphens, at most 64 characters), or is not the name of the skill's directory (checked for a `SKILL.md` directly under a `skills/` directory). |
+| `W110` | The guidance tells the agent to run a command that one of the repository's own `level: enforce` rules denies (`To cut a release, run \`npm publish\`` next to `deny: npm publish *`). One warning per file and rule. |
+| `W111` | A rule whose check this build does not evaluate (`check: { ast }`): no hook and no `ratchet check` runs it, and the instruction it is from is not enforced. Reported at the block, or against `.ratchet/checks.yaml` for a rule kept there. |
+
+The last line counts the rules: `8 rules (6 in .ratchet/checks.yaml), 4 examples run, ...` when some of them are kept in `.ratchet/checks.yaml` (`summary.checks_file_rules` in `--json`; `summary.rules` stays the count of rule blocks).
+
+### Output formats
+
+- `--format text` (the default) and `--format json` (the same as `--json`).
+- `--format github` prints the text report and then one workflow command per finding (`::warning file=AGENTS.md,line=12,col=3,title=ratchet W103::...`), which GitHub shows on that line of the pull request. GitHub shows ten annotations of a level per step, so past ten the tenth says how many more are in the log. `ratchet ci init` writes a workflow that uses it.
+- `--format sarif` prints a SARIF 2.1.0 document for GitHub code scanning (`github/codeql-action/upload-sarif`) or any other SARIF reader. Each result has a fingerprint made of the file, the code and the message, not the line, so an alert survives edits above it.
+- `--fix` prints text or JSON only.
+
+### Baseline: fail only on new warnings
+
+`ratchet baseline` writes `.ratchet/lint-baseline.json`, the warnings `ratchet lint --strict` reports today. Commit it. From then on lint holds those warnings back (`14 known warnings in .ratchet/lint-baseline.json not shown; pass --no-baseline to list.`) and `--strict` fails only on a warning that is not in the file.
+
+- An entry is a file, a code and a message, never a line or a column. A paragraph added above a known warning does not make it a new one; a second warning with the same message in the same file does.
+- Errors are never recorded.
+- When a recorded warning no longer fires, lint says so (`Fixed: 1 warning ... no longer fires`) and `ratchet baseline --prune` drops it. `--prune` never adds an entry.
+- Running `ratchet baseline` again adds what is new. `ratchet check --ci` compares the baseline of the base commit with the head's and reports entries that were added without a reason as a weakening; `ratchet baseline --reason "..."` records one.
+- A recorded claim can still become a rule: `ratchet lint --fix --rules` works on recorded warnings too.
+
+### Leaving directories out: `.ratchet/ignore`
+
+A repository that keeps example projects or vendored skills has guidance files that are not guidance for work on the repository itself. List them in `.ratchet/ignore`, one directory or file per line, relative to the repository root, with `#` comments:
+
+```text
+# Example projects are fixtures, not this repository's rules.
+examples/
+vendor/skills/
+```
+
+- A listed path gives the plan no rules: the hooks pick the change up on the next call, with no command in between.
+- A bare `ratchet lint`, and a walk that starts above a listed path, skip it. Naming the path (`ratchet lint examples/demo`) still lints it.
+- It is a list of paths, not of patterns. A line with `*`, `?`, `[`, `!` or `..` leaves nothing out, and `ratchet lint` says which line.
+- `ratchet status` lists the guidance files it leaves out, and `ratchet check --ci` reads the file as it was at the base commit, so ignoring a directory shows up there as its rules being removed.
 
 ---
 
@@ -171,7 +208,7 @@ A flag in the required command is part of the family: `require: go test -race` i
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.1.4
+      rev: v0.2.0
       hooks:
         - id: ratchet-check
           args: [--staged]
@@ -194,5 +231,5 @@ A flag in the required command is part of the family: `require: go test -race` i
 ## Limits and what is not built
 
 - Headings must be ATX (`## title`); 4-space indented fences are reported as `E001` (auto-fixable with `ratchet lint --fix`).
-- AST rules (`check: { ast }`) are parsed and skipped (`check --ci` exits 3 if enforced); `check: { command }` runs at Stop and in `ratchet check`.
-- Not built: importers from external linter configs, `ratchet baseline`, pre-push hooks.
+- AST rules (`check: { ast }`) are parsed and skipped (`check --ci` exits 3 if enforced), and `ratchet lint` reports each one as `W111`; `check: { command }` runs at Stop and in `ratchet check`.
+- Not built: an AST engine, a language server, importers from external linter configs, pre-push hooks.
