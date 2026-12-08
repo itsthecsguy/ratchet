@@ -4,6 +4,7 @@ use ratchet_core::skill::{Code, Diagnostic, Severity};
 
 use crate::style;
 
+use super::baseline::BASELINE_FILE;
 use super::{LintReport, EXIT_CLEAN, EXIT_PROBLEMS};
 
 // ---------------------------------------------------------------------------
@@ -83,6 +84,27 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
             style::cyan("Next:"),
         ));
     }
+    if s.baselined > 0 {
+        let line = format!(
+            "{} in {BASELINE_FILE} not shown; pass --no-baseline to list.",
+            count(s.baselined, "known warning", "known warnings")
+        );
+        out.push_str(&style::dim(&line));
+        out.push('\n');
+    }
+    if !report.unused_baseline.is_empty() {
+        let fixed: usize = report.unused_baseline.iter().map(|e| e.count).sum();
+        out.push_str(&format!(
+            "{} {} in {BASELINE_FILE} no longer {}; run `ratchet baseline --prune` to drop {}.\n",
+            style::cyan("Fixed:"),
+            count(fixed, "warning", "warnings"),
+            if fixed == 1 { "fires" } else { "fire" },
+            if fixed == 1 { "it" } else { "them" },
+        ));
+    }
+    if s.baselined > 0 || !report.unused_baseline.is_empty() {
+        out.push('\n');
+    }
     let tokens_suffix = if s.always_loaded_tokens > 0 {
         format!(", ~{} always-loaded tokens", s.always_loaded_tokens)
     } else {
@@ -125,7 +147,14 @@ pub fn render_json(report: &LintReport) -> String {
             obj
         })
         .collect();
-    let value = serde_json::json!({ "version": 1, "diagnostics": diagnostics, "summary": report.summary });
+    let mut value = serde_json::json!({ "version": 1, "diagnostics": diagnostics, "summary": report.summary });
+    if report.summary.baselined > 0 || !report.unused_baseline.is_empty() {
+        value["baseline"] = serde_json::json!({
+            "file": BASELINE_FILE,
+            "suppressed": report.summary.baselined,
+            "unused": report.unused_baseline,
+        });
+    }
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
     text.push('\n');
     text

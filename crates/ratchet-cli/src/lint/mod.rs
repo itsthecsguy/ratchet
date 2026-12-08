@@ -8,6 +8,7 @@
 //! runs W106/W107, `frontmatter` runs E006/W108, `render` formats text/JSON,
 //! and `fix` applies deterministic `--fix` rewrites.
 
+pub mod baseline;
 mod collect;
 mod contradictions;
 mod facts;
@@ -72,6 +73,9 @@ pub struct LintOptions {
     /// repository (a workspace folder whose projects are the repositories).
     /// A file inside a repository keeps that repository as its root.
     pub root: Option<PathBuf>,
+    /// `--no-baseline`: report the warnings `.ratchet/lint-baseline.json`
+    /// records too.
+    pub no_baseline: bool,
 }
 
 /// Extended options for `ratchet lint`, including `--all` (`show_all_prose`).
@@ -85,6 +89,8 @@ pub struct LintRunOptions {
     /// When false (the default), non-enforceable prose W102 warnings are
     /// collapsed into a summary line in text output.
     pub show_all_prose: bool,
+    /// See `LintOptions::no_baseline`.
+    pub no_baseline: bool,
 }
 
 /// A glob pattern declared in YAML frontmatter (`globs:`, `paths:`, `applyTo:`).
@@ -154,6 +160,12 @@ pub struct LintInput {
     /// (ids for E002, matchers for E005). Their own fixtures are `ratchet
     /// test`'s business, not lint's.
     pub sidecars: BTreeMap<PathBuf, Vec<Rule>>,
+    /// The lint baseline per repository root that has one; empty with
+    /// `--no-baseline`.
+    pub baselines: BTreeMap<PathBuf, baseline::Baseline>,
+    /// No path was named: the run covers every guidance file of its
+    /// repository.
+    pub whole_repo: bool,
 }
 
 /// The last line of the text output and the `summary` of the JSON.
@@ -176,6 +188,13 @@ pub struct Summary {
     pub always_loaded_tokens: usize,
     pub errors: usize,
     pub warnings: usize,
+    /// Warnings not reported because the baseline records them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub baselined: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The result of a lint run.
@@ -186,6 +205,8 @@ pub struct LintReport {
     pub summary: Summary,
     /// Positions `(file, line, col)` of W102 diagnostics classified as enforceable.
     pub enforceable_w102: BTreeSet<(String, u32, u32)>,
+    /// Baseline entries no warning matched any more.
+    pub unused_baseline: Vec<baseline::Entry>,
 }
 
 impl LintReport {
@@ -206,20 +227,15 @@ fn write_stdout(text: &str) {
 
 /// `ratchet lint`: collect, check, print, and return the exit status
 /// (`EXIT_CLEAN` or `EXIT_PROBLEMS`). `Err` (exit 2) only for a path that
-/// does not exist or cannot be read.
-pub fn run(options: &LintOptions) -> Result<i32> {
-    run_with_options(&LintRunOptions {
+/// does not exist or cannot be read, or a baseline that cannot be read.
+pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
+    let base = LintOptions {
         paths: options.paths.clone(),
         json: options.json,
         strict: options.strict,
         root: options.root.clone(),
-        show_all_prose: false,
-    })
-}
-
-/// `ratchet lint` with extended options (`--all` / `show_all_prose`).
-pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
-    let base = LintOptions { paths: options.paths.clone(), json: options.json, strict: options.strict, root: options.root.clone() };
+        no_baseline: options.no_baseline,
+    };
     let input = collect(&base)?;
     if input.files.is_empty() && !options.json {
         eprintln!(
@@ -659,7 +675,9 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
             _ => {}
         }
     }
-    LintReport { diagnostics, summary, enforceable_w102 }
+    let mut report = LintReport { diagnostics, summary, enforceable_w102, unused_baseline: Vec::new() };
+    report.unused_baseline = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict).unused;
+    report
 }
 
 
@@ -791,12 +809,12 @@ mod tests {
     }
 
     fn input(files: Vec<LintFile>) -> LintInput {
-        LintInput { files, sidecars: BTreeMap::new() }
+        LintInput { files, ..LintInput::default() }
     }
 
     fn with_sidecar(files: Vec<LintFile>, checks: &str) -> LintInput {
         let plan = ratchet_syntax::checks::parse_checks(checks.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")).plan;
-        LintInput { files, sidecars: BTreeMap::from([(PathBuf::from(ROOT), plan.rules)]) }
+        LintInput { files, sidecars: BTreeMap::from([(PathBuf::from(ROOT), plan.rules)]), ..LintInput::default() }
     }
 
     fn run_lint(input: &LintInput) -> LintReport {

@@ -374,6 +374,21 @@ enum Command {
         /// (a workspace folder that holds several repositories).
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+        /// Also report the warnings recorded in .ratchet/lint-baseline.json.
+        #[arg(long)]
+        no_baseline: bool,
+    },
+    /// Record today's lint warnings in .ratchet/lint-baseline.json, so `lint --strict` fails only on new ones.
+    Baseline {
+        /// Only remove entries whose warning is fixed; never add one.
+        #[arg(long, conflicts_with = "reason")]
+        prune: bool,
+        /// Why warnings are being added to a baseline that already exists (shown by `ratchet check --ci`).
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+        /// Print what was recorded as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Run every rule's inline examples; with --models, run the scenarios against real agents.
     Test {
@@ -526,21 +541,26 @@ mod tests {
     #[test]
     fn lint_flags() {
         match parse(&["lint"]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
-                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none());
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline } => {
+                assert!(paths.is_empty() && !json && !strict && !all && !fix && !rules && !dry_run && root.is_none() && !no_baseline);
             }
             _ => panic!("not lint"),
         }
-        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", ".."]).unwrap().command {
-            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root } => {
+        match parse(&["lint", "CLAUDE.md", "skills", "--strict", "--json", "--all", "--fix", "--rules", "--dry-run", "--root", "..", "--no-baseline"]).unwrap().command {
+            Command::Lint { paths, json, strict, all, fix, rules, dry_run, root, no_baseline } => {
                 assert_eq!(paths.len(), 2);
-                assert!(json && strict && all && fix && rules && dry_run);
+                assert!(json && strict && all && fix && rules && dry_run && no_baseline);
                 assert_eq!(root, Some(PathBuf::from("..")));
             }
             _ => panic!("not lint"),
         }
         assert!(parse(&["lint", "--dry-run"]).is_err());
         assert!(parse(&["lint", "--rules"]).is_err());
+        match parse(&["baseline", "--reason", "vendored", "--json"]).unwrap().command {
+            Command::Baseline { prune, reason, json } => assert!(!prune && json && reason.as_deref() == Some("vendored")),
+            _ => panic!("not baseline"),
+        }
+        assert!(parse(&["baseline", "--prune", "--reason", "x"]).is_err());
     }
 
     #[test]

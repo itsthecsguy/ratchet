@@ -73,6 +73,8 @@ fn propose_prompt(root: &Path) -> Result<i32> {
         json: false,
         strict: false,
         root: None,
+        // Every claim is a candidate, recorded as known or not.
+        no_baseline: true,
     }) {
         for f in &input.files {
             for br in &f.compiled.rules {

@@ -181,21 +181,12 @@ pub(crate) fn lint_cmd(
     rules: bool,
     dry_run: bool,
     root: Option<PathBuf>,
+    no_baseline: bool,
 ) -> Result<i32> {
     if !fix && !rules {
-        return if all {
-            crate::lint::run_with_options(&crate::lint::LintRunOptions {
-                paths,
-                json,
-                strict,
-                root,
-                show_all_prose: true,
-            })
-        } else {
-            crate::lint::run(&crate::lint::LintOptions { paths, json, strict, root })
-        };
+        return crate::lint::run_with_options(&crate::lint::LintRunOptions { paths, json, strict, root, show_all_prose: all, no_baseline });
     }
-    let base = crate::lint::LintOptions { paths, json, strict, root };
+    let base = crate::lint::LintOptions { paths, json, strict, root, no_baseline };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;

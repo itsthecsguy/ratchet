@@ -465,7 +465,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
         // Re-lint the resulting markdown in memory BEFORE writing; if any
         // E001–E005 diagnostic appears, skip this file so we never corrupt it.
         let check_lf = LintFile::new(&display, &updated, root.clone(), rel.clone());
-        let mut check_input = LintInput { files: vec![check_lf], sidecars: BTreeMap::new() };
+        let mut check_input = LintInput { files: vec![check_lf], ..LintInput::default() };
         if let Some(r) = &root {
             if !sidecar.is_empty() {
                 check_input.sidecars.insert(r.clone(), sidecar.clone());

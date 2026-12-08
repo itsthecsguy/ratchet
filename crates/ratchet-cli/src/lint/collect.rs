@@ -8,6 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, SKILL_FILE_NAME};
 use ratchet_io::{paths, plan as plan_io, skills};
 
+use super::baseline::Baseline;
 use super::{LintFile, LintInput, LintOptions, PARALLEL_FILE_THRESHOLD};
 
 pub(super) fn tree_names(file: &SkillFile, text: &str) -> BTreeSet<String> {
@@ -381,7 +382,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
         Ok(Some(LintFile::new(&display, &text, root, rel)))
     };
 
-    let mut input = LintInput::default();
+    let mut input = LintInput { whole_repo: options.paths.is_empty(), ..LintInput::default() };
     let outcomes: Vec<Result<Option<LintFile>, (String, String, bool)>> = if unique.len() >= PARALLEL_FILE_THRESHOLD {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -427,6 +428,13 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
 
     let roots: BTreeSet<&PathBuf> = input.files.iter().filter_map(|f| f.root.as_ref()).collect();
     for root in roots {
+        // A baseline that cannot be read is an error, not "no baseline":
+        // every warning it records would come back without a word.
+        if !options.no_baseline {
+            if let Some(baseline) = Baseline::load(root)? {
+                input.baselines.insert(root.clone(), baseline);
+            }
+        }
         match plan_io::load_sidecar(root) {
             Ok(Some(loaded)) => {
                 input.sidecars.insert(root.clone(), loaded.plan.rules);
