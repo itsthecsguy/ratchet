@@ -104,7 +104,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
     let need_migrations = sentences
         .iter()
-        .any(|s| s.normative && s.text.to_ascii_lowercase().contains("migrat"));
+        .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
     let tc = detect_toolchain_fast(&root, need_migrations);
 
     // 2. Propose rules (or toolchain starter packs on fresh repos).

@@ -495,3 +495,18 @@ fn lint_root_checks_a_workspace_file_that_is_in_no_repository() {
     assert_eq!(code, 2, "{bad}");
     assert!(bad.contains("--root nope: not a directory"), "{bad}");
 }
+
+#[test]
+fn japanese_migrations_guidance_triggers_migration_dir_detection() {
+    let repo = Repo::new("ja-migrations");
+    repo.write("db/migrations/0001_init.sql", "CREATE TABLE t (id INT);\n");
+    repo.write("CLAUDE.md", "# Rules\n\n- マイグレーションは編集しない。\n");
+    repo.commit("init");
+
+    let init = repo.ok(&["init", "--dry-run", "--no-hooks"]);
+    assert!(init.contains("migrations-append-only"), "{init}");
+    let setup = repo.ok(&["setup", "--dry-run"]);
+    assert!(setup.contains("migrations-append-only"), "{setup}");
+    let lint = repo.ok(&["lint"]);
+    assert!(lint.contains("migrations-append-only"), "{lint}");
+}

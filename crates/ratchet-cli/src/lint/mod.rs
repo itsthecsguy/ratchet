@@ -574,7 +574,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     }
     let needs_migrations = prose_lines
         .iter()
-        .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")));
+        .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")) || p.text.contains("マイグレーション"));
     let tc = cached.toolchain(file.root.as_deref(), needs_migrations);
     let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
     diagnostics.extend(w102_diags);
