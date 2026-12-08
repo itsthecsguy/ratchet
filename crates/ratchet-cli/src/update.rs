@@ -444,7 +444,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
                 "up_to_date": !newer,
                 "updated": false,
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else if newer {
             outln!("Update available: {current_tag} -> {target_tag} ({target})");
             outln!("Run `ratchet update` to install.");
@@ -466,7 +466,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
                 "up_to_date": true,
                 "updated": false,
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else {
             outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
         }
@@ -563,7 +563,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             "path": dest_exe.display().to_string(),
             "updated": true,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!("Updated ratchet: {current_tag} -> {target_tag} ({})", dest_exe.display());
     }

@@ -414,6 +414,14 @@ fn progress_word(result: &RunResult) -> String {
     }
 }
 
+/// A name of the repository as a progress line shows it: with no control
+/// character, and with nothing a CI runner reads as a command of its own
+/// (GitHub Actions takes `##[` anywhere in a line of a step's output).
+fn shown(name: &str) -> String {
+    let plain: String = name.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    plain.replace("##[", "# #[")
+}
+
 /// The same run, returning the report instead of printing it (tests).
 pub fn run_report(options: &Options) -> Result<Report> {
     let started = Instant::now();
@@ -481,8 +489,8 @@ pub fn run_report(options: &Options) -> Result<Report> {
                 let n = done.fetch_add(1, Ordering::SeqCst) + 1;
                 eprintln!(
                     "[{n}/{total}] {} {} {} #{} ... {} {}",
-                    result.scenario,
-                    result.model,
+                    shown(&result.scenario),
+                    shown(&result.model),
                     result.arm.as_str(),
                     result.run,
                     progress_word(&result),

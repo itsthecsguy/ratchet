@@ -90,7 +90,7 @@ pub(crate) fn log_events(opts: LogOptions<'_>) -> Result<i32> {
             "count": items.len(),
             "events": items,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
         return Ok(0);
     }
 

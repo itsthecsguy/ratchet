@@ -132,7 +132,7 @@ pub(crate) fn test_list_models(json: bool) -> Result<i32> {
             "config_files": config_files,
             "models": entries,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
         return Ok(0);
     }
 
@@ -219,8 +219,18 @@ pub(crate) fn test_list_models(json: bool) -> Result<i32> {
 /// `ratchet test --models ...`: the scenarios against real agents
 /// (`ratchet-modeltest`, docs/SKILL-FORMAT.md section 8).
 pub(crate) fn test_models(options: ratchet_modeltest::Options) -> Result<i32> {
-    let mut stdout = std::io::stdout().lock();
-    ratchet_modeltest::run(&options, &mut stdout)
+    // The report names scenarios and rules of the repository, so it is
+    // printed as every other report or document is.
+    let mut report = Vec::new();
+    let code = ratchet_modeltest::run(&options, &mut report)?;
+    let report = String::from_utf8_lossy(&report);
+    if options.json {
+        style::out_document(&report);
+    } else {
+        style::guard_report_in_actions();
+        style::out_str(&report);
+    }
+    Ok(code)
 }
 
 pub(crate) fn test(json: bool) -> Result<i32> {
@@ -335,7 +345,7 @@ pub(crate) fn test(json: bool) -> Result<i32> {
                 "without_fixtures": without,
             },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         let passed_s = style::green(&format!("{passed} passed"));
         let failed_s = if failed > 0 {

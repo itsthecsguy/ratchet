@@ -595,3 +595,109 @@ fn the_rules_of_the_target_branch_are_found_when_ci_names_the_merge_base() {
     let out = ci(None);
     assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
 }
+
+// ---- documents, other commands and argument errors in GitHub Actions ----
+
+/// Guidance that quotes a workflow command wherever a document can carry
+/// one: an unchecked claim, a path that is gone, and a rule's message.
+const FORGING_RULE: &str = "# Rules\n\n- Never force push to main ##[error]forged.\n- The parser is in `src/##[error]gone.rs`.\n\n## no-npm\n\nUse pnpm, never npm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\nsay: Use pnpm ##[error]forged.\nok: pnpm install\nbad: npm install\n```\n\n## no-todo\n\nNever commit TODO.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nin: src/**\nok: const a = 1\nbad: // TODO later\n```\n";
+
+/// A repository with `FORGING_RULE`, a staged file whose name and line break
+/// the commit rule, and one denied command in the event log.
+fn forging_repo(name: &str) -> Dir {
+    let dir = Dir::repo(name);
+    dir.write("AGENTS.md", FORGING_RULE);
+    dir.commit("rules");
+    dir.write("src/##[error]forged.rs", "// TODO later\n");
+    dir.git(&["add", "-A"]);
+    assert!(dir.hook("npm install '##[error]forged'").denied().is_some());
+    dir
+}
+
+fn json_of(ran: &Ran, what: &[&str]) -> serde_json::Value {
+    serde_json::from_str(&ran.stdout)
+        .unwrap_or_else(|e| panic!("{what:?} did not print a JSON document ({e}):\n{}\n{}", ran.stdout, ran.stderr))
+}
+
+fn holds(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|v| holds(v, needle)),
+        serde_json::Value::Object(map) => map.iter().any(|(k, v)| k.contains(needle) || holds(v, needle)),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_json_document_keeps_its_strings_and_shows_the_runner_no_workflow_command() {
+    let dir = forging_repo("json-actions");
+
+    // The documents that are the same from one run to the next.
+    let steady: [&[&str]; 6] = [
+        &["lint", "--json"],
+        &["lint", "--fix", "--rules", "--dry-run", "--json"],
+        &["lint", "--format", "sarif"],
+        &["test", "--json"],
+        &["try", "--json", "npm", "install"],
+        &["check", "--json"],
+    ];
+    // These carry times and counts of the runs before them.
+    let moving: [&[&str]; 4] = [&["status", "--json"], &["doctor", "--json"], &["log", "--json"], &["audit", "--json"]];
+
+    let mut quoted = 0;
+    for args in steady.iter().chain(moving.iter()) {
+        let plain = dir.run(args);
+        let actions = Ran::of(dir.command(args).env("GITHUB_ACTIONS", "true").output().unwrap());
+        let (plain_doc, actions_doc) = (json_of(&plain, args), json_of(&actions, args));
+        for ran in [&plain, &actions] {
+            assert!(!ran.stdout.contains("##["), "{args:?} prints a workflow command:\n{}", ran.stdout);
+            assert!(!ran.stdout.contains("::stop-commands::"), "{args:?} guards a document:\n{}", ran.stdout);
+        }
+        if steady.contains(args) {
+            assert_eq!(plain_doc, actions_doc, "{args:?} is another document in Actions");
+        }
+        if holds(&actions_doc, "##[error]forged") {
+            quoted += 1;
+        }
+    }
+    // The text is in the documents as it was written: escaped, not dropped.
+    // (`lint` three times, `try`, `check`, `status` and `log`.)
+    assert!(quoted >= 7, "only {quoted} documents quote the text");
+}
+
+#[test]
+fn a_command_that_prints_no_report_shows_the_runner_no_workflow_command() {
+    let dir = forging_repo("status-actions");
+
+    for args in [&["status"][..], &["doctor"], &["log"], &["try", "npm", "install"]] {
+        let plain = dir.run(args);
+        let actions = Ran::of(dir.command(args).env("GITHUB_ACTIONS", "true").output().unwrap());
+        for (name, text) in [("stdout", &actions.stdout), ("stderr", &actions.stderr)] {
+            assert!(!text.contains("##["), "{args:?} {name}:\n{text}");
+            assert!(!text.lines().any(|l| l.trim_start().starts_with("::")), "{args:?} {name}:\n{text}");
+        }
+        // Outside Actions the text is as it was written.
+        assert_eq!(plain.stdout.contains("##[error]forged"), actions.stdout.contains("# #[error]forged"), "{args:?}");
+    }
+    let status = Ran::of(dir.command(&["try", "npm", "install"]).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert!(status.stdout.contains("# #[error]forged"), "{}", status.stdout);
+}
+
+#[test]
+fn an_argument_error_in_actions_holds_no_workflow_command() {
+    let dir = Dir::repo("clap-actions");
+    let bad = &["lint", "--format", "##[error]forged"];
+    let plain = dir.run(bad);
+    let actions = Ran::of(dir.command(bad).env("GITHUB_ACTIONS", "true").output().unwrap());
+    assert_eq!((plain.code, actions.code), (Some(2), Some(2)));
+    assert!(plain.stderr.contains("##[error]forged"), "{}", plain.stderr);
+    assert!(actions.stderr.contains("# #[error]forged") && !actions.stderr.contains("##["), "{}", actions.stderr);
+    assert!(actions.stderr.contains("--format"), "{}", actions.stderr);
+
+    // Help and version are not errors: stdout, and exit 0.
+    for args in [&["--version"][..], &["lint", "--help"]] {
+        let ran = Ran::of(dir.command(args).env("GITHUB_ACTIONS", "true").output().unwrap());
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.stderr);
+        assert!(!ran.stdout.is_empty() && ran.stderr.is_empty(), "{args:?}: {}", ran.stderr);
+    }
+}

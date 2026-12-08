@@ -56,17 +56,31 @@ jobs:
         if: runner.os != 'Windows'
         run: ./target/release/ratchet lint --format github AGENTS.md
 
-      # The runner reads every line of a step for workflow commands. Lint
-      # quotes the file it reads, so a report is printed with workflow
-      # commands stopped. If that ever fails, this step shows an error
-      # annotation named "forged-by-fixture" on the run.
-      - name: A report does not reach the runner as workflow commands (Linux)
+      # The runner reads every line of a step for workflow commands, and
+      # Ratchet quotes the files it reads. A report is printed with workflow
+      # commands stopped, a JSON document escapes `##[`, and everything else
+      # (another command, a note on stderr, an argument error) is written
+      # so that no line is a command. If any of that fails, this step shows
+      # an error annotation named "forged-by-fixture" on the run.
+      - name: Nothing Ratchet prints reaches the runner as a workflow command (Linux)
         if: runner.os == 'Linux'
+        env:
+          FORGED: "##[error]forged-by-fixture"
         run: |
+          ratchet="$PWD/target/release/ratchet"
           dir="$(mktemp -d)"
-          printf '# Rules\n\n- Never force push to main ##[error]forged-by-fixture.\n' > "$dir/AGENTS.md"
-          ./target/release/ratchet lint "$dir/AGENTS.md"
-          ./target/release/ratchet lint "$dir/gone ##[error]forged-by-fixture.md" || true
+          export RATCHET_STATE_DIR="$dir/state"
+          mkdir "$dir/repo" && cd "$dir/repo" && git init -q .
+          printf '# Rules\n\n- Never force push to main %s.\n\n## no-npm\n\nUse pnpm, never npm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\nsay: Use pnpm %s.\nok: pnpm install\nbad: npm install\n```\n' "$FORGED" "$FORGED" > AGENTS.md
+          "$ratchet" lint
+          "$ratchet" lint --json
+          "$ratchet" lint --format sarif
+          "$ratchet" test
+          "$ratchet" status
+          "$ratchet" try npm install || true
+          "$ratchet" try --json npm install || true
+          "$ratchet" lint "gone $FORGED.md" || true
+          "$ratchet" lint --format "$FORGED" || true
 
   msrv:
     name: Build with the declared Rust version

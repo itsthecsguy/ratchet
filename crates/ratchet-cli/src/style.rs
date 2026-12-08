@@ -212,7 +212,8 @@ fn color_sequence(s: &str) -> Option<usize> {
 
 /// Whether GitHub Actions reads this process's output.
 pub(crate) fn in_github_actions() -> bool {
-    std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+    static IN_ACTIONS: OnceLock<bool> = OnceLock::new();
+    *IN_ACTIONS.get_or_init(|| std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true"))
 }
 
 const COMMANDS_UNGUARDED: u8 = 0;
@@ -261,10 +262,11 @@ pub(crate) fn guard_report_in_actions() {
 /// workflow command: `##[` anywhere in a line, and `::` at the start of
 /// one, each get a space between their first two characters.
 ///
-/// This is for stderr, which the runner reads as it reads stdout. A pause
-/// of workflow commands cannot cover it: the two streams reach the runner
-/// in no fixed order, so the line that ends a pause on one could end it
-/// for the other too soon.
+/// This is for stderr, which the runner reads as it reads stdout, and for
+/// what a command other than a report prints to stdout. A pause of workflow
+/// commands cannot cover stderr: the two streams reach the runner in no
+/// fixed order, so the line that ends a pause on one could end it for the
+/// other too soon.
 pub(crate) fn inert(text: &str) -> Cow<'_, str> {
     let starts_command = |line: &str| line.trim_start().starts_with("::");
     if !text.contains("##[") && !text.split('\n').any(starts_command) {
@@ -286,6 +288,23 @@ pub(crate) fn inert(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(out)
+}
+
+/// A JSON document as it is printed: the same document to a parser, with
+/// nothing in it that a terminal or a GitHub Actions runner acts on.
+///
+/// JSON leaves U+007F and U+0080 to U+009F raw, and the runner reads `##[`
+/// anywhere in a line as a workflow command. In a JSON document both stand
+/// only inside a string, where an escape reads back as the same character:
+/// the second `#` is written `\u0023`. A line of a document starts with a
+/// bracket, a quote or a value, never with `::`, so that form needs nothing.
+pub(crate) fn document(text: &str) -> Cow<'_, str> {
+    let text = printable(text, false);
+    if text.contains("##[") {
+        Cow::Owned(text.replace("##[", "#\\u0023["))
+    } else {
+        text
+    }
 }
 
 fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
@@ -321,7 +340,30 @@ pub(crate) fn out_str(text: &str) {
     if COMMANDS.compare_exchange(COMMANDS_RUNNING, COMMANDS_STOPPED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         write_stdout(&mut stdout, &format!("::stop-commands::{}\n", stop_token()));
     }
+    // Outside a guarded report (`ratchet status`, `doctor`, ...) the runner
+    // still reads every line, so the text itself is made inert.
+    if COMMANDS.load(Ordering::Relaxed) == COMMANDS_UNGUARDED && in_github_actions() {
+        write_stdout(&mut stdout, &inert(&text));
+    } else {
+        write_stdout(&mut stdout, &text);
+    }
+}
+
+/// Writes a JSON document (`--json`, SARIF) to stdout: outside the guarded
+/// report, since it is read by a program, and through `document`.
+pub(crate) fn out_document(text: &str) {
+    let text = document(text);
+    let mut stdout = std::io::stdout().lock();
+    resume_commands(&mut stdout);
     write_stdout(&mut stdout, &text);
+}
+
+/// `value` as an indented JSON document on stdout, with a final line feed.
+pub(crate) fn out_json<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    out_document(&text);
+    Ok(())
 }
 
 /// Writes one workflow command of Ratchet's own (`::error file=...::...`),
@@ -445,6 +487,21 @@ mod tests {
         // Breaking one form does not make the other.
         assert_eq!(inert("##[::x"), "# #[::x");
         assert_eq!(inert("::##[x]"), ": :# #[x]");
+    }
+
+    #[test]
+    fn a_document_reads_back_the_same_and_holds_no_workflow_command() {
+        let value = serde_json::json!({
+            "##[error]key": "a ###[warning]b \u{7f} \u{9b} \\##[x]",
+            "list": [1, "##[", "plain # #[ text"],
+        });
+        let text = serde_json::to_string_pretty(&value).unwrap();
+        let shown = document(&text);
+        assert!(!shown.contains("##[") && !shown.contains('\u{7f}') && !shown.contains('\u{9b}'), "{shown}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&shown).unwrap(), value);
+        assert!(!shown.lines().any(|line| line.trim_start().starts_with("::")));
+        // A document with nothing to escape is not copied.
+        assert!(matches!(document("{\n  \"a\": 1\n}\n"), Cow::Borrowed(_)));
     }
 
     #[test]

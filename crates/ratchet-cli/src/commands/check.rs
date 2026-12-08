@@ -501,9 +501,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
             }
             let undeclared = report_baseline_weakenings(&baseline_items, json, annotate, &mut weakenings_json);
             if json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::style::out_json(&serde_json::json!({
                         "version": 1,
                         "mode": "ci",
                         "base": mb,
@@ -511,8 +509,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         "findings": [],
                         "weakenings": weakenings_json,
                         "summary": { "enforce": 0, "warn": 0, "shadow": 0, "undeclared_weakenings": undeclared },
-                    }))?
-                );
+                    }))?;
             } else if !baseline_items.is_empty() {
                 outln!("Result: 0 findings enforce · 0 warn · 0 shadow · {}", plural(undeclared, "undeclared weakening", "undeclared weakenings"));
             }
@@ -672,7 +669,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                 "undeclared_weakenings": undeclared,
             },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         let enforce_s = plural(enforce, "finding", "findings");
         let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
@@ -704,7 +701,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
                 "findings": [],
                 "summary": { "enforce": 0, "warn": 0, "shadow": 0 },
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else {
             outln!("ratchet check: no rules; nothing to check.");
         }
@@ -725,7 +722,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
             "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
             "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!(
             "{} staged changes · {} · {} staged",
@@ -765,7 +762,7 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
             "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
             "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!(
             "{} working tree against {} · {} · {} changed",

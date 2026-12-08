@@ -245,7 +245,7 @@ pub(crate) fn lint_cmd(
                 "blocks": rule_result.blocks,
             });
         }
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         let suffix = if dry_run { " (dry-run)" } else { "" };
         let mut printed_any = false;

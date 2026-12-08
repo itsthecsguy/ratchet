@@ -294,7 +294,7 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
             "findings": findings_json,
             "freshness": freshness_json,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         let (target_noun, not_run) = match mode {
             "write" => ("file write", "file not modified"),
