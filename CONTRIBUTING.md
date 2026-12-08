@@ -4,7 +4,7 @@ Thanks for your interest in contributing to Ratchet!
 
 ## Prerequisites
 
-- Rust 1.82+ (`rustup` stable toolchain with `clippy`)
+- Rust 1.85+ builds the crates; the tests and Clippy run on the current stable toolchain (`rustup`, with `clippy`)
 - `git` and `bash` (for end-to-end tests)
 
 ## Architecture Overview

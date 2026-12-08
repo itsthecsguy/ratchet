@@ -1,0 +1,39 @@
+name: Audit
+
+# Known vulnerabilities in the locked dependencies (the RustSec advisory
+# database). This is not a required check: a new advisory is news about a
+# dependency, not about the change under review.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+
+      - name: Audit Cargo.lock
+        # A vulnerability fails the job. "Unmaintained" and "yanked" are
+        # printed and do not: unsafe-libyaml, under the YAML parser, has no
+        # maintained successor to move to.
+        run: cargo audit

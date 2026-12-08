@@ -77,7 +77,7 @@ brew install itsthecsguy/tap/ratchet
 # cargo-binstall (prebuilt release binary, no compile):
 cargo binstall ratchet-cli
 
-# crates.io (build from source, Rust 1.82+):
+# crates.io (build from source, Rust 1.85+):
 cargo install ratchet-cli
 
 # Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):

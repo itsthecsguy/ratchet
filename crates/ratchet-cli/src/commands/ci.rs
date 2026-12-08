@@ -16,7 +16,8 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// The workflow installs the release this binary came from (`RATCHET_VERSION`
 /// and the installer of the same tag), so a later release cannot change what
 /// CI runs. `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests.
+/// runs for pull requests. The checkout action is pinned to a commit for the
+/// same reason the installer is pinned to a tag.
 const CI_WORKFLOW_YAML: &str = concat!(
     "\
 name: Ratchet
@@ -33,7 +34,7 @@ jobs:
     name: Lint, test & check rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
