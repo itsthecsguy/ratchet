@@ -314,7 +314,12 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             Some(base) => {
                 let discovery = skills::discover(base)?;
                 for (path, why) in &discovery.skipped {
-                    crate::style::errln!("ratchet lint: {path} is not linted: {why}");
+                    if path == "." {
+                        // Not a file: the walk for nested files was cut short.
+                        crate::style::errln!("ratchet lint: {why}");
+                    } else {
+                        crate::style::errln!("ratchet lint: {path} is not linted: {why}");
+                    }
                 }
                 let ignore = repo_ignore(base, !options.json);
                 found.extend(

@@ -123,18 +123,15 @@ pub fn classify_guidance(path: &str) -> Option<GuidanceKind> {
 /// followed.
 pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
     let mut out = BTreeSet::new();
-    let mut budget = MAX_ENTRIES;
+    let mut budget = WalkBudget::of(MAX_ENTRIES);
 
     let top_dirs = scan_guidance_dir(root, "", 0, &mut budget, &mut out);
-    if top_dirs.is_empty() || budget == 0 {
-        return out.into_iter().collect();
-    }
 
     // Expand depth 1 -> depth 2 work items so large monorepos load-balance
     // cleanly across workers.
     let mut work_items: Vec<String> = Vec::new();
     for top in top_dirs {
-        if budget == 0 {
+        if !budget.left() {
             break;
         }
         let children = scan_guidance_dir(root, &top, 1, &mut budget, &mut out);
@@ -142,14 +139,14 @@ pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
             work_items.push(format!("{top}/{child}"));
         }
     }
-    if work_items.is_empty() || budget == 0 {
+    if work_items.is_empty() || !budget.left() {
         return out.into_iter().collect();
     }
 
     let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
     if max_workers <= 1 || work_items.len() < 8 {
         for rel in work_items {
-            if budget == 0 {
+            if !budget.left() {
                 break;
             }
             walk(root, &rel, 2, &mut budget, &mut out);
@@ -158,7 +155,7 @@ pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
     }
 
     let worker_count = max_workers.min(work_items.len());
-    let shared_budget = AtomicUsize::new(budget);
+    let shared_budget = AtomicUsize::new(budget.local);
     let next_idx = AtomicUsize::new(0);
     let results: Vec<BTreeSet<GuidanceFile>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
@@ -168,14 +165,14 @@ pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
             let next_idx = &next_idx;
             handles.push(s.spawn(move || {
                 let mut local_out = BTreeSet::new();
-                let mut local_budget = 0usize;
+                let mut budget = WalkBudget::sharing(shared_budget);
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(rel) = work.get(idx) else { break };
-                    if !claim_budget(shared_budget, &mut local_budget) {
+                    if !budget.left() {
                         break;
                     }
-                    walk_worker(root, rel, 2, shared_budget, &mut local_budget, &mut local_out);
+                    walk(root, rel, 2, &mut budget, &mut local_out);
                 }
                 local_out
             }));
@@ -188,24 +185,56 @@ pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
     out.into_iter().collect()
 }
 
-fn claim_budget(shared: &AtomicUsize, local: &mut usize) -> bool {
-    if *local > 0 {
-        return true;
-    }
+/// The directory entries a walk may still read.
+///
+/// A worker of the parallel walk holds a part of a count it shares with
+/// the other workers, and draws the next part when its own is used up. A
+/// directory is cut short only when the whole count is spent: a part that
+/// runs out in the middle of a directory is not the end of the walk.
+struct WalkBudget<'a> {
+    local: usize,
+    shared: Option<&'a AtomicUsize>,
+}
+
+impl<'a> WalkBudget<'a> {
+    /// How much a worker draws from the shared count at a time.
     const CHUNK: usize = 256;
-    let mut cur = shared.load(Ordering::Relaxed);
-    loop {
-        if cur == 0 {
+
+    fn of(entries: usize) -> Self {
+        WalkBudget { local: entries, shared: None }
+    }
+
+    fn sharing(shared: &'a AtomicUsize) -> Self {
+        WalkBudget { local: 0, shared: Some(shared) }
+    }
+
+    /// Whether an entry is left, drawing on the shared count if need be.
+    fn left(&mut self) -> bool {
+        if self.local > 0 {
+            return true;
+        }
+        let Some(shared) = self.shared else { return false };
+        let mut cur = shared.load(Ordering::Relaxed);
+        while cur > 0 {
+            let take = cur.min(Self::CHUNK);
+            match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    self.local = take;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    /// Counts one entry. False when none is left.
+    fn take(&mut self) -> bool {
+        if !self.left() {
             return false;
         }
-        let take = cur.min(CHUNK);
-        match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => {
-                *local = take;
-                return true;
-            }
-            Err(actual) => cur = actual,
-        }
+        self.local -= 1;
+        true
     }
 }
 
@@ -213,9 +242,12 @@ fn scan_guidance_dir(
     root: &Path,
     rel: &str,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut WalkBudget<'_>,
     out: &mut BTreeSet<GuidanceFile>,
 ) -> Vec<String> {
+    if depth > MAX_DEPTH {
+        return Vec::new();
+    }
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
     let Ok(read) = fs::read_dir(&dir) else { return Vec::new() };
     let mut entries: Vec<(String, fs::FileType)> = read
@@ -225,10 +257,9 @@ fn scan_guidance_dir(
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut subdirs = Vec::new();
     for (name, ty) in entries {
-        if *budget == 0 {
+        if !budget.take() {
             break;
         }
-        *budget -= 1;
         let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
         if ty.is_symlink() {
             continue;
@@ -255,35 +286,14 @@ fn scan_guidance_dir(
     subdirs
 }
 
-fn walk(root: &Path, rel: &str, depth: usize, budget: &mut usize, out: &mut BTreeSet<GuidanceFile>) {
+fn walk(root: &Path, rel: &str, depth: usize, budget: &mut WalkBudget<'_>, out: &mut BTreeSet<GuidanceFile>) {
     let subdirs = scan_guidance_dir(root, rel, depth, budget, out);
     for name in subdirs {
-        if *budget == 0 {
+        if !budget.left() {
             break;
         }
         let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
         walk(root, &path, depth + 1, budget, out);
-    }
-}
-
-fn walk_worker(
-    root: &Path,
-    rel: &str,
-    depth: usize,
-    shared_budget: &AtomicUsize,
-    local_budget: &mut usize,
-    out: &mut BTreeSet<GuidanceFile>,
-) {
-    if depth > MAX_DEPTH || !claim_budget(shared_budget, local_budget) {
-        return;
-    }
-    let subdirs = scan_guidance_dir(root, rel, depth, local_budget, out);
-    for name in subdirs {
-        if !claim_budget(shared_budget, local_budget) {
-            break;
-        }
-        let path = format!("{rel}/{name}");
-        walk_worker(root, &path, depth + 1, shared_budget, local_budget, out);
     }
 }
 
@@ -820,6 +830,25 @@ mod tests {
 
         let migs = find_migration_dirs(&root);
         assert_eq!(migs, ["services/api/migrations"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_part_of_the_walk_budget_running_out_does_not_cut_a_directory_short() {
+        let root = tmp("budget-refill");
+        // Eight directories two levels down, so that the parallel walk
+        // runs. One has more entries than a worker draws at a time, with
+        // its guidance sorted after all of them.
+        for n in 1..=8 {
+            write(&root, &format!("a/{n}/keep"), "");
+        }
+        for i in 0..(2 * WalkBudget::CHUNK + 50) {
+            write(&root, &format!("a/1/f{i:04}"), "");
+        }
+        write(&root, "a/1/zz/CLAUDE.md", "# nested\n");
+        write(&root, "a/1/zz/deeper/AGENTS.md", "# nested\n");
+        let found: Vec<String> = find_guidance(&root).into_iter().map(|f| f.path).collect();
+        assert_eq!(found, ["a/1/zz/CLAUDE.md", "a/1/zz/deeper/AGENTS.md"]);
         let _ = fs::remove_dir_all(root);
     }
 }
