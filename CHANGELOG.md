@@ -4,6 +4,18 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Every `ratchet init` template reads Japanese via a shared grammar (#12)**: unified the five v0.1.4 Japanese template matchers (`package-manager`, `no-env-edits`, `no-force-push`, `no-verify`, `tests-fresh`) and added the remaining six (`no-lockfile-edits`, `migrations-append-only`, `no-skipped-tests`, `no-new-suppressions`, `no-release-builds`, forbidden symbols) on top of shared grammar in `ratchet-syntax/src/ja.rs` (`prohibitions`, `verb_stems`, `prohibited_verbs`, `forbidden_head`, `same_clause`), covering verb lists (`コミット・ログ出力しない`, `〜したり〜したりしない`), restrictions (`だけ`/`のみ`), bold targets, asides, `含めない` with repo context, `認めない`/`許可しない`, and `NG`. See "Japanese" under W102 in `docs/SKILL-FORMAT.md`.
+
+### Changed
+- **Breaking (`ratchet-syntax::ja`)**: replaced the v0.1.4 Japanese matcher helpers with the shared grammar API, removing the public items `HEDGE_MARKERS`, `is_hedged`, `is_disqualified`, `prohibits_following`, `positive_follows_ok`, and `clause_prohibits` in favor of `prohibitions`, `verb_stems`, `prohibited_verbs`, `forbidden_head`, `same_clause`, `is_non_instruction`, and `forbids_before`.
+- **Japanese grammar behavior (`ratchet-syntax::ja`)**: `ja::has_preceding_conditional` now trims trailing punctuation and whitespace before checking the current sentence, and `ja::classify` also marks restriction endings (`だけ`/`のみ`/`のみ使用可`), `prohibitions` hits, and parenthesized `find_absolute` hits as normative.
+- **Hedged Japanese instructions (`なるべく〜`, `〜ことを推奨する`)**: instead of being dropped outright as in v0.1.4, hedged Japanese instructions with an action verb now propose rules with `hedged: true` and `max_level: warn`, matching English (`Prefer pnpm.`, `Avoid editing .env.`). Verbless `推奨` sentences (`pnpm を推奨する。`) still propose nothing.
+
+### Fixed
+- **`no-verify` and `no-lockfile-edits` false positives on non-git hooks and OS lockfiles**: guidance about agent/harness/React/webhook hooks (e.g. Claude Code / Cursor / `PreToolUse` / `UserPromptSubmit` hooks) without explicit git-hook terms in the same clause no longer proposes `no-verify`/`no-hooks-path`/`no-hook-env-bypass`, and guidance about OS synchronization lockfiles (`flock`, PID files, `/var/lock/`, `$TMPDIR`, sockets) without package-manager context in the same clause no longer proposes `no-lockfile-edits` (both English and Japanese).
+- **Japanese W102 & `no-force-push`**: `禁止でない` is a negation, not a prohibition; `〜ではだめ` and `〜ではいけません` are prohibitions; `--force-with-lease=<ref>` directly followed by a non-ASCII character no longer swallows the rest of the sentence.
+
 ## [0.2.0] - 2026-12-07
 
 The typechecker release: `ratchet lint` was measured against 80 public repositories with agent guidance files, most of what it got wrong there is fixed, and it gained what a team needs to turn it on for a repository that already has warnings.

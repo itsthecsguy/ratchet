@@ -63,7 +63,7 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
     if !sentences.is_empty() {
         let need_migrations = sentences
             .iter()
-            .any(|s| s.normative && s.text.to_ascii_lowercase().contains("migrat"));
+            .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
         let tc = detect_toolchain_fast(&root, need_migrations);
         let proposed = catalogue::propose(&sentences, &tc);
         let mut seen_ids: BTreeSet<String> = rules.iter().map(|r| r.id.clone()).collect();
