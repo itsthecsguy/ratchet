@@ -80,7 +80,7 @@ The last line counts the rules: `8 rules (6 in .ratchet/checks.yaml), 4 examples
 ### Output formats
 
 - `--format text` (the default) and `--format json` (the same as `--json`).
-- `--format github` prints the text report and then one workflow command per finding (`::warning file=AGENTS.md,line=12,col=3,title=ratchet W103::...`), which GitHub shows on that line of the pull request. GitHub shows ten annotations of a level per step, so past ten the tenth says how many more are in the log. `ratchet ci init` writes a workflow that uses it.
+- `--format github` prints the text report and then one workflow command per finding (`::warning file=AGENTS.md,line=12,col=3,title=ratchet W103::...`), which GitHub shows on that line of the pull request. GitHub shows ten annotations of a level per step, so past ten the tenth says how many more are in the log. `ratchet ci init` writes a workflow that uses it. The text report quotes the files it read, and a GitHub Actions runner acts on any output line that looks like a workflow command, so the report is printed between `::stop-commands::<token>` and `::<token>::` (a token drawn for each run) and only the annotations stand outside it. Plain `ratchet lint`, `ratchet test` and `ratchet check` print their text report the same way when `GITHUB_ACTIONS=true`. `--format json`, `--format sarif` and every `--json` document are for a program to read, so they are printed outside that pause; the one sequence the runner acts on inside a string, `##[`, is written `#\u0023[`, which a JSON parser reads as the same text. What the other commands print (`ratchet status`, `ratchet doctor`), and every note on stderr, has `##[` and a `::` at the start of a line spaced apart when `GITHUB_ACTIONS=true`.
 - `--format sarif` prints a SARIF 2.1.0 document for GitHub code scanning (`github/codeql-action/upload-sarif`) or any other SARIF reader. Each result has a fingerprint made of the file, the code and the message, not the line, so an alert survives edits above it.
 - `--fix` prints text or JSON only.
 
@@ -178,6 +178,9 @@ Hooks that finish without timing out yet exceed half of their per-event deadline
 - Deny: structured JSON on exit 0 (≤ 600 bytes of reason) containing blocked action, rule ID, verbatim quote, concrete `fix:`, and `ratchet wrong <id>`. Repeat denies of the same `(rule_id, action)` in a session escalate (`Blocked again (attempt #N)... Do not retry`) to break agent retry loops.
 - Finish block: exit 2 with stderr reason (≤ 1,500 bytes), at most once per session for unchanged scoped file content, never when `stop_hook_active` is set, and never when a turn ends with a question.
 - `RATCHET=0` exits before reading stdin; files modified before session start are never blamed on the agent.
+- A shell call the hook cannot read is *opaque*: a command line over 64 KiB, more than 4,096 commands on it, more than 64 variable assignments carried from one command to the next, a launcher chain more than 16 deep, a program name that is an expansion (`$cmd install`). The default lets it through and records a deferral. A rule with `on_opaque: ask` or `on_opaque: deny` makes every such call ask or deny instead.
+- A rule that sets `on_opaque: ask` or `deny` is also strict about its own command behind a program Ratchet does not know. With `deny: npm *` and `on_opaque: deny`, `mytool run npm install` is denied: the words from `npm` on are a command the rule matches, and `mytool` is not a launcher Ratchet reads through. This applies to that rule only, not to the other rules of the plan. A program that is given words and does not run them is not stopped: `which npm`, `grep npm package.json`, `rg npm src/`, `fd npm`, `ls node_modules/.bin/npm`, `echo`, `cat` and their kind, and the `git` subcommands that take paths and revisions (`git grep npm`, `git checkout npm`, `git commit -m npm`). `rg --pre` and `fd -x` do run a command and are read as such. `npm --version` is not stopped behind anything. A program that takes the name as an argument is: `brew install npm` is denied by that rule, and `ratchet approve` lets it through once. `ratchet try` shows the same answer.
+- The same goes for a call the hook cannot finish in time. `on_opaque: deny` on any rule denies a call (any `PreToolUse`: a command, a write, a read, a tool) when the hook reaches its deadline or the payload is too large to read; without it the call is allowed, as above. `fail_closed: true` does this for every blocking event, `Stop` included.
 
 ### Shell command parsing
 
@@ -208,7 +211,7 @@ A flag in the required command is part of the family: `require: go test -race` i
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.2.0
+      rev: v0.2.1
       hooks:
         - id: ratchet-check
           args: [--staged]
@@ -216,7 +219,7 @@ A flag in the required command is part of the family: `require: go test -race` i
           args: [--strict]
   ```
 - **`ratchet ci init`** generates `.github/workflows/ratchet.yml` (`fetch-depth: 0`, `lint`, `test`, `check --ci`). The workflow installs the release of the `ratchet` that wrote it (`RATCHET_VERSION`, and the installer from that tag); edit that one line to move to a newer release. `check --ci` runs for pull requests only, so a manual run (`workflow_dispatch`) still lints and tests.
-- **`ratchet check --ci`** evaluates rules from the **base commit** against `merge-base(base, head)..head` and rejects undeclared weakening (lowered level without `ratchet demote --reason "..."`, removed block/example, narrowed scope, or weaker matcher).
+- **`ratchet check --ci`** evaluates rules from the **base commit** against `merge-base(base, head)..head` and rejects undeclared weakening (lowered level without `ratchet demote --reason "..."`, removed block/example, narrowed scope, or weaker matcher). The rules are read at the merge-base. A branch cut before the base had any rules is held to the rules at the tip of the base (the output says `from the tip of <base>`), and only the first rules of a repository, which no base has, are read at the head. Pass the base branch or its tip as `--base`: a `--base` that is the commit the branch was cut from has nothing newer to read.
 
 ---
 
@@ -232,4 +235,8 @@ A flag in the required command is part of the family: `require: go test -race` i
 
 - Headings must be ATX (`## title`); 4-space indented fences are reported as `E001` (auto-fixable with `ratchet lint --fix`).
 - AST rules (`check: { ast }`) are parsed and skipped (`check --ci` exits 3 if enforced), and `ratchet lint` reports each one as `W111`; `check: { command }` runs at Stop and in `ratchet check`.
+- A `pattern:` of a `run`, `write` or `tool` rule may compile to at most 1 MiB, the most a hook loads; a larger one is `E001` in `ratchet lint`, with what to change. A pattern written in ASCII with no `\x`, `\u` or `\p` escape is matched with ASCII classes on ASCII text (`\w` is `[A-Za-z0-9_]`), which is what keeps `\w{24}` small; on text with other characters the Unicode classes apply.
+- `.ratchet/checks.yaml` may nest flow collections (`[...]`, `{...}`) 128 deep.
+- Symbolic links: a guidance file, `.ratchet/`, a harness's hooks file or the lint baseline that is reached through a link to somewhere outside the repository is not read and not written, and the command that would have written it says so. A link to a file of the same repository is followed as before.
+- The launchers a `when: run` rule reads through are a fixed list (`env`, `sudo`, `timeout`, `xargs`, `nohup`, `strace`, `flock`, `taskset`, `chroot`, `systemd-run`, `busybox`, `su -c`, `script -c`, `trap`, `parallel` and others of their kind, besides the shells and `eval`). A program that runs another and is not on it (`npx`, `docker exec`, `ssh`, an interpreter) is not looked into, unless the rule sets `on_opaque: ask` or `deny` and its command stands as plain words behind that program (see above); a script in quotes (`ssh host 'npm i'`, `tmux new 'npm i'`) is not read in either case. Only the human-only guard, which keeps an agent from running `ratchet off` or `ratchet approve`, also reads the words of a package runner (`npx`, `pnpm`, `yarn`, `bun`, `npm`, `corepack`).
 - Not built: an AST engine, a language server, importers from external linter configs, pre-push hooks.

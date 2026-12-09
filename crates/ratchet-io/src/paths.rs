@@ -321,6 +321,54 @@ fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Where `<root>/<rel>` really is, when a symbolic link on the way takes it
+/// out of the repository; `None` when it stays inside `root` (links between
+/// places in the repository included), or does not exist yet below a real
+/// directory.
+///
+/// A repository is content: cloning one brings its links with it. Ratchet
+/// reads guidance from fixed places under the root and writes hook files
+/// and its own files there, and a link in one of those places would turn
+/// that into a read or a write of whatever the link names. Callers refuse
+/// such a path. A link Ratchet cannot resolve (a loop) counts as leaving.
+///
+/// Costs one `lstat` per component of `rel`, and nothing more unless one of
+/// them is a link.
+pub fn leaves_root(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut linked = false;
+    for comp in Path::new(rel).components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                linked = true;
+                break;
+            }
+            Ok(_) => {}
+            // Nothing here yet: whatever is created lands below what exists.
+            Err(_) => break,
+        }
+    }
+    if !linked {
+        return None;
+    }
+    let abs = root.join(rel);
+    let Some(resolved) = resolve_write_target(&abs) else { return Some(abs) };
+    let inside = canonical_root(root).is_some_and(|canon| resolved.starts_with(canon));
+    (!inside).then_some(resolved)
+}
+
+/// `leaves_root` as an error for a file Ratchet is about to read or write.
+pub fn refuse_link_out(root: &Path, rel: &str) -> anyhow::Result<()> {
+    match leaves_root(root, rel) {
+        None => Ok(()),
+        Some(target) => anyhow::bail!(
+            "{rel} is reached through a symbolic link out of this repository (it is {}); Ratchet does not read or write through it. Replace the link with a file or a directory of the repository.",
+            target.display()
+        ),
+    }
+}
+
 /// Canonicalizes `root` once (falling back to lexical normalization) so callers
 /// that check many paths against the same repo root avoid calling
 /// `std::fs::canonicalize(root)` on every path.
@@ -644,5 +692,51 @@ mod tests {
         // Without PATH or argv[0] match, exe itself is returned un-canonicalized.
         assert_eq!(resolve_hook_binary(&symlink_bin, None, None), symlink_bin);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_repository_is_seen_and_a_link_inside_it_is_not() {
+        use std::os::unix::fs::symlink;
+        let base = crate::testutil::temp_dir("leaves-root");
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("cfg")).unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("file.json"), "{}").unwrap();
+        std::fs::write(root.join("cfg/real.json"), "{}").unwrap();
+
+        // Nothing is a link, whether or not it exists.
+        assert_eq!(leaves_root(&root, "cfg/real.json"), None);
+        assert_eq!(leaves_root(&root, ".claude/settings.local.json"), None);
+
+        // The file is a link out, or a directory on the way is.
+        symlink(outside.join("file.json"), root.join("out.json")).unwrap();
+        assert_eq!(leaves_root(&root, "out.json"), Some(outside.join("file.json")));
+        symlink(outside.join("dir"), root.join(".ratchet")).unwrap();
+        assert_eq!(leaves_root(&root, ".ratchet/checks.yaml"), Some(outside.join("dir/checks.yaml")));
+        // A link to a file that does not exist yet: a write would make it.
+        symlink(outside.join("new.txt"), root.join("dangling")).unwrap();
+        assert_eq!(leaves_root(&root, "dangling"), Some(outside.join("new.txt")));
+        // Relative, and through a second link.
+        symlink("../outside/dir", root.join("rel")).unwrap();
+        symlink("rel", root.join("hop")).unwrap();
+        assert_eq!(leaves_root(&root, "hop/x"), Some(outside.join("dir/x")));
+        // A loop resolves to nothing: that counts as leaving.
+        symlink("loop-b", root.join("loop-a")).unwrap();
+        symlink("loop-a", root.join("loop-b")).unwrap();
+        assert!(leaves_root(&root, "loop-a/x").is_some());
+
+        // Links between places in the repository stay inside it.
+        symlink("cfg/real.json", root.join("in.json")).unwrap();
+        assert_eq!(leaves_root(&root, "in.json"), None);
+        symlink("cfg", root.join(".claude")).unwrap();
+        assert_eq!(leaves_root(&root, ".claude/settings.local.json"), None);
+        symlink(root.join("cfg"), root.join("abs")).unwrap();
+        assert_eq!(leaves_root(&root, "abs/real.json"), None);
+
+        let error = refuse_link_out(&root, ".ratchet/checks.yaml").unwrap_err().to_string();
+        assert!(error.starts_with(".ratchet/checks.yaml is reached through a symbolic link out of this repository"), "{error}");
+        assert!(refuse_link_out(&root, "in.json").is_ok());
     }
 }

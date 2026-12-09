@@ -239,6 +239,8 @@ fn rules_in_the_checks_file_are_counted_and_the_file_is_not_guidance() {
             .current_dir(&dir.path)
             .env("RATCHET_STATE_DIR", dir.path.join("no-such-state"))
             .env("NO_COLOR", "1")
+            // A report is the same wherever the tests run.
+            .env_remove("GITHUB_ACTIONS")
             .output()
             .unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())

@@ -370,7 +370,7 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
                     },
                     "state_dir": null,
                 });
-                outln!("{}", serde_json::to_string_pretty(&doc)?);
+                crate::style::out_json(&doc)?;
             }
             return Ok(1);
         }
@@ -573,7 +573,7 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
             },
             "state_dir": state_dir.display().to_string(),
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     }
     Ok(if report.problems == 0 { 0 } else { 1 })
 }

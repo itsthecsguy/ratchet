@@ -442,6 +442,8 @@ pub(crate) fn installed_binaries(root: &Path) -> Vec<String> {
 }
 
 /// The file to read and replace: a symlinked settings file is followed.
+/// A link that leaves the repository never gets this far: the adapter
+/// refuses it first (`harness::Guarded`, `paths::refuse_link_out`).
 fn settings_target(root: &Path) -> PathBuf {
     target_path(paths::settings_local_path(root))
 }

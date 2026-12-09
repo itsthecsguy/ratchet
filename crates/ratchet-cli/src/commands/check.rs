@@ -25,7 +25,7 @@ pub(crate) fn check(ci: bool, staged: bool, json: bool, base: Option<&str>, head
     match check_inner(ci, staged, json, base, head) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("ratchet check: could not evaluate: {e:#}");
+            style::errln!("ratchet check: could not evaluate: {e:#}");
             EXIT_COULD_NOT_EVALUATE
         }
     }
@@ -40,6 +40,31 @@ fn is_zero_sha(s: &str) -> bool {
 }
 
 /// Candidate base revisions, most specific first.
+/// The variables a CI system names the target branch of a change in.
+const TARGET_BRANCH_VARS: [&str; 3] =
+    ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"];
+
+/// Where the rules of the base are read when the merge-base has none: the
+/// revision the merge-base was found from, then the target branch of the
+/// change. The first is not always a tip. GitLab names the merge-base
+/// itself (`CI_MERGE_REQUEST_DIFF_BASE_SHA`), and beside it the branch.
+/// An explicit `--base` is the only place looked at.
+fn tip_candidates(resolved: &str, explicit: Option<&str>) -> Vec<String> {
+    let mut out = vec![resolved.to_owned()];
+    if explicit.is_none() {
+        for var in TARGET_BRANCH_VARS {
+            if let Some(branch) = env_nonempty(var) {
+                for tip in [format!("origin/{branch}"), branch] {
+                    if !out.contains(&tip) {
+                        out.push(tip);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 fn base_candidates(explicit: Option<&str>) -> Vec<String> {
     if let Some(b) = explicit {
         return vec![b.to_string()];
@@ -48,7 +73,7 @@ fn base_candidates(explicit: Option<&str>) -> Vec<String> {
     if let Some(sha) = env_nonempty("CI_MERGE_REQUEST_DIFF_BASE_SHA") {
         out.push(sha);
     }
-    for var in ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"] {
+    for var in TARGET_BRANCH_VARS {
         if let Some(branch) = env_nonempty(var) {
             out.push(format!("origin/{branch}"));
             out.push(branch);
@@ -117,7 +142,7 @@ fn print_findings(findings: &[Finding], annotate: bool) {
                 props.push(format!("line={l}"));
             }
             props.push(format!("title={}", gh_escape(&format!("ratchet {} ({})", f.rule_id, f.level.as_str()), true)));
-            outln!("::{command} {}::{}", props.join(","), gh_escape(&f.message, false));
+            style::annotation(&format!("::{command} {}::{}", props.join(","), gh_escape(&f.message, false)));
         }
     }
 }
@@ -351,7 +376,7 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
         if *declared {
             outln!("  {} lint baseline {what} (for human review)", style::warn("no-weaken:"));
             if annotate {
-                outln!("::notice file={BASELINE_FILE},title=ratchet lint baseline::{}", gh_escape(what, false));
+                style::annotation(&format!("::notice file={BASELINE_FILE},title=ratchet lint baseline::{}", gh_escape(what, false)));
             }
         } else {
             outln!(
@@ -359,7 +384,10 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
                 style::err("no-weaken:")
             );
             if annotate {
-                outln!("::error file={BASELINE_FILE},title=ratchet no-weaken::{}", gh_escape(&format!("lint baseline {what} without a recorded reason"), false));
+                style::annotation(&format!(
+                    "::error file={BASELINE_FILE},title=ratchet no-weaken::{}",
+                    gh_escape(&format!("lint baseline {what} without a recorded reason"), false)
+                ));
             }
         }
     }
@@ -369,7 +397,11 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
 fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
-    let annotate = ci && !json && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
+    let annotate = ci && !json && style::in_github_actions();
+    if !json {
+        // The report names files and quotes lines of the change under check.
+        style::guard_report_in_actions();
+    }
 
     if staged {
         return check_staged(&root, json, deadline);
@@ -409,13 +441,52 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
     let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
 
-    let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, head_loaded) {
-        (Some(loaded), head_loaded) => (loaded.plan, loaded.origins, "base commit", loaded.warnings, Some(head_loaded)),
-        (None, Ok(Some(loaded))) => {
-            (loaded.plan, loaded.origins, "head commit: the rules are new in this range", loaded.warnings, None)
+    // A branch cut before the base had rules has none at its merge-base.
+    // The rules it is held to are then the ones the base has now: taking
+    // them from the head would let the range under check choose its own.
+    let mut tip_loaded = None;
+    if base_loaded.is_none() {
+        for tip in tip_candidates(&base_name, base) {
+            // A branch this clone does not have is no place to read rules.
+            let known = tip == base_name
+                || git::merge_base(&root, &tip, head, deadline).is_ok_and(|mb| !mb.trim().is_empty());
+            if !known {
+                continue;
+            }
+            let read_at_tip = |path: &str| -> Option<String> {
+                git::show_file(&root, &tip, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+            };
+            let loaded = plan_io::load_plan_at(&root, &tip, &read_at_tip, deadline)
+                .with_context(|| format!("the rules at the tip of {tip}"))?;
+            if let Some(loaded) = loaded {
+                tip_loaded = Some((tip, loaded));
+                break;
+            }
         }
-        (None, Err(e)) => return Err(e.context("the rules at the head commit")),
-        (None, Ok(None)) => {
+    }
+
+    let (plan, base_origins, rules_from, warnings, head_for_weaken) = match (base_loaded, tip_loaded, head_loaded) {
+        (Some(loaded), _, head_loaded) => {
+            (loaded.plan, loaded.origins, "base commit".to_owned(), loaded.warnings, Some(head_loaded))
+        }
+        // Nothing is weakened here: the range starts where there were no
+        // rules, and a merge brings in the base's own.
+        (None, Some((tip, loaded)), _) => (
+            loaded.plan,
+            loaded.origins,
+            format!("tip of {tip}: this range starts before the rules"),
+            loaded.warnings,
+            None,
+        ),
+        (None, None, Ok(Some(loaded))) => (
+            loaded.plan,
+            loaded.origins,
+            "head commit: the rules are new in this range".to_owned(),
+            loaded.warnings,
+            None,
+        ),
+        (None, None, Err(e)) => return Err(e.context("the rules at the head commit")),
+        (None, None, Ok(None)) => {
             // No rules, but the lint baseline is still held to no-weaken.
             let mut weakenings_json = Vec::new();
             if !json && baseline_items.is_empty() {
@@ -430,9 +501,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
             }
             let undeclared = report_baseline_weakenings(&baseline_items, json, annotate, &mut weakenings_json);
             if json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                crate::style::out_json(&serde_json::json!({
                         "version": 1,
                         "mode": "ci",
                         "base": mb,
@@ -440,8 +509,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         "findings": [],
                         "weakenings": weakenings_json,
                         "summary": { "enforce": 0, "warn": 0, "shadow": 0, "undeclared_weakenings": undeclared },
-                    }))?
-                );
+                    }))?;
             } else if !baseline_items.is_empty() {
                 outln!("Result: 0 findings enforce · 0 warn · 0 shadow · {}", plural(undeclared, "undeclared weakening", "undeclared weakenings"));
             }
@@ -493,7 +561,10 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                 if !json {
                     outln!("  {} the rules at the head commit do not load: {e:#}", style::err("no-weaken:"));
                     if annotate {
-                        outln!("::error file={},title=ratchet no-weaken::the rules at the head commit do not load", paths::CHECKS_FILE);
+                        style::annotation(&format!(
+                            "::error file={},title=ratchet no-weaken::the rules at the head commit do not load",
+                            paths::CHECKS_FILE
+                        ));
                     }
                 }
                 weakenings_json.push(serde_json::json!({
@@ -553,11 +624,11 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         w.what
                     );
                     if annotate {
-                        outln!(
+                        style::annotation(&format!(
                             "::notice file={},title=ratchet declared weakening::{}",
                             gh_escape(file, true),
                             gh_escape(&format!("{} {}", w.rule_id, w.what), false)
-                        );
+                        ));
                     }
                 }
             } else {
@@ -571,11 +642,11 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                         w.rule_id
                     );
                     if annotate {
-                        outln!(
+                        style::annotation(&format!(
                             "::error file={},title=ratchet no-weaken::{}",
                             gh_escape(file, true),
                             gh_escape(&format!("{} {} without a recorded reason", w.rule_id, w.what), false)
-                        );
+                        ));
                     }
                 }
             }
@@ -598,7 +669,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
                 "undeclared_weakenings": undeclared,
             },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         let enforce_s = plural(enforce, "finding", "findings");
         let enforce_part = if enforce > 0 { style::err(&format!("{enforce_s} enforce")) } else { format!("{enforce_s} enforce") };
@@ -610,7 +681,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         return Ok(EXIT_FINDINGS);
     }
     if !unevaluated.is_empty() {
-        eprintln!(
+        style::errln!(
             "ratchet check: could not evaluate enforce rule(s) {}: their check type is not built in this version",
             unevaluated.join(", ")
         );
@@ -630,7 +701,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
                 "findings": [],
                 "summary": { "enforce": 0, "warn": 0, "shadow": 0 },
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else {
             outln!("ratchet check: no rules; nothing to check.");
         }
@@ -651,7 +722,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
             "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
             "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!(
             "{} staged changes · {} · {} staged",
@@ -691,7 +762,7 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
             "findings": findings.iter().map(finding_to_json).collect::<Vec<_>>(),
             "summary": { "enforce": enforce, "warn": warn, "shadow": shadow },
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!(
             "{} working tree against {} · {} · {} changed",

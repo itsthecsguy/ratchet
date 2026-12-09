@@ -138,7 +138,7 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
             },
             "hits": rules_json,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
         return Ok(0);
     }
 

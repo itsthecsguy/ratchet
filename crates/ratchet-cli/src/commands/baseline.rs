@@ -36,6 +36,7 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
     let added: usize = next.added_since(&before).iter().map(|e| e.count).sum();
     let removed: usize = before.added_since(&next).iter().map(|e| e.count).sum();
 
+    paths::refuse_link_out(&root, BASELINE_FILE)?;
     let path = root.join(BASELINE_FILE);
     let wrote = if next.is_empty() {
         if old.is_some() {
@@ -53,9 +54,7 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
     };
 
     if json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+        crate::style::out_json(&serde_json::json!({
                 "version": 1,
                 "file": BASELINE_FILE,
                 "recorded": next.len(),
@@ -63,8 +62,7 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
                 "removed": removed,
                 "errors": report.summary.errors,
                 "written": wrote,
-            }))?
-        );
+            }))?;
         return Ok(0);
     }
 

@@ -267,7 +267,7 @@ fn repo_ignore(root: &Path, say: bool) -> skills::Ignore {
     let ignore = skills::Ignore::load(root);
     if say {
         for line in &ignore.unsupported {
-            eprintln!(
+            crate::style::errln!(
                 "ratchet lint: {}: `{line}` is not a path below the repository root (one directory or file per line, no patterns); it leaves nothing out",
                 skills::IGNORE_FILE
             );
@@ -314,7 +314,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             Some(base) => {
                 let discovery = skills::discover(base)?;
                 for (path, why) in &discovery.skipped {
-                    eprintln!("ratchet lint: {path} is not linted: {why}");
+                    crate::style::errln!("ratchet lint: {path} is not linted: {why}");
                 }
                 let ignore = repo_ignore(base, !options.json);
                 found.extend(
@@ -331,7 +331,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                     let elsewhere: Vec<String> = walk_guidance(base).into_iter().filter(|rel| !ignore.excludes(rel)).collect();
                     if !elsewhere.is_empty() {
                         let (count, s) = (elsewhere.len(), if elsewhere.len() == 1 { "" } else { "s" });
-                        eprintln!(
+                        crate::style::errln!(
                             "ratchet lint: no guidance where hooks read rules from; linting the {count} guidance file{s} found in this repository (as `ratchet lint .` does)"
                         );
                     }
@@ -475,7 +475,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             Ok(Some(lf)) => input.files.push(lf),
             Ok(None) => {}
             Err((given, why, true)) => return Err(anyhow!("{given}: {why}")),
-            Err((given, why, false)) => eprintln!("ratchet lint: {given} is not linted: {why}"),
+            Err((given, why, false)) => crate::style::errln!("ratchet lint: {given} is not linted: {why}"),
         }
     }
     input.files.sort_unstable_by(|a, b| a.file.path.cmp(&b.file.path));
@@ -496,7 +496,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
             Ok(None) => {}
             // Lint is about the markdown; `ratchet status` reports a broken
             // checks.yaml. Its ids are simply not compared.
-            Err(e) => eprintln!("ratchet lint: {} is not read: {e:#}", paths::checks_path(root).display()),
+            Err(e) => crate::style::errln!("ratchet lint: {} is not read: {e:#}", paths::checks_path(root).display()),
         }
     }
     Ok(input)

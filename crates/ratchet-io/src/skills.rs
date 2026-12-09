@@ -508,7 +508,7 @@ fn record_direct_file(
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
-    if let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) {
+    if let Ok(meta) = inside_metadata(root, rel) {
         if meta.is_file() {
             record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
             if meta.len() > MAX_SKILL_BYTES {
@@ -590,7 +590,7 @@ fn scan_nested_dir(
     }
 
     for skill_rel in extra_dot_skill_dirs {
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skill_rel)) {
+        if let Ok(meta) = inside_metadata(root, &skill_rel) {
             if meta.is_dir() {
                 record_stamp(stamps, &skill_rel, plan::stamp_from_meta(&meta));
                 walk_skills(root, &skill_rel, 0, out, stamps);
@@ -601,14 +601,14 @@ fn scan_nested_dir(
     if nested_claude {
         record_direct_file(root, &format!("{rel}/.claude/CLAUDE.md"), out, stamps);
         let rules_rel = format!("{rel}/.claude/rules");
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&rules_rel)) {
+        if let Ok(meta) = inside_metadata(root, &rules_rel) {
             if meta.is_dir() {
                 record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
                 walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
             }
         }
         let skills_rel = format!("{rel}/.claude/skills");
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skills_rel)) {
+        if let Ok(meta) = inside_metadata(root, &skills_rel) {
             if meta.is_dir() {
                 record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
                 walk_skills(root, &skills_rel, 0, out, stamps);
@@ -617,14 +617,14 @@ fn scan_nested_dir(
     }
     for agents in nested_agents {
         let rules_rel = format!("{rel}/{agents}/rules");
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&rules_rel)) {
+        if let Ok(meta) = inside_metadata(root, &rules_rel) {
             if meta.is_dir() {
                 record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
                 walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
             }
         }
         let skills_rel = format!("{rel}/{agents}/skills");
-        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skills_rel)) {
+        if let Ok(meta) = inside_metadata(root, &skills_rel) {
             if meta.is_dir() {
                 record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
                 walk_skills(root, &skills_rel, 0, out, stamps);
@@ -784,6 +784,19 @@ fn walk_nested_root(
     }
 }
 
+/// `symlink_metadata` of `<root>/<rel>`, for a place guidance is looked for.
+/// A place reached through a link out of the repository is not there
+/// (`paths::leaves_root`): `.claude -> ../elsewhere` gives this repository
+/// no rules, and `ratchet lint --fix` nothing to rewrite outside it. A link
+/// to another place in the repository is followed as before.
+fn inside_metadata(root: &Path, rel: &str) -> std::io::Result<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(root.join(rel))?;
+    match crate::paths::leaves_root(root, rel) {
+        None => Ok(meta),
+        Some(_) => Err(std::io::ErrorKind::NotFound.into()),
+    }
+}
+
 fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputStamp>>) -> Result<Discovery> {
     let mut out = Discovery::default();
     // Stamped before it is read, present or not: the list appearing,
@@ -791,7 +804,7 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     record_stamp(&mut stamps, IGNORE_FILE, plan::stamp(root, IGNORE_FILE));
     let ignore = Ignore::load(root);
     for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
-        match std::fs::symlink_metadata(root.join(name)) {
+        match inside_metadata(root, name) {
             Ok(meta) if meta.is_file() => {
                 record_stamp(&mut stamps, name, plan::stamp_from_meta(&meta));
                 if meta.len() > MAX_SKILL_BYTES {
@@ -804,7 +817,7 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
         }
     }
     for dir in ALL_SKILL_DIRS {
-        match std::fs::symlink_metadata(root.join(dir)) {
+        match inside_metadata(root, dir) {
             Ok(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
                 walk_skills(root, dir, 0, &mut out, &mut stamps);
@@ -813,7 +826,7 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
         }
     }
     for (dir, suffixes) in RULES_DIRS {
-        match std::fs::symlink_metadata(root.join(dir)) {
+        match inside_metadata(root, dir) {
             Ok(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
                 walk_rules_dir(root, dir, suffixes, 0, true, &mut out, &mut stamps);

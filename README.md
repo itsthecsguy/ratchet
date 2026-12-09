@@ -51,7 +51,7 @@ bad:  npm install
                   │
                   ▼  harness pauses BEFORE execution and pipes JSON to `ratchet`
   ratchet (4 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
-    • lexes the shell command deterministically (including `sh -c`, `cmd /c`, `pwsh -Command`, pipes, redirects, `git -C`, env prefixes)
+    • lexes the shell command deterministically (including `sh -c`, `cmd /c`, `pwsh -Command`, pipes, redirects, `git -C`, env prefixes, launchers such as `sudo`, `timeout`, `xargs`, `strace`, `flock`)
     • matches against your rules -> returns `deny` + `fix: pnpm test`
                   │
                   ▼  command never executes; harness hands the error back to the model
@@ -77,7 +77,7 @@ brew install itsthecsguy/tap/ratchet
 # cargo-binstall (prebuilt release binary, no compile):
 cargo binstall ratchet-cli
 
-# crates.io (build from source, Rust 1.82+):
+# crates.io (build from source, Rust 1.85+):
 cargo install ratchet-cli
 
 # Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):

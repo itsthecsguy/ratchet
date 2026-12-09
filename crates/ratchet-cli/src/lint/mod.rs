@@ -20,7 +20,6 @@ mod skillcheck;
 mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -252,15 +251,6 @@ impl LintReport {
     }
 }
 
-fn write_stdout(text: &str) {
-    let mut stdout = std::io::stdout().lock();
-    if let Err(e) = stdout.write_all(text.as_bytes()) {
-        if e.kind() == std::io::ErrorKind::BrokenPipe {
-            std::process::exit(0);
-        }
-    }
-}
-
 /// `ratchet lint`: collect, check, print, and return the exit status
 /// (`EXIT_CLEAN` or `EXIT_PROBLEMS`). `Err` (exit 2) only for a path that
 /// does not exist or cannot be read, or a baseline that cannot be read.
@@ -274,18 +264,29 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
     };
     let input = collect(&base)?;
     if input.files.is_empty() && !options.format.is_document() {
-        eprintln!(
+        crate::style::errln!(
             "ratchet lint: no guidance files found ({}, {SKILL_FILE_NAME}, .claude/rules/*.md, or .cursor/rules/*.mdc)\n  hint: run `ratchet setup` to configure rules or `ratchet add --list` to browse starter packs",
             ROOT_FILES.join(", ")
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
-    write_stdout(&match options.format {
-        Format::Text => render_text_with_options(&report, options.show_all_prose),
-        Format::Json => render_json(&report),
-        Format::Sarif => render::render_sarif(&report, options.show_all_prose),
-        Format::Github => render::render_github(&report, options.show_all_prose),
-    });
+    match options.format {
+        // A document is for a program: it is not guarded as a report is,
+        // and `out_document` escapes what a log would act on.
+        Format::Json => crate::style::out_document(&render_json(&report)),
+        Format::Sarif => crate::style::out_document(&render::render_sarif(&report, options.show_all_prose)),
+        Format::Text => {
+            crate::style::guard_report_in_actions();
+            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+        }
+        Format::Github => {
+            crate::style::guard_workflow_commands();
+            crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            for command in render::render_github_annotations(&report, options.show_all_prose).lines() {
+                crate::style::annotation(command);
+            }
+        }
+    }
     Ok(exit_status(&report, options.strict))
 }
 

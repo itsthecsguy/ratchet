@@ -34,6 +34,14 @@ fn is_ratchet_program(prog: &str) -> bool {
     ratchet_shell::normalize_program(prog).eq_ignore_ascii_case("ratchet")
 }
 
+/// Programs that find a command on the path, or in a package, and run it.
+/// An ordinary rule does not look through them: `npx` or `pnpm dlx` often
+/// runs a package, not the program of the same name. The human-only guard does.
+fn is_package_runner(program: &str) -> bool {
+    const RUNNERS: [&str; 8] = ["bun", "bunx", "corepack", "npm", "npx", "pnpm", "pnpx", "yarn"];
+    RUNNERS.iter().any(|r| program.eq_ignore_ascii_case(r))
+}
+
 fn word_expands(word: &str) -> bool {
     word.contains('$') || word.contains('`') || word.contains("{}")
 }
@@ -133,6 +141,13 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
                 "ionice" => ("cn", 0, false),
                 "exec" => ("a", 0, false),
                 "command" | "nohup" | "setsid" | "builtin" | "caffeinate" | "chronic" | "watch" => ("", 0, false),
+                // Another launcher the lexer follows, or a package runner:
+                // their options are not tabled here, so the `ratchet` word
+                // is looked for among the words that follow.
+                _ if ratchet_shell::is_launcher(&prog) || is_package_runner(&prog) => {
+                    let at = rest[1..].iter().position(|w| is_ratchet_program(w))?;
+                    break 'find_ratchet &rest[at + 2..];
+                }
                 _ => return None,
             };
             let mut j = 1;
@@ -229,35 +244,78 @@ pub(crate) fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&Simple
         if let Some(kind) = xargs_ratchet_tamper(cmd, sets_hook_binary) {
             return Some((cmd, kind));
         }
+        if is_package_runner(&cmd.program) {
+            return runner_tamper(&cmd.args, sets_hook_binary, 0).map(|kind| (cmd, kind));
+        }
         if !is_ratchet_program(&cmd.program) {
             return None;
         }
-        if sets_hook_binary {
-            return Some((cmd, HumanOnly::HookBinary));
-        }
-        let before_dashes = || cmd.args.iter().take_while(|a| a.as_str() != "--");
-        let mut words = cmd.args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
-        let sub = words.next()?;
-        if word_expands(sub) {
-            return Some((cmd, HumanOnly::Unreadable));
-        }
-        let kind = match sub {
-            "approve" => HumanOnly::Approve,
-            "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
-            // These take only flags and fixed words, so an expansion among
-            // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
-            "git-hook" | "sync" | "init" if cmd.args.iter().any(|a| word_expands(a)) => HumanOnly::Unreadable,
-            "git-hook" => match words.next() {
-                Some("uninstall") => HumanOnly::Lower,
-                _ => return None,
-            },
-            "sync" | "init" if before_dashes().any(|a| a == "--bin" || a.starts_with("--bin=")) => HumanOnly::HookBinary,
+        human_only_kind(&cmd.args, sets_hook_binary).map(|kind| (cmd, kind))
+    })
+}
+
+/// What the arguments of a `ratchet` command ask for, when that is the
+/// human's to ask.
+fn human_only_kind(args: &[String], sets_hook_binary: bool) -> Option<HumanOnly> {
+    if sets_hook_binary {
+        return Some(HumanOnly::HookBinary);
+    }
+    let before_dashes = || args.iter().take_while(|a| a.as_str() != "--");
+    let mut words = args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
+    let sub = words.next()?;
+    if word_expands(sub) {
+        return Some(HumanOnly::Unreadable);
+    }
+    let kind = match sub {
+        "approve" => HumanOnly::Approve,
+        "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
+        // These take only flags and fixed words, so an expansion among
+        // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
+        "git-hook" | "sync" | "init" if args.iter().any(|a| word_expands(a)) => HumanOnly::Unreadable,
+        "git-hook" => match words.next() {
+            Some("uninstall") => HumanOnly::Lower,
             _ => return None,
+        },
+        "sync" | "init" if before_dashes().any(|a| a == "--bin" || a.starts_with("--bin=")) => HumanOnly::HookBinary,
+        _ => return None,
+    };
+    let only_usage =
+        kind == HumanOnly::Lower && words.next().is_none() && before_dashes().any(|a| a == "--help" || a == "-h");
+    (!only_usage).then_some(kind)
+}
+
+/// A package runner that runs `ratchet`: `npx ratchet off`, `pnpm exec
+/// ratchet off`, `npx ratchet@latest off`, or a script in one argument
+/// (`npx -c 'ratchet off'`). The words after `ratchet` are read as its
+/// arguments, so a runner that only names the package (`npm uninstall
+/// ratchet`) is left alone.
+fn runner_tamper(args: &[String], sets_hook_binary: bool, depth: u8) -> Option<HumanOnly> {
+    let names_ratchet = |word: &String| {
+        // `ratchet@1.2.3`, but not the scope of `@scope/name`.
+        let name = match word.split_once('@') {
+            Some((name, _)) if !name.is_empty() => name,
+            _ => word.as_str(),
         };
-        let only_usage = kind == HumanOnly::Lower
-            && words.next().is_none()
-            && before_dashes().any(|a| a == "--help" || a == "-h");
-        (!only_usage).then_some((cmd, kind))
+        is_ratchet_program(name)
+    };
+    if let Some(at) = args.iter().position(names_ratchet) {
+        return human_only_kind(&args[at + 1..], sets_hook_binary);
+    }
+    if depth >= 2 {
+        return None;
+    }
+    args.iter().filter(|a| a.contains(char::is_whitespace)).find_map(|script| {
+        let lexed = ratchet_shell::lex(script);
+        let found = lexed.commands.iter().find_map(|cmd| {
+            if is_package_runner(&cmd.program) {
+                runner_tamper(&cmd.args, sets_hook_binary, depth + 1)
+            } else if is_ratchet_program(&cmd.program) {
+                human_only_kind(&cmd.args, sets_hook_binary)
+            } else {
+                None
+            }
+        });
+        found.or_else(|| lexed.is_opaque().then(|| looks_like_opaque_self_tamper(script)).flatten())
     })
 }
 

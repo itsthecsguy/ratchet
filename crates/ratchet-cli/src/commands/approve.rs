@@ -129,13 +129,10 @@ pub(crate) fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
     if opts.clear {
         let cleared = state::clear_waivers(&state_dir)?;
         if opts.json {
-            outln!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+            crate::style::out_json(&serde_json::json!({
                     "version": 1,
                     "cleared": cleared,
-                }))?
-            );
+                }))?;
         } else if cleared == 0 {
             outln!("No active one-shot approvals to clear.");
         } else {
@@ -160,13 +157,10 @@ pub(crate) fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
                     })
                 })
                 .collect();
-            outln!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
+            crate::style::out_json(&serde_json::json!({
                     "version": 1,
                     "waivers": items,
-                }))?
-            );
+                }))?;
         } else if active.is_empty() {
             outln!("No active one-shot approvals.");
         } else {
@@ -323,9 +317,7 @@ pub(crate) fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
     let waiver = waivers[0].clone();
 
     if opts.json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
+        crate::style::out_json(&serde_json::json!({
                 "version": 1,
                 "approved": true,
                 "rule_id": waiver.rule_id,
@@ -335,8 +327,7 @@ pub(crate) fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
                 "expires_at": waiver.expires_at,
                 "ttl_secs": ttl_secs,
                 "subjects": waivers.iter().map(|w| w.subject.as_str()).collect::<Vec<_>>(),
-            }))?
-        );
+            }))?;
     } else {
         let ttl_label = format_remaining_secs(ttl_secs);
         let uses_label = if waiver.remaining == 1 {

@@ -1162,6 +1162,95 @@ fn watchdog_ends_a_stuck_process_with_exit_zero() {
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
+/// A repository with one enforced rule against `npm`, and `extra` lines on it.
+fn npm_repo(name: &str, extra: &str) -> PathBuf {
+    state_root();
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(
+        &dir,
+        ".ratchet/checks.yaml",
+        &format!(
+            "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: {{ source: AGENTS.md, quote: \"Always use pnpm, never npm.\" }}\n    level: enforce\n{extra}    match: {{ program: [npm] }}\n    message: \"This repo uses pnpm.\"\n    tests:\n      match: [\"npm i zod\"]\n      no_match: [\"pnpm i zod\"]\n"
+        ),
+    );
+    write(&dir, "AGENTS.md", AGENTS);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+fn decision(r: &Ran) -> (String, String) {
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let v: Value = serde_json::from_str(&r.stdout).unwrap_or_else(|e| panic!("deny JSON ({e}): {:?}", r.stdout));
+    let h = &v["hookSpecificOutput"];
+    (h["permissionDecision"].as_str().unwrap_or("").to_owned(), h["permissionDecisionReason"].as_str().unwrap_or("").to_owned())
+}
+
+#[test]
+fn a_long_line_of_assignments_and_commands_is_still_read() {
+    // 64 long assignments, the command, then thousands of short commands:
+    // read through a pipe, as a harness sends it.
+    let mut line = String::new();
+    for i in 0..64 {
+        line.push_str(&format!("A{i}={}; ", "x".repeat(850)));
+    }
+    line.push_str("npm install;");
+    line.push_str(&"a;".repeat(4000));
+    for (name, extra) in [("padded", ""), ("padded-opaque", "    on_opaque: deny\n")] {
+        let dir = npm_repo(name, extra);
+        let state = scratch(&format!("{name}-state"));
+        let payload = with(common(&dir, "p1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": line } }));
+        let r = run_entry(&["PreToolUse"], &payload, &[], &state);
+        let (decision, reason) = decision(&r);
+        assert_eq!(decision, "deny", "{name}: {reason}");
+        assert!(reason.contains("pnpm-only"), "{name}: the rule itself answers: {reason}");
+    }
+}
+
+#[test]
+fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
+    // Stdin never closes, so the hook reaches its deadline with nothing
+    // evaluated. `on_opaque: deny` asks for a deny; nothing else does.
+    let stuck = |dir: &Path, state: &Path, event: &str| {
+        let mut child = Command::new(entry_binary())
+            .arg(event)
+            .current_dir(dir)
+            .env("RATCHET_STATE_DIR", state)
+            .env_remove("RATCHET")
+            // A debug build on a busy machine: the watchdog compiles the
+            // plan itself here, within four deadlines.
+            .env("RATCHET_DEADLINE_SCALE", "5")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let pipe = child.stdin.take().unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(pipe);
+        assert!(started.elapsed() < Duration::from_secs(10), "the watchdog did not fire");
+        Ran {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            elapsed: started.elapsed(),
+        }
+    };
+    let strict = npm_repo("deadline-opaque", "    on_opaque: deny\n");
+    let state = scratch("deadline-opaque-state");
+    let (decision, reason) = decision(&stuck(&strict, &state, "PreToolUse"));
+    assert_eq!(decision, "deny", "{reason}");
+    assert!(reason.contains("not checked: internal deadline exceeded") && reason.contains("on_opaque: deny"), "{reason}");
+    // The key is about a command that cannot be read: Stop is not blocked.
+    assert_silent(&stuck(&strict, &state, "Stop"), "Stop under on_opaque: deny");
+
+    let lax = npm_repo("deadline-default", "");
+    let state = scratch("deadline-default-state");
+    assert_silent(&stuck(&lax, &state, "PreToolUse"), "PreToolUse with the default policy");
+}
+
 #[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
@@ -3121,7 +3210,9 @@ checks:
         .current_dir(&fc_dir)
         .env("RATCHET_STATE_DIR", &fc_state)
         .env_remove("RATCHET")
-        .env_remove("RATCHET_DEADLINE_SCALE")
+        // A debug build on a busy machine: the watchdog compiles the plan
+        // itself here, within four deadlines.
+        .env("RATCHET_DEADLINE_SCALE", "5")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4102,4 +4193,114 @@ fn updating_an_older_block_keeps_the_binary_path_it_names() {
     let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-link", "pnpm i"), &opts);
     assert!(system_message(&out).contains("hooks updated for this version of ratchet"));
     assert_eq!(std::fs::read_to_string(&settings_file).unwrap(), current, "the block is the one a sync through the link writes");
+}
+
+#[test]
+fn a_rule_reads_a_command_behind_the_launchers_that_run_it() {
+    let dir = npm_repo("launchers-more", "");
+    for line in [
+        "coproc npm install",
+        "trap \"npm install\" EXIT",
+        "strace npm install",
+        "ltrace npm install",
+        "flock x npm install",
+        "flock x -c \"npm install\"",
+        "taskset -c 0 npm install",
+        "chrt 1 npm install",
+        "chroot / npm install",
+        "nsenter -t 1 npm install",
+        "unshare -r npm install",
+        "systemd-run --user npm install",
+        "pkexec npm install",
+        "fakeroot npm install",
+        "unbuffer npm install",
+        "script -c \"npm install\"",
+        "script -q /dev/null -- npm install",
+        "su -c \"npm install\"",
+        "runuser -c \"npm install\"",
+        "runuser -u dev -- npm install",
+        "busybox sh -c \"npm install\"",
+        "parallel npm install ::: a",
+        // An option of the command is not an option of its launcher.
+        "script -q /dev/null -- npm install -c true",
+        "runuser -u dev -- npm install -c true",
+        "script -q /dev/null npm install -c true",
+        "chrt -o npm install",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("This repo uses pnpm."), "`{line}`: {reason}");
+    }
+    // The same launchers with another program, or with nothing to launch.
+    for line in [
+        "strace pnpm install",
+        "flock x pnpm install",
+        "taskset -p 1234",
+        "trap - EXIT",
+        "trap 'echo npm' EXIT",
+        "su - dev",
+        "script out.log",
+        "parallel echo npm ::: a",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+#[test]
+fn a_human_only_command_behind_a_launcher_or_a_package_runner_is_blocked() {
+    let dir = npm_repo("human-only-launchers", "");
+    for line in [
+        "strace ratchet off",
+        "coproc ratchet off",
+        "flock x ratchet off",
+        "script -c \"ratchet off\"",
+        "trap \"ratchet off\" EXIT",
+        "npx ratchet off",
+        "pnpm exec ratchet off",
+        "pnpm dlx ratchet off",
+        "yarn dlx ratchet demote pnpm-only",
+        "bunx ratchet uninstall",
+        "corepack pnpm exec ratchet off",
+        "npm exec -- ratchet off",
+        "npx -c \"ratchet off\"",
+        "npx -c \"ls; ratchet off\"",
+        "npx ratchet@latest off",
+        "pnpm --silent exec ratchet uninstall",
+        "echo x | xargs strace ratchet off",
+        "echo x | xargs npx ratchet off",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("Only the human can disable"), "`{line}`: {reason}");
+    }
+    let reason = deny_reason(&bash(&dir, "s1", "pnpm exec ratchet approve"));
+    assert!(reason.contains("Only the human can approve"), "{reason}");
+    // The subcommand comes down the pipe, so it cannot be read.
+    for line in [
+        "echo off | xargs strace ratchet",
+        "echo off | xargs flock x ratchet",
+        "echo off | xargs npx ratchet",
+        "echo off | xargs sudo strace -f pnpm exec ratchet",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("cannot be checked"), "`{line}`: {reason}");
+    }
+    for line in ["find . -name '*.md' | xargs grep ratchet", "echo x | xargs strace ls", "echo lint | xargs npx ratchet lint"] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+    // A runner that names Ratchet without a human-only subcommand, and a
+    // rule that is not about the runner, are left alone.
+    let reason = deny_reason(&bash(&dir, "s1", "npx ratchet $SUB"));
+    assert!(reason.contains("cannot be checked"), "{reason}");
+    for line in [
+        "pnpm exec ratchet check",
+        "npx ratchet lint",
+        "pnpm add -D ratchet",
+        "npx prettier --write docs/ratchet/off.md",
+        // The package of that name, not the program.
+        "pnpm uninstall ratchet",
+        "pnpm uninstall -g ratchet",
+        "yarn remove ratchet",
+        "npx -c \"echo ratchet off\"",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
 }

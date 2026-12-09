@@ -69,6 +69,8 @@ fn lint_in(cwd: &Path, args: &[&str]) -> Out {
         .current_dir(cwd)
         // A state directory that does not exist: lint must not need one.
         .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
+        // A report is the same wherever the tests run.
+        .env_remove("GITHUB_ACTIONS")
         .output()
         .unwrap();
     Out {

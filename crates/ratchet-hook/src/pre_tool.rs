@@ -307,6 +307,17 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                 }
             }
             path_aliases = bash_aliases.into_inner();
+            // A rule that sets `on_opaque` itself is also asked about a
+            // command behind a program the lexer does not follow.
+            if ctx.pattern.is_none() {
+                let behind = action::evaluate_behind_unknown(ctx.plan, &commands, &ratchet_shell::reads_through, &|word| {
+                    ratchet_shell::normalize_program(word).into_owned()
+                });
+                if !behind.is_empty() {
+                    findings.extend(behind);
+                    ratchet_core::types::sort_findings(&mut findings);
+                }
+            }
             // Gap 2: opt-in `on_opaque` policy (`allow` | `ask` | `deny`).
             if lexed.is_opaque() && ctx.pattern.is_none() {
                 let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();

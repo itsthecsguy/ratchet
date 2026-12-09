@@ -247,7 +247,10 @@ impl Fixture {
             .env("RATCHET_DEADLINE_SCALE", "20")
             .env("FAKE_PIDFILE", self.base.join("pid"))
             // A caller's switch must not turn the sandbox hooks off.
-            .env("RATCHET", "0");
+            .env("RATCHET", "0")
+            // A report is compared as a person sees it: in GitHub Actions it
+            // is printed between two lines that pause workflow commands.
+            .env_remove("GITHUB_ACTIONS");
         cmd
     }
 

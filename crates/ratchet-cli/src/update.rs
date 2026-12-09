@@ -30,6 +30,38 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Names tried before giving up on a directory for the download.
+const TMP_DIR_ATTEMPTS: u32 = 32;
+
+/// A new directory under `parent` that only this user can enter, for the
+/// downloaded archive and what is unpacked from it.
+///
+/// The directory is created, never reused: a name that is taken, by a
+/// directory or by a link, is skipped. The shared temporary directory is
+/// writable by every user of the machine, and a directory someone else made
+/// there is one they can change between the checksum and the install.
+fn private_dir_in(parent: &Path) -> Result<PathBuf> {
+    // Elsewhere a new directory takes the permissions of the one it is in,
+    // and the temporary directory there is the user's own.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    let stem = format!("ratchet-update-{}-{}", std::process::id(), ratchet_io::state::now_secs());
+    for attempt in 0..TMP_DIR_ATTEMPTS {
+        let dir = parent.join(format!("{stem}-{attempt}"));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("creating temp directory {}", dir.display())),
+        }
+    }
+    bail!("could not create a temporary directory in {}: every name tried is taken", parent.display())
+}
+
 struct StagedFileGuard(Option<PathBuf>);
 
 impl StagedFileGuard {
@@ -412,7 +444,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
                 "up_to_date": !newer,
                 "updated": false,
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else if newer {
             outln!("Update available: {current_tag} -> {target_tag} ({target})");
             outln!("Run `ratchet update` to install.");
@@ -434,7 +466,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
                 "up_to_date": true,
                 "updated": false,
             });
-            outln!("{}", serde_json::to_string_pretty(&doc)?);
+            crate::style::out_json(&doc)?;
         } else {
             outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
         }
@@ -451,14 +483,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         .with_context(|| format!("creating {}", install_dir.display()))?;
     check_dir_writable(install_dir)?;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "ratchet-update-{}-{}",
-        std::process::id(),
-        ratchet_io::state::now_secs()
-    ));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("creating temp directory {}", tmp_dir.display()))?;
+    let tmp_dir = private_dir_in(&std::env::temp_dir())?;
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
 
     let archive_name = archive_name_for(&target_tag, target);
@@ -538,7 +563,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             "path": dest_exe.display().to_string(),
             "updated": true,
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
     } else {
         outln!("Updated ratchet: {current_tag} -> {target_tag} ({})", dest_exe.display());
     }
@@ -548,6 +573,43 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_download_directory_is_new_and_private() {
+        let parent = std::env::temp_dir().join(format!("ratchet-update-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&parent);
+        fs::create_dir_all(&parent).unwrap();
+        let first = private_dir_in(&parent).unwrap();
+        // A name that is taken is never reused, whatever holds it.
+        fs::write(first.join("kept"), "x").unwrap();
+        let second = private_dir_in(&parent).unwrap();
+        assert_ne!(first, second);
+        assert!(first.join("kept").is_file());
+        assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [&first, &second] {
+                assert_eq!(fs::metadata(dir).unwrap().permissions().mode() & 0o777, 0o700);
+            }
+            // A link under the next name is not followed.
+            let elsewhere = parent.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            let taken: Vec<_> = fs::read_dir(&parent).unwrap().map(|e| e.unwrap().file_name()).collect();
+            let stem = second.file_name().unwrap().to_str().unwrap().rsplit_once('-').unwrap().0.to_owned();
+            for attempt in 0..TMP_DIR_ATTEMPTS {
+                let name = format!("{stem}-{attempt}");
+                if !taken.iter().any(|t| t.to_str() == Some(&name)) {
+                    std::os::unix::fs::symlink(&elsewhere, parent.join(&name)).unwrap();
+                    break;
+                }
+            }
+            let third = private_dir_in(&parent).unwrap();
+            assert!(fs::symlink_metadata(&third).unwrap().is_dir());
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(&parent).unwrap();
+    }
 
     #[test]
     fn normalize_tag_accepts_semver_and_rejects_traversal() {

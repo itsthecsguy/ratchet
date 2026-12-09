@@ -491,7 +491,7 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
             // The `note:` lines the text output prints (a replaced or broken personal rule).
             "notes": loaded.warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
         });
-        outln!("{}", serde_json::to_string_pretty(&doc)?);
+        crate::style::out_json(&doc)?;
         return Ok(0);
     }
 

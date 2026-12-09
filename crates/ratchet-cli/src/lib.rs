@@ -483,15 +483,40 @@ pub fn main_entry() {
         ratchet_hook::main_entry(&event, &rest);
     }
 
-    let cli = Cli::parse();
+    // From here on, everything Ratchet itself writes to stderr goes
+    // through `style::err_str`: a panic too.
+    std::panic::set_hook(Box::new(|info| {
+        let trace = std::backtrace::Backtrace::capture();
+        let mut text = format!("ratchet: internal error: {info}\n");
+        if trace.status() == std::backtrace::BacktraceStatus::Captured {
+            text.push_str(&format!("{trace}\n"));
+        } else {
+            text.push_str("  note: run with `RUST_BACKTRACE=1` for a backtrace, and please report this\n");
+        }
+        style::err_str(&text);
+    }));
+
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // An argument error quotes the argument, and in a workflow an
+        // argument can be a file name of the repository. Help and version
+        // are Ratchet's own text and go to stdout as before.
+        Err(err) if err.use_stderr() && style::in_github_actions() => {
+            style::err_str(&err.render().to_string());
+            std::process::exit(err.exit_code());
+        }
+        Err(err) => err.exit(),
+    };
     style::set_color_choice(cli.color);
     let code = match commands::run(cli.command) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("ratchet: {err:#}");
+            style::finish();
+            style::errln!("ratchet: {err:#}");
             2
         }
     };
+    style::finish();
     std::process::exit(code);
 }
 
