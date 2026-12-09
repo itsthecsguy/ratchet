@@ -4,7 +4,7 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-08
+## [0.2.1] - 2026-12-09
 
 A hardening release, from an audit of the hook, the CLI and the release pipeline. No new rule kinds and no new lint codes. Upgrade when you can: several of the fixes below are for cases where a rule did not apply.
 
