@@ -967,19 +967,117 @@ pub fn parse_commit_log(raw: &[u8]) -> Vec<CommitDiff> {
     commits
 }
 
+/// What `scan_recent_commits` read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CommitScan {
+    /// Commits read in full and handed on.
+    pub read: usize,
+    /// Commits left out because the patch of one alone is larger than
+    /// `MAX_BACKTEST_LOG_BYTES`.
+    pub too_large: usize,
+    /// The deadline passed before the last commit asked for was read.
+    pub out_of_time: bool,
+}
+
+/// The size, in MiB, above which the patch of one commit is not read by
+/// `scan_recent_commits`.
+pub const MAX_COMMIT_PATCH_MIB: u64 = MAX_BACKTEST_LOG_BYTES / (1024 * 1024);
+
 /// Recent non-merge, non-root commits with their unified=0 diffs, newest first.
 /// Uses `--min-parents=1` so root and shallow-boundary commits do not explode
 /// into a full-repo diff. Bounded by `limit` commits, `MAX_BACKTEST_LOG_BYTES`
 /// output, and `deadline`. Returns `Ok(vec![])` for a repo without non-root commits.
+///
+/// Where the output passes the cap, the commits read in full are returned
+/// and the one that was cut is not. `scan_recent_commits` goes on from there.
 pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Result<Vec<CommitDiff>> {
     if limit == 0 || head(root, deadline)?.is_none() {
         return Ok(Vec::new());
     }
+    Ok(commit_log_batch(root, limit, 0, MAX_BACKTEST_LOG_BYTES, deadline)?.0)
+}
+
+/// Hands `each` the recent non-merge, non-root commits, newest first, with
+/// their unified=0 diffs: at most `limit` of them, read until `deadline`.
+///
+/// `git log` is read in parts of at most `MAX_BACKTEST_LOG_BYTES`. A part
+/// that ends inside a commit is read again from that commit, so a commit is
+/// handed on whole or not at all, and a large history is read to its end
+/// with one part in memory at a time. A commit whose patch alone is larger
+/// than a part is counted in `CommitScan::too_large` and left out.
+pub fn scan_recent_commits(
+    root: &Path,
+    limit: usize,
+    deadline: Instant,
+    each: &mut dyn FnMut(CommitDiff),
+) -> Result<CommitScan> {
+    scan_recent_commits_in_parts(root, limit, MAX_BACKTEST_LOG_BYTES, deadline, each)
+}
+
+fn scan_recent_commits_in_parts(
+    root: &Path,
+    limit: usize,
+    part_bytes: u64,
+    deadline: Instant,
+    each: &mut dyn FnMut(CommitDiff),
+) -> Result<CommitScan> {
+    let mut scan = CommitScan::default();
+    if limit == 0 || head(root, deadline)?.is_none() {
+        return Ok(scan);
+    }
+    // Commits of the log already dealt with, read or left out.
+    let mut done = 0usize;
+    while done < limit {
+        if Instant::now() >= deadline {
+            scan.out_of_time = true;
+            break;
+        }
+        let (commits, cut) = match commit_log_batch(root, limit - done, done, part_bytes, deadline) {
+            Ok(batch) => batch,
+            // The first part failing is an error; a later one running out
+            // of time is a scan that stopped early.
+            Err(_) if done > 0 && Instant::now() >= deadline => {
+                scan.out_of_time = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        if commits.is_empty() {
+            if !cut {
+                break;
+            }
+            // The next commit does not fit in a part by itself.
+            scan.too_large += 1;
+            done += 1;
+            continue;
+        }
+        done += commits.len();
+        scan.read += commits.len();
+        commits.into_iter().for_each(&mut *each);
+        if !cut {
+            break;
+        }
+    }
+    Ok(scan)
+}
+
+/// One `git log` of up to `limit` commits after the first `skip`, reading at
+/// most `max_bytes`. Returns the commits read in full, and whether the
+/// output was cut: the commit it was cut in is not among them.
+fn commit_log_batch(
+    root: &Path,
+    limit: usize,
+    skip: usize,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<(Vec<CommitDiff>, bool)> {
     let limit_str = limit.to_string();
+    let skip_arg = format!("--skip={skip}");
     let args = [
         "log",
         "-n",
         &limit_str,
+        &skip_arg,
         "--no-merges",
         "--min-parents=1",
         "--format=RATCHET_COMMIT_HDR:%H%x1f%ct%x1f%s",
@@ -992,11 +1090,17 @@ pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Resu
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];
-    let out = run_bounded(root, &args, MAX_BACKTEST_LOG_BYTES, deadline)?;
+    let out = run_bounded(root, &args, max_bytes, deadline)?;
     if !out.ok() {
         bail!("git log: exit {:?}", out.code);
     }
-    Ok(parse_commit_log(&out.stdout))
+    let cut = out.stdout.len() as u64 >= max_bytes;
+    let mut commits = parse_commit_log(&out.stdout);
+    if cut {
+        // The last commit of a cut output is missing the rest of its patch.
+        commits.pop();
+    }
+    Ok((commits, cut))
 }
 
 /// `git show <rev>:<path>`. `Ok(None)` when the path does not exist at `rev`.
@@ -1653,6 +1757,73 @@ index 587be6b..0000000
         git(&dir, &["checkout", "-q", "--detach", &c1]);
         assert_eq!(head_from_files(&dir), Some(c1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_history_is_read_in_parts_and_a_commit_whole_or_not_at_all() {
+        let dir = temp_dir("git-scan-parts");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        write(&dir, "README.md", "root\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "root"]);
+        // Twelve commits of about 3 KiB of patch each, with the line a rule
+        // would look for after the bulk of it.
+        let bulk = "x".repeat(99) + "\n";
+        for i in 1..=12 {
+            write(&dir, &format!("data/a{i}.txt"), &bulk.repeat(30));
+            write(&dir, &format!("src/todo{i}.txt"), &format!("TODO {i}\n"));
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", &format!("commit {i}")]);
+        }
+        let subjects = |commits: &[CommitDiff]| commits.iter().map(|c| c.subject.clone()).collect::<Vec<_>>();
+        let has_todo = |c: &CommitDiff| c.files.iter().any(|f| f.path.starts_with("src/todo"));
+        let whole: Vec<String> = (1..=12).rev().map(|i| format!("commit {i}")).collect();
+
+        // A part holds about two commits: the history is read to its end.
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits_in_parts(&dir, 20, 8 * 1024, far(), &mut |c| seen.push(c)).unwrap();
+        assert_eq!(scan, CommitScan { read: 12, too_large: 0, out_of_time: false });
+        assert_eq!(subjects(&seen), whole);
+        assert!(seen.iter().all(has_todo), "a commit was handed on without the end of its patch");
+
+        // `limit` is a number of commits, however many parts that takes.
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits_in_parts(&dir, 5, 8 * 1024, far(), &mut |c| seen.push(c)).unwrap();
+        assert_eq!(scan.read, 5);
+        assert_eq!(subjects(&seen), whole[..5]);
+
+        // One part for everything gives the same commits.
+        let mut all = Vec::new();
+        let scan = scan_recent_commits(&dir, 20, far(), &mut |c| all.push(c)).unwrap();
+        assert_eq!((scan.read, subjects(&all)), (12, whole.clone()));
+        assert_eq!(subjects(&recent_commits_diff(&dir, 20, far()).unwrap()), whole);
+
+        // A commit larger than a part is left out and counted, and the
+        // ones after it are still read.
+        write(&dir, "data/big.txt", &bulk.repeat(400));
+        write(&dir, "src/todo13.txt", "TODO 13\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "commit 13"]);
+        write(&dir, "src/todo14.txt", "TODO 14\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "commit 14"]);
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits_in_parts(&dir, 20, 8 * 1024, far(), &mut |c| seen.push(c)).unwrap();
+        assert_eq!(scan, CommitScan { read: 13, too_large: 1, out_of_time: false });
+        let mut want = vec!["commit 14".to_owned()];
+        want.extend(whole.iter().cloned());
+        assert_eq!(subjects(&seen), want);
+        assert!(seen.iter().all(has_todo));
+
+        // The one-part reader returns what it read in full, never the
+        // commit its output was cut in.
+        let (first, cut) = commit_log_batch(&dir, 20, 2, 8 * 1024, far()).unwrap();
+        assert!(cut);
+        assert!(!first.is_empty() && first.iter().all(has_todo), "{:?}", subjects(&first));
+
+        // No time left: nothing is read, and the scan says why.
+        let scan = scan_recent_commits(&dir, 20, Instant::now(), &mut |_| {}).unwrap();
+        assert_eq!(scan, CommitScan { read: 0, too_large: 0, out_of_time: true });
     }
 
     #[test]

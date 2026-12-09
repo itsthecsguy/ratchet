@@ -38,6 +38,9 @@ pub(crate) fn discover_audit_guidance(root: &Path) -> Vec<(String, String)> {
     texts
 }
 
+/// How long `ratchet audit` reads git history for.
+const AUDIT_GIT_SECS: u64 = 15;
+
 pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
     let root = find_root()?;
     let guidance_texts = discover_audit_guidance(&root);
@@ -84,7 +87,7 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
             max_commits: commits,
             scan_sessions: !no_sessions,
             transcript_dirs: None,
-            timeout: Duration::from_secs(15),
+            timeout: Duration::from_secs(AUDIT_GIT_SECS),
         },
     );
 
@@ -120,7 +123,10 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
             "version": 1,
             "configured": configured,
             "rules_checked": rules.len(),
+            "commits_requested": commits,
             "commits_scanned": report.commits_scanned,
+            "commits_too_large": report.commits_too_large,
+            "commits_out_of_time": report.commits_out_of_time,
             "shallow_repo": report.shallow_repo,
             "sessions_scanned": report.sessions_scanned,
             "actions_scanned": report.actions_scanned,
@@ -164,6 +170,19 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         if let Some(line) = recovery.format_line(0) {
             outln!("{line}");
         }
+    }
+    if report.commits_too_large > 0 {
+        outln!(
+            "Note: {} not read: the patch of one alone is larger than {} MiB.",
+            plural(report.commits_too_large, "commit was", "commits were"),
+            ratchet_io::git::MAX_COMMIT_PATCH_MIB,
+        );
+    }
+    if report.commits_out_of_time {
+        outln!(
+            "Note: stopped after {} of the {commits} asked for: reading the history took longer than {AUDIT_GIT_SECS} seconds.",
+            plural(report.commits_scanned, "commit", "commits"),
+        );
     }
     if report.shallow_repo {
         outln!("Note: shallow git clone detected; commit history could not be scanned (run `git fetch --unshallow` for commit backtest).");

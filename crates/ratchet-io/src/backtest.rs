@@ -104,6 +104,14 @@ pub struct BacktestReport {
     /// available to backtest against.
     #[serde(default)]
     pub shallow_repo: bool,
+    /// Commits left out because the patch of one alone is too large to
+    /// read (`git::MAX_COMMIT_PATCH_MIB`).
+    #[serde(default)]
+    pub commits_too_large: usize,
+    /// True when the time allowed for git ran out before the last commit
+    /// asked for was read: `commits_scanned` is how far the scan got.
+    #[serde(default)]
+    pub commits_out_of_time: bool,
     pub hits_by_rule: BTreeMap<String, RuleBacktestHits>,
 }
 
@@ -246,25 +254,29 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
     // 2. Scan recent non-root git commits (`when: commit` artifact rules only).
     if opts.max_commits > 0 && !compiled_artifacts.is_empty() {
         let deadline = Instant::now() + opts.timeout;
-        if let Ok(commits) = git::recent_commits_diff(root, opts.max_commits, deadline) {
-            report.commits_scanned = commits.len();
-            if commits.is_empty() && git::is_shallow_repo(root) {
-                report.shallow_repo = true;
+        // One part of the log in memory at a time: a commit is evaluated
+        // and dropped.
+        let mut each = |commit: git::CommitDiff| {
+            if commit.files.is_empty() {
+                return;
             }
-            for commit in &commits {
-                if commit.files.is_empty() {
-                    continue;
-                }
-                let short = commit.short_hash();
-                for finding in compiled_artifacts.evaluate_files(&commit.files) {
-                    let where_str = match (&finding.path, finding.line) {
-                        (Some(p), Some(l)) => format!("commit {short} ({p}:{l})"),
-                        (Some(p), None) => format!("commit {short} ({p})"),
-                        _ => format!("commit {short}"),
-                    };
-                    let sample = finding.observed.unwrap_or_else(|| finding.message.clone());
-                    report.record(&finding.rule_id, BacktestSource::Git, where_str, sample);
-                }
+            let short = commit.short_hash();
+            for finding in compiled_artifacts.evaluate_files(&commit.files) {
+                let where_str = match (&finding.path, finding.line) {
+                    (Some(p), Some(l)) => format!("commit {short} ({p}:{l})"),
+                    (Some(p), None) => format!("commit {short} ({p})"),
+                    _ => format!("commit {short}"),
+                };
+                let sample = finding.observed.unwrap_or_else(|| finding.message.clone());
+                report.record(&finding.rule_id, BacktestSource::Git, where_str, sample);
+            }
+        };
+        if let Ok(scan) = git::scan_recent_commits(root, opts.max_commits, deadline, &mut each) {
+            report.commits_scanned = scan.read;
+            report.commits_too_large = scan.too_large;
+            report.commits_out_of_time = scan.out_of_time;
+            if scan.read == 0 && scan.too_large == 0 && git::is_shallow_repo(root) {
+                report.shallow_repo = true;
             }
         }
     }
