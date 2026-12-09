@@ -527,11 +527,11 @@ fn scan_nested_dir(
     root: &Path,
     rel: &str,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut WalkBudget<'_>,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) -> Vec<String> {
-    if depth > MAX_NESTED_DEPTH || *budget == 0 {
+    if depth > MAX_NESTED_DEPTH || !budget.left() {
         return Vec::new();
     }
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
@@ -543,10 +543,9 @@ fn scan_nested_dir(
     let mut extra_dot_skill_dirs: Vec<String> = Vec::new();
 
     for entry in rd.flatten() {
-        if *budget == 0 {
+        if !budget.take() {
             break;
         }
-        *budget -= 1;
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_symlink() {
             continue;
@@ -639,81 +638,106 @@ fn scan_nested_dir(
     subdirs
 }
 
-fn claim_budget(shared: &AtomicUsize, local: &mut usize) -> bool {
-    if *local > 0 {
-        return true;
-    }
+/// The directory entries a walk may still read.
+///
+/// A worker of the parallel walk holds a part of a count it shares with
+/// the other workers, and draws the next part when its own is used up. A
+/// directory is cut short only when the whole count is spent: a part that
+/// runs out in the middle of a directory is not the end of the walk.
+struct WalkBudget<'a> {
+    local: usize,
+    shared: Option<&'a AtomicUsize>,
+    /// An entry was asked for and there was none left.
+    ran_out: bool,
+}
+
+impl<'a> WalkBudget<'a> {
+    /// How much a worker draws from the shared count at a time.
     const CHUNK: usize = 256;
-    let mut cur = shared.load(Ordering::Relaxed);
-    loop {
-        if cur == 0 {
+
+    fn of(entries: usize) -> Self {
+        WalkBudget { local: entries, shared: None, ran_out: false }
+    }
+
+    fn sharing(shared: &'a AtomicUsize) -> Self {
+        WalkBudget { local: 0, shared: Some(shared), ran_out: false }
+    }
+
+    /// Whether an entry is left, drawing on the shared count if need be.
+    fn left(&mut self) -> bool {
+        if self.local > 0 {
+            return true;
+        }
+        if let Some(shared) = self.shared {
+            let mut cur = shared.load(Ordering::Relaxed);
+            while cur > 0 {
+                let take = cur.min(Self::CHUNK);
+                match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        self.local = take;
+                        return true;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        self.ran_out = true;
+        false
+    }
+
+    /// Counts one entry. False when none is left.
+    fn take(&mut self) -> bool {
+        if !self.left() {
             return false;
         }
-        let take = cur.min(CHUNK);
-        match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => {
-                *local = take;
-                return true;
-            }
-            Err(actual) => cur = actual,
-        }
+        self.local -= 1;
+        true
     }
 }
 
-fn walk_nested_seq(
+fn walk_nested(
     root: &Path,
     rel: &str,
     depth: usize,
-    budget: &mut usize,
+    budget: &mut WalkBudget<'_>,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     let subdirs = scan_nested_dir(root, rel, depth, budget, out, stamps);
     for name in subdirs {
-        if *budget == 0 {
+        if !budget.left() {
             break;
         }
         let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        walk_nested_seq(root, &path, depth + 1, budget, out, stamps);
+        walk_nested(root, &path, depth + 1, budget, out, stamps);
     }
 }
 
-fn walk_nested_worker_subtree(
-    root: &Path,
-    rel: &str,
-    depth: usize,
-    shared_budget: &AtomicUsize,
-    local_budget: &mut usize,
-    out: &mut Discovery,
-    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
-) {
-    if depth > MAX_NESTED_DEPTH || !claim_budget(shared_budget, local_budget) {
-        return;
-    }
-    let subdirs = scan_nested_dir(root, rel, depth, local_budget, out, stamps);
-    for name in subdirs {
-        if !claim_budget(shared_budget, local_budget) {
-            break;
-        }
-        let path = format!("{rel}/{name}");
-        walk_nested_worker_subtree(root, &path, depth + 1, shared_budget, local_budget, out, stamps);
+fn walk_nested_root(root: &Path, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
+    if walk_nested_within(root, MAX_WALK_ENTRIES, out, stamps) {
+        out.skipped.push((
+            String::from("."),
+            format!(
+                "the search for nested guidance files stopped after {MAX_WALK_ENTRIES} directory entries; a file deeper in the tree may not have been read"
+            ),
+        ));
     }
 }
 
-fn walk_nested_root(
+/// Walks the tree for nested guidance, reading at most `max_entries`
+/// directory entries. True when that was not enough for the whole tree.
+fn walk_nested_within(
     root: &Path,
+    max_entries: usize,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
-) {
-    let mut budget = MAX_WALK_ENTRIES;
+) -> bool {
+    let mut budget = WalkBudget::of(max_entries);
     let top_dirs = scan_nested_dir(root, "", 0, &mut budget, out, stamps);
-    if top_dirs.is_empty() || budget == 0 {
-        return;
-    }
 
     let mut work_items: Vec<String> = Vec::new();
     for top in top_dirs {
-        if budget == 0 {
+        if !budget.left() {
             break;
         }
         let children = scan_nested_dir(root, &top, 1, &mut budget, out, stamps);
@@ -721,27 +745,29 @@ fn walk_nested_root(
             work_items.push(format!("{top}/{child}"));
         }
     }
-    if work_items.is_empty() || budget == 0 {
-        return;
+    if work_items.is_empty() || budget.ran_out {
+        return budget.ran_out;
     }
 
     let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
     if max_workers <= 1 || work_items.len() < 8 {
         for rel in work_items {
-            if budget == 0 {
+            if !budget.left() {
                 break;
             }
-            walk_nested_seq(root, &rel, 2, &mut budget, out, stamps);
+            walk_nested(root, &rel, 2, &mut budget, out, stamps);
         }
-        return;
+        return budget.ran_out;
     }
 
     let worker_count = max_workers.min(work_items.len());
     let collect_stamps = stamps.is_some();
-    let shared_budget = AtomicUsize::new(budget);
+    let shared_budget = AtomicUsize::new(budget.local);
     let next_idx = AtomicUsize::new(0);
 
-    let results: Vec<(Discovery, Option<BTreeMap<String, InputStamp>>)> = std::thread::scope(|s| {
+    // What one worker found, its stamps, and whether it ran out of budget.
+    type Found = (Discovery, Option<BTreeMap<String, InputStamp>>, bool);
+    let results: Vec<Found> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let work = &work_items;
@@ -750,31 +776,25 @@ fn walk_nested_root(
             handles.push(s.spawn(move || {
                 let mut local_out = Discovery::default();
                 let mut local_stamps = collect_stamps.then(BTreeMap::new);
-                let mut local_budget = 0usize;
+                let mut budget = WalkBudget::sharing(shared_budget);
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                     let Some(rel) = work.get(idx) else { break };
-                    if !claim_budget(shared_budget, &mut local_budget) {
+                    if !budget.left() {
                         break;
                     }
                     let mut stamp_opt = local_stamps.as_mut();
-                    walk_nested_worker_subtree(
-                        root,
-                        rel,
-                        2,
-                        shared_budget,
-                        &mut local_budget,
-                        &mut local_out,
-                        &mut stamp_opt,
-                    );
+                    walk_nested(root, rel, 2, &mut budget, &mut local_out, &mut stamp_opt);
                 }
-                (local_out, local_stamps)
+                (local_out, local_stamps, budget.ran_out)
             }));
         }
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
-    for (local_out, local_stamps) in results {
+    let mut ran_out = false;
+    for (local_out, local_stamps, worker_ran_out) in results {
+        ran_out |= worker_ran_out;
         out.files.extend(local_out.files);
         out.dirs.extend(local_out.dirs);
         out.skipped.extend(local_out.skipped);
@@ -782,6 +802,7 @@ fn walk_nested_root(
             dst.extend(src);
         }
     }
+    ran_out
 }
 
 /// `symlink_metadata` of `<root>/<rel>`, for a place guidance is looked for.
@@ -1269,6 +1290,72 @@ mod tests {
                 "missing file stamp for {f}"
             );
         }
+    }
+
+    #[test]
+    fn a_part_of_the_walk_budget_running_out_does_not_cut_a_directory_short() {
+        // One directory with more entries than a worker draws at a time.
+        let root = temp_dir("skills-budget-refill");
+        for i in 0..(2 * WalkBudget::CHUNK) {
+            write(&root, &format!("a/b/f{i}"), "");
+        }
+        write(&root, "a/b/AGENTS.md", RULE);
+        write(&root, "a/b/c/CLAUDE.md", RULE);
+        let shared = AtomicUsize::new(10_000);
+        let mut budget = WalkBudget::sharing(&shared);
+        let mut out = Discovery::default();
+        let subdirs = scan_nested_dir(&root, "a/b", 2, &mut budget, &mut out, &mut None);
+        assert_eq!(out.files, ["a/b/AGENTS.md"]);
+        assert_eq!(subdirs, ["c"]);
+        assert!(!budget.ran_out);
+
+        // The report of issue 24: the nested file is three directories down
+        // in a tree wide enough for the parallel walk.
+        let root = temp_dir("skills-budget-issue-24");
+        write(&root, "AGENTS.md", RULE);
+        for i in 0..250 {
+            write(&root, &format!("a/1/f{i}"), "");
+        }
+        for i in 0..100 {
+            write(&root, &format!("a/1/b/f{i}"), "");
+        }
+        write(&root, "a/1/b/AGENTS.md", RULE);
+        for n in 2..=8 {
+            // Each with a few directories of its own, every one with a file
+            // that has to be found.
+            for d in 0..6 {
+                for i in 0..60 {
+                    write(&root, &format!("a/{n}/d{d}/f{i}"), "");
+                }
+                write(&root, &format!("a/{n}/d{d}/AGENTS.md"), RULE);
+            }
+        }
+        for _ in 0..3 {
+            let (found, stamps) = discover_with_stamps(&root).unwrap();
+            assert_eq!(found.files.len(), 2 + 7 * 6, "{:?}", found.files);
+            assert!(found.files.iter().any(|f| f == "a/1/b/AGENTS.md"));
+            assert!(found.skipped.is_empty(), "{:?}", found.skipped);
+            assert!(found.files.iter().all(|f| stamps.contains_key(f)));
+        }
+    }
+
+    #[test]
+    fn a_walk_that_spends_its_whole_budget_says_so() {
+        let root = temp_dir("skills-budget-spent");
+        for n in 0..10 {
+            for i in 0..20 {
+                write(&root, &format!("a/{n}/f{i}"), "");
+            }
+            write(&root, &format!("a/{n}/AGENTS.md"), RULE);
+        }
+        let mut out = Discovery::default();
+        assert!(walk_nested_within(&root, 60, &mut out, &mut None));
+        assert!(out.files.len() < 10, "{:?}", out.files);
+        let mut out = Discovery::default();
+        assert!(!walk_nested_within(&root, 10_000, &mut out, &mut None));
+        assert_eq!(out.files.len(), 10);
+        // The real walk has room for this tree, and says nothing.
+        assert!(discover(&root).unwrap().skipped.is_empty());
     }
 
     #[test]

@@ -1046,3 +1046,144 @@ fn the_user_of_runuser_is_named_only_among_its_own_options() {
     assert_eq!(programs("runuser --user=dev npm i"), ["runuser", "npm"]);
     assert!(is_launcher("strace") && is_launcher("env") && !is_launcher("npm") && !is_launcher("sh"));
 }
+
+#[test]
+fn more_posix_shells_have_their_script_read() {
+    for shell in ["hush", "ksh93", "loksh", "mksh", "oksh", "pdksh", "posh", "rbash", "rksh", "yash"] {
+        assert_eq!(programs(&format!("{shell} -c 'npm i; ls'")), [shell, "npm", "ls"], "{shell}");
+        assert_eq!(programs(&format!("/usr/bin/{shell} -ec 'npm i'")), [shell, "npm"], "{shell}");
+        assert_eq!(programs(&format!("{shell} build.sh npm")), [shell], "{shell}");
+        assert!(reads_through(shell), "{shell}");
+    }
+    assert_eq!(programs("busybox hush -c 'npm i'"), ["busybox", "hush", "npm"]);
+}
+
+#[test]
+fn shells_with_a_syntax_of_their_own_have_their_script_read() {
+    for (line, want) in [
+        ("csh -c 'npm install lodash'", &["csh", "npm"][..]),
+        ("tcsh -c 'npm install lodash'", &["tcsh", "npm"]),
+        ("/bin/csh -fc 'npm i; ls'", &["csh", "npm", "ls"]),
+        // csh takes its flags one letter at a time: the script is the next word.
+        ("csh -cf 'npm i'", &["csh", "npm"]),
+        ("tcsh -f -c 'npm i' name", &["tcsh", "npm"]),
+        ("fish -c 'npm install lodash'", &["fish", "npm"]),
+        ("fish --command 'npm i'", &["fish", "npm"]),
+        ("fish --command='npm i'", &["fish", "npm"]),
+        ("fish -ic 'npm i'", &["fish", "npm"]),
+        ("fish -d debug -c 'npm i'", &["fish", "npm"]),
+        ("fish --features qmark-noglob -c 'npm i'", &["fish", "npm"]),
+        // Every `-c` runs, and `-C` runs before them.
+        ("fish -C 'npm i' -c 'ls'", &["fish", "npm", "ls"]),
+        ("fish --init-command='npm i' script.fish", &["fish", "npm"]),
+        ("fish -c 'ls' -c 'npm i'", &["fish", "ls", "npm"]),
+        ("fish -c 'begin; npm i; end'", &["fish", "begin", "npm", "end"]),
+        ("nu -c 'npm install'", &["nu", "npm"]),
+        ("nu --commands 'npm install'", &["nu", "npm"]),
+        ("nu -e 'npm install'", &["nu", "npm"]),
+        // `^name` in nu runs the program of that name.
+        ("nu -c '^npm install'", &["nu", "npm"]),
+        ("nu --config c.nu -c 'npm i'", &["nu", "npm"]),
+        ("elvish -c 'npm i'", &["elvish", "npm"]),
+        ("xonsh -c 'npm i'", &["xonsh", "npm"]),
+        ("xonsh --rc x.xsh -c 'npm i'", &["xonsh", "npm"]),
+        ("sudo csh -c 'npm i'", &["sudo", "csh", "npm"]),
+        ("env A=1 fish -c 'npm i'", &["env", "fish", "npm"]),
+    ] {
+        assert_eq!(programs(line), want, "{line}");
+    }
+    for shell in ["csh", "tcsh", "fish", "nu", "elvish", "xonsh"] {
+        assert!(reads_through(shell), "{shell}");
+        // A script file is not a script string.
+        assert_eq!(programs(&format!("{shell} build.script npm")), [shell], "{shell}");
+        assert_eq!(programs(&format!("{shell} --version")), [shell], "{shell}");
+    }
+    // Go flags: `-rc path` is one option of elvish, not `-r -c`.
+    assert_eq!(programs("elvish -rc rc.elv script.elv"), ["elvish"]);
+    // A script on standard input.
+    assert_eq!(programs("csh <<'EOF'\nnpm i\nEOF"), ["csh", "npm"]);
+    assert_eq!(programs("fish <<< 'npm i'"), ["fish", "npm"]);
+    assert!(lex("echo 'npm i' | fish").is_opaque());
+    assert!(lex("echo 'npm i' | tcsh").is_opaque());
+}
+
+#[test]
+fn setpriv_run0_and_prlimit_run_the_command_after_their_options() {
+    for (line, want) in [
+        ("setpriv --reuid 1000 npm install lodash", &["setpriv", "npm"][..]),
+        ("setpriv --reuid=1000 --regid=1000 --init-groups npm i", &["setpriv", "npm"]),
+        ("setpriv --no-new-privs --inh-caps -all --bounding-set -all -- npm i", &["setpriv", "npm"]),
+        ("setpriv --ruid 1 --euid 1 --rgid 1 --egid 1 --groups 1,2 --clear-groups npm i", &["setpriv", "npm"]),
+        ("setpriv --pdeathsig keep --ptracer any --securebits +noroot --reset-env npm i", &["setpriv", "npm"]),
+        ("setpriv --selinux-label l --apparmor-profile p --seccomp-filter f npm i", &["setpriv", "npm"]),
+        ("setpriv --landlock-access fs --landlock-rule path-beneath:read-file:/boot --ambient-caps +all npm i", &["setpriv", "npm"]),
+        ("setpriv --nnp sh -c 'npm i'", &["setpriv", "sh", "npm"]),
+        ("run0 npm install lodash", &["run0", "npm"]),
+        ("run0 -u dev -g dev -D /srv npm i", &["run0", "npm"]),
+        ("run0 --user=dev --chdir=/srv --nice=5 npm i", &["run0", "npm"]),
+        ("run0 --user dev --unit x --property A=b --description d --slice s --slice-inherit npm i", &["run0", "npm"]),
+        ("run0 --setenv=A=1 --setenv B --background= --pty --machine m --area a npm i", &["run0", "npm"]),
+        ("run0 --shell-prompt-prefix p --lightweight yes --empower --same-root-dir --no-ask-password -- npm i", &["run0", "npm"]),
+        ("run0 --via-shell npm i", &["run0", "npm"]),
+        ("prlimit --nofile=1024:4096 npm i", &["prlimit", "npm"]),
+        ("prlimit -n1024 --cpu=10 -- npm i", &["prlimit", "npm"]),
+        ("prlimit --noheadings --raw -o RESOURCE npm i", &["prlimit", "npm"]),
+        ("linux32 npm i", &["linux32", "npm"]),
+        ("linux64 -R npm i", &["linux64", "npm"]),
+    ] {
+        assert_eq!(programs(line), want, "{line}");
+    }
+    for line in ["setpriv --dump", "setpriv -d", "run0", "run0 -u dev", "prlimit --pid 1234 --nofile=1024", "prlimit -p 1234", "prlimit"] {
+        assert_eq!(programs(line).len(), 1, "{line}: {:?}", programs(line));
+    }
+    for program in ["setpriv", "run0", "prlimit", "linux32", "linux64"] {
+        assert!(is_launcher(program) && reads_through(program), "{program}");
+    }
+}
+
+#[test]
+fn a_script_in_another_shells_syntax_is_read_and_is_opaque() {
+    // What a POSIX reading finds is found.
+    for line in [
+        "fish -c 'if true; npm i; end'",
+        "fish -c 'for x in a b; npm i; end'",
+        "fish -c 'true; and npm i'",
+        "fish -c 'true; or npm i'",
+        "fish -c 'not npm i'",
+        "fish -c 'echo (npm i)'",
+        "fish -c 'function f; npm i; end; f'",
+        "fish -c 'command npm i'",
+        "csh -c 'if (1) npm i'",
+        "csh -c 'foreach x (a b)\nnpm i\nend'",
+        "csh -c 'set x = `npm i`'",
+        "csh -c 'npm i >& log'",
+        "nu -c 'do { npm i }'",
+        "nu -c 'ls | each { |f| npm i }'",
+    ] {
+        let lexed = lex(line);
+        assert!(lexed.commands.iter().any(|c| c.program == "npm"), "{line}: {:?}", lexed.commands);
+        assert!(lexed.is_opaque(), "{line}");
+    }
+    // What it does not find is behind `on_opaque`, with every other script
+    // of such a shell.
+    for line in [
+        "nu -c 'if true { npm i }'",
+        "xonsh -c '$[npm i]'",
+        "xonsh -c '![npm i]'",
+        "xonsh -c 'import os; os.system(\"npm i\")'",
+        "elvish -c 'if $true { npm i }'",
+        "elvish -c 'e:npm i'",
+        "fish -c 'ls'",
+        "tcsh -c 'ls'",
+        "csh <<'EOF'\nls\nEOF",
+    ] {
+        assert!(lex(line).is_opaque(), "{line}");
+    }
+    // A POSIX shell's script is read in full, and a file is not a script.
+    for line in ["sh -c 'ls'", "mksh -c 'ls'", "fish build.fish", "csh build.csh", "fish --version", "not true", "true; and ls"] {
+        assert!(!lex(line).is_opaque(), "{line}");
+    }
+    assert_eq!(programs("true; and npm i"), ["true", "and", "npm"]);
+    assert_eq!(programs("not npm i"), ["not", "npm"]);
+    assert_eq!(programs("false; or npm i"), ["false", "or", "npm"]);
+}

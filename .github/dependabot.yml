@@ -18,3 +18,8 @@ updates:
     groups:
       cargo:
         update-types: [minor, patch]
+    ignore:
+      # sha2 0.11 needs Rust 1.88, and the declared Rust version is 1.85.
+      # Take this out when `rust-version` in Cargo.toml allows it.
+      - dependency-name: sha2
+        versions: [">=0.11"]

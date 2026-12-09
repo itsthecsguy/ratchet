@@ -48,7 +48,8 @@ pub enum Opaque {
     /// A program word that is an expansion (`$CMD args`, `$(which npm) i`).
     DynamicProgram,
     /// Syntax the lexer only skims: `case`, function definitions, stray
-    /// parentheses.
+    /// parentheses, and the script of a shell with a syntax of its own
+    /// (`fish -c`, `csh -c`, `nu -c`), which is read as a POSIX one.
     Syntax,
     /// A shell reading its script from a pipe (`curl ... | sh`).
     StdinScript,
@@ -1610,6 +1611,10 @@ impl Frame {
                     }
                 }
                 Unwrap::Script { script, pipefail } => {
+                    if other_shell(&program).is_some() {
+                        // Read as a POSIX script, which it is not.
+                        opaque.insert(Opaque::Syntax);
+                    }
                     nested.push(Nested {
                         script,
                         depth: inner_depth,
@@ -1638,6 +1643,9 @@ impl Frame {
                 }
                 Unwrap::Stdin { pipefail } => match cur.stdin_script.take() {
                     Some(script) => {
+                        if other_shell(&program).is_some() {
+                            opaque.insert(Opaque::Syntax);
+                        }
                         nested.push(Nested {
                             script,
                             depth: inner_depth,
@@ -2102,7 +2110,114 @@ enum Unwrap {
     Stdin { pipefail: bool },
 }
 
-const SHELLS: [&str; 6] = ["ash", "bash", "dash", "ksh", "sh", "zsh"];
+/// Shells that read a POSIX script: `sh -c 'script'`, or one on standard
+/// input.
+const SHELLS: [&str; 16] = [
+    "ash", "bash", "dash", "hush", "ksh", "ksh93", "loksh", "mksh", "oksh", "pdksh", "posh", "rbash", "rksh", "sh",
+    "yash", "zsh",
+];
+
+/// How a shell of `OTHER_SHELLS` writes its options.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OptionStyle {
+    /// `-ic 'script'`, `--command 'script'`, `--command='script'`.
+    Getopt,
+    /// csh: flags one letter at a time, and `-c` takes the script from the
+    /// next argument (`csh -cf 'script'`).
+    Letters,
+    /// Go flags: one option a word, with one dash or two (`-c code`, `-rc
+    /// path`).
+    Words,
+}
+
+/// A shell with a syntax of its own.
+struct OtherShell {
+    name: &'static str,
+    style: OptionStyle,
+    /// Short options whose value is a script.
+    script_short: &'static str,
+    /// Long options whose value is a script.
+    script_long: &'static [&'static str],
+    /// The other short options that take a value.
+    val_short: &'static str,
+    /// The other long options that take a separate value.
+    val_long: &'static [&'static str],
+}
+
+/// Shells that do not read POSIX scripts. Their script is lexed as one all
+/// the same: a command is mostly still a program and its words, and `;`,
+/// `|`, `&&` and a newline still end one, so a rule about a program sees
+/// `fish -c 'npm install'`. The reading is not complete (`if $x { npm i }`
+/// in nu, `$[npm i]` in xonsh), so a line with such a script is opaque
+/// (`Opaque::Syntax`) and `on_opaque` decides about the rest.
+const OTHER_SHELLS: &[OtherShell] = &[
+    OtherShell {
+        name: "csh",
+        style: OptionStyle::Letters,
+        script_short: "c",
+        script_long: &[],
+        val_short: "",
+        val_long: &[],
+    },
+    OtherShell {
+        name: "elvish",
+        style: OptionStyle::Words,
+        script_short: "",
+        script_long: &["--c"],
+        val_short: "",
+        val_long: &["--cpuprofile", "--db", "--deprecation-level", "--log", "--port", "--rc", "--sock"],
+    },
+    OtherShell {
+        name: "fish",
+        style: OptionStyle::Getopt,
+        script_short: "cC",
+        script_long: &["--command", "--init-command"],
+        val_short: "dfop",
+        val_long: &["--debug", "--debug-output", "--features", "--profile", "--profile-startup"],
+    },
+    OtherShell {
+        name: "nu",
+        style: OptionStyle::Getopt,
+        script_short: "ce",
+        script_long: &["--commands", "--execute"],
+        val_short: "Im",
+        val_long: &[
+            "--config",
+            "--env-config",
+            "--error-style",
+            "--experimental-options",
+            "--include-path",
+            "--log-exclude",
+            "--log-include",
+            "--log-level",
+            "--log-target",
+            "--plugin-config",
+            "--plugins",
+            "--table-mode",
+            "--testbin",
+        ],
+    },
+    OtherShell {
+        name: "tcsh",
+        style: OptionStyle::Letters,
+        script_short: "c",
+        script_long: &[],
+        val_short: "",
+        val_long: &[],
+    },
+    OtherShell {
+        name: "xonsh",
+        style: OptionStyle::Getopt,
+        script_short: "c",
+        script_long: &[],
+        val_short: "D",
+        val_long: &["--rc", "--shell-type", "--timings"],
+    },
+];
+
+fn other_shell(program: &str) -> Option<&'static OtherShell> {
+    OTHER_SHELLS.iter().find(|s| s.name == program)
+}
 
 struct Launcher {
     name: &'static str,
@@ -2127,6 +2242,9 @@ const fn launcher(
 }
 
 const LAUNCHERS: &[Launcher] = &[
+    // fish: `cmd; and npm i`, `cmd; or npm i`, `not npm i`. No POSIX shell
+    // has a command of these names.
+    launcher("and", "", &[], 0, false),
     launcher("builtin", "", &[], 0, false),
     // `busybox sh -c ...`, `busybox env ...`: the applet is the command.
     launcher("busybox", "", &[], 0, false),
@@ -2142,6 +2260,8 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
     launcher("ionice", "cn", &["--class", "--classdata"], 0, false),
+    launcher("linux32", "", &[], 0, false),
+    launcher("linux64", "", &[], 0, false),
     launcher(
         "ltrace",
         "aADeFlnopsuwx",
@@ -2151,12 +2271,63 @@ const LAUNCHERS: &[Launcher] = &[
     ),
     launcher("nice", "n", &["--adjustment"], 0, false),
     launcher("nohup", "", &[], 0, false),
+    launcher("not", "", &[], 0, false),
     launcher("nsenter", "tSG", &["--target", "--setuid", "--setgid"], 0, false),
+    launcher("or", "", &[], 0, false),
     launcher("pkexec", "", &["--user"], 0, false),
+    launcher("prlimit", "op", &["--output", "--pid"], 0, false),
+    launcher(
+        "run0",
+        "ugD",
+        &[
+            "--area",
+            "--background",
+            "--chdir",
+            "--description",
+            "--group",
+            "--lightweight",
+            "--machine",
+            "--nice",
+            "--property",
+            "--setenv",
+            "--shell-prompt-prefix",
+            "--slice",
+            "--unit",
+            "--user",
+        ],
+        0,
+        false,
+    ),
     launcher(
         "runuser",
         "ugGsw",
         &["--user", "--group", "--supp-group", "--shell", "--whitelist-environment"],
+        0,
+        false,
+    ),
+    launcher(
+        "setpriv",
+        "",
+        &[
+            "--ambient-caps",
+            "--apparmor-profile",
+            "--bounding-set",
+            "--egid",
+            "--euid",
+            "--groups",
+            "--inh-caps",
+            "--landlock-access",
+            "--landlock-rule",
+            "--pdeathsig",
+            "--ptracer",
+            "--regid",
+            "--reuid",
+            "--rgid",
+            "--ruid",
+            "--seccomp-filter",
+            "--securebits",
+            "--selinux-label",
+        ],
         0,
         false,
     ),
@@ -2281,6 +2452,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     if SHELLS.contains(&program) {
         return shell_script(args);
     }
+    if let Some(shell) = other_shell(program) {
+        return other_shell_script(shell, args);
+    }
     if program.eq_ignore_ascii_case("cmd") {
         return cmd_script(args);
     }
@@ -2362,7 +2536,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
                 return env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]);
             }
-            if matches!(program, "taskset" | "chrt") && t == "--pid" {
+            if matches!(program, "taskset" | "chrt" | "prlimit") && (t == "--pid" || t.starts_with("--pid=")) {
                 // These act on a running process; nothing is started.
                 return Unwrap::None;
             }
@@ -2380,7 +2554,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
                 // `command -v npm` looks a program up; it does not run it.
                 return Unwrap::None;
             }
-            if matches!(program, "taskset" | "chrt") && cluster.contains('p') {
+            if matches!(program, "taskset" | "chrt" | "prlimit") && cluster.contains('p') {
                 return Unwrap::None;
             }
             if program == "env" {
@@ -2448,6 +2622,7 @@ pub fn is_launcher(program: &str) -> bool {
 pub fn reads_through(program: &str) -> bool {
     is_launcher(program)
         || SHELLS.contains(&program)
+        || other_shell(program).is_some()
         || matches!(program, "eval" | "find" | "parallel" | "runuser" | "script" | "su" | "trap")
         || ["cmd", "invoke-expression", "powershell", "pwsh", "wsl"].iter().any(|p| program.eq_ignore_ascii_case(p))
 }
@@ -2869,6 +3044,90 @@ fn shell_script(args: &[Word]) -> Unwrap {
         Some(_) => Unwrap::None,
         None => Unwrap::Stdin { pipefail },
     }
+}
+
+/// The scripts a shell of `OTHER_SHELLS` is given in its options. Every
+/// one of them runs (`fish -C 'a' -c 'b' -c 'c'`), so they are read as the
+/// lines of one script. With no script and no file, the shell reads
+/// standard input.
+fn other_shell_script(shell: &OtherShell, args: &[Word]) -> Unwrap {
+    let named = |list: &[&str], name: &str| list.iter().any(|l| l.trim_start_matches('-') == name);
+    let mut scripts: Vec<String> = Vec::new();
+    // csh: `-c` was among the flags, and the script is the next argument.
+    let mut next_is_script = false;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        let long = match shell.style {
+            OptionStyle::Words if t.len() > 1 && t.starts_with('-') => Some(t.trim_start_matches('-')),
+            OptionStyle::Words => None,
+            _ => t.strip_prefix("--"),
+        };
+        if let Some(long) = long {
+            let (name, value) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let is_script = named(shell.script_long, name);
+            match value {
+                Some(value) => {
+                    if is_script {
+                        scripts.push(value.to_owned());
+                    }
+                    i += 1;
+                }
+                None if is_script => {
+                    scripts.extend(args.get(i + 1).map(|w| w.text.clone()));
+                    i += 2;
+                }
+                None => i += if named(shell.val_long, name) { 2 } else { 1 },
+            }
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let cluster = &t[1..];
+            let mut step = 1;
+            if shell.style == OptionStyle::Letters {
+                next_is_script |= cluster.contains(|c| shell.script_short.contains(c));
+            } else {
+                for (pos, ch) in cluster.char_indices() {
+                    let rest = &cluster[pos + ch.len_utf8()..];
+                    let is_script = shell.script_short.contains(ch);
+                    if !is_script && !shell.val_short.contains(ch) {
+                        continue;
+                    }
+                    if rest.is_empty() {
+                        step = 2;
+                        if is_script {
+                            scripts.extend(args.get(i + 1).map(|w| w.text.clone()));
+                        }
+                    } else if is_script {
+                        scripts.push(rest.to_owned());
+                    }
+                    break;
+                }
+            }
+            i += step;
+            continue;
+        }
+        break;
+    }
+    if next_is_script {
+        scripts.extend(args.get(i).map(|w| w.text.clone()));
+    }
+    if scripts.is_empty() {
+        return if i < args.len() { Unwrap::None } else { Unwrap::Stdin { pipefail: false } };
+    }
+    let mut script = scripts.join("\n");
+    if shell.name == "nu" {
+        // `^npm` runs the program `npm`, whatever else has that name.
+        script = script.replace('^', "");
+    }
+    Unwrap::Script { script, pipefail: false }
 }
 
 #[cfg(test)]

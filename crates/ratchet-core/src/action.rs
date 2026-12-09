@@ -3,6 +3,7 @@
 //! Pure. The hook passes the Bash command already lexed by `ratchet-shell`
 //! and write paths already made repo-relative.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
@@ -1516,6 +1517,16 @@ const GIT_WORD_SUBCOMMANDS: [&str; 16] = [
     "status", "switch", "tag",
 ];
 
+/// `gh` subcommands whose words are text for GitHub: a title, a body, a
+/// comment. `gh pr create --body 'run `pnpm install`, not `npm install`'`
+/// starts nothing. (`gh alias`, `gh extension exec` and `gh codespace ssh`
+/// do, and are not here.)
+const GH_WORD_SUBCOMMANDS: [(&str, &[&str]); 3] = [
+    ("issue", &["close", "comment", "create", "edit", "list", "reopen", "status", "view"]),
+    ("pr", &["close", "comment", "create", "edit", "list", "ready", "reopen", "review", "status", "view"]),
+    ("release", &["create", "edit", "list", "view"]),
+];
+
 /// Whether `cmd` is a program that is given words and does not run them.
 fn only_takes_words(cmd: &SimpleCommand) -> bool {
     let program = cmd.program.as_str();
@@ -1525,37 +1536,138 @@ fn only_takes_words(cmd: &SimpleCommand) -> bool {
     if let Some((_, options)) = WORDS_UNLESS.iter().find(|(name, _)| *name == program) {
         return !cmd.args.iter().any(|arg| options.contains(&arg.as_str()));
     }
+    if program == "gh" {
+        return match cmd.args.as_slice() {
+            [group, sub, ..] => {
+                GH_WORD_SUBCOMMANDS.iter().any(|(g, subs)| g == group && subs.contains(&sub.as_str()))
+            }
+            _ => false,
+        };
+    }
     program == "git" && subcommand(cmd).is_some_and(|sub| GIT_WORD_SUBCOMMANDS.contains(&sub))
 }
 
 /// How many words of one command are read as the possible start of another.
 const BEHIND_WORDS: usize = 256;
 
+/// How many bytes of quoted text in one command are read as scripts.
+const BEHIND_SCRIPT_BYTES: usize = 64 * 1024;
+
+/// What the lexer made of a quoted script (`evaluate_behind_unknown_scripts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptRead {
+    /// The simple commands of the script.
+    pub commands: Vec<SimpleCommand>,
+    /// False when the lexer could not follow all of it: too many commands,
+    /// a quote that does not close, syntax it only skims.
+    pub complete: bool,
+}
+
+/// How many words after a program name are taken as its arguments when a
+/// script is read word by word.
+const WORD_SCAN_ARGS: usize = 32;
+
+/// The command a rule matches in the words of a script the lexer could not
+/// read in full: the text is cut at blanks and at the characters that end
+/// a word in a shell, and each word that names the rule's program is tried
+/// with the words after it.
+fn command_in_script_words(
+    script: &str,
+    spec: &ActionSpec,
+    matcher: &CommandMatcher<'_>,
+    program_of: &dyn Fn(&str) -> String,
+) -> Option<SimpleCommand> {
+    let words: Vec<&str> = script
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '<' | '>' | '"' | '\'' | '`'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    for (i, word) in words.iter().enumerate() {
+        let program = program_of(word);
+        if !spec.matcher.program.contains(&program) {
+            continue;
+        }
+        let args: Vec<String> = words[i + 1..].iter().take(WORD_SCAN_ARGS).map(|w| (*w).to_owned()).collect();
+        let mut text = program.clone();
+        for arg in &args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        let inner = SimpleCommand { program, program_raw: (*word).to_owned(), args, text, ..SimpleCommand::default() };
+        if matcher.matches(&inner) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// The part of `word` that may be a script of its own: text with a blank
+/// in it (`tmux new 'npm install'`), which for an option written with `=`
+/// is its value (`--run='npm install'`). One word is a name or a value
+/// and not a script: `--registry=npm` starts nothing.
+fn script_in(word: &str) -> Option<&str> {
+    let text = match word.split_once('=') {
+        Some((option, value)) if option.starts_with('-') => value,
+        _ => word,
+    };
+    text.contains(char::is_whitespace).then_some(text)
+}
+
 /// What a rule with `on_opaque: ask` or `deny` may be missing behind a
 /// program Ratchet does not read through: `mytool run npm install`, for a
 /// rule that denies `npm *`.
 ///
-/// The list of launchers the lexer follows is finite. For a rule that asks
-/// to be strict about what cannot be read, a command counts as unread when
-/// its words, from one of them on, are a command the rule matches, and the
-/// program in front is neither one the lexer follows (`reads_through`) nor
-/// one that only takes words (`only_takes_words`). `program_of` gives the
-/// program a word names
-/// (`ratchet_shell::normalize_program`).
-///
-/// Only the rule's own `on_opaque` counts here, not the strictest of the
-/// plan: one strict rule does not make every other rule's program name a
-/// reason to stop. A rule with no program (a bare `pattern:`) is matched
-/// against the whole text of a command already. Words inside a quoted
-/// script (`tmux new 'npm install'`) are not read.
-///
-/// One finding per rule and command, at `ask` or `enforce` by the rule's
-/// `on_opaque`. A plan with no such rule costs one pass over its rules.
+/// This reads the words of such a command and not a quoted script among
+/// them; `evaluate_behind_unknown_scripts` reads both.
 pub fn evaluate_behind_unknown(
     plan: &Plan,
     commands: &[SimpleCommand],
     reads_through: &dyn Fn(&str) -> bool,
     program_of: &dyn Fn(&str) -> String,
+) -> Vec<Finding> {
+    evaluate_behind_unknown_scripts(plan, commands, reads_through, program_of, &|_| ScriptRead {
+        commands: Vec::new(),
+        complete: true,
+    })
+}
+
+/// What a rule with `on_opaque: ask` or `deny` may be missing behind a
+/// program Ratchet does not read through: `mytool run npm install` and
+/// `tmux new 'npm install'`, for a rule that denies `npm *`.
+///
+/// The list of launchers and shells the lexer follows is finite. For a rule
+/// that asks to be strict about what cannot be read, a command counts as
+/// unread when the program in front is neither one the lexer follows
+/// (`reads_through`) nor one that only takes words (`only_takes_words`),
+/// and either
+///
+/// - its words, from one of them on, are a command the rule matches, or
+/// - one of its words is text with a blank in it (for an option written
+///   with `=`, its value), and a command of that text read as a script
+///   (`commands_of`, the lexer) is one the rule matches. The words of such
+///   a command are not read a second time: a sentence that names the
+///   program (`--note 'we moved from npm to pnpm'`) is not a command.
+///   Where the lexer could not read the text in full (`ScriptRead::complete`
+///   is false: thousands of commands, a quote that does not close, a
+///   `case`), the text is read word by word instead, and the rule's
+///   program anywhere in it counts.
+///
+/// `program_of` gives the program a word names
+/// (`ratchet_shell::normalize_program`).
+///
+/// Only the rule's own `on_opaque` counts here, not the strictest of the
+/// plan: one strict rule does not make every other rule's program name a
+/// reason to stop. A rule with no program (a bare `pattern:`) is matched
+/// against the whole text of a command already. At most `BEHIND_WORDS`
+/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command.
+///
+/// One finding per rule and command, at `ask` or `enforce` by the rule's
+/// `on_opaque`. A plan with no such rule costs one pass over its rules.
+pub fn evaluate_behind_unknown_scripts(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    reads_through: &dyn Fn(&str) -> bool,
+    program_of: &dyn Fn(&str) -> String,
+    commands_of: &dyn Fn(&str) -> ScriptRead,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let strict: Vec<(&Rule, &ActionSpec, CommandMatcher<'_>)> = plan
@@ -1576,40 +1688,94 @@ pub fn evaluate_behind_unknown(
         if only_takes_words(cmd) || reads_through(&cmd.program) {
             continue;
         }
+        // The scripts among the words of this command, lexed once for
+        // every rule and only when a rule gets that far.
+        let mut scripts: Vec<Option<ScriptRead>> = Vec::new();
+        let mut budget = BEHIND_SCRIPT_BYTES;
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
                 continue;
             }
-            for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
-                let program = program_of(word);
-                if !spec.matcher.program.contains(&program) {
-                    continue;
+            let mut found = command_in_words(cmd, spec, matcher, program_of);
+            if found.is_none() {
+                for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+                    let Some(script) = script_in(word) else { continue };
+                    if scripts.len() <= i {
+                        scripts.resize(i + 1, None);
+                    }
+                    if scripts[i].is_none() {
+                        if script.len() > budget {
+                            continue;
+                        }
+                        budget -= script.len();
+                        scripts[i] = Some(commands_of(script));
+                    }
+                    let Some(read) = &scripts[i] else { continue };
+                    found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
+                    if found.is_none() && !read.complete {
+                        found = command_in_script_words(script, spec, matcher, program_of);
+                    }
+                    if found.is_some() {
+                        break;
+                    }
                 }
-                let args = cmd.args[i + 1..].to_vec();
-                let mut text = program.clone();
-                for arg in &args {
-                    text.push(' ');
-                    text.push_str(arg);
-                }
-                let inner = SimpleCommand {
-                    program,
-                    program_raw: word.clone(),
-                    args,
-                    env: cmd.env.clone(),
-                    text,
-                    depth: cmd.depth,
-                    ..SimpleCommand::default()
-                };
-                if matcher.matches(&inner) {
-                    findings.push(behind_unknown_finding(rule, cmd, &inner));
-                    break;
-                }
+            }
+            if let Some(inner) = found {
+                findings.push(behind_unknown_finding(rule, cmd, &inner));
             }
         }
     }
     crate::types::sort_findings(&mut findings);
     findings
+}
+
+/// The command a rule matches among the words of `cmd`, from one of them
+/// on: `npm install` in `mytool run npm install`.
+fn command_in_words(
+    cmd: &SimpleCommand,
+    spec: &ActionSpec,
+    matcher: &CommandMatcher<'_>,
+    program_of: &dyn Fn(&str) -> String,
+) -> Option<SimpleCommand> {
+    for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+        let program = program_of(word);
+        if !spec.matcher.program.contains(&program) {
+            continue;
+        }
+        let args = cmd.args[i + 1..].to_vec();
+        let mut text = program.clone();
+        for arg in &args {
+            text.push(' ');
+            text.push_str(arg);
+        }
+        let inner = SimpleCommand {
+            program,
+            program_raw: word.clone(),
+            args,
+            env: cmd.env.clone(),
+            text,
+            depth: cmd.depth,
+            ..SimpleCommand::default()
+        };
+        if matcher.matches(&inner) {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// The start of a command, for a message that has to say more after it.
+fn clipped(text: &str) -> Cow<'_, str> {
+    const MAX: usize = 80;
+    if text.len() <= MAX {
+        return Cow::Borrowed(text);
+    }
+    let mut end = MAX;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(format!("{}…", &text[..end]))
 }
 
 fn behind_unknown_finding(rule: &Rule, outer: &SimpleCommand, inner: &SimpleCommand) -> Finding {
@@ -1623,7 +1789,9 @@ fn behind_unknown_finding(rule: &Rule, outer: &SimpleCommand, inner: &SimpleComm
         level,
         message: format!(
             "`{}` may run `{}`, which this rule is about. Ratchet does not read through `{}`, and the rule sets `on_opaque: {policy}`.",
-            outer.text, inner.text, outer.program
+            clipped(&outer.text),
+            clipped(&inner.text),
+            outer.program
         ),
         fix: None,
         source: rule.from.source.clone(),

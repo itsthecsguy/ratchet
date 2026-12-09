@@ -287,7 +287,7 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     let printed = repo.ok(&["ci", "init", "--print"]);
     // The action is pinned to a commit, with its version beside it.
     assert!(
-        printed.contains("actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0")
+        printed.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
             && printed.contains("fetch-depth: 0"),
         "{printed}"
     );
