@@ -54,7 +54,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf-back
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 anyhow = "1"
 thiserror = "2"
-sha2 = "0.10"
+sha2 = "0.11"
 
 # Small and fast. `main_entry` installs a re-entrancy-guarded panic hook that
 # writes valid fail-open/fail-closed output and exits 0/2 before aborting.
