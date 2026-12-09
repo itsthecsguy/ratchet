@@ -310,9 +310,13 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // A rule that sets `on_opaque` itself is also asked about a
             // command behind a program the lexer does not follow.
             if ctx.pattern.is_none() {
-                let behind = action::evaluate_behind_unknown(ctx.plan, &commands, &ratchet_shell::reads_through, &|word| {
-                    ratchet_shell::normalize_program(word).into_owned()
-                });
+                let behind = action::evaluate_behind_unknown_scripts(
+                    ctx.plan,
+                    &commands,
+                    &ratchet_shell::reads_through,
+                    &|word| ratchet_shell::normalize_program(word).into_owned(),
+                    &|script| ratchet_shell::lex(script).commands,
+                );
                 if !behind.is_empty() {
                     findings.extend(behind);
                     ratchet_core::types::sort_findings(&mut findings);

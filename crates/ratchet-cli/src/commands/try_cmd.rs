@@ -99,9 +99,13 @@ pub(crate) fn shell_line_findings(
             collect(links.targets(root, cwd, raw))
         }));
     }
-    findings.extend(action::evaluate_behind_unknown(plan, &lexed.commands, &ratchet_shell::reads_through, &|word| {
-        ratchet_shell::normalize_program(word).into_owned()
-    }));
+    findings.extend(action::evaluate_behind_unknown_scripts(
+        plan,
+        &lexed.commands,
+        &ratchet_shell::reads_through,
+        &|word| ratchet_shell::normalize_program(word).into_owned(),
+        &|script| ratchet_shell::lex(script).commands,
+    ));
     if lexed.is_opaque() {
         let opaque_level = match plan.effective_opaque_policy() {
             OpaquePolicy::Allow => None,

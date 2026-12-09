@@ -495,6 +495,11 @@ pub fn main_entry() {
         }
         style::err_str(&text);
     }));
+    // A way for the tests to reach the hook above. Not in a release build.
+    #[cfg(debug_assertions)]
+    if let Some(message) = std::env::var_os("RATCHET_DEBUG_PANIC") {
+        panic!("{}", message.to_string_lossy());
+    }
 
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
