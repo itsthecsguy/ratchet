@@ -122,9 +122,10 @@ pub(crate) fn format_utc_ts(secs: u64) -> String {
     let h = rem / 3600;
     let m = (rem % 3600) / 60;
     let s = rem % 60;
-    // Howard Hinnant's civil-from-days algorithm (UTC).
+    // Howard Hinnant's civil-from-days algorithm (UTC). `secs` is not
+    // negative, so `z` is not either, and the era needs no rounding down.
     let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let era = z / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = (yoe as i64) + era * 400;
@@ -640,6 +641,14 @@ mod tests {
         assert!(parse_duration_secs("d").is_err());
         assert_eq!(format_utc_ts(0), "1970-01-01 00:00:00Z");
         assert_eq!(format_utc_ts(1_700_000_000), "2023-11-14 22:13:20Z");
+        // The last second of an era, the first of the next, a leap day,
+        // and the largest value there is.
+        assert_eq!(format_utc_ts(951_782_399), "2000-02-28 23:59:59Z");
+        assert_eq!(format_utc_ts(951_782_400), "2000-02-29 00:00:00Z");
+        assert_eq!(format_utc_ts(951_868_800), "2000-03-01 00:00:00Z");
+        assert_eq!(format_utc_ts(13_569_465_600), "2400-01-01 00:00:00Z");
+        assert_eq!(format_utc_ts(13_574_563_200), "2400-02-29 00:00:00Z");
+        assert!(format_utc_ts(u64::MAX).ends_with("Z"));
         assert_eq!(parse_event_kind("slow-hook").unwrap(), EventKind::SlowHook);
         assert_eq!(parse_event_kind("fail-open").unwrap(), EventKind::FailOpen);
         assert_eq!(parse_event_kind("shadow").unwrap(), EventKind::ShadowHit);
