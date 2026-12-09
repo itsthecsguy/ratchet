@@ -1821,6 +1821,34 @@ index 587be6b..0000000
         assert!(cut);
         assert!(!first.is_empty() && first.iter().all(has_todo), "{:?}", subjects(&first));
 
+        // A history with a merge in it: merges are not shown, and the
+        // parts still follow one another without a gap or a repeat.
+        git(&dir, &["checkout", "-q", "-b", "side", "HEAD~6"]);
+        for i in 1..=3 {
+            write(&dir, &format!("data/s{i}.txt"), &bulk.repeat(30));
+            write(&dir, &format!("src/todo-s{i}.txt"), &format!("TODO s{i}\n"));
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", &format!("side {i}")]);
+        }
+        git(&dir, &["checkout", "-q", "main"]);
+        git(&dir, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        write(&dir, "src/todo15.txt", "TODO 15\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "commit 15"]);
+        let mut one_part = Vec::new();
+        scan_recent_commits(&dir, 50, far(), &mut |c| one_part.push(c)).unwrap();
+        let mut in_parts = Vec::new();
+        let scan = scan_recent_commits_in_parts(&dir, 50, 8 * 1024, far(), &mut |c| in_parts.push(c)).unwrap();
+        // `commit 13` is too large for a part of this size, as above.
+        let expected: Vec<String> = subjects(&one_part).into_iter().filter(|s| s != "commit 13").collect();
+        assert_eq!(subjects(&in_parts), expected);
+        assert_eq!(scan, CommitScan { read: 17, too_large: 1, out_of_time: false });
+        assert!(!expected.iter().any(|s| s == "merge side") && expected.iter().filter(|s| s.starts_with("side ")).count() == 3);
+        let mut unique = expected.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), expected.len());
+
         // No time left: nothing is read, and the scan says why.
         let scan = scan_recent_commits(&dir, 20, Instant::now(), &mut |_| {}).unwrap();
         assert_eq!(scan, CommitScan { read: 0, too_large: 0, out_of_time: true });

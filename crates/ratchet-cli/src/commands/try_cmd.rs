@@ -104,7 +104,10 @@ pub(crate) fn shell_line_findings(
         &lexed.commands,
         &ratchet_shell::reads_through,
         &|word| ratchet_shell::normalize_program(word).into_owned(),
-        &|script| ratchet_shell::lex(script).commands,
+        &|script| {
+            let lexed = ratchet_shell::lex(script);
+            action::ScriptRead { complete: !lexed.is_opaque(), commands: lexed.commands }
+        },
     ));
     if lexed.is_opaque() {
         let opaque_level = match plan.effective_opaque_policy() {

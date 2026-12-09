@@ -262,6 +262,22 @@ fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() 
     ] {
         assert_eq!(dir.hook(line).denied(), None, "{line}");
     }
+    // Text the lexer cannot read in full is read word by word: the command
+    // does not hide behind more commands than the lexer lists, or in
+    // syntax it only skims.
+    let padded = format!("tmux new '{}npm install'", "a b; ".repeat(6000));
+    for line in [
+        padded.as_str(),
+        "tmux new 'case $x in a) npm install;; esac'",
+        "tmux new 'f() { npm install; }; f'",
+        "mytool --note \"don't run npm install here\"",
+    ] {
+        let reason = dir.hook(line).denied().unwrap_or_else(|| panic!("{:.60} was allowed", line));
+        assert!(reason.contains("no-npm") && reason.contains("may run `npm"), "{reason:.300}");
+    }
+    assert_eq!(dir.hook(&format!("tmux new '{}pnpm install'", "a b; ".repeat(6000))).denied(), None);
+    assert_eq!(dir.hook("mytool --note \"don't run this here\"").denied(), None);
+
     // `gh` is read as text only where its words are text.
     assert!(dir.hook("gh extension exec foo 'npm install'").denied().is_some());
 
