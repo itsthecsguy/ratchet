@@ -82,5 +82,19 @@ opt-level = "s"
 [profile.release.package.memchr]
 opt-level = 3
 
+# The regex engine is the hot loop of a `pattern:` rule in the hook and of the
+# prose passes of `ratchet lint`. Measured with scripts/timing.py.
+[profile.release.package.regex]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
