@@ -45,7 +45,10 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def git(repo, *args):
-    subprocess.run(["git", "-C", repo, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # A runner has no author configured, and a developer's signing or hooks
+    # have no place in a scratch repository.
+    config = ["-c", "user.name=timing", "-c", "user.email=timing@example.invalid", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "-C", repo, *config, *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def init_repo(repo):
