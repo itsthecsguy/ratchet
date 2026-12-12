@@ -150,10 +150,16 @@ impl Mirror {
     }
 
     fn run(&self, args: &[&str]) -> (i32, String, String) {
+        self.run_env(args, &[])
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
         let out = Command::new(BIN)
             .args(args)
             .env("RATCHET_UPDATE_URL", format!("file://{}", self.root.display()))
             .env("RATCHET_UPDATE_TARGET", &self.target_bin)
+            .env_remove("RATCHET_UPDATE_GH")
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         (
@@ -285,4 +291,72 @@ fn update_rejects_checksum_mismatch_and_broken_binary_without_bricking() {
     assert_ne!(code, 0);
     assert!(stderr.contains("invalid release tag"), "{stderr}");
     assert!(Path::new(&m.target_bin).exists());
+}
+
+/// The attestation step, with a `gh` that answers as the test says: an
+/// archive `gh` accepts is installed, one it refuses is not, and a check
+/// that did not happen is said to not have happened.
+#[cfg(unix)]
+#[test]
+fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = Mirror::new("attestation");
+    m.publish_release("v9.9.9", "#!/bin/sh\necho 'ratchet 9.9.9'\n", false);
+    let gh = m.root.join("fake-gh");
+    let log = m.root.join("gh.log");
+    fs::write(
+        &gh,
+        "#!/bin/sh\ncase \"$*\" in *--help*) exit 0 ;; esac\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\n\
+         [ \"$FAKE_GH_EXIT\" = 0 ] || echo 'Error: HTTP 404: Not Found' >&2\nexit \"$FAKE_GH_EXIT\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let (gh, log_path) = (gh.to_str().unwrap().to_owned(), log.to_str().unwrap().to_owned());
+    let with = |exit: &'static str| [("RATCHET_UPDATE_GH", gh.clone()), ("GH_LOG", log_path.clone()), ("FAKE_GH_EXIT", exit.to_owned())];
+    let run = |args: &[&str], env: &[(&str, String)]| {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        m.run_env(args, &env)
+    };
+
+    // Refused: nothing is installed, and the message says what to do.
+    let (code, stdout, stderr) = run(&["update", "--json"], &with("1"));
+    assert_ne!(code, 0, "stdout={stdout}");
+    assert!(stderr.contains("could not be verified") && stderr.contains("HTTP 404") && stderr.contains("--skip-attestation"), "{stderr}");
+    assert!(m.installed_text().contains("0.0.1"), "a refused archive must not be installed");
+    assert!(m.no_temp_files_in_install_dir());
+    let asked = fs::read_to_string(&log).unwrap();
+    let target = current_target();
+    assert!(asked.starts_with("attestation verify /") && asked.contains(&format!("ratchet-v9.9.9-{target}.tar.gz --repo itsthecsguy/ratchet --hostname github.com --signer-workflow itsthecsguy/ratchet/.github/workflows/release.yml --source-ref refs/tags/v9.9.9")), "{asked}");
+
+    // The same refusal with --skip-attestation: installed, gh not asked, and the result says so.
+    fs::remove_file(&log).unwrap();
+    let (code, stdout, stderr) = run(&["update", "--json", "--skip-attestation"], &with("1"));
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!((v["updated"].clone(), v["attestation"].clone(), v["attestation_detail"].clone()), (true.into(), "not_checked".into(), "--skip-attestation".into()));
+    assert!(!log.exists(), "gh must not be asked");
+    assert!(m.installed_text().contains("9.9.9"));
+
+    // Accepted.
+    let (code, stdout, stderr) = run(&["update", "--json", "--force", "--version", "v9.9.9"], &with("0"));
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!((v["updated"].clone(), v["attestation"].clone(), v["attestation_detail"].clone()), (true.into(), "verified".into(), Value::Null));
+    let (code, stdout, _) = run(&["update", "--force", "--version", "v9.9.9"], &with("0"));
+    assert_eq!(code, 0);
+    assert!(stdout.contains("Verified: SHA-256, and the build provenance attestation"), "{stdout}");
+
+    // Not signed in, and no gh at all: installed on the checksum, and said.
+    let (code, stdout, stderr) = run(&["update", "--force", "--version", "v9.9.9"], &with("4"));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Build provenance not checked: `gh` is not signed in"), "{stdout}");
+    let (code, stdout, stderr) = run(&["update", "--json", "--force", "--version", "v9.9.9"], &[("RATCHET_UPDATE_GH", String::new())]);
+    assert_eq!(code, 0, "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!((v["attestation"].clone(), v["attestation_detail"].clone()), ("not_checked".into(), "`gh` is not installed".into()));
+
+    // A mirror with no gh named: nothing to ask, as in the other tests here.
+    let (code, stdout, _) = m.run(&["update", "--force", "--version", "v9.9.9"]);
+    assert_eq!(code, 0);
+    assert!(stdout.contains("not a release of the official repository"), "{stdout}");
 }

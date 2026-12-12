@@ -3,6 +3,12 @@
 #   irm https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.ps1 | iex
 #   $env:RATCHET_VERSION = "v0.1.4"; .\scripts\install.ps1
 #   $env:RATCHET_INSTALL_DIR = "$env:LOCALAPPDATA\ratchet\bin"; .\scripts\install.ps1
+#
+# The archive is checked against SHA256SUMS.txt of its release. Where `gh` is
+# installed and signed in, its build provenance attestation is verified too:
+# built by this repository's release workflow, from the tag. An archive that
+# fails that check is not installed. $env:RATCHET_SKIP_ATTESTATION = "1"
+# installs on the checksum alone.
 
 $ErrorActionPreference = "Stop"
 
@@ -87,6 +93,52 @@ try {
     $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($Expected -ne $Actual) {
         throw "ratchet install: checksum mismatch for $Archive`n  expected: $Expected`n  actual:   $Actual"
+    }
+
+    # The checksum comes from the same release as the archive, so it says
+    # the download is whole, not who built it. The attestation says that.
+    $Attested = $false
+    try {
+        $Attested = ([version](($Version.TrimStart('v')) -replace '-.*$', '')) -ge ([version]"0.2.1")
+    } catch {
+        $Attested = $false
+    }
+    $Gh = Get-Command gh -ErrorAction SilentlyContinue
+    $NotChecked = $null
+    if ($env:RATCHET_SKIP_ATTESTATION -and $env:RATCHET_SKIP_ATTESTATION.Trim()) {
+        $NotChecked = "RATCHET_SKIP_ATTESTATION is set"
+    } elseif (-not $Attested) {
+        $NotChecked = "releases before v0.2.1 have no attestation"
+    } elseif (-not $Gh) {
+        $NotChecked = "``gh`` is not installed"
+    } else {
+        # A native command that writes to stderr is not an error of this script.
+        $PrevPreference = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $env:GH_PROMPT_DISABLED = "1"
+        try {
+            & gh attestation verify --help 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                $NotChecked = "this ``gh`` has no ``attestation verify`` (update ``gh``)"
+            } else {
+                $GhOut = (& gh attestation verify $ArchivePath --repo $Repo --hostname github.com --signer-workflow "$Repo/.github/workflows/release.yml" --source-ref "refs/tags/$Version" 2>&1 | Out-String)
+                $GhCode = $LASTEXITCODE
+            }
+        } finally {
+            $ErrorActionPreference = $PrevPreference
+        }
+        if (-not $NotChecked) {
+            if ($GhCode -eq 4) {
+                $NotChecked = "``gh`` is not signed in to github.com (``gh auth login``)"
+            } elseif ($GhCode -ne 0) {
+                throw "ratchet install: the build provenance of $Archive could not be verified: ``gh attestation verify`` exited $GhCode`n$GhOut`nNothing was installed. An archive that the release workflow of $Repo did not build fails this check, and so does a check that cannot reach GitHub: try again. `$env:RATCHET_SKIP_ATTESTATION = '1' installs on the checksum alone."
+            }
+        }
+    }
+    if ($NotChecked) {
+        Write-Host "Verified: SHA-256. Build provenance not checked: $NotChecked."
+    } else {
+        Write-Host "Verified: SHA-256, and the build provenance attestation (release workflow of $Repo at $Version)."
     }
 
     Expand-Archive -LiteralPath $ArchivePath -DestinationPath $TmpDir -Force

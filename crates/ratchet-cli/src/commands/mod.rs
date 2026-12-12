@@ -127,11 +127,12 @@ pub fn run(command: Command) -> Result<i32> {
         Command::Off => sync::off(),
         Command::On => sync::on(),
         Command::Uninstall { keep_rules } => sync::uninstall(keep_rules),
-        Command::Update { check, version, force, json } => crate::update::run(crate::update::UpdateOptions {
+        Command::Update { check, version, force, skip_attestation, json } => crate::update::run(crate::update::UpdateOptions {
             check,
             version: version.as_deref(),
             force,
             json,
+            skip_attestation,
         }),
         Command::Lint { paths, json, format, strict, all, fix, rules, dry_run, root, no_baseline } => {
             let format = match (json, format) {

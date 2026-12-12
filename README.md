@@ -86,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/in
 # Windows PowerShell installer (x86_64, SHA-256 verified):
 irm https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.ps1 | iex
 
-# Update anytime to the latest release (SHA-256 verified, atomic swap):
+# Update anytime to the latest release (SHA-256 verified, build provenance verified where `gh` is signed in, atomic swap):
 ratchet update
 ```
 
@@ -203,7 +203,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 | `ratchet test [--models <spec,...> --runs N --enforce]` | Run inline `ok:`/`bad:` fixtures or benchmark scenarios against real coding agents. |
 | `ratchet add --list \| <pack> [--inline] [--level ...]` | Install curated starter packs (`git-hygiene`, `package-manager`, `secrets`, `ts-hygiene`, etc.). |
 | `ratchet approve ["CMD"] [--write <PATH> \| --read <PATH> \| --tool <NAME>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command, file write/read, or tool call once without turning the rule off; the agent cannot run it. With no arguments it approves the last blocked call. Quote the command to put Ratchet's flags after it (`ratchet approve "git push origin main" --uses 2`); unquoted, every word after the first is the command. |
-| `ratchet update [--check] [--version <TAG>] [--force] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). |
+| `ratchet update [--check] [--version <TAG>] [--force] [--skip-attestation] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). Where `gh` is installed and signed in, the archive's build provenance attestation is verified too, and an archive that fails is not installed; `--skip-attestation` leaves that step out. |
 | `ratchet status` / `ratchet audit` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction rate (overall & direct retries), historical violations, events, and hook health. |
 | `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
 | `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks (also exposed via `.pre-commit-hooks.yaml` for `pre-commit` & `prek`), GitHub Actions workflow, and anti-weakening PR verification. |

@@ -1,6 +1,13 @@
 //! Self-updater (`ratchet update`): resolves the latest (or specified) GitHub
-//! release, verifies SHA-256 in pure Rust (`sha2`), sanity-checks the extracted
-//! binary with `--version`, and atomically swaps it into place.
+//! release, verifies SHA-256 in pure Rust (`sha2`), has `gh` verify the
+//! archive's build provenance attestation where `gh` is there to ask,
+//! sanity-checks the extracted binary with `--version`, and atomically swaps
+//! it into place.
+//!
+//! The checksum and the archive come from the same release, so the checksum
+//! says the download is whole and not who built it. The attestation does:
+//! it is signed for the release workflow of this repository at the tag, and
+//! someone who replaces a release's files cannot make one.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -20,6 +27,155 @@ pub(crate) struct UpdateOptions<'a> {
     pub version: Option<&'a str>,
     pub force: bool,
     pub json: bool,
+    pub skip_attestation: bool,
+}
+
+/// The repository whose release workflow signs the archives, as `gh` names it.
+const ATTESTED_REPO: &str = "itsthecsguy/ratchet";
+/// The workflow that builds a release; an attestation from any other is refused.
+const ATTESTED_WORKFLOW: &str = "itsthecsguy/ratchet/.github/workflows/release.yml";
+/// The first release with attested archives.
+const FIRST_ATTESTED: (u64, u64, u64) = (0, 2, 1);
+/// `gh` exits with this when it has no token for the host.
+const GH_NOT_SIGNED_IN: i32 = 4;
+/// How long `gh attestation verify` may take.
+const ATTESTATION_SECONDS: u64 = 90;
+
+/// What is known about who built a downloaded archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Provenance {
+    /// `gh attestation verify` accepted it for the release workflow at the tag.
+    Verified,
+    /// Nobody was asked, and why. The checksum still held.
+    NotChecked(String),
+}
+
+/// What `gh attestation verify` said about an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GhAnswer {
+    Exit(i32, String),
+    /// Killed by a signal, or still running after `ATTESTATION_SECONDS`.
+    NoAnswer(String),
+}
+
+/// What to make of `gh`'s answer: only exit 0 is a verified archive, and
+/// only "not signed in" is a check that did not happen. Every other answer
+/// stops the update: a refused attestation, an archive that has none, and a
+/// check that could not finish all look the same from here, and an update
+/// that goes on when the check fails is no check.
+fn provenance_from(answer: GhAnswer, archive_name: &str) -> Result<Provenance> {
+    let (what, detail) = match answer {
+        GhAnswer::Exit(0, _) => return Ok(Provenance::Verified),
+        GhAnswer::Exit(GH_NOT_SIGNED_IN, _) => {
+            return Ok(Provenance::NotChecked("`gh` is not signed in to github.com (`gh auth login`)".to_owned()));
+        }
+        GhAnswer::Exit(code, stderr) => (format!("`gh attestation verify` exited {code}"), stderr),
+        GhAnswer::NoAnswer(why) => (format!("`gh attestation verify` {why}"), String::new()),
+    };
+    let detail: String = detail.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("\n  {}", l.trim())).collect();
+    bail!(
+        "the build provenance of {archive_name} could not be verified: {what}{detail}\n\
+         Nothing was installed. An archive that the release workflow of {ATTESTED_REPO} did not build fails this check, \
+         and so does a check that cannot reach GitHub: try again, or see SECURITY.md. \
+         `ratchet update --skip-attestation` installs on the checksum alone."
+    )
+}
+
+/// The `gh` to ask, or `None` when there is none on PATH.
+fn gh_program() -> Option<std::ffi::OsString> {
+    #[cfg(debug_assertions)]
+    if let Some(custom) = std::env::var_os("RATCHET_UPDATE_GH") {
+        return (!custom.is_empty()).then_some(custom);
+    }
+    let found = Command::new("gh")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    found.then(|| "gh".into())
+}
+
+/// Runs `gh` with `args`, for at most `seconds`.
+fn run_gh(gh: &std::ffi::OsStr, args: &[&std::ffi::OsStr], seconds: u64) -> io::Result<GhAnswer> {
+    let mut child = Command::new(gh)
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(pipe) = stderr.as_mut() {
+            let _ = pipe.take(64 * 1024).read_to_string(&mut text);
+        }
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                let text = reader.join().unwrap_or_default();
+                return Ok(match status.code() {
+                    Some(code) => GhAnswer::Exit(code, text),
+                    None => GhAnswer::NoAnswer("was stopped by a signal".to_owned()),
+                });
+            }
+            None if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(GhAnswer::NoAnswer(format!("did not finish in {seconds} s")));
+            }
+        }
+    }
+}
+
+/// Has `gh` verify the attestation of a downloaded archive: built by the
+/// release workflow of this repository, from the tag asked for.
+fn check_provenance(archive: &Path, archive_name: &str, tag: &str, base_url: &str, skip: bool) -> Result<Provenance> {
+    let not = |why: &str| Ok(Provenance::NotChecked(why.to_owned()));
+    if skip {
+        return not("--skip-attestation");
+    }
+    // A debug build can be pointed at a mirror, which has no attestations;
+    // its tests name a `gh` of their own to have this path run.
+    let test_gh = cfg!(debug_assertions) && std::env::var_os("RATCHET_UPDATE_GH").is_some();
+    if base_url != DEFAULT_REPO_URL && !test_gh {
+        return not("not a release of the official repository");
+    }
+    let attested = parse_semver(tag.trim_start_matches('v')).is_some_and(|(major, minor, patch, _)| (major, minor, patch) >= FIRST_ATTESTED);
+    if !attested {
+        return not("releases before v0.2.1 have no attestation");
+    }
+    let Some(gh) = gh_program() else {
+        return not("`gh` is not installed");
+    };
+    let os = std::ffi::OsStr::new;
+    // An old `gh` has no such command, and that is not a refused archive.
+    match run_gh(&gh, &[os("attestation"), os("verify"), os("--help")], 20) {
+        Ok(GhAnswer::Exit(0, _)) => {}
+        _ => return not("this `gh` has no `attestation verify` (update `gh`)"),
+    }
+    let source_ref = format!("refs/tags/{tag}");
+    let args = [
+        os("attestation"),
+        os("verify"),
+        archive.as_os_str(),
+        os("--repo"),
+        os(ATTESTED_REPO),
+        os("--hostname"),
+        os("github.com"),
+        os("--signer-workflow"),
+        os(ATTESTED_WORKFLOW),
+        os("--source-ref"),
+        os(&source_ref),
+    ];
+    let answer = run_gh(&gh, &args, ATTESTATION_SECONDS).context("running `gh attestation verify`")?;
+    provenance_from(answer, archive_name)
 }
 
 struct TempDirGuard(PathBuf);
@@ -506,6 +662,15 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         );
     }
 
+    // Before anything of the archive is unpacked or run.
+    let provenance = check_provenance(&archive_path, &archive_name, &target_tag, &base_url, opts.skip_attestation)?;
+    if !opts.json {
+        match &provenance {
+            Provenance::Verified => outln!("Verified: SHA-256, and the build provenance attestation (release workflow of {ATTESTED_REPO} at {target_tag})."),
+            Provenance::NotChecked(why) => outln!("Verified: SHA-256. Build provenance not checked: {why}."),
+        }
+    }
+
     extract_archive(&archive_path, &archive_name, &tmp_dir)?;
 
     let extracted_bin = tmp_dir
@@ -560,6 +725,11 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             "update_available": newer,
             "up_to_date": false,
             "sha256": actual,
+            "attestation": if provenance == Provenance::Verified { "verified" } else { "not_checked" },
+            "attestation_detail": match &provenance {
+                Provenance::Verified => None,
+                Provenance::NotChecked(why) => Some(why.as_str()),
+            },
             "path": dest_exe.display().to_string(),
             "updated": true,
         });
@@ -573,6 +743,42 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exit_zero_verifies_and_only_not_signed_in_is_let_through() {
+        let name = "ratchet-v9.9.9-x.tar.gz";
+        assert_eq!(provenance_from(GhAnswer::Exit(0, String::new()), name).unwrap(), Provenance::Verified);
+        let signed_out = provenance_from(GhAnswer::Exit(GH_NOT_SIGNED_IN, "gh auth login".into()), name).unwrap();
+        assert!(matches!(&signed_out, Provenance::NotChecked(why) if why.contains("not signed in")), "{signed_out:?}");
+        // A refused attestation, none for this digest, no network, a signal, a timeout.
+        for answer in [
+            GhAnswer::Exit(1, "Error: HTTP 404: Not Found\n".into()),
+            GhAnswer::Exit(1, "error creating Sigstore verifier: no valid Sigstore verifiers could be initialized".into()),
+            GhAnswer::Exit(2, String::new()),
+            GhAnswer::Exit(-1, String::new()),
+            GhAnswer::NoAnswer("did not finish in 90 s".into()),
+        ] {
+            let err = provenance_from(answer.clone(), name).unwrap_err().to_string();
+            assert!(err.contains("could not be verified") && err.contains("Nothing was installed") && err.contains("--skip-attestation"), "{answer:?}: {err}");
+        }
+        let err = provenance_from(GhAnswer::Exit(1, "\nError: HTTP 404: Not Found\n\n".into()), name).unwrap_err().to_string();
+        assert!(err.contains("exited 1\n  Error: HTTP 404: Not Found\nNothing"), "{err}");
+    }
+
+    #[test]
+    fn provenance_is_not_asked_about_where_there_is_none_to_ask_for() {
+        let archive = Path::new("no-such-archive.tar.gz");
+        let why = |tag: &str, url: &str, skip: bool| match check_provenance(archive, "a.tar.gz", tag, url, skip).unwrap() {
+            Provenance::NotChecked(why) => why,
+            Provenance::Verified => panic!("nothing was there to verify"),
+        };
+        assert_eq!(why("v9.9.9", DEFAULT_REPO_URL, true), "--skip-attestation");
+        assert!(why("v0.2.0", DEFAULT_REPO_URL, false).contains("before v0.2.1"));
+        assert!(why("v0.1.7", DEFAULT_REPO_URL, false).contains("before v0.2.1"));
+        if std::env::var_os("RATCHET_UPDATE_GH").is_none() {
+            assert!(why("v9.9.9", "file:///tmp/mirror", false).contains("official repository"));
+        }
+    }
 
     #[test]
     fn the_download_directory_is_new_and_private() {
