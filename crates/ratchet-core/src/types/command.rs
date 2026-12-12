@@ -65,6 +65,61 @@ pub struct SimpleCommand {
     /// `program` and `args` on demand (`action::shell_read_targets`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input_files: Vec<String>,
+    /// Those of `write_targets` that name a whole tree when they name a
+    /// directory: the operands of `rm -r`, the sources of `mv`, the paths
+    /// of `git rm` and `git restore`. A write rule about files beneath
+    /// such a directory applies to it (`action::evaluate_command_writes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_trees: Vec<String>,
+    /// Where the command may run, when a `cd` earlier in the line moved
+    /// the shell: directories relative to where the line starts (`""` is
+    /// that place; an absolute one is kept as written). Empty when the
+    /// command runs where the line starts. More than one when the line
+    /// does not settle it: after `cd a; cmd`, `cmd` runs in `a`, or in
+    /// the starting directory if the `cd` failed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<String>,
+    /// A `cd` whose directory the line does not say (`cd "$DIR"`, `cd -`,
+    /// `popd` with nothing pushed) may have moved the shell before this
+    /// command. Its relative paths are then read from the starting
+    /// directory too, which is a guess.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dir_unknown: bool,
+}
+
+impl SimpleCommand {
+    /// Calls `f` with `path` as it reads from each directory this command
+    /// may run in. A path that does not depend on the directory (absolute,
+    /// or under `~`) is given once, as written.
+    ///
+    /// The directory is put in front and nothing is tidied: `a/..` may be
+    /// a link, and what resolves the path reads it both ways.
+    pub fn each_place(&self, path: &str, mut f: impl FnMut(&str)) {
+        if self.dirs.is_empty() || !is_relative(path) {
+            f(path);
+            return;
+        }
+        for dir in &self.dirs {
+            if dir.is_empty() {
+                f(path);
+            } else {
+                f(&format!("{}/{path}", dir.trim_end_matches('/')));
+            }
+        }
+    }
+
+    /// True when a relative path of this command may not be where
+    /// [`each_place`](Self::each_place) puts it.
+    pub fn place_unknown_for(&self, path: &str) -> bool {
+        self.dir_unknown && is_relative(path)
+    }
+}
+
+/// False for `/etc/x`, `~/x`, `C:\x`, `C:/x` and `\\host\x`.
+fn is_relative(path: &str) -> bool {
+    let b = path.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\');
+    !(path.starts_with('/') || path.starts_with('~') || path.starts_with('\\') || drive)
 }
 
 /// A tool call reduced to what action rules look at.

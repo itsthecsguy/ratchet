@@ -1158,6 +1158,40 @@ impl WriteMatcher {
             && (self.scope.is_empty() || self.scope.is_match(path))
             && !self.exclude.is_match(path)
     }
+
+    /// True when the rule is about files beneath the directory `dir`, as
+    /// far as its globs say so in plain words: `rm -r db` reaches
+    /// `db/migrations/**`. A glob that starts with a wildcard
+    /// (`**/SKILL.md`) names no directory, and whether one of its files
+    /// lies beneath `dir` is not known without listing `dir`: it does not
+    /// count here.
+    fn reaches(&self, rule: &Rule, spec: &ActionSpec, dir: &str) -> bool {
+        let dir: Vec<&str> = normalize_path(dir).split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+        spec.matcher.write.iter().any(|glob| glob_lies_beneath(glob, &dir))
+            && (rule.scope.paths.is_empty() || rule.scope.paths.iter().any(|glob| !glob_lies_apart(glob, &dir)))
+    }
+}
+
+/// The leading path components of `glob` that are plain names, and how
+/// many components it has in all.
+fn glob_literal_prefix(glob: &str) -> (Vec<&str>, usize) {
+    let glob = strip_dot_slash(glob);
+    let parts: Vec<&str> = glob.split('/').filter(|c| !c.is_empty()).collect();
+    let plain = parts.iter().take_while(|c| !c.contains(['*', '?', '[', '{', '!'])).count();
+    (parts[..plain].to_vec(), parts.len())
+}
+
+/// `glob` names, by its leading plain components, a path beneath `dir`.
+fn glob_lies_beneath(glob: &str, dir: &[&str]) -> bool {
+    let (plain, parts) = glob_literal_prefix(glob);
+    !plain.is_empty() && parts > dir.len() && plain.len() >= dir.len() && plain[..dir.len()] == *dir
+}
+
+/// `glob` names, by its leading plain components, a path that is neither
+/// `dir` nor above nor beneath it.
+fn glob_lies_apart(glob: &str, dir: &[&str]) -> bool {
+    let (plain, _) = glob_literal_prefix(glob);
+    plain.iter().zip(dir).any(|(a, b)| a != b)
 }
 
 /// A path-read rule with its globs compiled once into fast checks + `GlobSet`.
@@ -1859,17 +1893,30 @@ pub fn evaluate_command_writes(
         return findings;
     }
     for cmd in commands {
+        // The rules that found something in this command.
+        let mut hit_rules: Vec<&str> = Vec::new();
+        let mut placed: Vec<String> = Vec::new();
         for raw_target in &cmd.write_targets {
+            let tree = cmd.write_trees.contains(raw_target);
             let mut seen_rules: Vec<&str> = Vec::new();
-            for rel_owned in normalize_path(raw_target) {
-                let rel = crate::action::normalize_path(&rel_owned);
+            // The target as it reads from each directory the command may
+            // run in (`cd sub && rm x` removes `sub/x`), then as the
+            // caller resolves it.
+            placed.clear();
+            cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
+            for rel_owned in &placed {
+                let rel = crate::action::normalize_path(rel_owned);
                 let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
                 let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };
                 for (rule, spec, matcher) in &write_rules {
-                    if seen_rules.contains(&rule.id.as_str()) || !matcher.matches(rel) {
+                    if seen_rules.contains(&rule.id.as_str()) {
+                        continue;
+                    }
+                    if !(matcher.matches(rel) || (tree && matcher.reaches(rule, spec, rel))) {
                         continue;
                     }
                     seen_rules.push(rule.id.as_str());
+                    hit_rules.push(rule.id.as_str());
                     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
                     vars.insert("file", rel.to_owned());
                     vars.insert("program", prog.to_owned());
@@ -1882,9 +1929,47 @@ pub fn evaluate_command_writes(
                 }
             }
         }
+        // After `cd "$DIR"` a relative target is somewhere the line does
+        // not say. A rule that sets `on_opaque` is asked about it; the
+        // others judged it from the starting directory above, as a guess.
+        if cmd.write_targets.iter().any(|t| cmd.place_unknown_for(t)) {
+            for (rule, _, _) in &write_rules {
+                let strict = rule.is_supported()
+                    && rule.level > Level::Shadow
+                    && rule.on_opaque != crate::types::OpaquePolicy::Allow;
+                if strict && !hit_rules.contains(&rule.id.as_str()) {
+                    findings.push(unknown_dir_finding(rule, cmd));
+                }
+            }
+        }
     }
     crate::types::sort_findings(&mut findings);
     findings
+}
+
+fn unknown_dir_finding(rule: &Rule, cmd: &SimpleCommand) -> Finding {
+    let (level, policy) = match rule.on_opaque {
+        crate::types::OpaquePolicy::Deny => (Level::Enforce, "deny"),
+        _ => (Level::Ask, "ask"),
+    };
+    let text = if cmd.text.is_empty() { cmd.write_targets.join(" ") } else { cmd.text.clone() };
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Action,
+        level,
+        message: format!(
+            "`{}` writes a file in a directory Ratchet could not follow the line to (a `cd` to a variable, `cd -`, `popd`), so it may be one this rule is about, and the rule sets `on_opaque: {policy}`. Name the file by its path from the repository root.",
+            clipped(&text),
+        ),
+        fix: None,
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: Some(format!("opaque:{text}")),
+        heuristic: false,
+    }
 }
 
 /// Evaluates every supported unconditional action path-write rule against one
@@ -2337,7 +2422,11 @@ pub fn evaluate_command_reads(
     for cmd in commands {
         for raw in shell_read_targets(cmd) {
             let mut seen_rules: Vec<&str> = Vec::new();
-            for rel_owned in normalize_path(&raw) {
+            // As it reads from each directory the command may run in:
+            // `cd config && cat .env` reads `config/.env`.
+            let mut placed: Vec<String> = Vec::new();
+            cmd.each_place(&raw, |p| placed.extend(normalize_path(p)));
+            for rel_owned in placed {
                 let rel = crate::action::normalize_path(&rel_owned);
                 for (rule, spec, matcher) in &read_rules {
                     if seen_rules.contains(&rule.id.as_str()) || !matcher.matches(rel) {
@@ -3522,6 +3611,127 @@ mod tests {
         let fs = evaluate_command_writes(&p, &[via_link], |raw| vec![raw.to_owned(), ".env".to_owned(), ".env.local".to_owned()]);
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].path.as_deref(), Some(".env"));
+    }
+
+    #[test]
+    fn a_shell_write_is_judged_from_where_the_command_runs() {
+        let p = plan(vec![rule("no-migrations", Level::Enforce, writes(&["migrations/**"]))]);
+        let as_typed = |raw: &str| vec![raw.to_owned()];
+        let hits = |c: SimpleCommand| -> Vec<String> {
+            evaluate_command_writes(&p, &[c], as_typed).into_iter().filter_map(|f| f.path).collect()
+        };
+        let rm = |dirs: &[&str], target: &str| {
+            let mut c = cmd("rm", &[target]);
+            c.write_targets = strs(&[target]);
+            c.dirs = strs(dirs);
+            c
+        };
+        // `cd migrations && rm 001.sql`
+        assert_eq!(hits(rm(&["migrations"], "001.sql")), ["migrations/001.sql"]);
+        // `cd apps/web && rm ../../migrations/001.sql`: put in front, and
+        // resolved by the caller (here not at all).
+        assert_eq!(hits(rm(&["apps/web"], "../../migrations/001.sql")).len(), 0);
+        let resolved = evaluate_command_writes(&p, &[rm(&["apps/web"], "../../migrations/001.sql")], |raw| {
+            assert_eq!(raw, "apps/web/../../migrations/001.sql");
+            vec!["migrations/001.sql".to_owned()]
+        });
+        assert_eq!(resolved.len(), 1);
+        // `cd apps/web; rm migrations/001.sql`: either place, one finding.
+        assert_eq!(hits(rm(&["apps/web", ""], "migrations/001.sql")), ["migrations/001.sql"]);
+        // `cd apps/web && rm migrations/001.sql` is another file.
+        assert!(hits(rm(&["apps/web"], "migrations/001.sql")).is_empty());
+        // A path that does not depend on the directory is given as written.
+        let seen = std::cell::RefCell::new(Vec::new());
+        evaluate_command_writes(&p, &[rm(&["apps/web"], "/srv/migrations/001.sql")], |raw| {
+            seen.borrow_mut().push(raw.to_owned());
+            Vec::new()
+        });
+        assert_eq!(*seen.borrow(), ["/srv/migrations/001.sql"]);
+        // Serialized, a command that ran where the line started says nothing.
+        let json = serde_json::to_string(&rm(&[], "x")).unwrap();
+        assert!(!json.contains("dirs") && !json.contains("dir_unknown") && !json.contains("write_trees"), "{json}");
+    }
+
+    #[test]
+    fn a_tree_reaches_the_rules_about_files_beneath_it() {
+        let named = rule("no-migrations", Level::Enforce, writes(&["db/migrations/*.sql", "AGENTS.md"]));
+        let anywhere = rule("no-skills", Level::Enforce, writes(&["**/SKILL.md"]));
+        let mut scoped = rule("web-env", Level::Enforce, writes(&["apps/web/config/**"]));
+        scoped.scope.paths = strs(&["apps/web/**"]);
+        let p = plan(vec![named, anywhere, scoped]);
+        let hits = |program: &str, target: &str, tree: bool| -> Vec<String> {
+            let mut c = cmd(program, &[target]);
+            c.write_targets = strs(&[target]);
+            if tree {
+                c.write_trees = strs(&[target]);
+            }
+            evaluate_command_writes(&p, &[c], |raw| vec![raw.to_owned()]).into_iter().map(|f| f.rule_id).collect()
+        };
+        // `rm -r db` removes `db/migrations/001.sql`.
+        assert_eq!(hits("rm", "db", true), ["no-migrations"]);
+        assert_eq!(hits("rm", "db/migrations", true), ["no-migrations"]);
+        assert_eq!(hits("rm", "./db/", true), ["no-migrations"]);
+        assert_eq!(hits("rm", "apps", true), ["web-env"]);
+        assert_eq!(hits("rm", "apps/web/config", true), ["web-env"]);
+        // Not a tree: `rm db` removes no directory, `touch db` no file.
+        assert!(hits("rm", "db", false).is_empty());
+        // Beside the files, not above them.
+        assert!(hits("rm", "db/seeds", true).is_empty());
+        assert!(hits("rm", "dbx", true).is_empty());
+        assert!(hits("rm", "apps/api", true).is_empty());
+        // A glob that starts with a wildcard names no directory: removing
+        // `node_modules` is not a write to every `SKILL.md` there may be.
+        assert!(hits("rm", "node_modules", true).is_empty());
+        assert!(hits("rm", "skills", true).is_empty());
+        // The file itself is matched as before, tree or not.
+        assert_eq!(hits("rm", "skills/a/SKILL.md", true), ["no-skills"]);
+        assert_eq!(hits("rm", "AGENTS.md", false), ["no-migrations"]);
+        assert_eq!(hits("rm", "AGENTS.md", true), ["no-migrations"]);
+    }
+
+    #[test]
+    fn a_write_after_a_cd_that_is_not_followed_asks_the_strict_rules_only() {
+        let lenient = rule("no-migrations", Level::Enforce, writes(&["migrations/**"]));
+        let mut strict = rule("no-secrets", Level::Enforce, writes(&["secrets/**"]));
+        strict.on_opaque = crate::types::OpaquePolicy::Deny;
+        let mut asking = rule("no-certs", Level::Enforce, writes(&["certs/**"]));
+        asking.on_opaque = crate::types::OpaquePolicy::Ask;
+        let p = plan(vec![lenient, strict, asking]);
+        let as_typed = |raw: &str| vec![raw.to_owned()];
+        let after_unknown_cd = |program: &str, targets: &[&str]| {
+            let mut c = cmd(program, targets);
+            c.write_targets = strs(targets);
+            c.dir_unknown = true;
+            c
+        };
+        // `cd "$DIR" && rm key`
+        let fs = evaluate_command_writes(&p, &[after_unknown_cd("rm", &["key"])], as_typed);
+        let got: Vec<(&str, Level)> = fs.iter().map(|f| (f.rule_id.as_str(), f.level)).collect();
+        assert_eq!(got.len(), 2, "{fs:?}");
+        assert!(got.contains(&("no-secrets", Level::Enforce)) && got.contains(&("no-certs", Level::Ask)), "{got:?}");
+        assert!(fs[0].message.contains("on_opaque"), "{}", fs[0].message);
+        // A rule that found the target itself says so, once.
+        let fs = evaluate_command_writes(&p, &[after_unknown_cd("rm", &["secrets/key"])], as_typed);
+        assert_eq!(fs.iter().filter(|f| f.rule_id == "no-secrets").count(), 1);
+        assert_eq!(fs.iter().find(|f| f.rule_id == "no-secrets").and_then(|f| f.path.as_deref()), Some("secrets/key"));
+        // Read from the starting directory as before, for every rule.
+        let fs = evaluate_command_writes(&p, &[after_unknown_cd("rm", &["migrations/001.sql"])], as_typed);
+        assert!(fs.iter().any(|f| f.rule_id == "no-migrations"));
+        // Nothing written, or a path that does not depend on the
+        // directory: nothing to ask.
+        assert!(evaluate_command_writes(&p, &[after_unknown_cd("cargo", &[])], as_typed).is_empty());
+        assert!(evaluate_command_writes(&p, &[after_unknown_cd("rm", &["/tmp/scratch"])], as_typed).is_empty());
+    }
+
+    #[test]
+    fn a_shell_read_is_judged_from_where_the_command_runs() {
+        let p = plan(vec![rule("no-env-reads", Level::Enforce, ActionMatch { read: strs(&["**/.env*", "config/secrets.json"]), ..ActionMatch::default() })]);
+        let mut cat = cmd("cat", &["secrets.json"]);
+        cat.dirs = strs(&["config"]);
+        let fs = evaluate_command_reads(&p, &[cat], |raw| vec![raw.to_owned()]);
+        assert_eq!(fs.iter().filter_map(|f| f.path.as_deref()).collect::<Vec<_>>(), ["config/secrets.json"]);
+        let fs = evaluate_command_reads(&p, &[cmd("cat", &["secrets.json"])], |raw| vec![raw.to_owned()]);
+        assert!(fs.is_empty());
     }
 
     #[test]

@@ -145,6 +145,10 @@ fn command(rng: &mut Rng) -> String {
         ".env", ">", ">>", "<", "<<EOF", "EOF", "|", "||", "&&", ";", "&", "(", ")", "{", "}", "$(", "`", "'", "\"", "\\", "$X",
         "${X:-npm}", "A=1", "A=(", "#", "\n", "日本語", "é", "*", "?", "[", "]", "!", "case", "esac", "for", "do", "done", "if",
         "then", "fi", "function", "'npm install'", "\"npm install\"", "$'\\x6e'", "--", "-", "2>&1", "<(", "npm.cmd",
+        // What moves the shell and what writes: a `when: write` rule reads these.
+        "cd", "cd", "pushd", "popd", "builtin", "..", "migrations", "/tmp", "~", "$DIR", "rm", "-rf", "mv", "cp", "-r", "-t",
+        "ln", "-sf", "curl", "-o", "-O", "wget", "https://example.com/a/b.sql", "perl", "-pi", "-e", "find", "-delete",
+        "-exec", "-name", "checkout", "restore", "-C", "001_init.sql", "'cd migrations'", "CDPATH=/tmp",
     ];
     let mut text = String::new();
     for _ in 0..1 + rng.below(14) {
@@ -168,7 +172,7 @@ fn series(files: usize, seed: u64) {
     repo.write("docs/guide.md", "# Guide\n");
     repo.write("package.json", "{\"name\":\"x\",\"scripts\":{\"build\":\"tsc\",\"lint\":\"eslint .\"}}\n");
     repo.write("migrations/001_init.sql", "create table t (id int);\n");
-    repo.write("AGENTS.md", "# Rules\n\n## no-npm\n\nUse pnpm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n```\n");
+    repo.write("AGENTS.md", "# Rules\n\n## no-npm\n\nUse pnpm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n```\n\n## no-migration-edits\n\nNever edit migrations.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\non_opaque: ask\nok: src/index.ts\nbad: migrations/001_init.sql\n```\n\n## no-env-reads\n\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: \"**/.env*\"\nok: src/index.ts\nbad: .env\n```\n");
     repo.commit("base");
     let fail = |what: &str, round: usize, text: &str, out: &common::Out| -> ! {
         let kept = std::env::temp_dir().join(format!("ratchet-random-input-{seed}-{round}.txt"));

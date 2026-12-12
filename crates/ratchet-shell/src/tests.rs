@@ -1187,3 +1187,259 @@ fn a_script_in_another_shells_syntax_is_read_and_is_opaque() {
     assert_eq!(programs("not npm i"), ["not", "npm"]);
     assert_eq!(programs("false; or npm i"), ["false", "or", "npm"]);
 }
+
+
+/// Where the command of `program` in `line` may run, and whether a `cd`
+/// before it went somewhere the line does not say.
+fn place(line: &str, program: &str) -> (Vec<String>, bool) {
+    let cmds = parse(line);
+    let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
+    (c.dirs.clone(), c.dir_unknown)
+}
+
+fn known(dirs: &[&str]) -> (Vec<String>, bool) {
+    (dirs.iter().map(|d| (*d).to_owned()).collect(), false)
+}
+
+#[test]
+fn a_cd_moves_the_commands_joined_to_it() {
+    assert_eq!(place("rm x", "rm"), known(&[]));
+    assert_eq!(place("cd a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && cd b && rm x", "rm"), known(&["a/b"]));
+    // Nothing is tidied: `a` may be a link.
+    assert_eq!(place("cd a && cd .. && rm x", "rm"), known(&["a/.."]));
+    assert_eq!(place("cd /srv/app && rm x", "rm"), known(&["/srv/app"]));
+    assert_eq!(place("cd a && cd /srv/app && rm x", "rm"), known(&["/srv/app"]));
+    assert_eq!(place("cd -P a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd -- a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd 'my dir' && rm x", "rm"), known(&["my dir"]));
+    assert_eq!(place("builtin cd a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("command cd a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a > /dev/null && rm x", "rm"), known(&["a"]));
+    // The `cd` itself runs where the line was before it.
+    assert_eq!(place("cd a && cd b", "cd"), known(&["a"]));
+}
+
+#[test]
+fn a_cd_that_may_have_failed_leaves_both_places() {
+    // Past the end of its and-or list a `cd` may not have happened:
+    // `cd nowhere; rm x` removes the `x` of the starting directory.
+    assert_eq!(place("cd a; rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a\nrm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a 2>/dev/null; rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a && true; rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a && cd b; rm x", "rm"), known(&["a/b", "", "a"]));
+    assert_eq!(place("cd a || rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("if cd a; then rm x; fi", "rm"), known(&["a", ""]));
+    assert_eq!(place("if true; then cd a && true; fi; rm x", "rm"), known(&["a", ""]));
+    // `cd x || exit 1` is the one form after which the `cd` worked.
+    assert_eq!(place("cd a || exit 1; rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a || exit 1\nrm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a || return 1; rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a || exit 0; rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a || echo no; rm x", "rm"), known(&["a", ""]));
+    // What follows does not depend on the `cd` having worked.
+    assert_eq!(place("! cd a && rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("true || cd a; rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("true || cd a && rm x", "rm"), known(&["", "a"]));
+    // A pipeline member runs in a copy of the shell, except the last one
+    // in some shells.
+    assert_eq!(place("cd a | cat; rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("true | cd a; rm x", "rm"), known(&["", "a"]));
+}
+
+#[test]
+fn a_cd_that_moves_another_shell_moves_nothing() {
+    assert_eq!(place("cd a & rm x", "rm"), known(&[]));
+    assert_eq!(place("env cd a && rm x", "rm"), known(&[]));
+    assert_eq!(place("sudo cd a && rm x", "rm"), known(&[]));
+    assert_eq!(place("/usr/bin/cd a && rm x", "rm"), known(&[]));
+    assert_eq!(place("(cd a && true); rm x", "rm"), known(&[]));
+    assert_eq!(place("sh -c 'cd a'; rm x", "rm"), known(&[]));
+    assert_eq!(place("echo $(cd a && pwd); rm x", "rm"), known(&[]));
+    assert_eq!(place("echo cd a && rm x", "rm"), known(&[]));
+}
+
+#[test]
+fn a_cd_is_followed_into_groups_and_scripts_and_out_of_eval() {
+    assert_eq!(place("(cd a && rm x)", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && (rm x)", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && { rm x; }", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && sh -c 'rm x'", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && sh -c 'cd b && rm x'", "rm"), known(&["a/b"]));
+    assert_eq!(place("sh -c 'cd a && rm x'", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && echo $(rm x)", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && find . -exec rm {} +", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && sudo rm x", "rm"), known(&["a"]));
+    assert_eq!(place("cd a && bash <<'EOF'\nrm x\nEOF", "rm"), known(&["a"]));
+    // A brace group runs in the shell it is in, when it runs.
+    assert_eq!(place("{ cd a; }; rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("{ cd a && true; } && rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("f() { cd a; }; f; rm x", "rm"), known(&["", "a"]));
+    // `eval` runs its text in the shell it is in.
+    assert_eq!(place("eval 'cd a'; rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("eval 'cd a && true' && rm x", "rm"), known(&["", "a"]));
+    assert_eq!(place("eval 'echo hi'; rm x", "rm"), known(&[]));
+    assert_eq!(place("eval '(cd a)'; rm x", "rm"), known(&[]));
+    // `pushd` moves like `cd`, and `popd` goes back unless nothing was pushed.
+    assert_eq!(place("pushd a && rm x", "rm"), known(&["a"]));
+    assert_eq!(place("pushd a && make && popd && rm x", "rm"), known(&["a", ""]));
+    assert_eq!(place("cd a && pushd b && popd && rm x", "rm"), known(&["a/b", "a"]));
+}
+
+#[test]
+fn a_cd_the_line_does_not_spell_out_is_unknown() {
+    let unknown = (Vec::new(), true);
+    for line in [
+        "cd \"$DIR\" && rm x",
+        "cd $(git rev-parse --show-toplevel) && rm x",
+        "cd - && rm x",
+        "cd && rm x",
+        "cd ~ && rm x",
+        "cd ~/src && rm x",
+        "cd a b && rm x",
+        "cd pack* && rm x",
+        "cd C:\\\\src && rm x",
+        "popd && rm x",
+        "pushd +1 && rm x",
+        "CDPATH=/srv cd a && rm x",
+        "export CDPATH=/srv; cd a && rm x",
+        "Set-Location src; rm x",
+    ] {
+        let (dirs, flagged) = place(line, "rm");
+        assert!(flagged, "{line}: {dirs:?}");
+        // Read from the starting directory too, as it was before.
+        assert!(dirs.is_empty() || dirs.iter().any(String::is_empty), "{line}: {dirs:?}");
+    }
+    assert_eq!(place("cd \"$DIR\" && rm x", "rm"), unknown);
+    // Text that is not written out may hold a `cd`.
+    assert_eq!(place("eval \"$SETUP\"; rm x", "rm"), unknown);
+    // An absolute `cd` after it settles the place again.
+    assert_eq!(place("cd \"$DIR\" && cd /srv/app && rm x", "rm"), known(&["/srv/app"]));
+    // More places than are followed at once.
+    let (_, flagged) = place("cd a; cd b; cd c; cd d; rm x", "rm");
+    assert!(flagged);
+    // A line with no `cd` says nothing about it.
+    let plain = parse("npm test && rm -rf dist");
+    assert!(plain.iter().all(|c| c.dirs.is_empty() && !c.dir_unknown));
+}
+
+#[test]
+fn a_redirect_on_a_group_is_opened_where_the_group_starts() {
+    // `( cd a && make ) > out.log` writes `out.log` here, not in `a`.
+    let cmds = parse("(cd a && make) > out.log");
+    let make = find(&cmds, "make");
+    assert!(make.write_targets.is_empty(), "{cmds:?}");
+    let redirect = cmds.iter().find(|c| c.write_targets == ["out.log"]).expect("a command for the redirect");
+    assert!(redirect.dirs.is_empty() && !redirect.dir_unknown, "{cmds:?}");
+    let cmds = parse("(cd a && cat) < in.txt");
+    assert!(cmds.iter().any(|c| c.input_files == ["in.txt"] && c.dirs.is_empty()), "{cmds:?}");
+    // With no `cd` in the group the redirect stays on its last command.
+    assert_eq!(find(&parse("(make) > out.log"), "make").write_targets, ["out.log"]);
+    // Inside the group a redirect is opened where the group is.
+    let cmds = parse("(cd a && make > out.log)");
+    assert_eq!((find(&cmds, "make").write_targets.clone(), find(&cmds, "make").dirs.clone()), (vec!["out.log".to_owned()], vec!["a".to_owned()]));
+}
+
+#[test]
+fn write_trees_are_the_targets_that_take_what_is_beneath_them() {
+    let trees = |line: &str| parse(line)[0].write_trees.clone();
+    let targets = |line: &str| parse(line)[0].write_targets.clone();
+    let none: [&str; 0] = [];
+    assert_eq!(trees("rm -rf build dist"), ["build", "dist"]);
+    assert_eq!(trees("rm -r -f build"), ["build"]);
+    assert_eq!(trees("rm --recursive build"), ["build"]);
+    assert_eq!(trees("rm -f build"), none);
+    assert_eq!(trees("mv old new"), ["old", "new"]);
+    assert_eq!(trees("cp -r assets public"), ["public"]);
+    assert_eq!(trees("cp -a assets public"), ["public"]);
+    assert_eq!(trees("cp notes.txt public"), none);
+    assert_eq!(trees("cp -r a b dest/"), ["dest/a", "dest/b"]);
+    assert_eq!(targets("cp -r a b dest/"), ["dest/a", "dest/b", "dest/"]);
+    assert_eq!(trees("mv -t dest a"), ["a", "dest/a"]);
+    // An existing directory at the destination takes the copy beneath it.
+    let mut cmds = parse("cp -r assets src");
+    expand_copy_move_dir_targets(&mut cmds, |d| d == "src");
+    assert_eq!(cmds[0].write_trees, ["src/assets"]);
+    assert_eq!(cmds[0].write_targets, ["src", "src/assets"]);
+    // Asked about from where the command runs.
+    let mut cmds = parse("cd web && cp logo.png public");
+    expand_copy_move_dir_targets(&mut cmds, |d| d == "web/public");
+    assert_eq!(find(&cmds, "cp").write_targets, ["public", "public/logo.png"]);
+}
+
+#[test]
+fn write_targets_of_git_and_other_programs_that_name_their_files() {
+    let targets = |line: &str| parse(line)[0].write_targets.clone();
+    let trees = |line: &str| parse(line)[0].write_trees.clone();
+    let none: [&str; 0] = [];
+    // git: the paths a subcommand names.
+    assert_eq!(targets("git rm -r --cached db/migrations"), ["db/migrations"]);
+    assert_eq!(trees("git rm db/migrations"), ["db/migrations"]);
+    assert_eq!(targets("git -C db rm migrations/001.sql"), ["db/migrations/001.sql"]);
+    assert_eq!(targets("git -C db -C migrations rm 001.sql"), ["db/migrations/001.sql"]);
+    assert_eq!(targets("git -c core.pager=cat rm a.txt"), ["a.txt"]);
+    assert_eq!(targets("git checkout HEAD -- a.txt b"), ["a.txt", "b"]);
+    assert_eq!(targets("git checkout -- a.txt"), ["a.txt"]);
+    assert_eq!(targets("git checkout HEAD~1 a.txt"), ["a.txt"]);
+    assert_eq!(targets("git restore --source HEAD~1 a.txt"), ["a.txt"]);
+    assert_eq!(targets("git restore -s HEAD --staged --worktree a.txt"), ["a.txt"]);
+    assert_eq!(targets("git mv a.txt b.txt"), ["a.txt", "b.txt"]);
+    assert_eq!(targets("git mv a.txt b.txt dest/"), ["a.txt", "dest/a.txt", "b.txt", "dest/b.txt", "dest/"]);
+    assert_eq!(targets("git clean -fd build"), ["build"]);
+    // Not followed: a branch or a file, the whole tree, and what a
+    // command rewrites without naming it.
+    for line in [
+        "git checkout main",
+        "git checkout docs/update-readme",
+        "git checkout -b feature",
+        "git checkout -- .",
+        "git restore .",
+        "git clean -fd",
+        "git status",
+        "git add .",
+        "git commit -m 'rm a.txt'",
+        "git reset --hard",
+        "git stash",
+        "git log -- a.txt",
+        "git diff HEAD -- a.txt",
+    ] {
+        assert_eq!(targets(line), none, "{line}");
+    }
+    // perl and ruby in place.
+    assert_eq!(targets("perl -pi -e 's/a/b/' a.txt b.txt"), ["a.txt", "b.txt"]);
+    assert_eq!(targets("perl -i.bak -pe 's/a/b/' a.txt"), ["a.txt"]);
+    assert_eq!(targets("perl -p -i -e 's/a/b/' a.txt"), ["a.txt"]);
+    assert_eq!(targets("ruby -i -pe 'gsub(/a/, \"b\")' a.txt"), ["a.txt"]);
+    assert_eq!(targets("perl -pe 's/a/b/' a.txt"), none);
+    assert_eq!(targets("perl -e 'print 1' a.txt"), none);
+    assert_eq!(targets("perl script.pl -i a.txt"), none);
+    // ln and install write their last operand.
+    assert_eq!(targets("ln -sf ../shared/config.json config.json"), ["config.json"]);
+    assert_eq!(targets("ln -s ../shared/config.json"), ["config.json"]);
+    assert_eq!(targets("ln -s a b links/"), ["links/a", "links/b", "links/"]);
+    assert_eq!(targets("install -m 644 build/app /usr/local/bin/app"), ["/usr/local/bin/app"]);
+    assert_eq!(targets("install -m 755 -t bin a b"), ["bin/a", "bin/b"]);
+    assert_eq!(targets("install -d out/a out/b"), none);
+    // curl and wget.
+    assert_eq!(targets("curl -o out.json https://example.com/data"), ["out.json"]);
+    assert_eq!(targets("curl -sSLo out.json https://example.com/data"), ["out.json"]);
+    assert_eq!(targets("curl -H 'Accept: text/plain' --output=out.txt https://example.com/data"), ["out.txt"]);
+    assert_eq!(targets("curl -O https://example.com/dist/app.tgz"), ["app.tgz"]);
+    assert_eq!(targets("curl --output-dir dl -O https://example.com/dist/app.tgz?v=2"), ["dl/app.tgz"]);
+    assert_eq!(targets("curl https://example.com/data"), none);
+    assert_eq!(targets("curl -d @body.json -X POST https://example.com/data"), none);
+    assert_eq!(targets("curl -o - https://example.com/data"), none);
+    assert_eq!(targets("wget https://example.com/dist/app.tgz"), ["app.tgz"]);
+    assert_eq!(targets("wget -q -O out.tgz https://example.com/dist/app.tgz"), ["out.tgz"]);
+    assert_eq!(targets("wget -P dl https://example.com/dist/app.tgz"), ["dl/app.tgz"]);
+    assert_eq!(targets("wget -qO- https://example.com/install.sh"), none);
+    assert_eq!(targets("wget --output-document=out.tgz https://example.com/x"), ["out.tgz"]);
+    // find that removes what it finds, when nothing narrows it.
+    assert_eq!(trees("find build -delete"), ["build"]);
+    assert_eq!(trees("find a b -type f -exec rm {} +"), ["a", "b"]);
+    assert_eq!(trees("find . -name '*.pyc' -delete"), none);
+    assert_eq!(trees("find src -name '*.orig' -delete"), none);
+    assert_eq!(trees("find build -type f"), none);
+    assert_eq!(trees("find build -type f -exec cat {} +"), none);
+}
