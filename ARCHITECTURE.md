@@ -375,4 +375,4 @@ Example: `examples/orders-service` (inline ```` ```rule ```` and ```` ```scenari
 
 ## Not yet implemented (TODO)
 
-AST rules, async shadow observers beyond the `async` flag, external linter config importers, `ratchet baseline`, pre-push hooks.
+AST rules, async shadow observers beyond the `async` flag, external linter config importers, a language server, pre-push hooks.
