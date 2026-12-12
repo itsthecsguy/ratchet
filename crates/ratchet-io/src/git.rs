@@ -1121,6 +1121,110 @@ pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Resul
     }
 }
 
+/// How many files one `git cat-file --batch` is asked for.
+const SHOW_BATCH: usize = 256;
+
+/// `show_file` for many paths of one commit, in one `git cat-file --batch`
+/// per `SHOW_BATCH` paths and not one child per path: on a repository with
+/// 300 guidance files that is the difference between 600 children and 4 for
+/// `ratchet check --ci`. A path that does not exist at `rev`, or is not a
+/// file there, has no entry. An unknown `rev` is an error, as in `show_file`.
+pub fn show_files(
+    root: &Path,
+    rev: &str,
+    paths: &[String],
+    deadline: Instant,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    check_rev(rev)?;
+    let mut found = std::collections::BTreeMap::new();
+    let mut missing = false;
+    // A request is one line, so a path with a newline is asked for alone.
+    let (batched, single): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| !p.contains(['\n', '\r']));
+    for chunk in batched.chunks(SHOW_BATCH) {
+        let mut input = Vec::new();
+        for path in chunk {
+            input.extend_from_slice(format!("{rev}:{path}\n").as_bytes());
+        }
+        let parsed = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
+            .ok()
+            .filter(Output::ok)
+            .and_then(|out| parse_cat_file_batch(&out.stdout, chunk.len()));
+        match parsed {
+            Some(blobs) => {
+                for (path, blob) in chunk.iter().zip(blobs) {
+                    match blob {
+                        Some(bytes) => {
+                            found.insert((*path).clone(), bytes);
+                        }
+                        None => missing = true,
+                    }
+                }
+            }
+            // Output this code does not know, or more of it than one child
+            // may print: ask for each file of the chunk on its own.
+            None => {
+                for path in chunk {
+                    match show_file(root, rev, path, deadline)? {
+                        Some(bytes) => {
+                            found.insert((*path).clone(), bytes);
+                        }
+                        None => missing = true,
+                    }
+                }
+            }
+        }
+    }
+    for path in single {
+        if let Some(bytes) = show_file(root, rev, path, deadline)? {
+            found.insert(path.clone(), bytes);
+        }
+    }
+    // "No such path" and "no such revision" look the same in a batch.
+    if missing || paths.is_empty() {
+        let commit = format!("{rev}^{{commit}}");
+        if !run(root, &["rev-parse", "--verify", "-q", &commit], deadline)?.ok() {
+            bail!("git: unknown revision {rev}");
+        }
+    }
+    Ok(found)
+}
+
+/// The answers of `git cat-file --batch` to `want` requests, in order:
+/// `<object> SP <type> SP <size> LF <contents> LF` for an object, and one
+/// line that does not have that form (`<request> SP missing`) for a request
+/// git has no object for. `Some(bytes)` for a blob and `None` for anything
+/// else. `None` for the whole when the output is not `want` such answers.
+fn parse_cat_file_batch(out: &[u8], want: usize) -> Option<Vec<Option<Vec<u8>>>> {
+    let mut answers = Vec::with_capacity(want);
+    let mut rest = out;
+    while answers.len() < want {
+        let end = rest.iter().position(|b| *b == b'\n')?;
+        let (line, after) = (&rest[..end], &rest[end + 1..]);
+        let header = std::str::from_utf8(line).ok().and_then(|line| {
+            let mut fields = line.split(' ');
+            let (id, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
+            (fields.next().is_none() && is_hex_id(id) && matches!(kind, "blob" | "tree" | "commit" | "tag"))
+                .then_some((kind, size.parse::<usize>().ok()?))
+        });
+        match header {
+            Some((kind, size)) => {
+                if after.len() <= size || after[size] != b'\n' {
+                    return None;
+                }
+                answers.push((kind == "blob").then(|| after[..size].to_vec()));
+                rest = &after[size + 1..];
+            }
+            // A request is `<rev>:<path>`, which no object id is.
+            None if line.ends_with(b" missing") => {
+                answers.push(None);
+                rest = after;
+            }
+            None => return None,
+        }
+    }
+    rest.is_empty().then_some(answers)
+}
+
 /// One blob of a commit's tree (`list_tree`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeFile {
@@ -1722,6 +1826,67 @@ index 587be6b..0000000
     }
 
     #[test]
+    fn show_files_agrees_with_show_file_on_awkward_blobs() {
+        let dir = repo("git-batch");
+        // Contents that look like an answer of `cat-file --batch`, an empty
+        // file, bytes that are not text, and names a line protocol dislikes.
+        let fake = "0123456789012345678901234567890123456789 blob 3\nabc\nHEAD:x missing\n";
+        write(&dir, "looks-like-a-header.md", fake);
+        write(&dir, "empty.md", "");
+        write(&dir, "no-final-newline.md", "last line");
+        write(&dir, "with space.md", "space\n");
+        write(&dir, "ends missing", "named like an answer\n");
+        write(&dir, "sub/deep/file.md", "deep\n");
+        std::fs::write(dir.join("bytes.bin"), [0u8, 10, 255, 10, 10, 0]).unwrap();
+        let mut paths: Vec<String> =
+            ["looks-like-a-header.md", "empty.md", "no-final-newline.md", "with space.md", "ends missing", "sub/deep/file.md", "bytes.bin"]
+                .iter()
+                .map(|p| (*p).to_owned())
+                .collect();
+        // More files than one child is asked for.
+        for i in 0..(SHOW_BATCH + 20) {
+            let name = format!("many/f{i}.md");
+            write(&dir, &name, &format!("file {i}\n"));
+            paths.push(name);
+        }
+        #[cfg(unix)]
+        {
+            write(&dir, "line\nbreak.md", "newline in the name\n");
+            paths.push("line\nbreak.md".to_owned());
+        }
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c1"]);
+        let c1 = head(&dir, far()).unwrap().unwrap();
+        // A directory, a path that is not there, and one under a file.
+        paths.extend(["sub".to_owned(), "sub/deep".to_owned(), "absent.md".to_owned(), "empty.md/child".to_owned()]);
+
+        let all = show_files(&dir, &c1, &paths, far()).unwrap();
+        for path in &paths {
+            assert_eq!(all.get(path), show_file(&dir, &c1, path, far()).unwrap().as_ref(), "{path:?}");
+        }
+        assert_eq!(all.get("empty.md").map(Vec::len), Some(0));
+        assert_eq!(all.get("bytes.bin").map(Vec::as_slice), Some(&[0u8, 10, 255, 10, 10, 0][..]));
+        assert!(!all.contains_key("sub") && !all.contains_key("absent.md"));
+        assert_eq!(all.len(), paths.len() - 4);
+    }
+
+    #[test]
+    fn cat_file_batch_answers_are_read_or_refused_whole() {
+        let id = "a".repeat(40);
+        let two = format!("{id} blob 3\nabc\nHEAD:nope missing\n");
+        assert_eq!(parse_cat_file_batch(two.as_bytes(), 2), Some(vec![Some(b"abc".to_vec()), None]));
+        let tree = format!("{id} tree 2\nxy\n");
+        assert_eq!(parse_cat_file_batch(tree.as_bytes(), 1), Some(vec![None]));
+        // Fewer answers than requests, more, a size past the end, a line of another form.
+        assert_eq!(parse_cat_file_batch(two.as_bytes(), 3), None);
+        assert_eq!(parse_cat_file_batch(two.as_bytes(), 1), None);
+        assert_eq!(parse_cat_file_batch(format!("{id} blob 30\nabc\n").as_bytes(), 1), None);
+        assert_eq!(parse_cat_file_batch(format!("{id} blob 3\nabcd\n").as_bytes(), 1), None);
+        assert_eq!(parse_cat_file_batch(b"HEAD:x ambiguous\n", 1), None);
+        assert_eq!(parse_cat_file_batch(b"", 0), Some(vec![]));
+    }
+
+    #[test]
     fn ranges_ancestry_and_show() {
         let dir = repo("git-range");
         write(&dir, "a.txt", "1\n");
@@ -1750,6 +1915,18 @@ index 587be6b..0000000
         assert_eq!(show_file(&dir, &c1, "b.txt", far()).unwrap(), None);
         assert!(show_file(&dir, "no-such-rev", "a.txt", far()).is_err());
         assert!(show_file(&dir, "--output=x", "a.txt", far()).is_err());
+
+        // The same answers from one child for many paths.
+        let want = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<String>>();
+        let at_c2 = show_files(&dir, &c2, &want(&["a.txt", "nope.txt", "b.txt"]), far()).unwrap();
+        assert_eq!(at_c2.get("a.txt").map(Vec::as_slice), Some(&b"1\n2\n"[..]));
+        assert_eq!(at_c2.get("b.txt").map(Vec::as_slice), Some(&b"b\n"[..]));
+        assert_eq!(at_c2.len(), 2, "a path the commit does not have has no entry");
+        assert!(show_files(&dir, &c1, &want(&["b.txt"]), far()).unwrap().is_empty());
+        assert!(show_files(&dir, &c1, &[], far()).unwrap().is_empty());
+        assert!(show_files(&dir, "no-such-rev", &want(&["a.txt"]), far()).is_err());
+        assert!(show_files(&dir, "no-such-rev", &[], far()).is_err());
+        assert!(show_files(&dir, "--output=x", &want(&["a.txt"]), far()).is_err());
 
         // Packed refs and a detached HEAD are still read without a child.
         git(&dir, &["pack-refs", "--all"]);

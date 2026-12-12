@@ -897,23 +897,18 @@ pub fn load_plan_at(
 ) -> Result<Option<Loaded>> {
     let checks_bytes = git::show_file(root, rev, paths::CHECKS_FILE, deadline)?;
     let files = skills::discover_at(root, rev, deadline)?;
+    // One `git cat-file --batch` for the files, not a child for each. A
+    // file that could not be read is not "a file without rules", so a
+    // failure here is the failure of the whole.
+    let blobs = RefCell::new(
+        git::show_files(root, rev, &files, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
+    );
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
-    let failed: RefCell<Option<anyhow::Error>> = RefCell::new(None);
-    let set = skills::load_skill_set(&files, &|rel| match git::show_file(root, rev, rel, deadline) {
-        Ok(bytes) => {
-            let bytes = bytes?;
-            hashes.borrow_mut().insert(rel.to_owned(), sha_hex(&bytes));
-            String::from_utf8(bytes).ok()
-        }
-        Err(e) => {
-            failed.borrow_mut().get_or_insert(e);
-            None
-        }
+    let set = skills::load_skill_set(&files, &|rel| {
+        let bytes = blobs.borrow_mut().remove(rel)?;
+        hashes.borrow_mut().insert(rel.to_owned(), sha_hex(&bytes));
+        String::from_utf8(bytes).ok()
     });
-    // A file that could not be read is not "a file without rules".
-    if let Some(e) = failed.into_inner() {
-        return Err(e.context(format!("reading the guidance files of {rev}")));
-    }
     // CI: the repository's files at that commit, never a machine's own.
     strict(checks_bytes.as_deref(), &set, &hashes.into_inner(), &UserSet::default(), read_source, &|_| None)
 }
