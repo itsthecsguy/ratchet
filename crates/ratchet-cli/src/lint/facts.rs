@@ -81,6 +81,13 @@ pub trait RepoFacts: Sync {
     fn exists_somewhere(&self, _root: &Path, _rel: &str) -> bool {
         true
     }
+    /// What `exists_somewhere` searches, listed once: for each entry name,
+    /// the directories (repo-relative, `""` for the root) that have an
+    /// entry of that name. `None` when it is unknown or too much to list;
+    /// `exists_somewhere` is then asked for each path.
+    fn search_index(&self, _root: &Path) -> Option<SearchIndex> {
+        None
+    }
     /// The entries of a directory, for "did you mean" hints.
     fn list_dir(&self, _root: &Path, _rel: &str) -> Vec<String> {
         Vec::new()
@@ -189,6 +196,19 @@ const MAX_PACKAGE_FILES: usize = 200;
 /// Directories visited, at most, to see whether a path exists under some
 /// directory other than the ones a reference is resolved against.
 const MAX_SEARCH_DIRS: usize = 50_000;
+
+/// Entry names `search_index` lists before it gives up: a repository of
+/// more files than this is searched for each path as before.
+const MAX_SEARCH_NAMES: usize = 400_000;
+
+/// Paths `Cached::exists_somewhere` searches for one by one before it
+/// lists the repository. One walk that finds its path early costs less
+/// than the list; a few hundred walks cost far more.
+const WALKS_BEFORE_INDEX: usize = 8;
+
+/// For each entry name of the repository, the directories that have an
+/// entry of that name (`RepoFacts::search_index`).
+pub type SearchIndex = BTreeMap<String, Vec<String>>;
 /// Directory levels below the root searched for workspace `package.json`.
 const MAX_PACKAGE_DEPTH: usize = 4;
 
@@ -400,10 +420,37 @@ impl RepoFacts for DiskFacts {
         false
     }
 
+    fn search_index(&self, root: &Path) -> Option<SearchIndex> {
+        // The walk of `exists_somewhere`, with the names kept.
+        let mut index = SearchIndex::new();
+        let mut stack = vec![(root.to_path_buf(), String::new())];
+        let (mut seen, mut names) = (0usize, 0usize);
+        while let Some((dir, rel)) = stack.pop() {
+            seen += 1;
+            if seen > MAX_SEARCH_DIRS {
+                return None;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else { continue };
+                names += 1;
+                if names > MAX_SEARCH_NAMES {
+                    return None;
+                }
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !WALK_SKIP_DIRS.contains(&name.as_str()) {
+                    let below = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                    stack.push((entry.path(), below));
+                }
+                index.entry(name).or_default().push(rel.clone());
+            }
+        }
+        Some(index)
+    }
+
     fn list_dir(&self, root: &Path, rel: &str) -> Vec<String> {
         let Some(dir) = under_root(root, rel) else { return Vec::new() };
         let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-        let mut out: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).take(2000).collect();
+        let mut out: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).take(LIST_DIR_LIMIT).collect();
         out.sort_unstable();
         out
     }
@@ -705,6 +752,34 @@ fn ignore_asks(rel: &str) -> Vec<String> {
     asks
 }
 
+/// What `Cached::exists_somewhere` knows of one root: how often it was
+/// asked, and the list of the repository once it has been made (`None`
+/// inside for a repository that cannot be listed).
+#[derive(Default)]
+struct Somewhere {
+    asked: usize,
+    index: Option<Option<Arc<SearchIndex>>>,
+}
+
+/// What `Cached::neighbours_with` knows of one directory: how often it
+/// was asked, and once it has been listed, which of the directories below
+/// it have an entry of a name, and the ones with more entries than
+/// `list_dir` gives, which may have any.
+#[derive(Default)]
+struct Neighbours {
+    asked: usize,
+    listed: Option<Arc<NeighbourIndex>>,
+}
+
+#[derive(Default)]
+struct NeighbourIndex {
+    with: BTreeMap<String, Vec<String>>,
+    unlisted: Vec<String>,
+}
+
+/// Entries `DiskFacts::list_dir` gives for one directory, at most.
+const LIST_DIR_LIMIT: usize = 2000;
+
 /// The code under a directory of a root, or `None` for too much to read.
 type CodeCache = BTreeMap<(PathBuf, String), Option<Arc<Vec<String>>>>;
 
@@ -722,6 +797,8 @@ pub(super) struct Cached<'a> {
     source_files: Mutex<SourceFileCache>,
     env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
     ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
+    somewhere: Mutex<BTreeMap<PathBuf, Somewhere>>,
+    neighbours: Mutex<BTreeMap<(PathBuf, String), Neighbours>>,
     dirs: Mutex<DirCache>,
     code: Mutex<CodeCache>,
 }
@@ -739,6 +816,8 @@ impl<'a> Cached<'a> {
             source_files: Mutex::default(),
             env_examples: Mutex::default(),
             ignored: Mutex::default(),
+            somewhere: Mutex::default(),
+            neighbours: Mutex::default(),
             dirs: Mutex::default(),
             code: Mutex::default(),
         }
@@ -764,6 +843,80 @@ impl<'a> Cached<'a> {
         match texts {
             Some(texts) => texts.iter().any(|text| names_path(text, leaf, is_dir)),
             None => true,
+        }
+    }
+
+    /// `RepoFacts::exists_somewhere`, which walks the repository for each
+    /// path. After a few such walks the repository is listed once, and a
+    /// path is then looked for only in the directories that have an entry
+    /// with its first name: 300 skills that each name a file that is gone
+    /// cost one walk and not 300.
+    pub(super) fn exists_somewhere(&self, root: &Path, rel: &str) -> bool {
+        let first = rel.split('/').find(|part| !part.is_empty() && *part != ".");
+        let (Some(first), Some(_)) = (first, under_root(root, rel)) else {
+            return self.inner.exists_somewhere(root, rel);
+        };
+        let index = {
+            let mut memo = self.somewhere.lock().unwrap();
+            let known = memo.entry(root.to_path_buf()).or_default();
+            known.asked += 1;
+            if known.asked <= WALKS_BEFORE_INDEX {
+                None
+            } else {
+                // Listed with the lock held: the other threads are about
+                // to ask for the same list.
+                known.index.get_or_insert_with(|| self.inner.search_index(root).map(Arc::new)).clone()
+            }
+        };
+        let Some(index) = index else { return self.inner.exists_somewhere(root, rel) };
+        let clean = rel.split('/').filter(|part| !part.is_empty() && *part != ".").collect::<Vec<_>>().join("/");
+        index.get(first).is_some_and(|dirs| {
+            dirs.iter().any(|dir| {
+                let joined = if dir.is_empty() { clean.clone() } else { format!("{dir}/{clean}") };
+                self.inner.path_exists(root, &joined)
+            })
+        })
+    }
+
+    /// The entries of `parent` (repo-relative) that may have an entry named
+    /// `first`: the places to look for a path that a neighbouring skill
+    /// writes the way this one would. The first few questions about a
+    /// directory are answered with all of its entries, which is what the
+    /// caller would have tried anyway. After that each entry is listed
+    /// once, and 300 skills side by side, each naming a file that is gone,
+    /// cost 300 listings and not 90,000 looks.
+    pub(super) fn neighbours_with(&self, root: &Path, parent: &str, first: &str) -> Vec<String> {
+        let listed = {
+            let mut memo = self.neighbours.lock().unwrap();
+            let known = memo.entry((root.to_path_buf(), parent.to_owned())).or_default();
+            known.asked += 1;
+            if known.asked <= WALKS_BEFORE_INDEX {
+                None
+            } else {
+                Some(
+                    known
+                        .listed
+                        .get_or_insert_with(|| {
+                            let mut index = NeighbourIndex::default();
+                            for name in self.list_dir(root, parent).iter() {
+                                let below = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+                                let entries = self.inner.list_dir(root, &below);
+                                if entries.len() >= LIST_DIR_LIMIT {
+                                    index.unlisted.push(name.clone());
+                                }
+                                for entry in entries {
+                                    index.with.entry(entry).or_default().push(name.clone());
+                                }
+                            }
+                            Arc::new(index)
+                        })
+                        .clone(),
+                )
+            }
+        };
+        match listed {
+            None => self.list_dir(root, parent).to_vec(),
+            Some(index) => index.with.get(first).into_iter().flatten().chain(&index.unlisted).cloned().collect(),
         }
     }
 
@@ -1009,6 +1162,97 @@ mod tests {
             std::fs::write(path, "x\n").unwrap();
         }
         root
+    }
+
+    /// Looking a path up in the list of the repository gives the answer
+    /// of the walk it replaces, for each path and however often it is asked.
+    #[test]
+    fn a_listed_repository_answers_as_a_walk_of_it_would() {
+        let root = tree(
+            "somewhere",
+            &[
+                "README.md",
+                "assets/logo.png",
+                "plugins/one/assets/icon.png",
+                "plugins/one/src/main.ts",
+                "plugins/two/docs/guide.md",
+                "node_modules/pkg/index.js",
+                "plugins/one/node_modules/dep/lib.js",
+                "target/debug/out",
+                "deep/a/b/c/d/file.txt",
+            ],
+        );
+        let asks = [
+            "README.md",
+            "assets/logo.png",
+            "assets/icon.png",          // below plugins/one
+            "src/main.ts",
+            "docs/guide.md",
+            "docs/missing.md",
+            "guide.md",
+            "c/d/file.txt",
+            "d/file.txt",
+            "pkg/index.js",             // only inside node_modules, which is not walked
+            "node_modules/pkg/index.js", // found from the root
+            "node_modules/dep/lib.js",  // found from plugins/one
+            "dep/lib.js",
+            "debug/out",
+            "target/debug/out",
+            "./assets/logo.png",
+            "assets//icon.png",
+            "nothing/like/this.rs",
+            "Assets/logo.png",
+            "one",
+            "plugins",
+            "../outside.md",
+            "",
+        ];
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        // The first rounds are answered by a walk and the later ones from
+        // the list: every round has to agree with the walk.
+        for round in 0..3 {
+            for ask in asks {
+                assert_eq!(cached.exists_somewhere(&root, ask), facts.exists_somewhere(&root, ask), "{ask:?} in round {round}");
+            }
+        }
+        assert!(cached.somewhere.lock().unwrap().get(&root).is_some_and(|known| matches!(known.index, Some(Some(_)))), "the list was made");
+        assert!(cached.exists_somewhere(&root, "assets/icon.png") && !cached.exists_somewhere(&root, "pkg/index.js"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The neighbours that are tried for a path are, once they have been
+    /// listed, the ones that can hold it: trying only those finds what
+    /// trying each of them finds.
+    #[test]
+    fn listed_neighbours_hold_what_each_neighbour_was_tried_for() {
+        let root = tree(
+            "neighbours",
+            &[
+                "skills/a/SKILL.md",
+                "skills/a/references/catalog.md",
+                "skills/b/SKILL.md",
+                "skills/b/scripts/run.sh",
+                "skills/c/SKILL.md",
+                "skills/c/references/other.md",
+                "skills/notes.md",
+            ],
+        );
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        let tokens = ["references/catalog.md", "references/other.md", "references/none.md", "scripts/run.sh", "SKILL.md", "assets/x.png", "notes.md"];
+        for round in 0..3 {
+            for token in tokens {
+                let holds = |name: &String| facts.path_exists(&root, &format!("skills/{name}/{token}"));
+                let each = facts.list_dir(&root, "skills").iter().any(holds);
+                let first = token.split('/').next().unwrap();
+                let listed = cached.neighbours_with(&root, "skills", first).iter().any(holds);
+                assert_eq!(listed, each, "{token} in round {round}");
+            }
+        }
+        assert_eq!(cached.neighbours_with(&root, "skills", "references"), ["a", "c"]);
+        assert!(cached.neighbours_with(&root, "skills", "assets").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The look that comes before the index gives the index's answer, and
