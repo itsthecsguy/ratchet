@@ -74,6 +74,8 @@ Flags: `--all`, `--json`, `--format text|json|sarif|github`, `--no-baseline`, `-
 | `W109` | A skill's frontmatter `name` is not a valid skill name (lowercase letters, digits and single hyphens, at most 64 characters), or is not the name of the skill's directory (checked for a `SKILL.md` directly under a `skills/` directory). |
 | `W110` | The guidance tells the agent to run a command that one of the repository's own `level: enforce` rules denies (``To cut a release, run `npm publish` `` next to `deny: npm publish *`). One warning per file and rule. |
 | `W111` | A rule whose check this build does not evaluate (`check: { ast }`): no hook and no `ratchet check` runs it, and the instruction it is from is not enforced. Reported at the block, or against `.ratchet/checks.yaml` for a rule kept there. |
+| `W112` | A skill's `allowed-tools` has a `Bash(...)` entry for a command that one of the repository's own `level: enforce` rules denies (`Bash(npm publish:*)` next to `deny: npm publish *`). The harness would not ask about the command and the hook stops it all the same. One warning per file and rule. Since 0.3.0. |
+| `W113` | Two skills of one project have the same `name` and different text (`.claude/skills/release/SKILL.md` and `.agents/skills/release/SKILL.md`), so each harness follows its own version. Copies with the same text, and links, are not reported. Since 0.3.0. |
 
 The last line counts the rules: `8 rules (6 in .ratchet/checks.yaml), 4 examples run, ...` when some of them are kept in `.ratchet/checks.yaml` (`summary.checks_file_rules` in `--json`; `summary.rules` stays the count of rule blocks).
 

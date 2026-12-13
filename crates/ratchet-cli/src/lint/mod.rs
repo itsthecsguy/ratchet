@@ -167,6 +167,11 @@ pub struct LintFile {
     pub(super) skill_name: Option<(String, u32)>,
     /// The commands in the file's shell fences, with their lines.
     pub(super) shell_lines: Vec<(u32, String)>,
+    /// The `Bash(...)` entries of the frontmatter's `allowed-tools`, with
+    /// their lines: what stands between the parentheses.
+    pub(super) allowed_bash: Vec<(Pos, String)>,
+    /// A hash of the file's text, to tell a copy from another version.
+    pub(super) text_hash: u64,
 }
 
 impl LintFile {
@@ -179,7 +184,14 @@ impl LintFile {
         let frontmatter = parse_frontmatter(path, text);
         let skill_name = skillcheck::frontmatter_name(&file, text);
         let shell_lines = skillcheck::shell_lines(&file, text);
-        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines }
+        let allowed_bash = skillcheck::allowed_bash(&file, text);
+        let text_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines, allowed_bash, text_hash }
     }
 }
 
@@ -737,6 +749,8 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         diagnostics.extend(check_cross_file_contradictions(&group, facts, &stances_by_ptr));
         diagnostics.extend(check_duplicate_paragraphs(&group, &paras_by_ptr));
         diagnostics.extend(skillcheck::check_blocked_instructions(&group.files, group.sidecar));
+        diagnostics.extend(skillcheck::check_allowed_tools(&group.files, group.sidecar));
+        diagnostics.extend(skillcheck::check_duplicate_skill_names(&group.files));
     }
 
     for d in &mut diagnostics {

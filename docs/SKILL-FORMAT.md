@@ -331,7 +331,7 @@ CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg
 
 `--format` chooses the output: `text`, `json` (as `--json`), `github` (the text report between `::stop-commands::<token>` and `::<token>::`, then one `::error` or `::warning` workflow command per finding; at most ten of a level, the tenth saying how many more there are) and `sarif` (a SARIF 2.1.0 document: one rule per code, `partialFingerprints.ratchetFinding/v1` from the file, the code and the recorded message, columns in Unicode code points). `--fix` prints text or JSON only.
 
-**Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; two codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>` and W110 records ``commands denied by rule `<id>` ``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/v020_baseline.rs` holds one of each code.
+**Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; four codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>`, W110 records ``commands denied by rule `<id>` ``, W112 records ``permissions denied by rule `<id>` `` and W113 records ``skill `<name>` has another version``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/v020_baseline.rs` holds one of each code.
 
 Exit status: 1 when there is any error; with `--strict` also when there is any warning; else 0. A path that does not exist is a usage error (exit 2).
 
@@ -464,6 +464,20 @@ AGENTS.md:17:24: warning[W110]: `npm publish --access public` is denied by rule 
 ```text
 .ratchet/checks.yaml:1:1: warning[W111]: rule `inject-clock` never runs: this build does not evaluate `ast` checks
   hint: the instruction at .claude/skills/ts-service/SKILL.md:11 is not enforced: write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated
+```
+
+**W112: a permission for a command a rule denies.** At the entry. A `Bash(...)` entry of a skill's `allowed-tools` frontmatter (on the key's line, or one per `- ` line under it) for a command that a `when: run` rule at `level: enforce` of the same repository denies. The entry is read as the command it lets through: `Bash(npm publish:*)` and `Bash(npm publish *)` as `npm publish` with an argument, an entry with no wildcard as written. One warning per file and rule, at the first entry. Not reported: an entry wider than the rule (`Bash(npm:*)` with `deny: npm publish *`, since it also allows what the rule allows), a wildcard that is not at the end, a tool other than `Bash`, a rule below `enforce`. As for W110, the rules are those of the files being linted and `.ratchet/checks.yaml`.
+
+```text
+.claude/skills/release/SKILL.md:4:16: warning[W112]: `allowed-tools` pre-approves `Bash(npm publish:*)`, which rule `no-publish` denies
+  hint: the permission does not get the command past the hook: the rule at AGENTS.md:7 stops it each time; remove the entry, or narrow the rule
+```
+
+**W113: two skills of one name.** At the `name:` line of each. Two `SKILL.md` files under `skills/` directories of the same project (`.claude/skills/`, `.agents/skills/`, `.cursor/skills/`, a plain `skills/`, and so on, beneath the same directory) whose frontmatter `name` is the same and whose text is not. A harness reads the copy in its own directory, so two agents told to use the skill follow different instructions. Not reported: copies with the same text and symbolic links (one skill given to several harnesses), skills of two packages or two plugins (`packages/api/.claude/skills/test` and `packages/web/.claude/skills/test`), and a `SKILL.md` that is not in a `skills/` directory.
+
+```text
+.agents/skills/release/SKILL.md:2:1: warning[W113]: skill `release` is also at `.claude/skills/release/SKILL.md`, with different text
+  hint: each harness follows the copy in its own directory, so they act on different instructions: make one a symbolic link to the other, or give them different names
 ```
 
 W105 to W108 are described in [GUIDE.md](GUIDE.md).

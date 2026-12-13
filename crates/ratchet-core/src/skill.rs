@@ -454,10 +454,14 @@ pub enum Code {
     W110,
     /// A rule with a check this build does not evaluate: it never runs.
     W111,
+    /// A skill's `allowed-tools` pre-approves a command one of the rules denies.
+    W112,
+    /// Two skills of one project with the same name and different text.
+    W113,
 }
 
 impl Code {
-    pub const ALL: [Code; 17] = [
+    pub const ALL: [Code; 19] = [
         Code::E001,
         Code::E002,
         Code::E003,
@@ -475,6 +479,8 @@ impl Code {
         Code::W109,
         Code::W110,
         Code::W111,
+        Code::W112,
+        Code::W113,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -496,6 +502,8 @@ impl Code {
             Code::W109 => "W109",
             Code::W110 => "W110",
             Code::W111 => "W111",
+            Code::W112 => "W112",
+            Code::W113 => "W113",
         }
     }
 
@@ -513,7 +521,9 @@ impl Code {
             | Code::W108
             | Code::W109
             | Code::W110
-            | Code::W111 => Severity::Warning,
+            | Code::W111
+            | Code::W112
+            | Code::W113 => Severity::Warning,
         }
     }
 }

@@ -66,8 +66,9 @@ pub struct Baseline {
 
 /// What a diagnostic is recorded as. For W107 that is the file it repeats,
 /// whatever the number of paragraphs: three shared paragraphs cut to two
-/// is the same known warning getting better, not a new one. For every other
-/// code it is the message without positions.
+/// is the same known warning getting better, not a new one. W110 and W112
+/// are recorded by the rule, and W113 by the skill's name, for the same
+/// reason. For every other code it is the message without positions.
 pub fn recorded_message(d: &Diagnostic) -> String {
     let message = fingerprint(&d.message);
     // "`cmd` is denied by rule `id`" and "N commands are denied by rule
@@ -76,6 +77,28 @@ pub fn recorded_message(d: &Diagnostic) -> String {
     if d.code == Code::W110 {
         return match message.split_once("denied by rule `").and_then(|(_, rest)| rest.split_once('`')) {
             Some((id, _)) => format!("commands denied by rule `{id}`"),
+            None => message,
+        };
+    }
+    // "`allowed-tools` pre-approves `Bash(cmd)`, which rule `id` denies"
+    // and "... pre-approves N commands that rule `id` denies (the first is
+    // `Bash(cmd)`)". An entry may itself have a backtick, so the rule is
+    // looked for from where each form names it.
+    if d.code == Code::W112 {
+        let id = message
+            .split_once(" commands that rule `")
+            .or_else(|| message.rsplit_once(", which rule `"))
+            .and_then(|(_, rest)| rest.split_once('`'));
+        return match id {
+            Some((id, _)) => format!("permissions denied by rule `{id}`"),
+            None => message,
+        };
+    }
+    // "skill `name` is also at `F` [and N more], with different text":
+    // the skill has more than one version, wherever the others are.
+    if d.code == Code::W113 {
+        return match message.strip_prefix("skill `").and_then(|rest| rest.split_once("` is also at `")) {
+            Some((name, _)) => format!("skill `{name}` has another version"),
             None => message,
         };
     }
@@ -417,6 +440,21 @@ mod tests {
         assert_eq!(many, "commands denied by rule `pnpm-only`");
         assert_eq!(w110("`npx shadcn@latest add button` is denied by rule `pnpm-only`"), many);
         assert_ne!(w110("`npm publish` is denied by rule `no-npm-publish`"), many);
+    }
+
+    #[test]
+    fn permissions_and_versions_are_recorded_by_the_rule_and_by_the_name() {
+        let of = |code: Code, message: &str| recorded_message(&Diagnostic::new(code, "SKILL.md", ratchet_core::skill::Pos::new(3, 1), message.to_owned()));
+        let many = of(Code::W112, "`allowed-tools` pre-approves 3 commands that rule `pnpm-only` denies (the first is `Bash(npm install:*)`)");
+        assert_eq!(many, "permissions denied by rule `pnpm-only`");
+        assert_eq!(of(Code::W112, "`allowed-tools` pre-approves `Bash(npm ci)`, which rule `pnpm-only` denies"), many);
+        assert_eq!(of(Code::W112, "`allowed-tools` pre-approves `Bash(echo `x`, which rule `a` denies)`, which rule `pnpm-only` denies"), many);
+        assert_ne!(of(Code::W112, "`allowed-tools` pre-approves `Bash(npm publish:*)`, which rule `no-publish` denies"), many);
+
+        let two = of(Code::W113, "skill `release` is also at `.agents/skills/release/SKILL.md` and 1 more, with different text");
+        assert_eq!(two, "skill `release` has another version");
+        assert_eq!(of(Code::W113, "skill `release` is also at `.cursor/skills/release/SKILL.md`, with different text"), two);
+        assert_ne!(of(Code::W113, "skill `deploy` is also at `.cursor/skills/deploy/SKILL.md`, with different text"), two);
     }
 
     #[test]

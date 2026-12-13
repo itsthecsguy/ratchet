@@ -302,8 +302,11 @@ fn the_recorded_form_of_every_warning_code_is_pinned() {
     let want = r#"{
   "version": 1,
   "entries": [
+    {"file":".agents/skills/release/SKILL.md","code":"W113","message":"skill `release` has another version"},
     {"file":".claude/rules/ruby.md","code":"W108","message":"frontmatter `paths` pattern `lib/**/*.rb` matches 0 files in this repository"},
     {"file":".claude/skills/pdf-tools/SKILL.md","code":"W109","message":"skill name `PDF Tools` has characters other than lowercase letters, digits and hyphens"},
+    {"file":".claude/skills/release/SKILL.md","code":"W112","message":"permissions denied by rule `no-publish`"},
+    {"file":".claude/skills/release/SKILL.md","code":"W113","message":"skill `release` has another version"},
     {"file":".ratchet/checks.yaml","code":"W111","message":"rule `inject-clock` never runs: this build does not evaluate `ast` checks"},
     {"file":"AGENTS.md","code":"W101","message":"rule `no-docker-push` has no examples"},
     {"file":"AGENTS.md","code":"W102","message":"unchecked claim: \"Always use npm for installs in this repository, never anything else at all.\""},
@@ -338,7 +341,7 @@ fn the_recorded_form_of_every_warning_code_is_pinned() {
     // it is reported against a file that is no guidance file.
     let strict = dir.ratchet(&["lint", "--strict"]);
     assert_eq!(strict.code, 0, "{}{}", strict.stdout, strict.stderr);
-    assert!(strict.stdout.contains("14 known warnings in .ratchet/lint-baseline.json not shown"), "{}", strict.stdout);
+    assert!(strict.stdout.contains("17 known warnings in .ratchet/lint-baseline.json not shown"), "{}", strict.stdout);
     let named = dir.ratchet(&["lint", "--strict", "AGENTS.md"]);
     assert_eq!(named.code, 0, "{}{}", named.stdout, named.stderr);
     assert!(!named.stdout.contains("W111"), "{}", named.stdout);
@@ -380,6 +383,15 @@ fn repo_of_every_warning() -> Dir {
         "---\nname: PDF Tools\ndescription: Fills PDF forms. Use when a PDF form has to be filled.\n---\n# PDF\n\nFill the form.\n",
     );
     dir.write(".claude/rules/ruby.md", "---\npaths: [\"lib/**/*.rb\"]\n---\n# Ruby\n\nKeep methods short.\n");
+    // One skill in two versions; one of them is given leave to publish.
+    dir.write(
+        ".claude/skills/release/SKILL.md",
+        "---\nname: release\ndescription: Cuts a release. Use when a version is to be tagged.\nallowed-tools: Read, Bash(npm publish:*)\n---\n# Release\n\nTag the version.\n",
+    );
+    dir.write(
+        ".agents/skills/release/SKILL.md",
+        "---\nname: release\ndescription: Cuts a release. Use when a version is to be tagged.\n---\n# Release\n\nTag the version and push the tag.\n",
+    );
     dir.write(
         ".ratchet/checks.yaml",
         "ratchet: 1\nchecks:\n  - id: inject-clock\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Always write small functions.\" }\n    level: enforce\n    scope: { paths: [\"src/**/*.ts\"] }\n    check: { ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }\n    message: \"{{file}}:{{line}} reads the system clock.\"\n",
