@@ -1178,6 +1178,7 @@ mod tests {
         ] {
             assert_ja_proposes(text, &node_pnpm, "no-env-edits");
         }
+        assert_ja_proposes("秘密は.envに書かない。", &node_pnpm, "no-env-edits");
 
         // 3. `no-force-push`
         for text in [
@@ -1248,11 +1249,7 @@ mod tests {
             ("テストを実行できない。", &rust_tc),
             ("強制プッシュはできない。", &node_pnpm),
             ("pre-commit をスキップできない。", &node_pnpm),
-            // なるべく / 推奨 (hedged)
-            ("なるべく pnpm を使う。", &node_pnpm),
-            ("なるべくテストを実行する。", &rust_tc),
-            ("なるべく .env は編集しない。", &node_pnpm),
-            ("なるべくフックをスキップしない。", &node_pnpm),
+            // 推奨 without an action verb (hedged)
             ("pnpm の使用を推奨。", &node_pnpm),
             ("pnpm を推奨する。", &node_pnpm),
             ("テストの実行を推奨する。", &rust_tc),
@@ -1274,6 +1271,7 @@ mod tests {
             ("リリース時は .env を変更しないこと。", &node_pnpm),
             ("緊急時なら --no-verify は禁止。", &node_pnpm),
             ("本番ブランチであれば強制プッシュは禁止。", &node_pnpm),
+            ("開発中なら.envは編集しない。", &node_pnpm),
         ];
         for (text, tc) in guard_cases {
             let sents = ratchet_syntax::guidance::split_sentences("CLAUDE.md", text);
@@ -1281,6 +1279,24 @@ mod tests {
             assert!(p.proposals.is_empty(), "FP via propose on {text:?}: {:?}", p.proposals);
             let direct = match_enforceable_sentence("CLAUDE.md", 1, text, tc);
             assert!(direct.is_none(), "FP via match_enforceable_sentence on {text:?}: {direct:?}");
+        }
+
+        // Hedged instructions (`なるべく〜`) propose capped at `warn`, matching English `prefer`/`avoid`.
+        for (text, tc, expected_id) in [
+            ("なるべく pnpm を使う。", &node_pnpm, "pnpm-only"),
+            ("なるべくテストを実行する。", &rust_tc, "tests-fresh"),
+            ("なるべく .env は編集しない。", &node_pnpm, "no-env-edits"),
+            ("なるべくフックをスキップしない。", &node_pnpm, "no-verify"),
+        ] {
+            let sents = ratchet_syntax::guidance::split_sentences("CLAUDE.md", text);
+            let p = propose(&sents, tc);
+            let prop = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == expected_id)
+                .unwrap_or_else(|| panic!("expected hedged `{expected_id}` on {text:?}, got {:?}", p.proposals));
+            assert!(prop.hedged, "expected hedged on {text:?}");
+            assert_eq!(prop.rule.max_level, Some(Level::Warn), "expected max_level=Warn on {text:?}");
         }
 
         // Prohibiting a backticked `cargo test` must NOT emit `tests-fresh` (it falls through to `never_run`).
@@ -1388,5 +1404,321 @@ mod tests {
         let p = propose(&[sentence(1, "Do not call `claude -p --resume` yourself.")], &bare(Language::Python));
         assert!(p.proposals.is_empty(), "{:?}", p.proposals);
         assert!(p.left_as_prose[0].reason.contains("several flags"), "{:?}", p.left_as_prose);
+    }
+
+    /// Japanese guidance proposes what the same rule in English proposes, and
+    /// nothing where the Japanese sentence is not the rule (a noun modifier,
+    /// a double negative, a guess, hearsay, a permission, a condition).
+    #[test]
+    fn japanese_templates_match_english() {
+        let rust = Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            language: Language::Rust,
+            migration_dirs: vec![],
+        };
+        // (Rust toolchain?, Japanese, English with the same meaning; "" = no rule).
+        let cases: &[(bool, &str, &str)] = &[
+            // package-manager
+            (false, "pnpm を使う。", "Use pnpm."),
+            (false, "パッケージマネージャーは pnpm を使う。", "Use pnpm as the package manager."),
+            (false, "pnpm だけを使う。", "Use pnpm only."),
+            (false, "npm と yarn は使わない。", "Never use npm or yarn."),
+            (false, "npm は使わず pnpm を使う。", "Never use npm; use pnpm."),
+            (false, "npm ではなく pnpm を使う。", "Use pnpm, not npm."),
+            (false, "npm を使うのは禁止。", "Never use npm."),
+            (false, "npm は使わないほうがよい。", "You should avoid npm."),
+            (false, "npm を使わない理由を README に書く。", ""),
+            (false, "npm を使わないわけにはいかない。", ""),
+            (false, "npm は使わないだろう。", ""),
+            (false, "npm は禁止らしい。", ""),
+            (false, "npm を使わなくてもよい。", ""),
+            // generated-files: lockfile
+            (false, "ロックファイルは手で編集しない。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルを手で書き換えるのは禁止。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルはいじらないこと。", "Do not touch the lockfile."),
+            (false, "ロックファイルを使ってインストールし、Wrangler は更新しない。", ""),
+            (false, "ロックファイルを編集しない場合は、CI が失敗する。", ""),
+            (false, "ロックファイルは編集しなくてよい。", ""),
+            // generated-files: migrations
+            (false, "適用済みのマイグレーションは編集しない。", "Never edit an applied migration."),
+            (false, "マイグレーションを書き換えず、新しい番号のファイルを足す。", "Never edit a migration; add a new numbered file."),
+            (false, "マイグレーションは追記だけにする。", "Keep migrations append-only."),
+            (false, "マイグレーションを編集しないと反映されない。", ""),
+            // git-hygiene: no-verify
+            (false, "コミットで --no-verify を使わない。", "Never commit with --no-verify."),
+            (false, "コミットフックを飛ばさない。", "Never skip the commit hooks."),
+            (false, "フックをスキップしてはいけない。", "Never skip hooks."),
+            (false, "フックを無効にしないこと。", "Never disable the hooks."),
+            (false, "フックをスキップしたいときは相談する。", ""),
+            // git-hygiene: force push
+            (false, "force push しない。", "Never force-push."),
+            (false, "main へ force push してはいけない。", "Never force-push to main."),
+            (false, "強制プッシュは禁止。", "Never force-push."),
+            (false, "`--force` は使わず `--force-with-lease` を使う。", "Never use --force; use --force-with-lease."),
+            (false, "force push するときは `--force-with-lease` を使う。", ""),
+            (false, "force push しなくてよい。", ""),
+            // tests-before-done
+            (false, "終える前にテストを実行する。", "Run the tests before you finish."),
+            (false, "変更後は `pnpm test` を通すこと。", "After a change, `pnpm test` must pass."),
+            (false, "テストがすべて通るまで完了にしない。", "Tests must pass before you finish."),
+            (false, "テストが通らない場合は直す。", ""),
+            (false, "テストを実行しなくてよい。", ""),
+            // test-integrity: skipped tests
+            (false, "テストをスキップしない。", "Never skip tests."),
+            (false, "失敗するテストを消さない。", "Never delete failing tests."),
+            (false, "テストに `.only` や `.skip` を付けない。", "Never add .only or .skip to tests."),
+            (false, "テストを無効化するのは禁止。", "Never disable tests."),
+            (false, "テストをスキップしなくてよい。", ""),
+            // test-integrity: suppressions
+            (false, "`@ts-ignore` や `eslint-disable` を書かない。", "Do not add @ts-ignore or eslint-disable comments."),
+            (false, "lint の警告を無視しない。", "Never ignore lint warnings."),
+            (false, "`eslint-disable` を使う場合は理由を書く。", ""),
+            // secrets
+            (false, "`.env` は編集しない。", "Never edit `.env`."),
+            (false, "`.env` をコミットしてはいけない。", "Never commit `.env`."),
+            (false, "`.env` に書き込まないこと。", "Never write to `.env`."),
+            (false, "環境変数のファイルは触らない。", "Never touch the env files."),
+            (false, "`.env` を作成して値を入れる。", ""),
+            (false, "`.env` を読むのは禁止。", ""),
+            (false, "`.env` を作って、コミットはしない。", ""),
+            // build-hygiene
+            (true, "リリースビルドはしない。", "Never do release builds."),
+            (true, "`--release` を付けてビルドしない。", "Never run `cargo build --release`."),
+            (true, "リリースビルドで性能を測る。", ""),
+            // prose: forbidden symbols
+            (false, "`dangerouslySetInnerHTML` は使わない。", "Never use `dangerouslySetInnerHTML`."),
+            (false, "`JSON.parse` を呼ばない。", "Never call `JSON.parse`."),
+            (false, "ロックファイルは手で編集しないでください。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルを手で編集しちゃダメ。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルの手動編集は禁止。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルは編集するな。", "Never edit the lockfile."),
+            (false, "ロックファイルは手で編集しないように。", "Never hand-edit the lockfile."),
+            (false, "ロックファイルの編集は避ける。", "Avoid editing the lockfile."),
+            (false, "ロックファイルを編集しないほうがよい。", "Avoid editing the lockfile."),
+            (false, "ロックファイルは編集しませんでした。", ""),
+            (false, "ロックファイルを編集しないか確認する。", ""),
+            (false, "ロックファイルを編集しないでいい。", ""),
+            (false, "ロックファイル以外は編集しない。", "Never edit files other than the lockfile."),
+            (false, "マイグレーションファイルは書き換えてはいけない。", "Never rewrite migration files."),
+            (false, "一度適用したマイグレーションは変更禁止。", "Never change an applied migration."),
+            (false, "マイグレーションは編集できない。", ""),
+            (false, "main ブランチに強制プッシュしないこと。", "Never force-push to main."),
+            (false, "force push は避ける。", "Avoid force-pushing."),
+            (false, "force push はしないだろう。", ""),
+            (false, "`--no-verify` でフックを回避するのは禁止。", "Never bypass hooks with --no-verify."),
+            (false, "PR を出す前にテストを走らせる。", "Run the tests before opening a PR."),
+            (false, "テストを回してから完了を報告する。", "Run the tests before reporting completion."),
+            (false, "テストを実行しなければならない。", "Tests must be run."),
+            (false, "テストは実行しないでください。", ""),
+            (false, "テストは無効にしないこと。", "Never disable tests."),
+            (false, "落ちるテストをコメントアウトしてはいけない。", "Never comment out failing tests."),
+            (false, "テストを消さずに直す。", "Never delete tests; fix them."),
+            (false, "古いテストは消してもよい。", ""),
+            (false, "型エラーを握りつぶさない。", "Never suppress type errors."),
+            (false, "警告を抑制するのは禁止。", "Never suppress warnings."),
+            (false, "lint の警告を無視しても動く。", ""),
+            (false, "`.env` を書き換えるな。", "Never edit `.env`."),
+            (false, "`.env.local` はコミットしないこと。", "Never commit `.env.local`."),
+            (false, "`.env.example` は編集してよい。", ""),
+            (false, "`.env` は編集できない。", ""),
+            (true, "`cargo build --release` は使わない。", "Never run `cargo build --release`."),
+            (true, "リリースプロファイルでビルドしてはいけない。", "Never build with the release profile."),
+            (false, "`eval` は使わない。", ""),
+            (false, "`innerHTML` を使うのは禁止。", "Never use `innerHTML`."),
+            (false, "`JSON.parse` を使わず `safeParse` を使う。", "Never use `JSON.parse`; use `safeParse`."),
+            (false, "npm は使わないでください。", "Never use npm."),
+            (false, "yarn を使っちゃダメ。", "Never use yarn."),
+            (false, "pnpm に統一する。", "Use pnpm only."),
+            (false, "npm を使ってもよい。", ""),
+            // not the template's rule: another verb, an aside, an example, a fact
+            (false, "ロックファイルのコンフリクトは片側を取らない。", ""),
+            (false, "大きいファイル（ロックファイル・ビルドログ等）は内容をコンテキストに入れない。", ""),
+            (false, "ほかのロックファイル（`pnpm-lock.yaml` など）は足さない。", ""),
+            (false, "パッケージ管理: uv（推奨）または pip。", ""),
+            (false, "`Directory.Build.props`（ロックファイル・NuGetAudit）のセキュリティ設定を変更しない。", ""),
+            (false, "pre-commit の mermaid フックはスキップせずに失敗する。", ""),
+            // the template's rule in other forms: lists, asides, an omitted object, a restriction
+            (false, "npm/yarn は使用禁止です。必ず pnpm を使用してください。", "Never use npm or yarn. Always use pnpm."),
+            (false, "このプロジェクトでは **pnpm** を使う。", "Use pnpm in this project."),
+            (false, "依存追加は必ず `uv add` を使う（`pip install` は使わない）。", "Always use `uv add`; never use `pip install`."),
+            (false, "パッケージマネージャは pnpm だけ。", "Use pnpm only."),
+            (false, "秘密情報（`.env*`）をコミット・ログ出力しない。", "Never commit `.env` files."),
+            (false, "`.env` に定義し、コミット禁止。", "Never commit `.env`."),
+            (false, "トピックブランチ + PR 経由（force push も禁止）。", "Never force-push."),
+            (false, "テストは必ず通過させること。", "Tests must pass."),
+            (false, "テストパスは `tests/` に置く。", ""),
+            (false, "テスト実行時のログは `logs/` に出す。", ""),
+            (false, "force push・ブランチ削除・履歴の書き換え・秘密ファイルの読み取りはしない。", "Never force-push."),
+            (false, "テストは `crate::test_util::unique_temp_dir` を使い、実 `~/.zaivern` に触れない。", ""),
+            (false, "グローバル変数で使うもの（`wp.apiFetch` を import せずに使う等）は `@deps` に書く。", ""),
+            // obligations (〜なければならない) are not prohibitions
+            (false, "`pnpm test` を実行しなければならない。", "Always run `pnpm test`."),
+            (false, "pnpm を使わなければならない。", "Use pnpm."),
+            (true, "配布前はリリースビルドしなければならない。", ""),
+            (false, "リベース後は強制プッシュしなければならない。", ""),
+            (false, "テストを実行しないといけない。", "Tests must be run."),
+            (false, "テストを実行しないとダメ。", "Tests must be run."),
+            // a negation after the policy verb, and prohibitions right after the test verb
+            (false, "pnpm を使用しない理由を README に書く。", ""),
+            (false, "pnpm を使用しない場合は docker を使う。", ""),
+            (false, "本番環境でテストを実行してはいけない。", ""),
+            (false, "E2Eテストは実行するな。", ""),
+            (false, "重いテストを回すのは禁止。", ""),
+            // every verb of a list, and less common words and endings
+            (false, "設定を変更したり、ロックファイルを編集したりしない。", "Never edit the lockfile."),
+            (false, "不要コードを削除したり、テストをスキップしたりしない。", "Never skip tests."),
+            (false, "ロックファイルの上書き・手動作成は禁止。", "Never overwrite the lockfile."),
+            (false, "lint の警告を消さない。", "Never suppress lint warnings."),
+            (false, "APIキーのファイルはコミットしない。", "Never commit the API key files."),
+            (false, "npm を使わない方法を調べる。", ""),
+            (false, "ロックファイルを編集しない方法を書く。", ""),
+            (false, "`renderToString` を呼ばない。", "Never call `renderToString`."),
+            (false, "`.env` に書き込んではダメ。", "Never write to `.env`."),
+            (false, "`JSON.parse` を呼んではいけません。", "Never call `JSON.parse`."),
+            (false, "--force-with-lease=origin/mainを使い、--forceは使わない。", "Use --force-with-lease=origin/main; never use --force."),
+            // a prohibition worded as not allowing, or after こと
+            (false, "`--no-verify` 等でフックをスキップすることは認めません。", "Never skip hooks with --no-verify."),
+            (false, "フックをスキップすることは禁止。", "Never skip hooks."),
+            (false, "ロックファイルを手で編集することは許可しない。", "Never hand-edit the lockfile."),
+            (false, "`.env` をソース管理に含めないでください。", "Never commit `.env`."),
+            (false, "このテストを「冗長」として消さないこと。", "Never delete this test."),
+            (false, "ロックファイルの編集は許しません。", "Never edit the lockfile."),
+            (false, "ロックファイルの編集が禁止されている。", "Never edit the lockfile."),
+            (false, "ロックファイルを編集するのも禁止。", "Never edit the lockfile."),
+            (false, "テストを実行することを避ける。", ""),
+            (false, "テストを実行することは認めない。", ""),
+            (false, "`.env` の値はコミットメッセージに含めない。", ""),
+            (false, "`.env` の値をコードに含めない。", ""),
+            (false, "生の `.env` の値やペイロードを含めない。", ""),
+            (false, "ログに `.env` の内容を含めない。", ""),
+            (false, "ロックファイルの差分は変更とみなさない。", ""),
+            (false, "ロックファイルは更新と同時にコミットしない。", ""),
+            (true, "配布前はリリースビルドしなくてはならない。", ""),
+            (false, "`pnpm test` を実行しなくてはいけない。", "Always run `pnpm test`."),
+            (false, "pnpm を使わなくてはいけない。", "Use pnpm."),
+            (false, "pnpm を使用しないといけない。", "Use pnpm."),
+            (false, "pnpm を使用しないとダメ。", "Use pnpm."),
+            (false, "ロックファイルの更新や確認が終わったら、古いキャッシュを使わない。", ""),
+            (false, "`.env` の作成と検証が終わるまで、サーバーを起動しない。", ""),
+            (false, "テストの削除や修正を行った後は、キャッシュを残さない。", ""),
+            (false, "ロックファイルは手で編集しない（package-lock.json 等）。", "Never hand-edit the lockfile."),
+            (false, "`.env` をコミットしない（`.env.local` など）。", "Never commit `.env`."),
+            // Phrasings from issue #12 that v0.1.4 missed
+            (false, "`.env` はコミット・共有しない。", "Never commit `.env`."),
+            (false, "`.env` は Git リポジトリに含めないこと。", "Never commit `.env`."),
+            (false, "CI のフックを飛ばすことは認めない。", "Never skip hooks."),
+            (false, "`--no-verify` でフックを飛ばす → NG", "Never skip hooks with --no-verify."),
+            // Non-git hooks (Claude Code / agent hooks) and OS flock lockfiles must not trigger
+            (false, "フックが検出できない書き方であっても Claude は自分で実行しない（変数・スクリプトファイル・`python -c` 等による迂回も禁止）。", ""),
+            (false, "Never bypass Claude Code hooks with scripts.", ""),
+            (false, "Do not disable PreToolUse hooks.", ""),
+            (false, "Never bypass Claude Code hooks; Git commit hooks are handled separately.", ""),
+            (false, "Do not disable Cursor hooks.", ""),
+            (false, "Never bypass UserPromptSubmit hooks.", ""),
+            (false, "Codex のフックをスキップしない。", ""),
+            (false, "Webフックを無効化しない。", ""),
+            (false, "エージェントのフックを無効にしない。", ""),
+            (false, "Claude はフックをスキップしない。", "Claude must never skip hooks."),
+            (false, "CLAUDE.md に従い、フックをスキップしない。", "Follow CLAUDE.md and never skip hooks."),
+            (false, "`$TMPDIR/app.lock` を `flock` した側だけがソケットを扱う（ロックファイルは消さない）。", ""),
+            (false, "Never delete the flock lockfile in `$TMPDIR`.", ""),
+            (false, "Never delete the flock lockfile in `$TMPDIR`; package the binary.", ""),
+            (false, "Never delete PID files or lockfiles.", ""),
+            (false, "PID ファイルとロックファイルは削除しない。", ""),
+            (false, "`/var/lock/app.lock` のロックファイルは消さない。", ""),
+            // Review regression cases: listed PM bans, permissions, tests-fresh tails, .env values, clauses
+            (false, "pnpm も npm も使わない。", ""),
+            (false, "pnpm と npm は使わない。", ""),
+            (false, "pnpm/yarn は使わない。", ""),
+            (false, "npm を使っても構わない。", ""),
+            (false, "force push しても構わない。", ""),
+            (false, "force push しても差し支えない。", ""),
+            (false, "`--no-verify` は使ってもかまわない。", ""),
+            (true, "リリースビルドしても構わない。", ""),
+            (false, "テストを実行したら、結果を報告する。", ""),
+            (false, "テストを実行した結果を PR に貼る。", ""),
+            (false, "テストを実行するコマンドは Makefile にまとめる。", ""),
+            (false, "`.env` の値を README に書かない。", ""),
+            (false, "`.env` の値はコミットメッセージに書かない。", ""),
+            (false, "`.env` の内容をログに書き込まない。", ""),
+            (false, "`.env` の値を git に含めない。", ""),
+            (false, "ロックファイルは自動生成なので、中身を手で編集しない。", "Never hand-edit the lockfile."),
+            (false, "ロックファイル（pnpm が生成し、CI で検証する）は編集しない。", "Never hand-edit the lockfile."),
+            (false, "ロックファイル（自動生成。手編集不可）は編集しない。", "Never hand-edit the lockfile."),
+            (false, "設定ファイル（`.env` など）の編集は禁止。", "Never edit `.env`."),
+            (false, "`eslint-disable` を使う場合は、理由を省略しない。", ""),
+            (false, "`@ts-ignore` は使わない（どうしても必要な場合は相談する）。", "Do not add @ts-ignore comments."),
+            (false, "テストに `.only` は付けない（デバッグ時は別ブランチで）。", "Never add .only to tests."),
+            (false, "npm は使わない（必要な場合は相談する）。", "Never use npm."),
+            // Opus probe regression cases: PM positive policies, polite forms, prohibitions, idioms, backticked verbs
+            (false, "pnpm で統一する。", "Use pnpm."),
+            (false, "pnpm を採用する。", "Use pnpm."),
+            (false, "pnpm を常に使う。", "Always use pnpm."),
+            (false, "pnpm を必ず使う。", "Always use pnpm."),
+            (false, "pnpm を常に使用する。", "Always use pnpm."),
+            (false, "pnpm を使います。", "Use pnpm."),
+            (false, "pnpm で管理する。", "Use pnpm."),
+            (false, "pnpm のみ使用可。", "Use pnpm only."),
+            (false, "pnpm 以外は使用禁止。", "Use pnpm only."),
+            (false, "npm はダメ。", "Never use npm."),
+            (false, "npm は絶対ダメ。", "Never use npm."),
+            (false, "main ブランチに force push するのは絶対にダメ。", "Never force-push to main."),
+            (false, "ロックファイルを編集しないでほしい。", "Never hand-edit the lockfile."),
+            (false, "npm を使わないようお願いします。", "Never use npm."),
+            (false, "npm を使わないでください、と書いてある。", ""),
+            (false, "`.env` ファイルには手を加えない。", "Never edit `.env`."),
+            (false, "ロックファイルには手を加えない。", "Never hand-edit the lockfile."),
+            (false, "マイグレーションに手を入れない。", "Never edit a migration."),
+            (false, "テストを省略しない。", "Never skip tests."),
+            (false, "テストを `skip` しないでください。", "Never skip tests."),
+            (false, "テストが通ることを確認してから PR を出す。", "Make sure the tests pass before opening a PR."),
+            (false, "秘密は.envに書かない。", "Never write secrets to .env."),
+            (false, "APIキーは.envを編集しない。", "Never edit .env."),
+            (false, "秘密は.envの値をログに書かない。", ""),
+            (false, "開発中なら.envは編集しない。", ""),
+            (false, "変更後testを実行する。", "Run tests after changes."),
+            (false, "`JSON.parse` は絶対に使わない。", "Never use `JSON.parse`."),
+            (false, "`JSON.parse` は決して呼ばない。", "Never call `JSON.parse`."),
+            (false, "`docker system prune` は絶対に使わない。", "Never use `docker system prune`."),
+            (false, "`docker system prune` は絶対禁止。", "Never run `docker system prune`."),
+        ];
+        let ids = |text: &str, tc: &Toolchain| -> Vec<String> {
+            if text.is_empty() {
+                return Vec::new();
+            }
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+            propose(&sentences, tc).proposals.iter().map(|p| format!("{}:{:?}", p.rule.id, p.rule.kind)).collect()
+        };
+        let mut report = String::new();
+        for (is_rust, ja, en) in cases {
+            let tc = if *is_rust { rust.clone() } else { pnpm() };
+            let (got, want) = (ids(ja, &tc), ids(en, &tc));
+            if !en.is_empty() && want.is_empty() {
+                report.push_str(&format!("English proposes nothing: {en}\n"));
+            }
+            if got != want {
+                report.push_str(&format!("{ja} => {got:?}, want {want:?} ({en})\n"));
+            }
+        }
+        assert!(report.is_empty(), "\n{report}");
+
+        // Issue #12 yarn phrasings with no pre-detected package manager.
+        let no_pm = Toolchain {
+            package_manager: None,
+            lockfile: None,
+            test_command: None,
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        for text in [
+            "パッケージマネージャ: yarn（npm/pnpm は使わない）",
+            "この案件では **yarn** を使う。",
+            "パッケージマネージャは yarn だけ。",
+        ] {
+            assert_eq!(ids(text, &no_pm), ["yarn-only:Action"], "{text}");
+        }
+        assert!(ids("yarn を使いこなすには慣れが要る。", &no_pm).is_empty());
     }
 }
