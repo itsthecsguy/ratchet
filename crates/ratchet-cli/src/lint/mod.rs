@@ -2098,6 +2098,19 @@ mod tests {
             ".github/copilot-instructions.md",
             ".github/workflows/ci.yml",
             "README.md",
+            // A harness Ratchet has no name for: its skills, at the top
+            // and in a package, and nothing else of it.
+            ".pikiclaw/skills/add-benchmark/SKILL.md",
+            ".pikiclaw/skills/group/nested/SKILL.md",
+            ".pikiclaw/AGENTS.md",
+            ".pikiclaw/templates/x/SKILL.md",
+            ".pikiclaw/skills/add-benchmark/notes.md",
+            "packages/api/.kb/skills/query/SKILL.md",
+            "packages/api/.kb/workspace/SKILL.md",
+            // Not entered, whatever they hold.
+            ".git/skills/x/SKILL.md",
+            ".venv/skills/x/SKILL.md",
+            "node_modules/.pkg/skills/x/SKILL.md",
         ] {
             let p = dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -2113,8 +2126,11 @@ mod tests {
                 ".cursor/rules/style.mdc",
                 ".cursorrules",
                 ".github/copilot-instructions.md",
+                ".pikiclaw/skills/add-benchmark/SKILL.md",
+                ".pikiclaw/skills/group/nested/SKILL.md",
                 "CLAUDE.md",
                 "GEMINI.md",
+                "packages/api/.kb/skills/query/SKILL.md",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

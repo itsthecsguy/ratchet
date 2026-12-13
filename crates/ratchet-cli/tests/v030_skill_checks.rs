@@ -176,3 +176,40 @@ fn copies_and_skills_of_other_projects_are_not_duplicates() {
         assert_eq!(dir.found("W113", &["."]), []);
     }
 }
+
+/// The number of files `ratchet lint --json <args>` read, and its W109
+/// messages.
+fn linted(dir: &Dir, args: &[&str]) -> (u64, Vec<String>) {
+    let mut all = vec!["lint", "--json", "--all"];
+    all.extend(args);
+    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+        .args(&all)
+        .current_dir(&dir.path)
+        .env("RATCHET_STATE_DIR", dir.path.join("no-such-state"))
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    (json["summary"]["files"].as_u64().unwrap(), dir.found("W109", args).into_iter().map(|(m, _)| m).collect())
+}
+
+#[test]
+fn a_directory_is_walked_into_the_skills_of_a_harness_without_a_name() {
+    // `.pikiclaw/skills/` is where a harness Ratchet does not know keeps
+    // its skills. `ratchet lint` read them, and `ratchet lint .` did not.
+    let dir = Dir::repo("hidden-skills");
+    dir.write("AGENTS.md", "# Project\n\nBe kind.\n");
+    dir.skill(".pikiclaw/skills/add-benchmark/SKILL.md", "Add Benchmark", "", "Adds one.");
+    dir.skill(".claude/skills/release/SKILL.md", "release", "", "Tags.");
+    // Not skills: a tool's other files, and what a virtual environment holds.
+    dir.skill(".pikiclaw/templates/x/SKILL.md", "Template X", "", "A template.");
+    dir.skill(".venv/skills/y/SKILL.md", "Packaged Y", "", "A copy.");
+    let want = [".pikiclaw/skills/add-benchmark/SKILL.md:2:1: skill name `Add Benchmark` has characters other than lowercase letters, digits and hyphens".to_owned()];
+    let (files, names) = linted(&dir, &[]);
+    assert_eq!((files, names.as_slice()), (3, want.as_slice()));
+    let (files, names) = linted(&dir, &["."]);
+    assert_eq!((files, names.as_slice()), (3, want.as_slice()));
+    // What `.ratchet/ignore` lists is left out of both.
+    dir.write(".ratchet/ignore", ".pikiclaw\n");
+    assert_eq!(linted(&dir, &[]).0, 2);
+    assert_eq!(linted(&dir, &["."]).0, 2);
+}
