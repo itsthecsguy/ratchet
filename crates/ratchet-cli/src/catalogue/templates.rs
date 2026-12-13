@@ -630,7 +630,10 @@ impl<'a> Builder<'a> {
                 let neg_edit = neg_verb_then_target(t, &NEGATIVE, &EDIT_VERB, 4, |w| {
                     w.eq_ignore_ascii_case("migration") || w.eq_ignore_ascii_case("migrations")
                 }) || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT));
-                (neg_edit || APPEND_IMMUT.is_match(t.as_bytes())) && (has_dirs || DB_CTX.is_match(t.as_bytes()))
+                let append_immut = APPEND_IMMUT.find(t.as_bytes()).is_some_and(|m| {
+                    !ja::is_japanese(t) || (!ja::is_non_instruction(t) && !ja::has_preceding_conditional(&t[..m.start()]))
+                });
+                (neg_edit || append_immut) && (has_dirs || DB_CTX.is_match(t.as_bytes()))
             })
             .collect();
         let Some(&chosen) = hits.first() else { return };
@@ -785,7 +788,7 @@ impl<'a> Builder<'a> {
         if !self.any_eligible_contains(&[b"force", b"push -f", "強制".as_bytes(), "フォース".as_bytes()]) {
             return;
         }
-        static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force-with-lease(?:=[^\s\x80-\xff]+)?"));
+        static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r#"(?i)--force-with-lease(?:=[^\s\x80-\xff)"'`]+)?"#));
         static FORCE_KW: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i:\bforce[- ]?push|\bpush\w*\b.*(--force|\bforce\b)|--force\b|git\s+push\b[^\n`]*\s-f\b)|強制(?:的に)?\s*(?:プッシュ|push)|フォース\s*プッシュ")
         });
@@ -813,15 +816,40 @@ impl<'a> Builder<'a> {
         static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
         // 「main へ force push しない」「main ブランチに強制プッシュしない」.
         static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b`?\s*(?:ブランチ)?\s*(?:へ|に)")
+            compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b[`*_]*\s*(?:ブランチ)?\s*(?:へ|に|では)")
         });
         let named = hits.iter().find_map(|&i| {
             let text = self.sentences[i].text.as_bytes();
-            BRANCH_RE.captures(text).or_else(|| JA_BRANCH_RE.captures(text)).and_then(|c| {
-                std::str::from_utf8(&c[1])
-                    .ok()
-                    .map(|b| (i, b.to_ascii_lowercase()))
-            })
+            BRANCH_RE
+                .captures(text)
+                .and_then(|c| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
+                .or_else(|| {
+                    let cleaned = FORCE_LEASE_RE.replace_all(text, &b""[..]);
+                    let cleaned_str = String::from_utf8_lossy(&cleaned);
+                    JA_BRANCH_RE.captures_iter(cleaned_str.as_bytes()).find_map(|c| {
+                        let full = c.get(0)?;
+                        let rest = &cleaned_str[full.end()..];
+                        if cleaned_str[..full.end()].ends_with("では") && rest.starts_with('な') {
+                            return None;
+                        }
+                        let same_force = FORCE_KW.find_iter(cleaned_str.as_bytes()).any(|kw| {
+                            let (lo, hi) = if full.end() <= kw.start() {
+                                (full.end(), kw.start())
+                            } else if kw.end() <= full.start() {
+                                (kw.end(), full.start())
+                            } else {
+                                return true;
+                            };
+                            let between = &cleaned_str[lo..hi];
+                            ja::same_clause(&cleaned_str, lo, hi)
+                                && !between.contains("ので")
+                                && !between.contains("ため")
+                        });
+                        same_force
+                            .then(|| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
+                            .flatten()
+                    })
+                })
         });
         if let Some((chosen, branch)) = named {
             self.cover(&hits);
@@ -1415,6 +1443,9 @@ impl<'a> Builder<'a> {
                 let ja_pos = JA_POS_DOTENV.find_iter(bytes).any(|m| {
                     let rest = &t[m.end()..];
                     !["ない", "ず", "ません"].iter().any(|n| rest.starts_with(n))
+                        && !ja::prohibitions(t, true).iter().any(|&p| {
+                            p >= m.end() && ja::forbidden_head(t, p).len() <= m.end() && ja::same_clause(t, m.end(), p)
+                        })
                 });
                 let ja_repo = JA_REPO.is_match(bytes);
                 // Japanese: `.env` (or a secrets file) is the object, before the verb.
