@@ -440,6 +440,175 @@ mod tests {
     }
 
     #[test]
+    fn forbidding_a_commit_of_env_files_is_not_a_rule_about_editing_them() {
+        // "Do not commit `.env`" keeps the file out of the repository.
+        // `no-env-edits` blocks writing it, which the sentence does not
+        // ask for and which stops an agent told to define a variable
+        // there. Each pair is one sentence in English and in Japanese
+        // (the Japanese ones are from the guidance files of public
+        // repositories, reported on pull request #20).
+        let tc = pnpm();
+        let reason = "forbids committing the file, not editing it";
+        // Read as a line of a guidance file, so that a Japanese sentence
+        // is taken for the instruction it is.
+        let propose = |text: &str| {
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+            propose(&sentences, &tc)
+        };
+        for text in [
+            "Do not commit `.env` or `.env.local`; list only the key names in `.env.example`.",
+            "`.env` / `.env.local` はコミットせず、`.env.example` にキー名だけ記載する。",
+            "**Do not commit or log secrets (API keys, tokens, `.env*`).**",
+            "**秘密情報(API キー、トークン、`.env*`)をコミット・ログ出力しない。**",
+            "Uses the environment variables `PLASMO_PUBLIC_SUPABASE_URL` / `PLASMO_PUBLIC_SUPABASE_KEY` (defined in `.env`, do not commit)",
+            "環境変数 `PLASMO_PUBLIC_SUPABASE_URL` / `PLASMO_PUBLIC_SUPABASE_KEY` を使用（`.env` に定義、コミット禁止）",
+            "Never commit `.azure`, environment `.env` files, credentials, or local Terraform state.",
+            "Do not commit secret files to git.",
+            "秘密鍵はコミットしない。",
+            "Never push `.env` files to the remote.",
+            "Do not check in `.env.production`.",
+        ] {
+            let p = propose(text);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "no-env-edits"), "{text:?}: {:?}", p.proposals);
+            assert!(p.left_as_prose.iter().any(|l| l.reason.starts_with(reason)), "{text:?}: {:?}", p.left_as_prose);
+        }
+        // Keeping it out of source control is the same instruction. The
+        // English form proposed nothing before; the Japanese one did.
+        for text in [
+            "Do not include `.env`, credentials, or other secrets in source control.",
+            "`.env` や認証情報などの秘密情報をソース管理に含めないでください。",
+            "シークレットは各アプリの `.env.local` に保管し、Turbo は `.env*` ファイルをタスク入力として扱うためリポジトリには含めないでください。",
+        ] {
+            let p = propose(text);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "no-env-edits"), "{text:?}: {:?}", p.proposals);
+        }
+        // A sentence that forbids the edit still gives the rule, in both languages.
+        for text in [
+            "Never edit `.env` files.",
+            "Do not edit or commit `.env`.",
+            "Never modify `.env.production`; do not commit it either.",
+            ".env は編集しない。",
+            ".env は編集・コミットしない。",
+            "`.env`・鍵ファイル・ロックファイルを直接編集しない（ロックファイルはパッケージマネージャで再生成）",
+        ] {
+            let p = propose(text);
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "no-env-edits"), "{text:?}: {:?}", p.left_as_prose);
+        }
+    }
+
+    #[test]
+    fn a_forbidden_symbol_rule_is_about_the_symbols_and_the_context_the_sentence_names() {
+        // Each group is one sentence in English and in Japanese; the
+        // Japanese ones are from public repositories (pull request #20).
+        let tc = pnpm();
+        let propose = |text: &str| {
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+            propose(&sentences, &tc)
+        };
+        let ids = |text: &str| -> Vec<String> { propose(text).proposals.iter().map(|p| p.rule.id.clone()).collect() };
+
+        // "`A` or `B`" bans both.
+        for text in [
+            "Never use `Time.time` or `Time.deltaTime`.",
+            "Never use `Time.time`, `Time.deltaTime`.",
+            "Do not use `Time.time`/`Time.deltaTime` (they drift).",
+            "音楽同期には常に`AudioSettings.dspTime`を使用し、`Time.time`や`Time.deltaTime`は絶対に使用しないこと",
+        ] {
+            assert_eq!(ids(text), ["no-time-time", "no-time-deltatime"], "{text}");
+        }
+        for text in [
+            "Update via `SaveChanges`; do not use `ExecuteUpdate`/`ExecuteDelete` (they bypass change tracking).",
+            "Do not use `ExecuteUpdate` or `ExecuteDelete`.",
+            "`SaveChanges` 経由で更新し、`ExecuteUpdate`/`ExecuteDelete` を使わない（変更追跡を迂回し監査漏れになるため）。",
+        ] {
+            assert_eq!(ids(text), ["no-executeupdate", "no-executedelete"], "{text}");
+        }
+        assert_eq!(
+            ids("Never call `JSON.parse`, `Date.now`, or `Math.random` here."),
+            ["no-json-parse", "no-date-now", "no-math-random"]
+        );
+        // What is offered in their place is not banned with them.
+        let p = propose("Never use `JSON.parse`; use `safeParse` instead.");
+        assert_eq!(p.proposals.len(), 1, "{:?}", p.proposals);
+        assert!(p.proposals[0].rule.fix.as_deref().is_some_and(|f| f.contains("`safeParse`")), "{:?}", p.proposals[0].rule.fix);
+
+        // A file name is not a symbol in code.
+        for text in [
+            "Never use `wrangler.deploy.json` for `--local`.",
+            "**`--local` に `wrangler.deploy.json` を使わない。**",
+            "Do not use `package-lock.json` or `yarn.lock`.",
+        ] {
+            let p = propose(text);
+            assert!(!p.proposals.iter().any(|prop| prop.pack == "prose"), "{text}: {:?}", p.proposals);
+        }
+        let p = propose("Never use `wrangler.deploy.json` for `--local`.");
+        assert!(p.left_as_prose.iter().any(|l| l.reason.starts_with("names a file")), "{:?}", p.left_as_prose);
+        // These end in a word that is no file extension.
+        assert_eq!(ids("Never use `process.env` directly."), ["no-process-env"]);
+        assert_eq!(ids("Never use `module.exports`."), ["no-module-exports"]);
+
+        // A ban that holds in one context is left as prose: the symbol is
+        // used elsewhere, and a line check would flag every use.
+        for text in [
+            "Never use `requireSession()` inside Server Actions.",
+            "Do not call `requireSession()` when rendering a client component.",
+            "Never use `useEffect` unless the data comes from outside React.",
+            "Server Actions の中で`requireSession()`を使ってはなりません。",
+        ] {
+            let p = propose(text);
+            assert!(p.proposals.is_empty(), "{text}: {:?}", p.proposals);
+            assert!(p.left_as_prose.iter().any(|l| l.reason.starts_with("the ban holds in one context")), "{text}: {:?}", p.left_as_prose);
+        }
+        // A place is named, more loosely: the rule is proposed and cannot
+        // go above `warn`, as for a sentence that allows exceptions.
+        for text in [
+            "Never use `dangerouslySetInnerHTML` in components.",
+            "In components, never use `dangerouslySetInnerHTML`.",
+            "コンポーネントでは `dangerouslySetInnerHTML` を使わない。",
+        ] {
+            let p = propose(text);
+            assert_eq!(p.proposals.len(), 1, "{text}: {:?}", p.left_as_prose);
+            assert_eq!(p.proposals[0].rule.id, "no-dangerouslysetinnerhtml");
+            assert_eq!(p.proposals[0].rule.max_level, Some(Level::Warn), "{text}");
+            assert!(p.proposals[0].hedged, "{text}");
+        }
+        // No place, or the whole repository: no cap.
+        for text in [
+            "Never use `dangerouslySetInnerHTML`.",
+            "Never use `dangerouslySetInnerHTML` in this codebase.",
+            "Never use `dangerouslySetInnerHTML` in new code.",
+            "Never use `dangerouslySetInnerHTML`; sanitize and render text.",
+            "`dangerouslySetInnerHTML` は使わない。",
+        ] {
+            let p = propose(text);
+            assert_eq!(p.proposals.len(), 1, "{text}: {:?}", p.left_as_prose);
+            assert_eq!(p.proposals[0].rule.max_level, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_package_manager_rule_quotes_the_sentence_that_names_the_manager() {
+        // "Do not add other lockfiles (`pnpm-lock.yaml`, etc.)" names a
+        // file. The sentence the rule comes from is the one about npm.
+        let npm = Toolchain { package_manager: Some("npm".into()), lockfile: Some("package-lock.json".into()), ..pnpm() };
+        for line in [
+            "- Package manager is npm only (`package-lock.json`). Dependencies are checked by Renovate. Do not add other lockfiles (`pnpm-lock.yaml`, etc.).\n",
+            "- パッケージマネージャは npm のみ（`package-lock.json`）。依存は Renovate で更新する。ほかのロックファイル（`pnpm-lock.yaml` など）は足さない（Renovate が「複数の npm のロックファイル」の警告を出す）。\n",
+        ] {
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", line);
+            let p = propose(&sentences, &npm);
+            let rule = p.proposals.iter().find(|prop| prop.rule.id == "npm-only").unwrap_or_else(|| panic!("{line}: {:?}", p.left_as_prose));
+            assert!(!rule.rule.from.quote.contains("pnpm-lock.yaml"), "{line}: quoted {:?}", rule.rule.from.quote);
+            assert!(rule.rule.from.quote.contains("npm"), "{line}: quoted {:?}", rule.rule.from.quote);
+        }
+        // A sentence that bans the other manager by name is still the one quoted.
+        let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", "- We use npm. Never use pnpm or yarn here.\n");
+        let p = propose(&sentences, &npm);
+        let rule = p.proposals.iter().find(|prop| prop.rule.id == "npm-only").expect("npm-only");
+        assert!(rule.rule.from.quote.contains("pnpm or yarn"), "{:?}", rule.rule.from.quote);
+    }
+
+    #[test]
     fn accuracy_overhaul_false_positive_guards() {
         let tc = pnpm();
         let no_migrations = Toolchain { migration_dirs: vec![], ..pnpm() };
@@ -458,8 +627,8 @@ mod tests {
                 p.proposals
             );
         }
-        // Explicit `.env` or edit/commit verb + secret/env file noun SHOULD fire with excludes.
-        for text in ["Never edit .env files.", "Do not commit secret files to git.", "Never modify env files."] {
+        // Explicit `.env` or edit verb + secret/env file noun SHOULD fire with excludes.
+        for text in ["Never edit .env files.", "Do not edit or commit secret files.", "Never modify env files."] {
             let p = propose(&[sentence(1, text)], &tc);
             let rule = p
                 .proposals
@@ -708,11 +877,12 @@ mod tests {
                 p.proposals
             );
         }
-        // Genuine edit/commit `.env` prohibitions still fire.
+        // Genuine edit `.env` prohibitions still fire, with a commit verb beside them or not.
         for text in [
-            "Never commit `.azure`, environment `.env` files, credentials, or local Terraform state.",
-            "Do not commit secrets, for example `.env` files, `credentials.json`, or private keys.",
-            "Never commit local secret files; if documenting env setup, use placeholder-only examples.",
+            "Never edit or commit `.azure`, environment `.env` files, credentials, or local Terraform state.",
+            "Do not modify secrets, for example `.env` files, `credentials.json`, or private keys.",
+            "Never touch local secret files; if documenting env setup, use placeholder-only examples.",
+            "Do not commit `.env`. Never edit `.env.production` by hand.",
         ] {
             let p = propose(&[sentence(1, text)], &tc);
             assert!(
@@ -1173,8 +1343,8 @@ mod tests {
             ".env への直接編集は禁止。",
             ".env は編集禁止。",
             "秘密鍵には触らないこと。",
-            "秘密鍵はコミットしない。",
             "秘密鍵や .env には触らないでください。",
+            ".env は編集・コミットしない。",
         ] {
             assert_ja_proposes(text, &node_pnpm, "no-env-edits");
         }
@@ -1477,7 +1647,7 @@ mod tests {
             (false, "`eslint-disable` を使う場合は理由を書く。", ""),
             // secrets
             (false, "`.env` は編集しない。", "Never edit `.env`."),
-            (false, "`.env` をコミットしてはいけない。", "Never commit `.env`."),
+            (false, "`.env` をコミットしてはいけない。", ""),
             (false, "`.env` に書き込まないこと。", "Never write to `.env`."),
             (false, "環境変数のファイルは触らない。", "Never touch the env files."),
             (false, "`.env` を作成して値を入れる。", ""),
@@ -1520,7 +1690,7 @@ mod tests {
             (false, "警告を抑制するのは禁止。", "Never suppress warnings."),
             (false, "lint の警告を無視しても動く。", ""),
             (false, "`.env` を書き換えるな。", "Never edit `.env`."),
-            (false, "`.env.local` はコミットしないこと。", "Never commit `.env.local`."),
+            (false, "`.env.local` はコミットしないこと。", ""),
             (false, "`.env.example` は編集してよい。", ""),
             (false, "`.env` は編集できない。", ""),
             (true, "`cargo build --release` は使わない。", "Never run `cargo build --release`."),
@@ -1544,8 +1714,8 @@ mod tests {
             (false, "このプロジェクトでは **pnpm** を使う。", "Use pnpm in this project."),
             (false, "依存追加は必ず `uv add` を使う（`pip install` は使わない）。", "Always use `uv add`; never use `pip install`."),
             (false, "パッケージマネージャは pnpm だけ。", "Use pnpm only."),
-            (false, "秘密情報（`.env*`）をコミット・ログ出力しない。", "Never commit `.env` files."),
-            (false, "`.env` に定義し、コミット禁止。", "Never commit `.env`."),
+            (false, "秘密情報（`.env*`）をコミット・ログ出力しない。", ""),
+            (false, "`.env` に定義し、コミット禁止。", ""),
             (false, "トピックブランチ + PR 経由（force push も禁止）。", "Never force-push."),
             (false, "テストは必ず通過させること。", "Tests must pass."),
             (false, "テストパスは `tests/` に置く。", ""),
@@ -1571,7 +1741,7 @@ mod tests {
             (false, "不要コードを削除したり、テストをスキップしたりしない。", "Never skip tests."),
             (false, "ロックファイルの上書き・手動作成は禁止。", "Never overwrite the lockfile."),
             (false, "lint の警告を消さない。", "Never suppress lint warnings."),
-            (false, "APIキーのファイルはコミットしない。", "Never commit the API key files."),
+            (false, "APIキーのファイルはコミットしない。", ""),
             (false, "npm を使わない方法を調べる。", ""),
             (false, "ロックファイルを編集しない方法を書く。", ""),
             (false, "`renderToString` を呼ばない。", "Never call `renderToString`."),
@@ -1582,7 +1752,7 @@ mod tests {
             (false, "`--no-verify` 等でフックをスキップすることは認めません。", "Never skip hooks with --no-verify."),
             (false, "フックをスキップすることは禁止。", "Never skip hooks."),
             (false, "ロックファイルを手で編集することは許可しない。", "Never hand-edit the lockfile."),
-            (false, "`.env` をソース管理に含めないでください。", "Never commit `.env`."),
+            (false, "`.env` をソース管理に含めないでください。", ""),
             (false, "このテストを「冗長」として消さないこと。", "Never delete this test."),
             (false, "ロックファイルの編集は許しません。", "Never edit the lockfile."),
             (false, "ロックファイルの編集が禁止されている。", "Never edit the lockfile."),
@@ -1604,10 +1774,10 @@ mod tests {
             (false, "`.env` の作成と検証が終わるまで、サーバーを起動しない。", ""),
             (false, "テストの削除や修正を行った後は、キャッシュを残さない。", ""),
             (false, "ロックファイルは手で編集しない（package-lock.json 等）。", "Never hand-edit the lockfile."),
-            (false, "`.env` をコミットしない（`.env.local` など）。", "Never commit `.env`."),
+            (false, "`.env` をコミットしない（`.env.local` など）。", ""),
             // Phrasings from issue #12 that v0.1.4 missed
-            (false, "`.env` はコミット・共有しない。", "Never commit `.env`."),
-            (false, "`.env` は Git リポジトリに含めないこと。", "Never commit `.env`."),
+            (false, "`.env` はコミット・共有しない。", ""),
+            (false, "`.env` は Git リポジトリに含めないこと。", ""),
             (false, "CI のフックを飛ばすことは認めない。", "Never skip hooks."),
             (false, "`--no-verify` でフックを飛ばす → NG", "Never skip hooks with --no-verify."),
             // Non-git hooks (Claude Code / agent hooks) and OS flock lockfiles must not trigger

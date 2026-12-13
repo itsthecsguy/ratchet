@@ -92,13 +92,17 @@ static JA_EDIT: LazyLock<Vec<String>> = LazyLock::new(|| {
         "直す:5", "消す:5", "手を加える:1", "手を入れる:1",
     ])
 });
-// As English `secrets`: writing, not deleting or reading.
+// As English `secrets`: writing, not deleting or reading, and not
+// committing either (`JA_COMMIT`).
 static JA_WRITE: LazyLock<Vec<String>> = LazyLock::new(|| {
     ja::verb_stems(&[
         "編集", "変更", "修正", "更新", "上書き", "改変", "書き換える:1", "変える:1", "いじる:5", "触る:5", "触れる:1", "直す:5",
-        "手を加える:1", "手を入れる:1", "書き込む:5", "書く:5", "作成", "作る:5", "コミット", "commit", "ステージ", "追加", "add",
+        "手を加える:1", "手を入れる:1", "書き込む:5", "書く:5", "作成", "作る:5", "追加", "add",
     ])
 });
+// 「`.env` はコミットしない」: the file stays out of the repository. That
+// says nothing about editing it.
+static JA_COMMIT: LazyLock<Vec<String>> = LazyLock::new(|| ja::verb_stems(&["コミット", "commit", "ステージ", "プッシュ", "push"]));
 // 「`.env` をリポジトリに含めない」, not 「`.env` の値をログに含めない」.
 static JA_INCLUDE: LazyLock<Vec<String>> = LazyLock::new(|| ja::verb_stems(&["含める:1"]));
 static JA_REPO: LazyLock<BytesRegex> =
@@ -1364,10 +1368,16 @@ impl<'a> Builder<'a> {
             return;
         }
         static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|[^\w.])\.env(\.[a-z0-9_.-]+)?\b"));
-        // Negative polarity must precede an edit/write/commit verb in the same clause:
+        // Negative polarity must precede an edit/write verb in the same clause:
         // "Never read `.env`" or "never include raw `.env` values" are NOT write rules.
         static NEG_EDIT: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow)\b[^.;]*\b(?:edit|modif|touch|writ|commit|chang|alter|overwrit|creat|updat|stage)\w*\b")
+            compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow)\b[^.;]*\b(?:edit|modif|touch|writ|chang|alter|overwrit|creat|updat)\w*\b")
+        });
+        // "Never commit `.env`" keeps the file out of the repository. The
+        // agent may still have to write it ("defined in `.env`, do not
+        // commit"), so this is not a rule about writes.
+        static NEG_COMMIT: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow)\b[^.;]*\b(?:commit|stag(?:e|ed|es|ing)|check(?:ed|ing)?[ -]in|push(?:ed|es|ing)?)\b")
         });
         // Sentences that positively tell the agent to create or use `.env` (e.g.
         // "Create a `.env` file (never commit)") conflict with blocking writes to `.env`.
@@ -1386,6 +1396,15 @@ impl<'a> Builder<'a> {
         static JA_DOTENV_VALUE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"^[`*_]*\s*の\s*(?:値|内容|中身|変数|キー)")
         });
+        let names_secret_file = |bytes: &[u8]| {
+            let has_real_dotenv = DOT_ENV.captures_iter(bytes).any(|c| {
+                let suffix =
+                    c.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
+                !matches!(suffix.as_deref(), Some(".example" | ".sample" | ".template"))
+            });
+            has_real_dotenv || SECRET_FILE.is_match(bytes)
+        };
+        let mut commit_only: Vec<usize> = Vec::new();
         let hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
                 if !self.eligible(i) {
@@ -1398,32 +1417,40 @@ impl<'a> Builder<'a> {
                     !["ない", "ず", "ません"].iter().any(|n| rest.starts_with(n))
                 });
                 let ja_repo = JA_REPO.is_match(bytes);
-                let ja_dotenv_write = !ja::is_non_instruction(t)
-                    && DOT_ENV.find_iter(bytes).any(|m| {
-                        let start = m.start() + usize::from(bytes[m.start()] != b'.');
-                        !ja::has_preceding_conditional(&t[..start])
-                            && !JA_DOTENV_VALUE.is_match(&bytes[m.end()..])
-                            && (ja_forbids_after(t, m.end(), Some(&JA_WRITE))
-                                || (ja_repo && ja_forbids_after(t, m.end(), Some(&JA_INCLUDE))))
-                    });
                 // Japanese: `.env` (or a secrets file) is the object, before the verb.
+                let ja_dotenv = |verbs: &[String]| {
+                    !ja::is_non_instruction(t)
+                        && DOT_ENV.find_iter(bytes).any(|m| {
+                            let start = m.start() + usize::from(bytes[m.start()] != b'.');
+                            !ja::has_preceding_conditional(&t[..start])
+                                && !JA_DOTENV_VALUE.is_match(&bytes[m.end()..])
+                                && ja_forbids_after(t, m.end(), Some(verbs))
+                        })
+                };
                 let neg_edit = NEG_EDIT.is_match(bytes)
-                    || ja_dotenv_write
-                    || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_WRITE))
-                    || (ja_repo && ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_INCLUDE)));
-                if !neg_edit || POS_USE_DOTENV.is_match(bytes) || ja_pos {
+                    || ja_dotenv(&JA_WRITE)
+                    || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_WRITE));
+                if !neg_edit {
+                    // 「`.env` はコミットしない」「`.env` をリポジトリに含めない」
+                    let neg_commit = NEG_COMMIT.is_match(bytes)
+                        || ja_dotenv(&JA_COMMIT)
+                        || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_COMMIT))
+                        || (ja_repo && (ja_dotenv(&JA_INCLUDE) || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_INCLUDE))));
+                    if neg_commit && names_secret_file(bytes) {
+                        commit_only.push(i);
+                    }
                     return false;
                 }
-                let has_real_dotenv = DOT_ENV.captures_iter(bytes).any(|c| {
-                    let suffix = c
-                        .get(1)
-                        .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
-                        .map(|s| s.to_ascii_lowercase());
-                    !matches!(suffix.as_deref(), Some(".example" | ".sample" | ".template"))
-                });
-                has_real_dotenv || SECRET_FILE.is_match(bytes)
+                if POS_USE_DOTENV.is_match(bytes) || ja_pos {
+                    return false;
+                }
+                names_secret_file(bytes)
             })
             .collect();
+        self.defer(
+            &commit_only,
+            "forbids committing the file, not editing it: a rule that blocks writes to `.env` would stop the agent from creating it; keep it out of the repository with `.gitignore`",
+        );
         let Some(&chosen) = hits.first() else { return };
         self.cover(&hits);
         self.push(
@@ -1802,6 +1829,40 @@ impl<'a> Builder<'a> {
         });
         // 「`JSON.parse` は使わない」「`eval` を呼ばない」: the verb right after the quote.
         static JA_SYM: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\s]+)`\s*(?:は|を|も)?\s*(?:(?:絶対に|絶対|決して|一切)\s*)?"));
+        // The other symbols of the same ban: "`A` or `B`", "`A`, `B` and `C`",
+        // "`A`/`B`", 「`A` や `B`」. In English they follow the first one, in
+        // Japanese they stand before the one next to the verb.
+        const JOIN: &str = r"(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+|\s*(?:/|&|、|・|や|と|または|および|もしくは)\s*)";
+        static MORE_AFTER: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!(r"^{JOIN}`([^`\s]+)`")));
+        static MORE_BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!(r"`([^`\s]+)`{JOIN}$")));
+        // A name that ends like a file's (`wrangler.deploy.json`) is a file.
+        // `process.env` and `module.exports` are not.
+        const FILE_EXTENSIONS: &[&str] = &[
+            "json", "jsonc", "json5", "yaml", "yml", "toml", "lock", "md", "mdx", "txt", "xml", "html", "css", "scss", "csv",
+            "ini", "cfg", "conf", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "py", "rb", "rs", "go", "java", "kt",
+            "swift", "php", "cs", "sh", "bash", "zsh", "ps1", "sql", "tf", "tfvars", "proto", "graphql", "gradle", "plist",
+            "png", "jpg", "svg", "log", "pem",
+        ];
+        // A ban that holds in one context only: "never use `X` inside Server
+        // Actions". A line check sees every use of `X`, the allowed ones too.
+        static STRONG_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:inside|within|outside(?:\s+of)?|when|while|during|unless|except|if|until)\b")
+        });
+        static WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])")
+        });
+        static NO_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|across)\s+(?:(?:this|the|our|any|all|new)\s+)?(?:repo(?:sitory)?|codebase|project|code|source|files?|places?|cases?)\b|^[\s)*_]*(?:for|under)\s+any\b")
+        });
+        static LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
+        });
+        // 「Server Actions の中で `X` を使わない」「〜の場合は」
+        static JA_STRONG_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?:の中|内|以外|の場合|のとき|の時|の際)(?:で|では|には|は|に)?(?:、|,)?\s*$")
+        });
+        // 「コンポーネントでは `X` を使わない」「音楽同期には〜」
+        static JA_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?:では|には|においては?)(?:、|,)?\s*"));
         let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
@@ -1821,87 +1882,151 @@ impl<'a> Builder<'a> {
                 })
             });
             let Some(caps) = caps else { continue };
-            let after_match = caps.get(0).map(|m| m.end()).unwrap_or(text.len());
-            let Ok(raw) = std::str::from_utf8(&caps[1]) else { continue };
-            let raw = raw.trim();
-            if !SYM_RE.is_match(raw.as_bytes()) {
-                continue;
+            let english = caps.get(0).is_some_and(|m| text.as_bytes()[m.start()] != b'`');
+            let Some(first) = caps.get(1) else { continue };
+            // Every symbol the ban names, in the order they are written.
+            let mut raws: Vec<String> = Vec::new();
+            let mut list_start = first.start().saturating_sub(1);
+            while let Some(more) = MORE_BEFORE.captures(&text.as_bytes()[..list_start]) {
+                let Some(m) = more.get(0) else { break };
+                raws.insert(0, String::from_utf8_lossy(&more[1]).trim().to_owned());
+                list_start = m.start();
+                if raws.len() >= 8 {
+                    break;
+                }
             }
-            let has_call = raw.ends_with("()");
-            let base = raw.strip_suffix("()").unwrap_or(raw);
-            if AGENT_TOOL_NAMES.contains(&base) {
-                continue;
+            raws.push(String::from_utf8_lossy(first.as_bytes()).trim().to_owned());
+            let mut list_end = first.end() + 1;
+            while let Some(more) = MORE_AFTER.captures(&text.as_bytes()[list_end.min(text.len())..]) {
+                let Some(m) = more.get(0) else { break };
+                raws.push(String::from_utf8_lossy(&more[1]).trim().to_owned());
+                list_end += m.end();
+                if raws.len() >= 8 {
+                    break;
+                }
             }
-            // Require a distinctive code symbol even when `()` is present:
-            // qualified (`JSON.parse`, `Date.now`, `std::mem::transmute`) OR
-            // length >= 8 camelCase/PascalCase (`innerHTML`, `dangerouslySetInnerHTML`).
-            // Stops generic calls (`check()`, `print()`, `login()`) and snake_case MCP
-            // tool names (`ask_user`, `create_goal`) from becoming noisy regexes.
-            let is_qualified = base
-                .split_once('.')
-                .or_else(|| base.split_once("::"))
-                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
-            let is_camel_long = base.len() >= 8
-                && !base.contains('_')
-                && base.chars().any(|c| c.is_ascii_lowercase())
-                && base.chars().any(|c| c.is_ascii_uppercase());
-            if !(is_qualified || is_camel_long) {
-                continue;
-            }
-            let escaped = regex::escape(base);
-            let pattern = if has_call {
-                format!(r"\b{escaped}\(")
+            let after_match = if english { list_end.min(text.len()) } else { caps.get(0).map_or(text.len(), |m| m.end()) };
+            // Where the ban holds, as far as the sentence says.
+            let before = &text.as_bytes()[..list_start];
+            let after = &text.as_bytes()[list_end.min(text.len())..];
+            let strong_scope = (english && STRONG_SCOPE.is_match(after)) || (!english && JA_STRONG_SCOPE.is_match(before));
+            let weak_scope = if english {
+                (WEAK_SCOPE.is_match(after) && !NO_SCOPE.is_match(after))
+                    || (LEADING_SCOPE.is_match(before) && !NO_SCOPE.is_match(before))
             } else {
-                format!(r"\b{escaped}\b")
+                JA_WEAK_SCOPE.is_match(before)
             };
-            if !seen_patterns.insert(pattern.clone()) {
+            let mut proposed = false;
+            for raw in &raws {
+                let raw = raw.as_str();
+                if !SYM_RE.is_match(raw.as_bytes()) {
+                    continue;
+                }
+                let has_call = raw.ends_with("()");
+                let base = raw.strip_suffix("()").unwrap_or(raw);
+                if AGENT_TOOL_NAMES.contains(&base) {
+                    continue;
+                }
+                // Require a distinctive code symbol even when `()` is present:
+                // qualified (`JSON.parse`, `Date.now`, `std::mem::transmute`) OR
+                // length >= 8 camelCase/PascalCase (`innerHTML`, `dangerouslySetInnerHTML`).
+                // Stops generic calls (`check()`, `print()`, `login()`) and snake_case MCP
+                // tool names (`ask_user`, `create_goal`) from becoming noisy regexes.
+                let is_qualified = base
+                    .split_once('.')
+                    .or_else(|| base.split_once("::"))
+                    .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty());
+                let is_camel_long = base.len() >= 8
+                    && !base.contains('_')
+                    && base.chars().any(|c| c.is_ascii_lowercase())
+                    && base.chars().any(|c| c.is_ascii_uppercase());
+                if !(is_qualified || is_camel_long) {
+                    continue;
+                }
+                let is_file = !has_call
+                    && !base.contains("::")
+                    && base.rsplit_once('.').is_some_and(|(_, ext)| FILE_EXTENSIONS.contains(&ext));
+                if is_file {
+                    // Said in place of what an earlier template made of the quote.
+                    self.reasons.insert(
+                        i,
+                        "names a file, not a symbol in code: a line check for the name would not check how the file is used".to_string(),
+                    );
+                    continue;
+                }
+                if strong_scope {
+                    self.reasons.insert(
+                        i,
+                        "the ban holds in one context only (\"inside ...\", \"when ...\"): a line check would flag every use of the symbol, the allowed ones too".to_string(),
+                    );
+                    continue;
+                }
+                let escaped = regex::escape(base);
+                let pattern = if has_call {
+                    format!(r"\b{escaped}\(")
+                } else {
+                    format!(r"\b{escaped}\b")
+                };
+                if !seen_patterns.insert(pattern.clone()) {
+                    proposed = true;
+                    continue;
+                }
+                let slug: String = base
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                let mut id = format!("no-{slug}");
+                id.truncate(40);
+                let id = id.trim_end_matches('-').to_string();
+                let invalid_line = if has_call {
+                    format!("const result = {base}();")
+                } else {
+                    format!("const result = {base}(input);")
+                };
+                let sym_alt = ALT_SYM
+                    .captures(&text.as_bytes()[after_match..])
+                    .and_then(|c| c.get(1).or_else(|| c.get(2)))
+                    .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|alt| !alt.is_empty() && !raws.iter().any(|r| r == alt));
+                let fix = match sym_alt {
+                    Some(alt) => format!("Replace `{raw}` at {{{{file}}}}:{{{{line}}}} with `{alt}`."),
+                    None => format!(
+                        "Remove `{raw}` at {{{{file}}}}:{{{{line}}}} and use the approved helper from {}.",
+                        self.sentences[i].source
+                    ),
+                };
+                proposed = true;
+                self.push(
+                    "prose",
+                    &id,
+                    Kind::Artifact,
+                    i,
+                    Scope { paths: source_globs(self.tc.language), exclude: strs(PROD_CODE_EXCLUDES) },
+                    format!("{{{{file}}}}:{{{{line}}}} uses `{raw}`, which this repo's guidance forbids."),
+                    Some(fix),
+                    RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern })),
+                    Fixtures::Snippets {
+                        invalid: vec![invalid_line],
+                        valid: vec!["const result = safeHelper(input);".to_string()],
+                    },
+                );
+                // "never use `X` in components": the sentence allows the
+                // symbol elsewhere, so the rule stays below `enforce`.
+                if weak_scope {
+                    if let Some(last) = self.out.last_mut() {
+                        last.hedged = true;
+                        last.rule.max_level = Some(Level::Warn);
+                    }
+                }
+            }
+            if proposed {
                 self.cover(&[i]);
-                continue;
             }
-            let slug: String = base
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-                .collect::<String>()
-                .split('-')
-                .filter(|p| !p.is_empty())
-                .collect::<Vec<_>>()
-                .join("-");
-            let mut id = format!("no-{slug}");
-            id.truncate(40);
-            let id = id.trim_end_matches('-').to_string();
-            let invalid_line = if has_call {
-                format!("const result = {base}();")
-            } else {
-                format!("const result = {base}(input);")
-            };
-            let sym_alt = ALT_SYM
-                .captures(&text.as_bytes()[after_match..])
-                .and_then(|c| c.get(1).or_else(|| c.get(2)))
-                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|alt| !alt.is_empty() && alt != raw);
-            let fix = match sym_alt {
-                Some(alt) => format!("Replace `{raw}` at {{{{file}}}}:{{{{line}}}} with `{alt}`."),
-                None => format!(
-                    "Remove `{raw}` at {{{{file}}}}:{{{{line}}}} and use the approved helper from {}.",
-                    self.sentences[i].source
-                ),
-            };
-            self.cover(&[i]);
-            self.push(
-                "prose",
-                &id,
-                Kind::Artifact,
-                i,
-                Scope { paths: source_globs(self.tc.language), exclude: strs(PROD_CODE_EXCLUDES) },
-                format!("{{{{file}}}}:{{{{line}}}} uses `{raw}`, which this repo's guidance forbids."),
-                Some(fix),
-                RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern })),
-                Fixtures::Snippets {
-                    invalid: vec![invalid_line],
-                    valid: vec!["const result = safeHelper(input);".to_string()],
-                },
-            );
         }
     }
 }

@@ -37,9 +37,17 @@ const REGISTRY_SUBCOMMANDS: &[&str] = &[
 
 /// True when `text` names one of the managers `banned_re` matches as a
 /// program in its own right: at least one mention is not followed by a
-/// registry or account subcommand.
+/// registry or account subcommand, and is not a part of a file's name
+/// (`pnpm-lock.yaml`, `yarn.lock`, `node_modules/.pnpm`).
 pub(super) fn names_manager_itself(text: &str, banned_re: &BytesRegex) -> bool {
-    banned_re.find_iter(text.as_bytes()).any(|m| {
+    let bytes = text.as_bytes();
+    banned_re.find_iter(bytes).any(|m| {
+        let joined_after = matches!(bytes.get(m.end()), Some(b'-' | b'.' | b'/' | b'_'))
+            && bytes.get(m.end() + 1).is_some_and(u8::is_ascii_alphanumeric);
+        let joined_before = m.start() > 0 && matches!(bytes[m.start() - 1], b'-' | b'.' | b'/' | b'_' | b'@');
+        if joined_after || joined_before {
+            return false;
+        }
         let next: String = text[m.end()..]
             .trim_start_matches([' ', '\t'])
             .chars()
