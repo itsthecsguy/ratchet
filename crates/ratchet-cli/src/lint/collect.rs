@@ -68,6 +68,37 @@ fn is_guidance_file(dir_rel: &str, name: &str) -> bool {
     skills::classify_guidance(&rel).is_some()
 }
 
+/// A hidden directory that is none of `WALK_HIDDEN_OK` is some tool's own
+/// (`.pikiclaw`, `.kb`), and only the `skills` directory directly in it is
+/// walked: `.<name>/skills/**/SKILL.md` is where a harness Ratchet has no
+/// name for keeps its skills, and where `skills::discover` reads them at
+/// the root of a repository. Nothing else in such a directory is guidance.
+const HIDDEN_SKILLS_DIR: &str = "skills";
+
+/// `.git` holds no guidance. Before unknown hidden directories were
+/// looked into it was left out as one of them.
+const GIT_DIR: &str = ".git";
+
+/// How the walk treats a directory named `name`.
+enum Enter {
+    /// Not entered.
+    No,
+    /// Entered and walked.
+    Yes,
+    /// A hidden directory of an unknown tool: only its `skills` directory.
+    SkillsOnly,
+}
+
+fn enter(name: &str) -> Enter {
+    if name == GIT_DIR || WALK_GUIDANCE_SKIP_DIRS.contains(&name) {
+        Enter::No
+    } else if !name.starts_with('.') || WALK_HIDDEN_OK.contains(&name) {
+        Enter::Yes
+    } else {
+        Enter::SkillsOnly
+    }
+}
+
 /// Build/cache directories never entered when walking a directory for guidance files.
 const WALK_GUIDANCE_SKIP_DIRS: [&str; 15] = [
     "node_modules",
@@ -102,10 +133,20 @@ fn scan_guidance_level(path: &Path, rel: &str, depth: usize, out: &mut Vec<Strin
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
-            let hidden = name.starts_with('.') && !WALK_HIDDEN_OK.contains(&name.as_str());
-            if !hidden && !WALK_GUIDANCE_SKIP_DIRS.contains(&name.as_str()) && depth < WALK_GUIDANCE_MAX_DEPTH {
-                let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-                subdirs.push((entry.path(), child));
+            if depth >= WALK_GUIDANCE_MAX_DEPTH {
+                continue;
+            }
+            let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            match enter(&name) {
+                Enter::No => {}
+                Enter::Yes => subdirs.push((entry.path(), child)),
+                Enter::SkillsOnly => {
+                    // Not a link: `symlink_metadata`, as `file_type` above.
+                    let skills = entry.path().join(HIDDEN_SKILLS_DIR);
+                    if std::fs::symlink_metadata(&skills).is_ok_and(|meta| meta.is_dir()) {
+                        subdirs.push((skills, format!("{child}/{HIDDEN_SKILLS_DIR}")));
+                    }
+                }
             }
         } else if kind.is_file() && is_guidance_file(rel, &name) {
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
@@ -122,14 +163,16 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &m
     let Ok(entries) = std::fs::read_dir(&*path) else { return };
     let descend = depth < WALK_GUIDANCE_MAX_DEPTH;
     let mut subdirs: Vec<String> = Vec::new();
+    let mut skills_only: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
             if descend {
-                let hidden = name.starts_with('.') && !WALK_HIDDEN_OK.contains(&name.as_str());
-                if !hidden && !WALK_GUIDANCE_SKIP_DIRS.contains(&name.as_str()) {
-                    subdirs.push(name);
+                match enter(&name) {
+                    Enter::No => {}
+                    Enter::Yes => subdirs.push(name),
+                    Enter::SkillsOnly => skills_only.push(name),
                 }
             }
         } else if kind.is_file() && is_guidance_file(rel, &name) {
@@ -146,6 +189,23 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &m
         rel.push_str(&name);
         walk_guidance_dfs(path, rel, depth + 1, out);
         rel.truncate(prev_len);
+        path.pop();
+    }
+    for name in skills_only {
+        path.push(&name);
+        path.push(HIDDEN_SKILLS_DIR);
+        if std::fs::symlink_metadata(&*path).is_ok_and(|meta| meta.is_dir()) {
+            let prev_len = rel.len();
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str(&name);
+            rel.push('/');
+            rel.push_str(HIDDEN_SKILLS_DIR);
+            walk_guidance_dfs(path, rel, depth + 2, out);
+            rel.truncate(prev_len);
+        }
+        path.pop();
         path.pop();
     }
 }
@@ -283,9 +343,10 @@ fn repo_ignore(root: &Path, say: bool) -> skills::Ignore {
 ///   files found from the current directory with the same rules.
 /// - A file: that file, whatever its name.
 /// - A directory: every file named like a guidance file under it
-///   (`ROOT_FILES` names and `SKILL.md`), recursively, sorted; hidden
-///   directories other than `.claude` and `.agents`, `node_modules` and
-///   `target` are not entered.
+///   (`ROOT_FILES` names and `SKILL.md`), recursively, sorted. The hidden
+///   directories of the harnesses are entered (`WALK_HIDDEN_OK`); of any
+///   other hidden directory only `skills/` is (`.pikiclaw/skills/`), as in
+///   discovery; `.git`, `.venv`, `node_modules` and `target` never are.
 ///
 /// With no paths, a repository whose scanned locations hold nothing (its
 /// only guidance is a `SKILL.md` at the top, say) is walked from its root

@@ -804,13 +804,17 @@ fn a_read_rule_covers_the_ordinary_ways_a_shell_reads_a_file() {
 #[test]
 fn what_a_read_rule_does_not_follow_is_pinned() {
     // Documented limits. The hook reads the text of the line: it does not
-    // run the shell's expansions or follow an earlier `cd`. If one of these
-    // starts being denied, update docs/GUIDE.md with it.
+    // run the shell's expansions. If one of these starts being denied,
+    // update docs/GUIDE.md with it.
     let repo = read_repo("shell-read-limits", READ_ONLY);
+    // An earlier `cd` was one of them until 0.3.0.
+    for command in ["cd src && cat ../.env", "cd src; cat ../.env", "(cd src && cat ../.env)", "cd src && cd .. && cat .env"] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` reads .env: {out:?}");
+    }
     for command in [
         "cat .e*",
         "cat {.env,README.md}",
-        "cd src && cat ../.env",
         "python3 -c \"print(open('.env').read())\"",
         "echo .env | xargs cat",
         "grep -r SECRET .",
@@ -829,9 +833,9 @@ fn what_a_read_rule_does_not_follow_is_pinned() {
 
 #[test]
 fn shell_write_targets_are_judged_as_before() {
-    // This change does not touch how a shell write is judged: the path as
-    // written, resolved through symlinks, from the directory the line
-    // starts in.
+    // A shell write is judged by the path as written, resolved through
+    // symlinks, from the directory the line starts in, or from the one an
+    // earlier `cd` on the line moved to (since 0.3.0).
     let repo = Repo::new(
         "write-parity",
         "# Rules\n\n## no-secret-edits\nNever edit secrets.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: secrets/**\nok: src/app.ts\nbad: secrets/key\n```\n",
@@ -854,10 +858,221 @@ fn shell_write_targets_are_judged_as_before() {
         let out = repo.bash(command);
         assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
     }
-    for command in ["echo x > src/new.ts", "[[ a > secrets/key ]] && echo hi", "cd secrets && echo x > key"] {
+    for command in ["echo x > src/new.ts", "[[ a > secrets/key ]] && echo hi", "cd src && echo x > key"] {
         let out = repo.bash(command);
         assert!(out.is_allow(), "`{command}`: {out:?}");
     }
+    let out = repo.bash("cd secrets && echo x > key");
+    assert!(out.is_deny(), "{out:?}");
+}
+
+const NO_MIGRATION_EDITS: &str = "# Rules\n\n## no-migration-edits\nNever edit applied migrations.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/app.ts\nbad: migrations/001.sql\n```\n\n## no-skill-edits\nSkills are edited by people.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: \"**/SKILL.md\"\nok: src/app.ts\nbad: skills/a/SKILL.md\n```\n";
+
+fn migrations_repo(name: &str, guidance: &str) -> Repo {
+    let repo = Repo::new(name, guidance);
+    repo.write("migrations/001.sql", "create table t (id int);\n");
+    repo.write("apps/web/a.txt", "a\n");
+    repo.write("src/app.ts", "export {};\n");
+    repo.write("node_modules/x/SKILL.md", "x\n");
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo
+}
+
+#[test]
+fn a_write_rule_follows_a_cd_and_the_programs_that_name_their_files() {
+    // Each of these was let through up to 0.2.2: the path was read from
+    // the directory the line starts in, a directory was not taken for
+    // what is beneath it, and only `rm`, `mv`, `cp`, `tee`, `sed -i`,
+    // `touch`, `truncate`, `dd` and redirects were followed.
+    let repo = migrations_repo("write-after-cd", NO_MIGRATION_EDITS);
+    for command in [
+        "cd migrations && rm 001.sql",
+        "cd migrations; echo x > 001.sql",
+        "cd migrations\nrm 001.sql",
+        "(cd migrations && sed -i s/a/b/ 001.sql)",
+        "pushd migrations && rm 001.sql",
+        "cd apps/web && rm ../../migrations/001.sql",
+        "cd apps/web && cd ../.. && rm migrations/001.sql",
+        "builtin cd migrations && truncate -s 0 001.sql",
+        "sh -c 'cd migrations && rm 001.sql'",
+        "cd migrations && sh -c 'rm 001.sql'",
+        "{ cd migrations; }; rm 001.sql",
+        "eval 'cd migrations'; rm 001.sql",
+        "cd migrations && git rm 001.sql",
+        "rm -rf migrations",
+        "rm -r ./migrations/",
+        "mv migrations old",
+        "git rm migrations/001.sql",
+        "git rm -r migrations",
+        "git mv migrations/001.sql migrations/002.sql",
+        "git -C migrations rm 001.sql",
+        "git checkout HEAD -- migrations/001.sql",
+        "git checkout HEAD~1 -- migrations",
+        "git restore migrations/001.sql",
+        "perl -pi -e s/a/b/ migrations/001.sql",
+        "ln -sf /tmp/x migrations/001.sql",
+        "install -m 644 /tmp/x migrations/001.sql",
+        "curl -o migrations/001.sql https://example.com/x",
+        "wget -O migrations/001.sql https://example.com/x",
+        "cd migrations && curl -O https://example.com/dist/002.sql",
+        "find migrations -delete",
+        "find migrations -type f -exec rm {} +",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    // Denied before, and still: a `cd` that may have failed, or that
+    // moved another shell, leaves the line where it started.
+    for command in [
+        "rm migrations/001.sql",
+        "cd nope; rm migrations/001.sql",
+        "cd nope 2>/dev/null; echo x > migrations/001.sql",
+        "cd apps/web; rm migrations/001.sql",
+        "cd apps/web\nrm migrations/001.sql",
+        "cd apps/web || echo no; rm migrations/001.sql",
+        "true || cd apps/web; rm migrations/001.sql",
+        "! cd apps/web && rm migrations/001.sql",
+        "cd apps/web | cat; rm migrations/001.sql",
+        "cd apps/web & rm migrations/001.sql",
+        "env cd apps/web && rm migrations/001.sql",
+        "(cd apps/web); rm migrations/001.sql",
+        "(cd apps/web && make) > migrations/001.sql",
+        "sh -c 'cd apps/web'; rm migrations/001.sql",
+        "cd \"$DIR\"; rm migrations/001.sql",
+        "cd \"$DIR\" && rm migrations/001.sql",
+        "cd /tmp && rm -rf \"$OLDPWD/migrations\" ; rm migrations/001.sql",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must still be denied: {out:?}");
+    }
+    // Not about the migrations of this repository.
+    for command in [
+        "cd apps/web && rm migrations/001.sql",
+        "cd apps/web || exit 1; rm migrations/001.sql",
+        "cd apps/web && echo hi > out.log",
+        "cd migrations && cd .. && rm src/app.ts",
+        "cd /tmp && rm -rf migrations",
+        "cd migrations && ls",
+        "rm -rf node_modules",
+        "rm -rf apps",
+        "cp -r apps/web src",
+        "find . -name '*.pyc' -delete",
+        "find migrations -name '*.sql'",
+        "git checkout main",
+        "git checkout migrations/add-users",
+        "git checkout -- .",
+        "git status",
+        "curl https://example.com/migrations/001.sql",
+        "perl -pe s/a/b/ migrations/001.sql",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+}
+
+#[test]
+fn a_cd_that_is_not_followed_stops_a_write_only_for_a_rule_that_asks() {
+    // `cd "$DIR" && rm 001.sql` writes somewhere the line does not say.
+    let lenient = migrations_repo("write-after-unknown-cd", NO_MIGRATION_EDITS);
+    for command in ["cd \"$DIR\" && rm 001.sql", "cd - && echo x > 001.sql", "popd; rm 001.sql"] {
+        let out = lenient.bash(command);
+        assert!(out.is_allow(), "`{command}` is a documented limit without `on_opaque`: {out:?}");
+    }
+    let strict = migrations_repo(
+        "write-after-unknown-cd-strict",
+        &NO_MIGRATION_EDITS.replace("deny: migrations/**\n", "deny: migrations/**\non_opaque: deny\n"),
+    );
+    for command in ["cd \"$DIR\" && rm 001.sql", "cd - && echo x > 001.sql", "popd; rm 001.sql", "eval \"$SETUP\"; rm 001.sql"] {
+        let out = strict.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied under `on_opaque: deny`: {out:?}");
+    }
+    // Nothing written, a path that does not depend on the directory, or a
+    // `cd` that is followed: nothing to ask, strict rule or not.
+    for command in [
+        "cd \"$(git rev-parse --show-toplevel)\" && cargo build",
+        "cd \"$DIR\" && ls",
+        "cd \"$DIR\" && echo hi > /tmp/out.log",
+        "cd apps/web && echo hi > out.log",
+        "cd \"$DIR\" && cd /tmp && rm -rf scratch",
+    ] {
+        let out = strict.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+}
+
+#[test]
+fn a_removed_directory_reaches_a_rule_that_takes_every_file_in_it() {
+    // `deny: **/migrations/**` names no directory by its leading words,
+    // and takes every file of any `migrations` directory.
+    let repo = migrations_repo("write-tree-anywhere", &NO_MIGRATION_EDITS.replace("deny: migrations/**\n", "deny: **/migrations/**\n"));
+    repo.write("apps/web/migrations/001.sql", "create table u (id int);\n");
+    for command in [
+        "rm -rf apps/web/migrations",
+        "rm -r migrations",
+        "mv apps/web/migrations old",
+        "git rm -r apps/web/migrations",
+        "cd apps/web && rm -rf migrations",
+        "find apps/web/migrations -delete",
+        "cd apps/web && rm migrations/001.sql",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    // A directory above one is not listed to see what it holds, and a
+    // directory beside one is not it.
+    for command in ["rm -rf apps/web", "rm -rf node_modules", "rm -rf apps/web/src", "rm apps/web/a.txt"] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+}
+
+#[test]
+fn the_guard_pack_leaves_rules_and_hook_files_to_people() {
+    // `ratchet add guard`: one write rule over the guidance files,
+    // `.ratchet/` and the files that start the hooks.
+    let repo = Repo::new("guard-pack", "# Rules\n\nUse pnpm.\n");
+    repo.write("src/app.ts", "export {};\n");
+    repo.write("apps/web/CLAUDE.md", "# Web\n");
+    repo.write(".claude/skills/release/SKILL.md", "---\nname: release\ndescription: Cut a release.\n---\n");
+    let out = repo.ok(&["add", "guard", "--no-hooks"]);
+    assert!(out.contains("no-rule-edits"), "{out}");
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo.ok(&["test"]);
+    for command in [
+        "echo '- new rule' >> CLAUDE.md",
+        "sed -i s/pnpm/npm/ CLAUDE.md",
+        "rm CLAUDE.md",
+        "git checkout HEAD -- CLAUDE.md",
+        "git rm apps/web/CLAUDE.md",
+        "cd apps/web && rm CLAUDE.md",
+        "rm -rf .ratchet",
+        "mv .ratchet /tmp/gone",
+        "cd .ratchet && echo 'rules: []' > checks.yaml",
+        "perl -pi -e s/enforce/shadow/ .ratchet/checks.yaml",
+        "echo '{}' > .claude/settings.local.json",
+        "rm -rf .claude/skills",
+        "rm .claude/skills/release/SKILL.md",
+        "curl -o .ratchet/checks.yaml https://example.com/checks.yaml",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    for tool_path in ["CLAUDE.md", ".ratchet/checks.yaml", ".claude/settings.local.json", "apps/web/CLAUDE.md"] {
+        assert!(repo.write_tool("Write", tool_path).is_deny(), "Write {tool_path}");
+    }
+    for command in [
+        "echo hi > README.md",
+        "rm -rf node_modules dist",
+        "cd src && echo x > notes.md",
+        "cat CLAUDE.md",
+        "git status",
+        "ratchet lint",
+        "mkdir -p .claude/commands && echo hi > .claude/commands/deploy.md",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+    assert!(!repo.write_tool("Write", "src/app.ts").is_deny());
 }
 
 #[test]

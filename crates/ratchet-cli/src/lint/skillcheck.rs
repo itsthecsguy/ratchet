@@ -1,5 +1,7 @@
 //! Checks of a skill against what loads it and what polices it: its name
-//! (W109), and instructions that the repository's own rules deny (W110).
+//! (W109), instructions that the repository's own rules deny (W110), a
+//! permission its frontmatter gives for a command a rule denies (W112),
+//! and a second skill of the same name that says something else (W113).
 
 use std::collections::BTreeMap;
 
@@ -192,7 +194,9 @@ fn denies_commands(rule: &Rule) -> bool {
 /// whose lead-in and heading are neutral. "Never run `cargo publish`" and
 /// "the hook blocks `git push --force`" are the rule in prose, not a
 /// conflict with it.
-pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) -> Vec<Diagnostic> {
+/// The rules of a repository that deny commands outright, each with the
+/// place it is written.
+fn denying_rules<'a>(files: &[&'a LintFile], sidecar: &'a [Rule]) -> Vec<(&'a Rule, String)> {
     let mut rules: Vec<(&Rule, String)> = Vec::new();
     for file in files {
         for block in &file.compiled.rules {
@@ -206,6 +210,11 @@ pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) 
         }
     }
     rules.extend(sidecar.iter().filter(|rule| denies_commands(rule)).map(|rule| (rule, ".ratchet/checks.yaml".to_owned())));
+    rules
+}
+
+pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) -> Vec<Diagnostic> {
+    let rules = denying_rules(files, sidecar);
     if rules.is_empty() {
         return Vec::new();
     }
@@ -267,6 +276,167 @@ pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) 
                 Diagnostic::new(Code::W110, &skill.path, *pos, message)
                     .with_hint(format!("an agent that follows this file is stopped by the rule at {place}: change the instruction, or narrow the rule"))
                     .with_rule(id),
+            );
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// W112: a permission for a command a rule denies
+// ---------------------------------------------------------------------------
+
+/// The `Bash(...)` entries of a frontmatter's `allowed-tools`, with their
+/// lines: `Bash(git add:*), Bash(npm test)` on the key's own line (split
+/// by commas or blanks), or one entry per `- ` line under it.
+pub(super) fn allowed_bash(file: &SkillFile, text: &str) -> Vec<(Pos, String)> {
+    let mut out = Vec::new();
+    let Some(last) = file.frontmatter_lines.checked_sub(1) else { return out };
+    let mut in_list = false;
+    for (at, line) in text.lines().enumerate().take(last as usize).skip(1) {
+        let value = match line.strip_prefix("allowed-tools:") {
+            Some(value) => {
+                in_list = true;
+                value
+            }
+            None if in_list && line.trim_start().starts_with('-') => line.trim_start().trim_start_matches('-'),
+            None if in_list && (line.starts_with([' ', '\t']) || line.trim().is_empty()) => line,
+            None => {
+                in_list = false;
+                continue;
+            }
+        };
+        let mut from = line.len() - value.len();
+        while let Some(start) = line[from..].find("Bash(") {
+            let open = from + start;
+            let inner = &line[open + 5..];
+            let Some(end) = inner.find(')') else { break };
+            let entry = inner[..end].trim();
+            if !entry.is_empty() {
+                let col = line[..open].chars().count() as u32 + 1;
+                out.push((Pos::new(at as u32 + 1, col), entry.to_owned()));
+            }
+            from = open + 5 + end + 1;
+        }
+    }
+    out
+}
+
+/// A command the entry `Bash(<entry>)` lets through without asking, such
+/// that a rule denying it denies what the entry is for: `npm install x`
+/// for `npm install:*` and for `npm install *`, the entry itself when it
+/// has no wildcard. `None` for a pattern that is not a plain prefix.
+fn allowed_sample(entry: &str) -> Option<String> {
+    let (prefix, open) = match entry.strip_suffix(":*").or_else(|| entry.strip_suffix(" *")) {
+        Some(prefix) => (prefix.trim(), true),
+        None => (entry, false),
+    };
+    if prefix.is_empty() || prefix.contains('*') || has_blank(prefix) {
+        return None;
+    }
+    Some(if open { format!("{prefix} x") } else { prefix.to_owned() })
+}
+
+/// W112: an entry of a skill's `allowed-tools` for a command that a rule
+/// of the same repository denies. The permission is the harness's; the
+/// hook still stops the command, every time the skill runs it.
+///
+/// Only an entry the rule denies as a whole counts: with `deny: npm *`,
+/// `Bash(npm install:*)` does; with `deny: git push --force *`,
+/// `Bash(git push:*)` does not, since it also allows what the rule allows.
+pub(super) fn check_allowed_tools(files: &[&LintFile], sidecar: &[Rule]) -> Vec<Diagnostic> {
+    if files.iter().all(|f| f.allowed_bash.is_empty()) {
+        return Vec::new();
+    }
+    let rules = denying_rules(files, sidecar);
+    let mut out = Vec::new();
+    for file in files {
+        // One diagnostic for a file and a rule.
+        let mut denied: BTreeMap<&str, Denied<'_>> = BTreeMap::new();
+        for (pos, entry) in &file.allowed_bash {
+            let Some(sample) = allowed_sample(entry) else { continue };
+            let parsed = ratchet_shell::parse(&sample);
+            if let Some((rule, place)) = rules.iter().find(|(rule, _)| action::rule_matches_commands(rule, &parsed)) {
+                denied.entry(rule.id.as_str()).or_insert((place.as_str(), Vec::new())).1.push((*pos, entry.clone()));
+            }
+        }
+        for (id, (place, hits)) in denied {
+            let (pos, first) = &hits[0];
+            let message = match hits.len() {
+                1 => format!("`allowed-tools` pre-approves `Bash({first})`, which rule `{id}` denies"),
+                n => format!("`allowed-tools` pre-approves {n} commands that rule `{id}` denies (the first is `Bash({first})`)"),
+            };
+            out.push(
+                Diagnostic::new(Code::W112, &file.file.path, *pos, message)
+                    .with_hint(format!("the permission does not get the command past the hook: the rule at {place} stops it each time; remove the entry, or narrow the rule"))
+                    .with_rule(id),
+            );
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// W113: two skills of one name
+// ---------------------------------------------------------------------------
+
+/// Directories a harness keeps its `skills/` in.
+const HARNESS_DIRS: &[&str] =
+    &[".agent", ".agents", ".amp", ".claude", ".codex", ".cursor", ".gemini", ".github", ".opencode", ".windsurf"];
+
+/// For `<base>/<harness>/skills/<dir>/SKILL.md` (or `<base>/skills/...`):
+/// the base, which is the project the skill belongs to.
+fn skill_base(path: &str) -> Option<&str> {
+    let rest = path.strip_suffix(SKILL_FILE_NAME)?.strip_suffix('/')?;
+    let (above, _dir) = rest.rsplit_once('/')?;
+    let above = above.strip_suffix("skills")?;
+    let above = above.strip_suffix('/').unwrap_or(above);
+    match above.rsplit_once('/') {
+        Some((base, harness)) if HARNESS_DIRS.contains(&harness) => Some(base),
+        None if HARNESS_DIRS.contains(&above) => Some(""),
+        _ => Some(above),
+    }
+}
+
+/// W113: two skills of one project with the same `name`, in the skill
+/// directories of two harnesses, whose text differs. Copies that are the
+/// same (or links to one file) are how one skill is given to several
+/// harnesses and are left alone; two versions are one skill that has
+/// drifted, and each harness follows its own.
+pub(super) fn check_duplicate_skill_names(files: &[&LintFile]) -> Vec<Diagnostic> {
+    let mut by_name: BTreeMap<(&str, &str), Vec<&LintFile>> = BTreeMap::new();
+    for file in files {
+        let Some((name, _)) = file.skill_name.as_ref() else { continue };
+        let path = file.rel.as_deref().unwrap_or(file.file.path.as_str());
+        if let Some(base) = skill_base(path) {
+            by_name.entry((base, name.as_str())).or_default().push(file);
+        }
+    }
+    let mut out = Vec::new();
+    for ((_, name), group) in by_name {
+        if group.len() < 2 || group.iter().all(|f| f.text_hash == group[0].text_hash && f.raw_bytes == group[0].raw_bytes) {
+            continue;
+        }
+        for file in &group {
+            let others: Vec<&str> = group
+                .iter()
+                .filter(|other| other.text_hash != file.text_hash || other.raw_bytes != file.raw_bytes)
+                .map(|other| other.file.path.as_str())
+                .collect();
+            let Some(first) = others.first() else { continue };
+            let more = match others.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            let line = file.skill_name.as_ref().map_or(1, |(_, line)| *line);
+            out.push(
+                Diagnostic::new(
+                    Code::W113,
+                    &file.file.path,
+                    Pos::new(line, 1),
+                    format!("skill `{name}` is also at `{first}`{more}, with different text"),
+                )
+                .with_hint("each harness follows the copy in its own directory, so they act on different instructions: make one a symbolic link to the other, or give them different names".to_owned()),
             );
         }
     }

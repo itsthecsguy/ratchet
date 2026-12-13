@@ -111,7 +111,7 @@ pub fn lex(command_line: &str) -> Lexed {
     }
     let mut budget = NESTED_BUDGET_BYTES;
     let mut carry = Carry::new();
-    let mut frames = vec![Frame::new(command_line, 0, false, false, false, Vec::new(), 0, &mut opaque)];
+    let mut frames = vec![Frame::new(command_line, 0, false, false, false, Vec::new(), None, 0, &mut opaque)];
     let mut nested: Vec<Nested> = Vec::new();
     while let Some(frame) = frames.last_mut() {
         if out.len() >= MAX_COMMANDS {
@@ -125,7 +125,14 @@ pub fn lex(command_line: &str) -> Lexed {
         }
         nested.clear();
         if frame.step(&mut out, &mut opaque, &mut nested, &mut carry) {
-            frames.pop();
+            let left_at = frames.pop().and_then(|done| done.left_at);
+            // `eval 'cd x'` moved the shell that ran it, or did not.
+            if let (Some(left_at), Some(outer)) = (left_at, frames.last_mut()) {
+                let dirs = outer.top().dirs.get_or_insert_with(|| Box::new(DirState::start()));
+                for place in left_at {
+                    add_place(&mut dirs.at, place);
+                }
+            }
         }
         for n in nested.drain(..).rev() {
             if n.depth > MAX_DEPTH || n.script.len() > budget {
@@ -133,6 +140,7 @@ pub fn lex(command_line: &str) -> Lexed {
                 continue;
             }
             budget -= n.script.len();
+            let same_shell = n.same_shell;
             frames.push(Frame::new(
                 &n.script,
                 n.depth,
@@ -140,9 +148,13 @@ pub fn lex(command_line: &str) -> Lexed {
                 n.conditional,
                 n.pipefail,
                 n.shell_env,
+                n.dirs,
                 out.len(),
                 &mut opaque,
             ));
+            if let Some(frame) = frames.last_mut() {
+                frame.same_shell = same_shell;
+            }
         }
     }
     out.truncate(MAX_COMMANDS);
@@ -960,6 +972,196 @@ struct Nested {
     pipefail: bool,
     /// Environment carried into the nested shell invocation.
     shell_env: Vec<(String, String)>,
+    /// Where the nested script starts, when a `cd` came before it.
+    dirs: Option<Box<DirState>>,
+    /// The script runs in the shell that starts it (`eval`), so a `cd` in
+    /// it moves that shell.
+    same_shell: bool,
+}
+
+/// One place the shell may be: a directory relative to where the line
+/// starts (`""` is that place; an absolute one is kept as written), or
+/// `None` where the line does not say.
+type Place = Option<String>;
+
+/// A line is followed through this many places at once. Past that, where
+/// the shell is counts as unknown.
+const MAX_PLACES: usize = 4;
+/// A directory longer than this counts as unknown.
+const MAX_PLACE_BYTES: usize = 1024;
+/// `pushd` is followed this deep.
+const MAX_DIR_STACK: usize = 8;
+
+fn add_place(set: &mut Vec<Place>, place: Place) {
+    if set.contains(&place) {
+        return;
+    }
+    if set.len() >= MAX_PLACES {
+        set.clear();
+        set.push(None);
+        return;
+    }
+    set.push(place);
+}
+
+/// Where a `cd` goes.
+enum Move {
+    To(String),
+    /// `cd "$DIR"`, `cd -`, `cd ~`, `cd` on its own.
+    Unknown,
+}
+
+impl Move {
+    fn from(&self, place: &Place) -> Place {
+        match (self, place) {
+            (Move::Unknown, _) => None,
+            (Move::To(dir), _) if dir.starts_with('/') => Some(dir.clone()),
+            (Move::To(_), None) => None,
+            (Move::To(dir), Some(base)) => {
+                // Put in front, and nothing tidied: `a/..` may be a link,
+                // and what resolves the path reads it both ways.
+                let joined =
+                    if base.is_empty() { dir.clone() } else { format!("{}/{dir}", base.trim_end_matches('/')) };
+                (joined.len() <= MAX_PLACE_BYTES).then_some(joined)
+            }
+        }
+    }
+}
+
+/// A command that moves the shell.
+enum DirCommand {
+    Cd(Move),
+    Pushd(Move),
+    Popd,
+    /// `eval` of text the line does not spell out, which may hold a `cd`.
+    Eval,
+}
+
+/// The directories one shell scope may be in. A scope has one only once a
+/// `cd` was seen: a line without one pays nothing for this.
+///
+/// A `cd` is taken to have worked for the commands joined to it by `&&`,
+/// which do not run otherwise. Past the end of that list (`;`, a newline,
+/// `||`, `&`) it may have failed and left the shell where it was, so both
+/// places count from there on: `cd nowhere; rm migrations/001.sql` removes
+/// the file of the starting directory.
+#[derive(Clone)]
+struct DirState {
+    /// Where the shell is now: one of these.
+    at: Vec<Place>,
+    /// Where it is instead if a `cd` of the current and-or list failed.
+    failed: Vec<Place>,
+    /// `at` as it was before a `||` put `failed` back: what holds again if
+    /// the command after the `||` leaves (`cd x || exit 1`).
+    before_or: Option<Vec<Place>>,
+    /// Where `popd` returns to.
+    stack: Vec<Vec<Place>>,
+}
+
+impl DirState {
+    fn starting_at(at: Vec<Place>) -> DirState {
+        DirState { at, failed: Vec::new(), before_or: None, stack: Vec::new() }
+    }
+
+    fn start() -> DirState {
+        DirState::starting_at(vec![Some(String::new())])
+    }
+
+    /// A `cd`. `sure` when what follows in the and-or list runs only if it
+    /// worked.
+    fn go(&mut self, to: &Move, sure: bool) {
+        let mut new = Vec::new();
+        for place in &self.at {
+            add_place(&mut new, to.from(place));
+        }
+        if sure {
+            for place in std::mem::replace(&mut self.at, new) {
+                add_place(&mut self.failed, place);
+            }
+        } else {
+            for place in new {
+                add_place(&mut self.at, place);
+            }
+        }
+    }
+
+    /// The and-or list is over: a `cd` in it may have failed.
+    fn list_ends(&mut self) {
+        for place in std::mem::take(&mut self.failed) {
+            add_place(&mut self.at, place);
+        }
+    }
+
+    /// `SimpleCommand::dirs` and `dir_unknown` for a command run here.
+    fn places(&self) -> (Vec<String>, bool) {
+        let unknown = self.at.iter().any(Option::is_none);
+        let mut dirs: Vec<String> = self.at.iter().flatten().cloned().collect();
+        // Where the line does not say, the starting directory is as good
+        // a guess as any, and it is what was read before `cd` was followed.
+        if unknown && !dirs.iter().any(String::is_empty) {
+            dirs.insert(0, String::new());
+        }
+        if dirs.len() == 1 && dirs[0].is_empty() {
+            dirs.clear();
+        }
+        (dirs, unknown)
+    }
+}
+
+/// The command of `words` that moves the shell, if it is one: `cd`,
+/// `pushd`, `popd`, also behind `builtin` or `command`. `env cd` and
+/// `sudo cd` move another process and are none.
+fn dir_command(words: &[Word]) -> Option<DirCommand> {
+    let first = words.first()?;
+    let mut at = 0;
+    if !first.dynamic && matches!(first.text.as_str(), "builtin" | "command") {
+        at = 1;
+    }
+    let name = words.get(at).filter(|w| !w.dynamic)?.text.as_str();
+    let rest = &words[at + 1..];
+    match name {
+        "cd" | "chdir" => Some(DirCommand::Cd(cd_operand(rest))),
+        "pushd" => Some(DirCommand::Pushd(cd_operand(rest))),
+        "popd" => Some(DirCommand::Popd),
+        // Text that is written out is read as a script, and a `cd` in it
+        // is followed from there. Text that is not may hold one.
+        "eval" => rest.iter().any(|w| w.dynamic).then_some(DirCommand::Eval),
+        _ if ["set-location", "push-location", "pop-location"].iter().any(|c| name.eq_ignore_ascii_case(c)) => {
+            Some(DirCommand::Cd(Move::Unknown))
+        }
+        _ => None,
+    }
+}
+
+/// Where `cd <rest>` goes: its one operand, when that is a plain path.
+fn cd_operand(rest: &[Word]) -> Move {
+    let mut operand: Option<&Word> = None;
+    let mut options = true;
+    for w in rest {
+        if options && w.text == "--" {
+            options = false;
+            continue;
+        }
+        if options && matches!(w.text.as_str(), "-L" | "-P" | "-e" | "-@") {
+            continue;
+        }
+        if operand.is_some() {
+            return Move::Unknown;
+        }
+        operand = Some(w);
+    }
+    let Some(w) = operand else { return Move::Unknown };
+    let text = w.text.as_str();
+    let plain = !w.dynamic
+        && !text.is_empty()
+        && text.len() <= MAX_PLACE_BYTES
+        && !text.starts_with(['-', '+', '~'])
+        && !text.contains(['*', '?', '[', '{', '\\', ':']);
+    if plain {
+        Move::To(text.to_owned())
+    } else {
+        Move::Unknown
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1002,6 +1204,8 @@ struct Ctx {
     /// next command is `exit N` / `return N` with a non-zero status
     /// (`pnpm test || exit 1` keeps the failure).
     or_mark: Option<(usize, usize)>,
+    /// Where this scope may be, once a `cd` was seen.
+    dirs: Option<Box<DirState>>,
 }
 
 /// `exit`, `exit 1`, `return 2`: leaves with a failure status.
@@ -1031,6 +1235,7 @@ impl Ctx {
             conditional: false,
             after_or: false,
             or_mark: None,
+            dirs: None,
         }
     }
 
@@ -1090,18 +1295,28 @@ impl Ctx {
                 self.end_pipeline(out);
                 self.or_mark = Some((self.list_start, len));
                 self.after_or = true;
+                if let Some(dirs) = self.dirs.as_deref_mut() {
+                    dirs.before_or = (!dirs.failed.is_empty()).then(|| dirs.at.clone());
+                    dirs.list_ends();
+                }
             }
             Operator::Seq => {
                 self.end_pipeline(out);
                 self.seq_mark = Some(len);
                 self.list_start = len;
                 self.after_or = false;
+                if let Some(dirs) = self.dirs.as_deref_mut() {
+                    dirs.list_ends();
+                }
             }
             Operator::Background => {
                 self.end_pipeline(out);
                 mask(out, self.list_start, len);
                 self.list_start = len;
                 self.after_or = false;
+                if let Some(dirs) = self.dirs.as_deref_mut() {
+                    dirs.list_ends();
+                }
             }
         }
     }
@@ -1162,6 +1377,11 @@ struct Frame {
     /// nested frame (`sh -c '...' | tail`), so the trailing operator propagates
     /// to the inner command.
     extend_last: bool,
+    /// An `eval` script: where it leaves the shell is where the script
+    /// that started it goes on.
+    same_shell: bool,
+    /// Where the script left its shell, once it is finished.
+    left_at: Option<Vec<Place>>,
 }
 
 impl Frame {
@@ -1173,6 +1393,7 @@ impl Frame {
         conditional: bool,
         pipefail: bool,
         shell_env: Vec<(String, String)>,
+        dirs: Option<Box<DirState>>,
         start: usize,
         opaque: &mut BTreeSet<Opaque>,
     ) -> Frame {
@@ -1181,6 +1402,7 @@ impl Frame {
         root.conditional = conditional;
         root.pipefail = pipefail;
         root.shell_env = shell_env;
+        root.dirs = dirs;
         Frame {
             toks,
             heredocs,
@@ -1195,6 +1417,8 @@ impl Frame {
             compound: 0,
             fn_pending: false,
             extend_last: false,
+            same_shell: false,
+            left_at: None,
         }
     }
 
@@ -1224,12 +1448,23 @@ impl Frame {
     }
 
     /// Records `< file` on the command that reads it.
+    /// True when the last command listed runs where a command of this
+    /// scope would run now. It does not inside `( cd x && cmd )`, whose
+    /// redirect (`( ... ) > file`) is opened outside.
+    fn last_runs_here(&mut self, out: &[SimpleCommand]) -> bool {
+        let Some(last) = out.last() else { return true };
+        match self.top().dirs.as_deref() {
+            None => last.dirs.is_empty() && !last.dir_unknown,
+            Some(dirs) => dirs.places() == (last.dirs.clone(), last.dir_unknown),
+        }
+    }
+
     fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String) {
         if is_ignored_input_file(&source) || self.in_double_bracket_test() {
             return;
         }
         let room_on_last = out.last().is_some_and(|last| last.input_files.len() < MAX_WRITE_TARGETS);
-        let files = if self.redirect_belongs_to_closed_group(out) && room_on_last {
+        let files = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
             match out.last_mut() {
                 Some(last) => &mut last.input_files,
                 None => return,
@@ -1252,7 +1487,7 @@ impl Frame {
         // (When the last command has no room left for another target, the
         // redirect opens a command of its own instead of being dropped.)
         let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < MAX_WRITE_TARGETS);
-        if self.redirect_belongs_to_closed_group(out) && room_on_last {
+        if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
             if let Some(last) = out.last_mut() {
                 push_write_target(&mut last.write_targets, target);
             }
@@ -1280,6 +1515,13 @@ impl Frame {
         ctx.pipefail = top.pipefail;
         ctx.shell_env = top.shell_env.clone();
         ctx.conditional = top.conditional || top.after_or || fn_body;
+        // The group starts where the shell is, with and-or lists of its own.
+        if let Some(dirs) = top.dirs.as_deref_mut() {
+            dirs.before_or = None;
+            let mut inner = DirState::starting_at(dirs.at.clone());
+            inner.stack = dirs.stack.clone();
+            ctx.dirs = Some(Box::new(inner));
+        }
         self.ctxs.push(ctx);
     }
 
@@ -1287,7 +1529,17 @@ impl Frame {
         if self.ctxs.len() > 1 && self.top().kind == kind {
             self.top().end_pipeline(out);
             self.top().flush_or(out);
-            self.ctxs.pop();
+            let closed = self.ctxs.pop();
+            // `{ cd x; }` moves the shell it is in, or does not: the group
+            // may have been skipped (`a || { cd x; }`, a function body) or
+            // run as a pipeline member. `( cd x )` moves a copy.
+            if let Some(mut inner) = closed.filter(|c| c.kind == Group::Brace).and_then(|c| c.dirs) {
+                inner.list_ends();
+                let outer = self.top().dirs.get_or_insert_with(|| Box::new(DirState::start()));
+                for place in inner.at {
+                    add_place(&mut outer.at, place);
+                }
+            }
         } else {
             opaque.insert(Opaque::Syntax);
         }
@@ -1324,6 +1576,12 @@ impl Frame {
                 while let Some(mut c) = self.ctxs.pop() {
                     c.end_pipeline(out);
                     c.flush_or(out);
+                    if self.same_shell && c.kind != Group::Paren {
+                        if let Some(mut dirs) = c.dirs.take() {
+                            dirs.list_ends();
+                            self.left_at.get_or_insert_with(Vec::new).extend(dirs.at);
+                        }
+                    }
                 }
                 if self.force_masked {
                     mask(out, self.start, usize::MAX);
@@ -1484,11 +1742,21 @@ impl Frame {
     ) {
         let mut cur = std::mem::take(&mut self.cur);
         let in_compound = self.compound > 0;
+        let next_op = match self.toks.get(self.pos) {
+            Some(Tok::Op(op)) => Some(*op),
+            _ => None,
+        };
         let ctx = self.top();
         let depth = ctx.depth;
         let inner_depth = depth.saturating_add(1);
         let later_member = ctx.members > 1;
         let conditional = ctx.conditional || ctx.after_or || in_compound;
+        // `! cd x` and `a || cd x`: what follows does not depend on the
+        // `cd` having worked.
+        let cd_unsure = ctx.negated || ctx.after_or;
+        // Where this command runs, and where a script it starts begins.
+        let place = ctx.dirs.as_deref().map(DirState::places);
+        let nested_dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
         let first = out.len();
         // A statement that only assigns (`A=1; B=2`) runs nothing that could
         // carry the assignments before it, so it takes no copy of them.
@@ -1505,9 +1773,12 @@ impl Frame {
                 conditional,
                 pipefail: false,
                 shell_env: carry.copy(&base_env, opaque),
+                dirs: nested_dirs.clone(),
+                same_shell: false,
             });
         }
         let words = &cur.words;
+        let dir_command = dir_command(words);
         // Bare variable assignments (`HUSKY=0; export HUSKY; git commit`): carry
         // them forward to subsequent commands in the same shell scope so they
         // cannot bypass env/pattern rules.
@@ -1535,6 +1806,7 @@ impl Frame {
                 conditional,
                 write_targets: std::mem::take(&mut cur.write_targets),
                 input_files: std::mem::take(&mut cur.input_files),
+                ..SimpleCommand::default()
             });
         }
         let mut queue: VecDeque<(WrappedRange, bool)> = VecDeque::new();
@@ -1581,7 +1853,8 @@ impl Frame {
             } else {
                 Vec::new()
             };
-            extract_command_write_targets(&program, &args, &mut write_targets);
+            let mut write_trees = Vec::new();
+            extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
             out.push(SimpleCommand {
                 program: program.clone(),
@@ -1596,6 +1869,8 @@ impl Frame {
                 conditional,
                 write_targets,
                 input_files,
+                write_trees,
+                ..SimpleCommand::default()
             });
             let cmd_env = &out[out.len() - 1].env;
             let rest = &words[a + 1..b];
@@ -1622,6 +1897,8 @@ impl Frame {
                         conditional: inner_conditional,
                         pipefail,
                         shell_env: carry.copy(cmd_env, opaque),
+                        dirs: nested_dirs.clone(),
+                        same_shell: program == "eval",
                     });
                     self.extend_last = true;
                 }
@@ -1638,6 +1915,8 @@ impl Frame {
                         conditional: true,
                         pipefail: false,
                         shell_env: carry.copy(cmd_env, opaque),
+                        dirs: nested_dirs.clone(),
+                        same_shell: false,
                     });
                     self.extend_last = true;
                 }
@@ -1653,6 +1932,8 @@ impl Frame {
                             conditional,
                             pipefail,
                             shell_env: carry.copy(cmd_env, opaque),
+                            dirs: nested_dirs.clone(),
+                            same_shell: false,
                         });
                         self.extend_last = true;
                     }
@@ -1681,8 +1962,52 @@ impl Frame {
                 }
             }
         }
+        if let Some((dirs, unknown)) = place {
+            if unknown || !dirs.is_empty() {
+                for c in out.iter_mut().skip(first) {
+                    c.dirs = dirs.clone();
+                    c.dir_unknown = unknown;
+                }
+            }
+        }
         // `a || exit 1` keeps a's failure; anything else after `||` hides it.
         let keeps_failure = out.get(first).is_some_and(exits_nonzero);
+        // `cd x || exit 1`: past it, the `cd` worked.
+        if let Some(dirs) = self.top().dirs.as_deref_mut() {
+            if let Some(at) = dirs.before_or.take() {
+                if keeps_failure {
+                    dirs.at = at;
+                }
+            }
+        }
+        // `cd x &` moves a copy of the shell and nothing else.
+        if let Some(command) = dir_command.filter(|_| next_op != Some(Operator::Background)) {
+            // With `CDPATH`, `cd x` may go to an `x` somewhere else.
+            let cdpath = out.get(first).is_some_and(|c| c.env.iter().any(|(k, v)| k == "CDPATH" && !v.is_empty()));
+            // A pipeline member runs in a copy of the shell, except the
+            // last one in some shells.
+            let sure = !(cd_unsure || later_member || next_op == Some(Operator::Pipe));
+            let dirs = self.top().dirs.get_or_insert_with(|| Box::new(DirState::start()));
+            let unknown = Move::Unknown;
+            match &command {
+                DirCommand::Cd(to) => dirs.go(if cdpath { &unknown } else { to }, sure),
+                DirCommand::Pushd(to) => {
+                    if dirs.stack.len() >= MAX_DIR_STACK {
+                        dirs.stack.remove(0);
+                    }
+                    dirs.stack.push(dirs.at.clone());
+                    dirs.go(if cdpath { &unknown } else { to }, sure);
+                }
+                // Back to where `pushd` left, unless that failed and
+                // pushed nothing.
+                DirCommand::Popd => {
+                    for place in dirs.stack.pop().unwrap_or_else(|| vec![None]) {
+                        add_place(&mut dirs.at, place);
+                    }
+                }
+                DirCommand::Eval => add_place(&mut dirs.at, None),
+            }
+        }
         // `set -o pipefail` for the rest of this shell (up to a subshell).
         let pipefail = out.get(first).filter(|c| c.program == "set" && !conditional).and_then(|c| {
             let mut value = None;
@@ -1770,6 +2095,13 @@ fn extract_positional_targets(
 }
 
 fn parse_cp_mv_args(args: &[String]) -> (Option<&str>, Vec<&str>) {
+    parse_copy_args(args, "S", &["--suffix"])
+}
+
+/// The `-t` directory and the plain operands of a command that copies its
+/// operands to the last of them (`cp`, `mv`, `ln`, `install`).
+/// `val_short` and `val_long` are its other options that take a value.
+fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -> (Option<&'a str>, Vec<&'a str>) {
     let mut after_dd = false;
     let mut target_dir: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
@@ -1795,7 +2127,7 @@ fn parse_cp_mv_args(args: &[String]) -> (Option<&str>, Vec<&str>) {
                 continue;
             }
             if arg.starts_with("--") {
-                i += if !arg.contains('=') && arg == "--suffix" { 2 } else { 1 };
+                i += if !arg.contains('=') && val_long.contains(&arg) { 2 } else { 1 };
                 continue;
             }
             if arg.len() > 1 && arg.starts_with('-') {
@@ -1813,9 +2145,9 @@ fn parse_cp_mv_args(args: &[String]) -> (Option<&str>, Vec<&str>) {
                     }
                     continue;
                 }
-                let takes_s = cluster.chars().position(|c| c == 'S');
+                let takes = cluster.chars().position(|c| val_short.contains(c));
                 let last = cluster.chars().count().saturating_sub(1);
-                i += if takes_s == Some(last) { 2 } else { 1 };
+                i += if takes == Some(last) { 2 } else { 1 };
                 continue;
             }
         }
@@ -1874,17 +2206,31 @@ pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
 /// Expands ambiguous single-source `cp`/`mv` destinations that resolve to an
 /// existing directory on disk (`is_dir(dest)` is true), appending
 /// `dest/basename(src)` to each matching command's `write_targets`.
+///
+/// `is_dir` is asked about `dest` as it reads from each directory the
+/// command may run in (`SimpleCommand::each_place`). Where `dest` named a
+/// tree (`mv a dest`, `cp -r a dest`), the tree is `dest/basename(src)`
+/// instead: `cp -r assets src` writes beneath `src/assets` and leaves the
+/// rest of `src` alone.
 pub fn expand_copy_move_dir_targets(commands: &mut [SimpleCommand], is_dir: impl Fn(&str) -> bool) {
     for cmd in commands {
-        let extras: Vec<String> = copy_move_pairs(cmd)
+        let extras: Vec<(String, String)> = copy_move_pairs(cmd)
             .into_iter()
-            .filter(|(dest, _)| is_dir(dest))
+            .filter(|(dest, _)| {
+                let mut any = false;
+                cmd.each_place(dest, |placed| any = any || is_dir(placed));
+                any
+            })
             .filter_map(|(dest, src)| {
                 let name = basename(src);
-                (!name.is_empty()).then(|| join_dir_dest(dest, name))
+                (!name.is_empty()).then(|| (dest.to_owned(), join_dir_dest(dest, name)))
             })
             .collect();
-        for target in extras {
+        for (dest, target) in extras {
+            if let Some(at) = cmd.write_trees.iter().position(|t| *t == dest) {
+                cmd.write_trees.remove(at);
+                push_write_target(&mut cmd.write_trees, target.clone());
+            }
             push_write_target(&mut cmd.write_targets, target);
         }
     }
@@ -1948,7 +2294,315 @@ fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
     }
 }
 
-fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+/// True when one of `args` before `--` is the long option `long` or a
+/// cluster of short options with one of `short` in it.
+fn has_option(args: &[String], short: &str, long: &[&str]) -> bool {
+    args.iter().take_while(|a| *a != "--").any(|a| {
+        if a.starts_with("--") {
+            long.contains(&a.as_str())
+        } else {
+            a.len() > 1 && a.starts_with('-') && a[1..].chars().any(|c| short.contains(c))
+        }
+    })
+}
+
+/// A write target that is a tree when it names a directory.
+fn push_write_tree(out: &mut Vec<String>, trees: &mut Vec<String>, target: String) {
+    push_write_target(trees, target.clone());
+    push_write_target(out, target);
+}
+
+/// `git <options> <subcommand> <args>`: the subcommand, its arguments, and
+/// the directory of `-C` (each one read from the one before).
+fn git_subcommand(args: &[String]) -> Option<(&str, &[String], String)> {
+    let mut dir = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-C" => {
+                let next = args.get(i + 1)?;
+                dir = if dir.is_empty() || next.starts_with('/') { next.clone() } else { join_dir_dest(&dir, next) };
+                i += 2;
+            }
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" | "--super-prefix" => {
+                i += 2
+            }
+            _ if arg.starts_with('-') => i += 1,
+            _ => return Some((arg, &args[i + 1..], dir)),
+        }
+    }
+    None
+}
+
+/// A path of `git -C <dir> ...`, as the shell's directory reads it.
+fn in_git_dir(dir: &str, path: &str) -> String {
+    if dir.is_empty() || path.starts_with('/') {
+        path.to_owned()
+    } else {
+        join_dir_dest(dir, path)
+    }
+}
+
+/// What `git rm`, `git mv`, `git checkout`, `git restore` and `git clean`
+/// name. A pathspec that is not one path (`.`, `:/`, a glob) is not
+/// followed, and neither is what a command rewrites without naming it
+/// (`git checkout <branch>`, `git reset --hard`, `git stash`, `git apply`),
+/// nor the one operand of `git checkout <name>`.
+fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
+    let Some((sub, rest, dir)) = git_subcommand(args) else { return };
+    let one_path = |p: &str| !p.is_empty() && !matches!(p, "." | "./" | "..") && !p.starts_with(':') && !p.contains(['*', '?', '[']);
+    // The plain operands before and after `--`.
+    let split = |val_short: &str, val_long: &[&str]| -> (Vec<&str>, Vec<&str>) {
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut seen_dd = false;
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i].as_str();
+            if seen_dd {
+                after.push(arg);
+            } else if arg == "--" {
+                seen_dd = true;
+            } else if arg.starts_with("--") {
+                if !arg.contains('=') && val_long.contains(&arg) {
+                    i += 1;
+                }
+            } else if arg.len() > 1 && arg.starts_with('-') {
+                let cluster = &arg[1..];
+                if cluster.chars().last().is_some_and(|c| val_short.contains(c)) {
+                    i += 1;
+                }
+            } else {
+                before.push(arg);
+            }
+            i += 1;
+        }
+        (before, after)
+    };
+    match sub {
+        "rm" | "clean" => {
+            let (before, after) = split("e", &["--exclude", "--pathspec-from-file"]);
+            for p in before.into_iter().chain(after).filter(|p| one_path(p)) {
+                push_write_tree(out, trees, in_git_dir(&dir, p));
+            }
+        }
+        "restore" => {
+            let (before, after) = split("s", &["--source", "--pathspec-from-file", "--conflict", "--unified", "--inter-hunk-context"]);
+            for p in before.into_iter().chain(after).filter(|p| one_path(p)) {
+                push_write_tree(out, trees, in_git_dir(&dir, p));
+            }
+        }
+        "checkout" => {
+            let (before, after) = split("bB", &["--orphan", "--conflict", "--pathspec-from-file", "--unified", "--inter-hunk-context"]);
+            let dashed = !after.is_empty();
+            for p in after.into_iter().filter(|p| one_path(p)) {
+                push_write_tree(out, trees, in_git_dir(&dir, p));
+            }
+            // Without `--`, the first operand is a branch or a commit and
+            // the rest are paths. One operand alone is a branch or a
+            // file, and the line does not say which: it is not followed
+            // (`git checkout docs/update` is not a write to `docs/`).
+            if !dashed {
+                for p in before.into_iter().skip(1).filter(|p| one_path(p)) {
+                    push_write_tree(out, trees, in_git_dir(&dir, p));
+                }
+            }
+        }
+        "mv" => {
+            let (before, after) = split("", &[]);
+            let operands: Vec<&str> = before.into_iter().chain(after).collect();
+            if let Some((&dest, sources)) = operands.split_last() {
+                for &src in sources.iter().filter(|p| one_path(p)) {
+                    push_write_tree(out, trees, in_git_dir(&dir, src));
+                    let name = basename(src);
+                    if !name.is_empty() && (sources.len() > 1 || is_explicit_dir_dest(dest)) {
+                        push_write_tree(out, trees, in_git_dir(&dir, &join_dir_dest(dest, name)));
+                    }
+                }
+                if !sources.is_empty() && one_path(dest) {
+                    push_write_tree(out, trees, in_git_dir(&dir, dest));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The file a URL is saved as by `curl -O` and by `wget`: its last path
+/// segment, when it has one.
+fn url_file_name(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let (_, name) = path.rsplit_once('/')?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`.
+fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String>) {
+    let curl = program == "curl";
+    // Options that take a value, so that the value is not read as a URL.
+    let val_short = if curl { "AbcCdDeEFHKmPQrtTuUwxXyYz" } else { "aABDeiIloQRtTUwX" };
+    let mut dir: Option<&str> = None;
+    let mut named: Vec<&str> = Vec::new();
+    let mut remote_names = !curl;
+    let mut urls: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next = args.get(i + 1).map(String::as_str);
+        if let Some((option, value)) = arg.split_once('=').filter(|(o, _)| o.starts_with("--")) {
+            match option {
+                "--output" | "--output-document" => named.push(value),
+                "--output-dir" | "--directory-prefix" => dir = Some(value),
+                _ => {}
+            }
+            i += 1;
+        } else if arg.starts_with("--") {
+            match arg {
+                "--output" | "--output-document" => named.extend(next),
+                "--output-dir" | "--directory-prefix" => dir = next,
+                "--remote-name" | "--remote-name-all" => remote_names = true,
+                _ => {}
+            }
+            let takes = matches!(
+                arg,
+                "--output" | "--output-document" | "--output-dir" | "--directory-prefix" | "--data" | "--data-raw"
+                    | "--data-binary" | "--data-urlencode" | "--header" | "--user" | "--user-agent" | "--request"
+                    | "--form" | "--cookie" | "--cookie-jar" | "--referer" | "--proxy" | "--max-time"
+                    | "--connect-timeout" | "--retry" | "--cacert" | "--cert" | "--key" | "--range" | "--write-out"
+                    | "--url" | "--config" | "--upload-file" | "--post-data" | "--post-file" | "--tries"
+                    | "--timeout" | "--wait" | "--input-file" | "--append-output" | "--output-file"
+            );
+            i += if takes { 2 } else { 1 };
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            let cluster = &arg[1..];
+            let mut took = false;
+            for (at, c) in cluster.char_indices() {
+                let attached = &cluster[at + c.len_utf8()..];
+                let value = if attached.is_empty() { next } else { Some(attached) };
+                let output = if curl { c == 'o' } else { c == 'O' };
+                if output {
+                    named.extend(value);
+                    took = attached.is_empty();
+                    break;
+                }
+                if !curl && c == 'P' {
+                    dir = value;
+                    took = attached.is_empty();
+                    break;
+                }
+                if curl && c == 'O' {
+                    remote_names = true;
+                } else if !curl && c == 'n' {
+                    // `-nc`, `-nd`, `-nv`: one option of two letters.
+                    break;
+                } else if val_short.contains(c) {
+                    took = attached.is_empty();
+                    break;
+                }
+            }
+            i += if took { 2 } else { 1 };
+        } else {
+            urls.push(arg);
+            i += 1;
+        }
+    }
+    let place = |name: &str| match dir {
+        Some(dir) if !name.starts_with('/') => join_dir_dest(dir, name),
+        _ => name.to_owned(),
+    };
+    if !named.is_empty() {
+        for name in named {
+            push_write_target(out, if curl { place(name) } else { name.to_owned() });
+        }
+    } else if remote_names {
+        for name in urls.iter().filter_map(|url| url_file_name(url)) {
+            push_write_target(out, place(name));
+        }
+    }
+}
+
+/// `perl -pi -e '...' files`, `ruby -i -pe '...' files`: the files, when
+/// an option cluster has `i` in it and the code is given with `-e`.
+fn extract_in_place_targets(args: &[String], out: &mut Vec<String>) {
+    let mut in_place = false;
+    let mut code = false;
+    let mut files: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            files.extend(args[i + 1..].iter().map(String::as_str));
+            break;
+        }
+        if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") {
+            let cluster = &arg[1..];
+            let mut skip = false;
+            for (at, c) in cluster.char_indices() {
+                let attached = &cluster[at + 1..];
+                match c {
+                    // What follows `i` in the word is the backup suffix.
+                    'i' => {
+                        in_place = true;
+                        break;
+                    }
+                    'e' | 'E' => {
+                        code = true;
+                        skip = attached.is_empty();
+                        break;
+                    }
+                    // Options with a value: the rest of the word, or the next.
+                    'I' | 'M' | 'm' | 'r' | 'C' | 'F' | 'x' | '0' | 'l' | 'D' | 'd' | 'V' => break,
+                    _ => {}
+                }
+            }
+            i += if skip { 2 } else { 1 };
+            continue;
+        }
+        if !arg.starts_with("--") {
+            files.push(arg);
+        }
+        i += 1;
+    }
+    if in_place && code {
+        for f in files {
+            push_write_target(out, f.to_owned());
+        }
+    }
+}
+
+/// `find <paths> ... -delete`, and `-exec rm`: the paths it starts from,
+/// as trees, when nothing narrows what it finds. With a test of the name
+/// (`-name '*.pyc'`) what it removes is not known from the line, and a
+/// search of `.` is the whole repository: neither is followed.
+fn extract_find_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
+    let starts: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .skip_while(|a| matches!(*a, "-H" | "-L" | "-P"))
+        .take_while(|a| !a.starts_with('-') && !matches!(*a, "(" | "!" | ")"))
+        .collect();
+    let removes = args.iter().enumerate().any(|(i, a)| {
+        a == "-delete"
+            || (matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
+                && args.get(i + 1).is_some_and(|p| matches!(basename(p), "rm" | "unlink" | "shred" | "truncate")))
+    });
+    let narrowed = args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex" | "-iregex" | "-lname"
+                | "-ilname" | "-newer" | "-mtime" | "-mmin" | "-size" | "-empty" | "-user" | "-group" | "-perm"
+                | "-atime" | "-amin" | "-ctime" | "-cmin" | "-inum" | "-samefile" | "-links" | "-maxdepth"
+        )
+    });
+    if removes && !narrowed {
+        for start in starts.into_iter().filter(|s| !matches!(*s, "." | "./" | "..")) {
+            push_write_tree(out, trees, start.to_owned());
+        }
+    }
+}
+
+fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
     if program.eq_ignore_ascii_case("set-content")
         || program.eq_ignore_ascii_case("out-file")
         || program.eq_ignore_ascii_case("add-content")
@@ -1958,7 +2612,16 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
     }
     match program {
         "tee" => extract_positional_targets(args, "", &[], out),
-        "rm" | "unlink" => extract_positional_targets(args, "", &[], out),
+        "rm" | "unlink" => {
+            let before = out.len();
+            extract_positional_targets(args, "", &[], out);
+            // `rm -r dir` removes what is beneath `dir`.
+            if program == "rm" && has_option(args, "rR", &["--recursive"]) {
+                for target in &out[before..] {
+                    push_write_target(trees, target.clone());
+                }
+            }
+        }
         "touch" => extract_positional_targets(args, "drt", &["--date", "--reference"], out),
         "truncate" => extract_positional_targets(args, "sr", &["--size", "--reference"], out),
         "dd" => {
@@ -1968,41 +2631,70 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                 }
             }
         }
-        "cp" | "mv" => {
-            let (target_dir, positionals) = parse_cp_mv_args(args);
+        "cp" | "mv" | "ln" | "install" => {
+            let (target_dir, positionals) = match program {
+                "install" => parse_copy_args(args, "mogS", &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"]),
+                _ => parse_cp_mv_args(args),
+            };
+            let moves = program == "mv";
+            // What is put at the destination is a tree when a directory
+            // is moved or copied there.
+            let tree = moves || (program == "cp" && has_option(args, "rRa", &["--recursive", "--archive"]));
+            // `install -d a b` makes directories and writes no file.
+            if program == "install" && has_option(args, "d", &["--directory"]) {
+                return;
+            }
+            let mut put = |out: &mut Vec<String>, target: String| {
+                if tree {
+                    push_write_target(trees, target.clone());
+                }
+                push_write_target(out, target);
+            };
             if let Some(dir) = target_dir {
                 if positionals.is_empty() {
                     push_write_target(out, dir.to_owned());
                 } else {
                     for src in positionals {
-                        if program == "mv" {
-                            push_write_target(out, src.to_owned());
+                        if moves {
+                            put(out, src.to_owned());
                         }
                         let name = basename(src);
                         if !name.is_empty() {
-                            push_write_target(out, join_dir_dest(dir, name));
+                            put(out, join_dir_dest(dir, name));
                         }
                     }
                 }
             } else if let Some((&dest, sources)) = positionals.split_last() {
                 if !sources.is_empty() {
-                    if program == "mv" {
+                    if moves {
                         for &src in sources {
-                            push_write_target(out, src.to_owned());
+                            put(out, src.to_owned());
                         }
                     }
                     if is_explicit_dir_dest(dest) || sources.len() > 1 {
                         for &src in sources {
                             let name = basename(src);
                             if !name.is_empty() {
-                                push_write_target(out, join_dir_dest(dest, name));
+                                put(out, join_dir_dest(dest, name));
                             }
                         }
+                        push_write_target(out, dest.to_owned());
+                    } else {
+                        put(out, dest.to_owned());
                     }
-                    push_write_target(out, dest.to_owned());
+                } else if program == "ln" {
+                    // `ln -s ../shared/config.json` makes `config.json` here.
+                    let name = basename(dest);
+                    if !name.is_empty() {
+                        push_write_target(out, name.to_owned());
+                    }
                 }
             }
         }
+        "git" => extract_git_write_targets(args, out, trees),
+        "curl" | "wget" => extract_download_targets(program, args, out),
+        "perl" | "ruby" => extract_in_place_targets(args, out),
+        "find" => extract_find_targets(args, out, trees),
         "sed" => {
             let mut in_place = false;
             let mut has_explicit_script = false;

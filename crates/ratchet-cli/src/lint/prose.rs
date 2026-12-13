@@ -671,7 +671,13 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
     // of a neighbouring skill, written the way that skill writes it.
     if let Some(parent) = join_rel(own, "..") {
         let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
-        if cached.list_dir(root, &parent).iter().any(neighbour) {
+        // Only a neighbour with an entry of the path's first name can hold
+        // it. A path that starts with `./` or `../` is tried at each.
+        let found = match token.split('/').next() {
+            Some(first) if !matches!(first, "" | "." | "..") => cached.neighbours_with(root, &parent, first).iter().any(neighbour),
+            _ => cached.list_dir(root, &parent).iter().any(neighbour),
+        };
+        if found {
             return None;
         }
     }
@@ -702,7 +708,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
     {
         return None;
     }
-    if !token.starts_with("../") && facts.exists_somewhere(root, token.trim_end_matches('/')) {
+    if !token.starts_with("../") && cached.exists_somewhere(root, token.trim_end_matches('/')) {
         return None;
     }
     let d = Diagnostic::new(Code::W103, &file.file.path, Pos::default(), format!("`{token}` does not exist"));
@@ -1410,17 +1416,27 @@ fn markdown_link_source_files<'a>(
 /// its text when it could be read.
 type LoadedSource<'a> = (&'a std::ops::Range<usize>, &'a str, Option<Arc<String>>);
 
+#[cfg(test)]
 pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
-    let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
-        return Vec::new();
-    };
-    let facts = cached.inner;
-    if is_specimen(rel) {
-        return Vec::new();
-    }
-    let commands = describes_repo(rel);
+    let Some(root) = file.root.as_deref() else { return Vec::new() };
     // One question to git for the file's missing paths, not one for each.
+    let asks = stale_reference_asks(file, prose, cached);
+    if asks.len() > 1 {
+        cached.learn_ignored(root, &asks);
+    }
+    stale_references_asked(file, prose, cached)
+}
+
+/// The paths `stale_references_asked` will ask git about: the ones a file
+/// names that are not on disk. `lint` collects them for every file of a
+/// repository and asks once.
+pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<String> {
     let mut asks = Vec::new();
+    let Some(rel) = file.rel.as_deref() else { return asks };
+    if file.root.is_none() || is_specimen(rel) {
+        return asks;
+    }
+    let facts = cached.inner;
     for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
         let sense = LineSense::of(&line.text);
         for (at, span) in code_spans(&line.text) {
@@ -1436,9 +1452,21 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
             }
         }
     }
-    if asks.len() > 1 {
-        cached.learn_ignored(root, &asks);
+    asks
+}
+
+/// `stale_references_with_prose` after git has been asked about the file's
+/// missing paths (`stale_reference_asks`): a path it was not asked about
+/// costs a question of its own here.
+pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
+    let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
+        return Vec::new();
+    };
+    let facts = cached.inner;
+    if is_specimen(rel) {
+        return Vec::new();
     }
+    let commands = describes_repo(rel);
     let mut out = Vec::new();
     for line in prose {
         if !line.text.as_bytes().contains(&b'`') {
@@ -1681,17 +1709,57 @@ pub fn check_broken_links_and_includes(file: &LintFile, facts: &dyn RepoFacts) -
     check_broken_links_with_prose(file, &prose_lines, &Cached::new(facts))
 }
 
+#[cfg(test)]
 pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &Cached<'_>) -> Vec<Diagnostic> {
+    let Some(root) = file.root.as_deref() else { return Vec::new() };
+    // Every target of the file first, then one question to git about the
+    // ones that are missing, then the diagnostics.
+    let targets = link_targets(file, prose);
+    let asks = broken_link_asks(file, &targets, facts);
+    if asks.len() > 1 {
+        facts.learn_ignored(root, &asks);
+    }
+    broken_links_asked(file, targets, facts)
+}
+
+/// A link or an `@file` include of a guidance file: where it is, what to
+/// say when its target is missing, and the target.
+pub(super) type LinkTarget = (Pos, String, String);
+
+/// Where the missing ones of `targets` would be: the paths
+/// `broken_links_asked` will ask git about.
+pub(super) fn broken_link_asks(file: &LintFile, targets: &[LinkTarget], facts: &Cached<'_>) -> Vec<String> {
+    targets.iter().filter_map(|(_, _, target)| missing_link_candidates(file, facts, target)).flatten().collect()
+}
+
+/// The W105 diagnostics of `targets`, after git has been asked about the
+/// missing ones (`broken_link_asks`).
+pub(super) fn broken_links_asked(file: &LintFile, targets: Vec<LinkTarget>, facts: &Cached<'_>) -> Vec<Diagnostic> {
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };
-    if is_specimen(rel) {
-        return Vec::new();
-    }
     let own_dir = bases(rel).into_iter().next().unwrap_or_default();
-    // Every target of the file first, then one question to git about the
-    // ones that are missing, then the diagnostics.
-    let mut targets: Vec<(Pos, String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for (pos, message, target) in targets {
+        if link_target_exists(file, facts, &target) {
+            continue;
+        }
+        let mut d = Diagnostic::new(Code::W105, &file.file.path, pos, message);
+        if let Some(hint) = broken_link_hint(root, &own_dir, rel, &target, facts) {
+            d = d.with_hint(hint);
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// Every link and include of the file that names a path in the repository.
+pub(super) fn link_targets(file: &LintFile, prose: &[ProseLine]) -> Vec<LinkTarget> {
+    let mut targets: Vec<LinkTarget> = Vec::new();
+    let Some(rel) = file.rel.as_deref() else { return targets };
+    if file.root.is_none() || is_specimen(rel) {
+        return targets;
+    }
 
     for line in prose {
         if !line.text.contains("](") && !line.text.as_bytes().contains(&b'@') {
@@ -1769,21 +1837,6 @@ pub(super) fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine]
         }
     }
 
-    let asks: Vec<String> = targets.iter().filter_map(|(_, _, target)| missing_link_candidates(file, facts, target)).flatten().collect();
-    if asks.len() > 1 {
-        facts.learn_ignored(root, &asks);
-    }
-    let mut out = Vec::new();
-    for (pos, message, target) in targets {
-        if link_target_exists(file, facts, &target) {
-            continue;
-        }
-        let mut d = Diagnostic::new(Code::W105, &file.file.path, pos, message);
-        if let Some(hint) = broken_link_hint(root, &own_dir, rel, &target, facts) {
-            d = d.with_hint(hint);
-        }
-        out.push(d);
-    }
-    out
+    targets
 }
 

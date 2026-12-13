@@ -215,6 +215,8 @@ pub fn code_summary(code: Code) -> &'static str {
         Code::W109 => "A skill's name is not a valid skill name, or is not the name of its directory.",
         Code::W110 => "The guidance tells the agent to run a command that one of its own rules denies.",
         Code::W111 => "A rule has a check this build does not evaluate, so it never runs.",
+        Code::W112 => "A skill's `allowed-tools` pre-approves a command that one of the rules denies.",
+        Code::W113 => "Two skills of one project have the same name and different text.",
     }
 }
 
@@ -386,6 +388,8 @@ pub fn default_hint(code: Code) -> &'static str {
         Code::W109 => "a skill name is lowercase letters, digits and single hyphens, at most 64 characters, and the name of its directory",
         Code::W110 => "change the instruction, or narrow the rule so it allows the command",
         Code::W111 => "write it as a `check: { line: { pattern } }` or `check: { command }` rule, which are evaluated",
+        Code::W112 => "remove the entry from `allowed-tools`, or narrow the rule so it allows the command",
+        Code::W113 => "make one a symbolic link to the other, or give them different names",
     }
 }
 

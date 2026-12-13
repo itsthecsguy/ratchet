@@ -4,6 +4,12 @@
 #   curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
 #   RATCHET_VERSION=v0.1.4 sh scripts/install.sh
 #   RATCHET_INSTALL_DIR="$HOME/.local/bin" sh scripts/install.sh
+#
+# The archive is checked against SHA256SUMS.txt of its release. Where `gh` is
+# installed and signed in, its build provenance attestation is verified too:
+# built by this repository's release workflow, from the tag. An archive that
+# fails that check is not installed. RATCHET_SKIP_ATTESTATION=1 installs on
+# the checksum alone.
 
 set -eu
 
@@ -99,6 +105,52 @@ if [ "$EXPECTED" != "$ACTUAL" ]; then
     echo "  expected: ${EXPECTED}" >&2
     echo "  actual:   ${ACTUAL}" >&2
     exit 1
+fi
+
+# Releases from v0.2.1 on have attested archives.
+attested() {
+    v="${VERSION#v}"
+    v="${v%%-*}"
+    major="${v%%.*}"
+    rest="${v#*.}"
+    minor="${rest%%.*}"
+    patch="${rest#*.}"
+    case "${major}${minor}${patch}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    [ "$major" -gt 0 ] || [ "$minor" -gt 2 ] || { [ "$minor" -eq 2 ] && [ "$patch" -ge 1 ]; }
+}
+
+# The checksum comes from the same release as the archive, so it says the
+# download is whole, not who built it. The attestation says that.
+if [ -n "${RATCHET_SKIP_ATTESTATION:-}" ]; then
+    echo "Verified: SHA-256. Build provenance not checked: RATCHET_SKIP_ATTESTATION is set."
+elif ! attested; then
+    echo "Verified: SHA-256. Build provenance not checked: releases before v0.2.1 have no attestation."
+elif ! command -v gh >/dev/null 2>&1; then
+    echo "Verified: SHA-256. Build provenance not checked: \`gh\` is not installed."
+elif ! gh attestation verify --help >/dev/null 2>&1; then
+    echo "Verified: SHA-256. Build provenance not checked: this \`gh\` has no \`attestation verify\` (update \`gh\`)."
+else
+    GH_CODE=0
+    GH_ERR="$(GH_PROMPT_DISABLED=1 NO_COLOR=1 gh attestation verify "${TMP_DIR}/${ARCHIVE}" \
+        --repo "${REPO}" --hostname github.com \
+        --signer-workflow "${REPO}/.github/workflows/release.yml" \
+        --source-ref "refs/tags/${VERSION}" 2>&1 >/dev/null </dev/null)" || GH_CODE=$?
+    case "$GH_CODE" in
+        0)
+            echo "Verified: SHA-256, and the build provenance attestation (release workflow of ${REPO} at ${VERSION})."
+            ;;
+        4)
+            echo "Verified: SHA-256. Build provenance not checked: \`gh\` is not signed in to github.com (\`gh auth login\`)."
+            ;;
+        *)
+            echo "ratchet install: the build provenance of ${ARCHIVE} could not be verified: \`gh attestation verify\` exited ${GH_CODE}" >&2
+            [ -z "$GH_ERR" ] || printf '%s\n' "$GH_ERR" | sed 's/^/  /' >&2
+            echo "Nothing was installed. An archive that the release workflow of ${REPO} did not build fails this check, and so does a check that cannot reach GitHub: try again. RATCHET_SKIP_ATTESTATION=1 installs on the checksum alone." >&2
+            exit 1
+            ;;
+    esac
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"

@@ -82,6 +82,98 @@ jobs:
           "$ratchet" lint "gone $FORGED.md" || true
           "$ratchet" lint --format "$FORGED" || true
 
+  # The two jobs below read the latest release from GitHub, so they are not
+  # among the checks a pull request needs: a release that is being published,
+  # or a slow runner, should not hold a change back. A failure is still a
+  # red job on the pull request.
+
+  # Each installer, as its usage line runs it, against the latest release.
+  # The runner has `gh` and a token, so the attestation step has to verify.
+  installers:
+    name: Installers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: scripts/install.sh installs a verified release (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-bin"
+          out="$(sh scripts/install.sh)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'and the build provenance attestation'
+          "$RATCHET_INSTALL_DIR/ratchet" --version
+
+      - name: scripts/install.sh stops at an archive gh refuses (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$RUNNER_TEMP/fake"
+          printf '#!/bin/sh\ncase "$*" in *--help*) exit 0 ;; esac\necho "Error: refused by the fixture" >&2\nexit 1\n' > "$RUNNER_TEMP/fake/gh"
+          chmod +x "$RUNNER_TEMP/fake/gh"
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-refused"
+          if PATH="$RUNNER_TEMP/fake:$PATH" sh scripts/install.sh; then
+            echo "an archive that gh refused was installed" >&2
+            exit 1
+          fi
+          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
+
+      - name: scripts/install.ps1 installs a verified release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin"
+          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
+          & (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "the installed ratchet does not run" }
+
+      - name: scripts/install.ps1 runs under Windows PowerShell 5.1 too (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin-51"
+          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
+
+  # The hook, lint and check --ci of this change next to the latest release,
+  # run in turn on the same runner (scripts/timing.py). The hook has a budget
+  # of 5 ms at the median; this catches a change that spends it.
+  timing:
+    name: Timing against the latest release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Install the latest release next to it
+        run: RATCHET_INSTALL_DIR="$RUNNER_TEMP/released" sh scripts/install.sh
+
+      - name: No case is slower than the latest release by more than half
+        run: python3 scripts/timing.py target/release/ratchet --against "$RUNNER_TEMP/released/ratchet" --runs 300 --max-ratio 1.5
+
   msrv:
     name: Build with the declared Rust version
     runs-on: ubuntu-latest

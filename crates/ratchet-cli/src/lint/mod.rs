@@ -21,7 +21,6 @@ mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use ratchet_core::skill::{
@@ -46,7 +45,12 @@ use contradictions::{
 };
 use facts::Cached;
 use frontmatter::{check_dead_globs, parse_frontmatter};
-use prose::{check_broken_links_with_prose, check_unchecked_claims_with_prose, stale_references_with_prose};
+use prose::{
+    broken_link_asks, broken_links_asked, check_unchecked_claims_with_prose, link_targets, stale_reference_asks, stale_references_asked,
+    LinkTarget,
+};
+#[cfg(test)]
+use prose::{check_broken_links_with_prose, stale_references_with_prose};
 use rules::{
     check_conflicts, check_duplicate_ids, check_examples, check_never_run, check_scenario_targets, check_scenarios,
     check_unread_blocks_from_visible, visible_prose, Visible,
@@ -163,6 +167,11 @@ pub struct LintFile {
     pub(super) skill_name: Option<(String, u32)>,
     /// The commands in the file's shell fences, with their lines.
     pub(super) shell_lines: Vec<(u32, String)>,
+    /// The `Bash(...)` entries of the frontmatter's `allowed-tools`, with
+    /// their lines: what stands between the parentheses.
+    pub(super) allowed_bash: Vec<(Pos, String)>,
+    /// A hash of the file's text, to tell a copy from another version.
+    pub(super) text_hash: u64,
 }
 
 impl LintFile {
@@ -175,7 +184,14 @@ impl LintFile {
         let frontmatter = parse_frontmatter(path, text);
         let skill_name = skillcheck::frontmatter_name(&file, text);
         let shell_lines = skillcheck::shell_lines(&file, text);
-        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines }
+        let allowed_bash = skillcheck::allowed_bash(&file, text);
+        let text_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            text.hash(&mut hasher);
+            hasher.finish()
+        };
+        LintFile { file, compiled, root, rel, tree_names, raw_bytes, frontmatter, skill_name, shell_lines, allowed_bash, text_hash }
     }
 }
 
@@ -534,6 +550,56 @@ struct PerFileResult {
     always_loaded_tokens: usize,
     stances: ToolchainStances,
     paragraphs: Vec<(u32, String)>,
+    /// What the stale-reference and broken-link checks need, which run in
+    /// `lint_missing_paths` once git has been asked about `asks`.
+    prose_lines: Vec<ProseLine>,
+    link_targets: Vec<LinkTarget>,
+    /// The paths this file names that are not on disk.
+    asks: Vec<String>,
+}
+
+/// W103 and W105 of one file, after `lint` has asked git about the missing
+/// paths of every file of the repository in one question.
+fn lint_missing_paths(file: &LintFile, res: &mut PerFileResult, cached: &Cached<'_>) -> Vec<Diagnostic> {
+    let mut found = stale_references_asked(file, &res.prose_lines, cached);
+    found.extend(broken_links_asked(file, std::mem::take(&mut res.link_targets), cached));
+    found
+}
+
+/// `f` for each item, on up to eight threads when there are
+/// `PARALLEL_FILE_THRESHOLD` of them, with the results in the order of the
+/// items.
+fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if items.len() < PARALLEL_FILE_THRESHOLD {
+        return items.into_iter().map(f).collect();
+    }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8).min(items.len());
+    let total = items.len();
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let mut indexed: Vec<(usize, R)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (queue, f) = (&queue, &f);
+                s.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        // The lock is held for the take only, not for `f`.
+                        let next = queue.lock().unwrap().next();
+                        let Some((idx, item)) = next else { break };
+                        local.push((idx, f(item)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        let mut all = Vec::with_capacity(total);
+        for h in handles {
+            all.extend(h.join().expect("lint worker panicked"));
+        }
+        all
+    });
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    indexed.into_iter().map(|(_, res)| res).collect()
 }
 
 fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_file: bool) -> PerFileResult {
@@ -575,12 +641,15 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     }
     let needs_migrations = prose_lines
         .iter()
-        .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")));
+        .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")) || p.text.contains("マイグレーション"));
     let tc = cached.toolchain(file.root.as_deref(), needs_migrations);
     let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
     diagnostics.extend(w102_diags);
-    diagnostics.extend(stale_references_with_prose(file, &prose_lines, cached));
-    diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached));
+    // W103 and W105 need git's word on the paths that are missing. They
+    // are collected here and asked about for the whole repository at once.
+    let link_targets = link_targets(file, &prose_lines);
+    let mut asks = stale_reference_asks(file, &prose_lines, cached);
+    asks.extend(broken_link_asks(file, &link_targets, cached));
 
     let stances = if multi_file {
         extract_toolchain_stances_from_prose(&file.file.path, &prose_lines, true)
@@ -611,6 +680,9 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         always_loaded_tokens,
         stances,
         paragraphs,
+        prose_lines,
+        link_targets,
+        asks,
     }
 }
 
@@ -630,41 +702,28 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
     };
 
     let multi_file = input.files.len() >= 2;
-    let per_file: Vec<PerFileResult> = if input.files.len() >= PARALLEL_FILE_THRESHOLD {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(8)
-            .min(input.files.len());
-        let next_idx = AtomicUsize::new(0);
-        let mut indexed: Vec<(usize, PerFileResult)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let files = &input.files;
-                    let cached = &cached;
-                    let next_idx = &next_idx;
-                    s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            let Some(file) = files.get(idx) else { break };
-                            local.push((idx, lint_one_file(file, sidecar_for(file), cached, multi_file)));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            let mut all = Vec::with_capacity(input.files.len());
-            for h in handles {
-                all.extend(h.join().expect("lint worker panicked"));
-            }
-            all
-        });
-        indexed.sort_unstable_by_key(|(idx, _)| *idx);
-        indexed.into_iter().map(|(_, res)| res).collect()
-    } else {
-        input.files.iter().map(|file| lint_one_file(file, sidecar_for(file), &cached, multi_file)).collect()
-    };
+    let files: Vec<&LintFile> = input.files.iter().collect();
+    let mut per_file: Vec<PerFileResult> = par_map(files.clone(), |file| lint_one_file(file, sidecar_for(file), &cached, multi_file));
+
+    // One question to git per repository about every path its files name
+    // and do not have, a few hundred paths to a child: a repository of 300
+    // skills with a stale path each started git 300 times.
+    let mut asks: BTreeMap<&Path, Vec<String>> = BTreeMap::new();
+    for (file, res) in files.iter().zip(per_file.iter_mut()) {
+        if let Some(root) = file.root.as_deref() {
+            asks.entry(root).or_default().append(&mut res.asks);
+        }
+    }
+    for (root, asks) in &asks {
+        if asks.len() > 1 {
+            cached.learn_ignored(root, asks);
+        }
+    }
+    let pairs: Vec<(&LintFile, &mut PerFileResult)> = files.iter().copied().zip(per_file.iter_mut()).collect();
+    par_map(pairs, |(file, res)| {
+        let found = lint_missing_paths(file, res, &cached);
+        res.diagnostics.extend(found);
+    });
 
     let mut stances_by_ptr: BTreeMap<usize, &ToolchainStances> = BTreeMap::new();
     let mut paras_by_ptr: BTreeMap<usize, &[(u32, String)]> = BTreeMap::new();
@@ -690,6 +749,8 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         diagnostics.extend(check_cross_file_contradictions(&group, facts, &stances_by_ptr));
         diagnostics.extend(check_duplicate_paragraphs(&group, &paras_by_ptr));
         diagnostics.extend(skillcheck::check_blocked_instructions(&group.files, group.sidecar));
+        diagnostics.extend(skillcheck::check_allowed_tools(&group.files, group.sidecar));
+        diagnostics.extend(skillcheck::check_duplicate_skill_names(&group.files));
     }
 
     for d in &mut diagnostics {
@@ -1943,6 +2004,22 @@ mod tests {
         let broken = check_broken_links_with_prose(&file, &prose, &cached);
         assert_eq!(broken.len(), 2, "{broken:?}");
         assert_eq!(facts.questions.load(Ordering::SeqCst), 2, "two link targets, one more question");
+
+        // A whole run asks once for every file of the repository, in the
+        // serial path (three files) and in the parallel one (twelve).
+        for count in [3usize, 12] {
+            let facts = CountingFacts { inner: repo(), questions: AtomicUsize::new(0) };
+            let files: Vec<LintFile> = (0..count)
+                .map(|i| {
+                    let text = format!("# Skill {i}\n\nSee `docs/gone{i}.md` and [the notes](docs/notes{i}.md).\n");
+                    in_repo(&format!(".claude/skills/s{i}/SKILL.md"), &text)
+                })
+                .collect();
+            let report = lint(&input(files), &facts, false);
+            let codes = |code: Code| report.diagnostics.iter().filter(|d| d.code == code).count();
+            assert_eq!((codes(Code::W103), codes(Code::W105)), (count, count), "{:?}", report.diagnostics);
+            assert_eq!(facts.questions.load(Ordering::SeqCst), 1, "{count} files, one question");
+        }
     }
 
     #[test]
@@ -2021,6 +2098,19 @@ mod tests {
             ".github/copilot-instructions.md",
             ".github/workflows/ci.yml",
             "README.md",
+            // A harness Ratchet has no name for: its skills, at the top
+            // and in a package, and nothing else of it.
+            ".pikiclaw/skills/add-benchmark/SKILL.md",
+            ".pikiclaw/skills/group/nested/SKILL.md",
+            ".pikiclaw/AGENTS.md",
+            ".pikiclaw/templates/x/SKILL.md",
+            ".pikiclaw/skills/add-benchmark/notes.md",
+            "packages/api/.kb/skills/query/SKILL.md",
+            "packages/api/.kb/workspace/SKILL.md",
+            // Not entered, whatever they hold.
+            ".git/skills/x/SKILL.md",
+            ".venv/skills/x/SKILL.md",
+            "node_modules/.pkg/skills/x/SKILL.md",
         ] {
             let p = dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -2036,8 +2126,11 @@ mod tests {
                 ".cursor/rules/style.mdc",
                 ".cursorrules",
                 ".github/copilot-instructions.md",
+                ".pikiclaw/skills/add-benchmark/SKILL.md",
+                ".pikiclaw/skills/group/nested/SKILL.md",
                 "CLAUDE.md",
                 "GEMINI.md",
+                "packages/api/.kb/skills/query/SKILL.md",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

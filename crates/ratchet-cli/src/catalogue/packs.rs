@@ -1,6 +1,10 @@
 //! Curated, fixture-verified starter packs installable via `ratchet add <pack>`.
 
-use ratchet_core::types::{ArtifactCheck, Fixtures, Kind, Level, LineCheck, Provenance, Rule, RuleSpec, Scope};
+use std::collections::BTreeMap;
+
+use ratchet_core::types::{
+    ActionMatch, ActionSpec, ArtifactCheck, Fixtures, Kind, Level, LineCheck, Provenance, Rule, RuleSpec, Scope,
+};
 use ratchet_syntax::guidance::Sentence;
 
 use crate::detect::{Language, Toolchain};
@@ -57,6 +61,66 @@ const STARTER_PACKS: &[StarterPack] = &[
         summary: "Block t.Skip() tests and //nolint suppressions",
         rule_ids: &["no-skipped-tests", "no-new-suppressions"],
     },
+    StarterPack {
+        id: "guard",
+        summary: "Leave the rules to people: block agent edits to guidance files, .ratchet/ and the harness hook files",
+        rule_ids: &["no-rule-edits"],
+    },
+];
+
+/// What the `guard` pack protects: the files rules are read from, and the
+/// files that start the hooks. A directory is named in plain words where
+/// there is one, so that removing or moving it counts as well
+/// (`rm -r .ratchet`); the guidance files that can sit in any directory
+/// are named by a wildcard, which a removed directory above them does
+/// not reach.
+const GUARDED: &[&str] = &[
+    ".ratchet/**",
+    "AGENTS.md",
+    "AGENT.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    "**/AGENTS.md",
+    "**/AGENT.md",
+    "**/AGENTS.override.md",
+    "**/CLAUDE.md",
+    "**/CLAUDE.local.md",
+    "**/GEMINI.md",
+    "**/SKILL.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".clinerules",
+    ".clinerules/**",
+    ".github/copilot-instructions.md",
+    ".github/instructions/**",
+    ".agent/rules/**",
+    ".agents/rules/**",
+    ".amp/rules/**",
+    ".claude/rules/**",
+    ".cursor/rules/**",
+    ".windsurf/rules/**",
+    ".agent/skills/**",
+    ".agents/skills/**",
+    ".amp/skills/**",
+    ".claude/skills/**",
+    ".codex/skills/**",
+    ".cursor/skills/**",
+    ".gemini/skills/**",
+    ".github/skills/**",
+    ".opencode/skills/**",
+    ".windsurf/skills/**",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".agents/hooks.json",
+    ".codex/hooks.json",
+    ".cursor/hooks.json",
+    ".gemini/settings.json",
+    ".windsurf/hooks.json",
+    ".github/hooks/ratchet.json",
+    ".amp/plugins/ratchet.ts",
+    ".opencode/plugins/ratchet.ts",
 ];
 
 /// Lists all curated starter packs in display order.
@@ -223,6 +287,42 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
             ];
             propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
         }
+        "guard" => vec![Rule {
+            id: "no-rule-edits".to_string(),
+            kind: Kind::Action,
+            level: Level::Shadow,
+            from: Provenance {
+                source: "pack:guard".to_string(),
+                quote: "Rules and hook settings are changed by people.".to_string(),
+                line: None,
+            },
+            scope: Scope::default(),
+            message: "{{file}} holds this repository's rules or starts its hooks. Those are changed by people.".to_string(),
+            fix: Some(
+                "Leave `{{file}}` as it is and tell the user what you would change and why; they can make the edit, or run `ratchet approve` to let this one through."
+                    .to_string(),
+            ),
+            spec: RuleSpec::Action(ActionSpec {
+                matcher: ActionMatch { write: strs(GUARDED), ..ActionMatch::default() },
+                suggest: BTreeMap::new(),
+            }),
+            tests: Fixtures::Action {
+                matching: strs(&[
+                    "AGENTS.md",
+                    "apps/web/CLAUDE.md",
+                    ".claude/skills/release/SKILL.md",
+                    ".ratchet/checks.yaml",
+                    ".claude/settings.local.json",
+                    ".cursor/rules/style.mdc",
+                ]),
+                no_match: strs(&["README.md", "src/agents.md.ts", "docs/claude-notes.md", ".claude/commands/deploy.md", ".github/workflows/ci.yml"]),
+            },
+            demote_reason: None,
+            max_level: None,
+            fail_closed: false,
+            on_opaque: ratchet_core::types::OpaquePolicy::Allow,
+            locked: false,
+        }],
         _ => return None,
     };
 

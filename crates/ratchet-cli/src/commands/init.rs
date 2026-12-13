@@ -371,7 +371,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
     }
     let need_migrations = sentences
         .iter()
-        .any(|s| s.normative && s.text.to_ascii_lowercase().contains("migrat"));
+        .any(|s| s.normative && (s.text.to_ascii_lowercase().contains("migrat") || s.text.contains("マイグレーション")));
     let tc = detect_toolchain_fast(&root, need_migrations);
     let mut proposed = catalogue::propose(&sentences, &tc);
 
