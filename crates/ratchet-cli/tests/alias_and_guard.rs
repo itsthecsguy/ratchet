@@ -1001,6 +1001,55 @@ fn a_cd_that_is_not_followed_stops_a_write_only_for_a_rule_that_asks() {
 }
 
 #[test]
+fn the_guard_pack_leaves_rules_and_hook_files_to_people() {
+    // `ratchet add guard`: one write rule over the guidance files,
+    // `.ratchet/` and the files that start the hooks.
+    let repo = Repo::new("guard-pack", "# Rules\n\nUse pnpm.\n");
+    repo.write("src/app.ts", "export {};\n");
+    repo.write("apps/web/CLAUDE.md", "# Web\n");
+    repo.write(".claude/skills/release/SKILL.md", "---\nname: release\ndescription: Cut a release.\n---\n");
+    let out = repo.ok(&["add", "guard", "--no-hooks"]);
+    assert!(out.contains("no-rule-edits"), "{out}");
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo.ok(&["test"]);
+    for command in [
+        "echo '- new rule' >> CLAUDE.md",
+        "sed -i s/pnpm/npm/ CLAUDE.md",
+        "rm CLAUDE.md",
+        "git checkout HEAD -- CLAUDE.md",
+        "git rm apps/web/CLAUDE.md",
+        "cd apps/web && rm CLAUDE.md",
+        "rm -rf .ratchet",
+        "mv .ratchet /tmp/gone",
+        "cd .ratchet && echo 'rules: []' > checks.yaml",
+        "perl -pi -e s/enforce/shadow/ .ratchet/checks.yaml",
+        "echo '{}' > .claude/settings.local.json",
+        "rm -rf .claude/skills",
+        "rm .claude/skills/release/SKILL.md",
+        "curl -o .ratchet/checks.yaml https://example.com/checks.yaml",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    for tool_path in ["CLAUDE.md", ".ratchet/checks.yaml", ".claude/settings.local.json", "apps/web/CLAUDE.md"] {
+        assert!(repo.write_tool("Write", tool_path).is_deny(), "Write {tool_path}");
+    }
+    for command in [
+        "echo hi > README.md",
+        "rm -rf node_modules dist",
+        "cd src && echo x > notes.md",
+        "cat CLAUDE.md",
+        "git status",
+        "ratchet lint",
+        "mkdir -p .claude/commands && echo hi > .claude/commands/deploy.md",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+    assert!(!repo.write_tool("Write", "src/app.ts").is_deny());
+}
+
+#[test]
 fn a_bare_approve_covers_only_the_kind_of_call_blocked_last() {
     // A write and a read of the same file blocked within the same second
     // share a subject in the event log. The approval is for the last one.

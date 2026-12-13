@@ -413,7 +413,7 @@ mod tests {
     #[test]
     fn all_starter_packs_have_passing_fixtures() {
         let packs = list_starter_packs();
-        assert_eq!(packs.len(), 8);
+        assert_eq!(packs.len(), 9);
         let tc = pnpm();
         for pack in &packs {
             let rules = build_starter_pack(pack.id, &tc).unwrap_or_else(|| panic!("pack {} missing", pack.id));
