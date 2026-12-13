@@ -1001,6 +1001,32 @@ fn a_cd_that_is_not_followed_stops_a_write_only_for_a_rule_that_asks() {
 }
 
 #[test]
+fn a_removed_directory_reaches_a_rule_that_takes_every_file_in_it() {
+    // `deny: **/migrations/**` names no directory by its leading words,
+    // and takes every file of any `migrations` directory.
+    let repo = migrations_repo("write-tree-anywhere", &NO_MIGRATION_EDITS.replace("deny: migrations/**\n", "deny: **/migrations/**\n"));
+    repo.write("apps/web/migrations/001.sql", "create table u (id int);\n");
+    for command in [
+        "rm -rf apps/web/migrations",
+        "rm -r migrations",
+        "mv apps/web/migrations old",
+        "git rm -r apps/web/migrations",
+        "cd apps/web && rm -rf migrations",
+        "find apps/web/migrations -delete",
+        "cd apps/web && rm migrations/001.sql",
+    ] {
+        let out = repo.bash(command);
+        assert!(out.is_deny(), "`{command}` must be denied: {out:?}");
+    }
+    // A directory above one is not listed to see what it holds, and a
+    // directory beside one is not it.
+    for command in ["rm -rf apps/web", "rm -rf node_modules", "rm -rf apps/web/src", "rm apps/web/a.txt"] {
+        let out = repo.bash(command);
+        assert!(out.is_allow(), "`{command}` must be allowed: {out:?}");
+    }
+}
+
+#[test]
 fn the_guard_pack_leaves_rules_and_hook_files_to_people() {
     // `ratchet add guard`: one write rule over the guidance files,
     // `.ratchet/` and the files that start the hooks.

@@ -1160,17 +1160,24 @@ impl WriteMatcher {
     }
 
     /// True when the rule is about files beneath the directory `dir`, as
-    /// far as its globs say so in plain words: `rm -r db` reaches
-    /// `db/migrations/**`. A glob that starts with a wildcard
-    /// (`**/SKILL.md`) names no directory, and whether one of its files
-    /// lies beneath `dir` is not known without listing `dir`: it does not
-    /// count here.
+    /// far as its globs say so: `rm -r db` reaches `db/migrations/**` by
+    /// the glob's leading names, and `rm -r apps/web/migrations` reaches
+    /// `**/migrations/**` because the glob takes any file directly in
+    /// that directory. A glob that starts with a wildcard and names a
+    /// file (`**/SKILL.md`) says nothing about a directory above it:
+    /// whether one of its files lies beneath `dir` is not known without
+    /// listing `dir`, and it does not count here.
     fn reaches(&self, rule: &Rule, spec: &ActionSpec, dir: &str) -> bool {
         let dir: Vec<&str> = normalize_path(dir).split('/').filter(|c| !c.is_empty() && *c != ".").collect();
-        spec.matcher.write.iter().any(|glob| glob_lies_beneath(glob, &dir))
-            && (rule.scope.paths.is_empty() || rule.scope.paths.iter().any(|glob| !glob_lies_apart(glob, &dir)))
+        let by_name = spec.matcher.write.iter().any(|glob| glob_lies_beneath(glob, &dir))
+            && (rule.scope.paths.is_empty() || rule.scope.paths.iter().any(|glob| !glob_lies_apart(glob, &dir)));
+        by_name || self.matches(&format!("{}/{ANY_FILE_NAME}", dir.join("/")))
     }
 }
+
+/// A file name no glob spells out, for asking whether a rule takes every
+/// file directly in a directory.
+const ANY_FILE_NAME: &str = "_";
 
 /// The leading path components of `glob` that are plain names, and how
 /// many components it has in all.
@@ -3687,6 +3694,24 @@ mod tests {
         assert_eq!(hits("rm", "skills/a/SKILL.md", true), ["no-skills"]);
         assert_eq!(hits("rm", "AGENTS.md", false), ["no-migrations"]);
         assert_eq!(hits("rm", "AGENTS.md", true), ["no-migrations"]);
+
+        // A glob that takes every file of a directory, wherever it is, is
+        // reached by removing that directory, and not one above it.
+        let p = plan(vec![rule("no-generated", Level::Enforce, writes(&["**/generated/**"]))]);
+        let hits = |target: &str, tree: bool| -> Vec<String> {
+            let mut c = cmd("rm", &[target]);
+            c.write_targets = strs(&[target]);
+            if tree {
+                c.write_trees = strs(&[target]);
+            }
+            evaluate_command_writes(&p, &[c], |raw| vec![raw.to_owned()]).into_iter().map(|f| f.rule_id).collect()
+        };
+        assert_eq!(hits("apps/web/generated", true), ["no-generated"]);
+        assert_eq!(hits("generated", true), ["no-generated"]);
+        assert_eq!(hits("apps/web/generated/models", true), ["no-generated"]);
+        assert!(hits("apps/web/generated", false).is_empty());
+        assert!(hits("apps/web", true).is_empty());
+        assert!(hits("apps/web/src", true).is_empty());
     }
 
     #[test]

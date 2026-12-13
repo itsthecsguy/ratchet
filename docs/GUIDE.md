@@ -192,7 +192,7 @@ Handles compound commands (`&&`, `||`, `;`, `|`), env-var prefixes, `sh -c` / `b
 
 **What a `when: write` rule covers.** The harness's write and edit tools, and in the shell: output redirects (`>`, `>>`, `>|`, `&>`, `<>`), `tee`, `sed -i`, `perl -pi -e` and `ruby -i -e`, `cp`, `mv`, `ln`, `install`, `touch`, `truncate`, `rm`, `unlink`, `dd of=`, `curl -o` / `-O`, `wget` and `wget -O`, `find <dir> -delete` and `find <dir> -exec rm`, and the paths named by `git rm`, `git mv`, `git restore`, `git clean` and `git checkout <commit> -- <paths>` (also behind `git -C <dir>`). Each path is judged as typed and as resolved through symlinks.
 
-A command that takes a whole directory is a write to what is beneath it, as far as the rule names the directory: with `deny: db/migrations/**`, `rm -r db`, `mv db old`, `git rm -r db/migrations` and `find db -delete` are stopped, and so is `cp -r new db/migrations`. A glob that starts with a wildcard names no directory: `deny: "**/SKILL.md"` stops `rm skills/a/SKILL.md` and not `rm -rf skills`. Add the directory to the rule (`deny: "**/SKILL.md", skills/**`) where that matters.
+A command that takes a whole directory is a write to what is beneath it, as far as the rule names the directory: with `deny: db/migrations/**`, `rm -r db`, `mv db old`, `git rm -r db/migrations` and `find db -delete` are stopped, and so is `cp -r new db/migrations`. A glob that takes every file of a directory wherever it is (`deny: **/migrations/**`) is reached by removing such a directory (`rm -rf apps/web/migrations`), and not by removing one above it (`rm -rf apps/web`): Ratchet does not list a directory to see what it holds. A glob that starts with a wildcard and names a file names no directory either: `deny: "**/SKILL.md"` stops `rm skills/a/SKILL.md` and not `rm -rf skills`. Add the directory to the rule (`deny: "**/SKILL.md", skills/**`) where that matters.
 
 **A `cd` earlier on the line is followed** (since 0.3.0), for write and read rules alike. `cd migrations && rm 001.sql` is a write to `migrations/001.sql`, and `cd apps/web && rm migrations/001.sql` is one to `apps/web/migrations/001.sql`. This goes through `pushd` / `popd`, subshells (`( cd a && ... )`, which move nothing outside the parentheses), `sh -c '...'` and `eval '...'`. A `cd` is taken to have worked only for the commands joined to it by `&&`, or after `cd dir || exit 1`. After `cd dir; cmd` or a `cd` on a line of its own, the shell is in `dir` or, if the `cd` failed, where it was, so the path is judged from both: `cd nowhere; rm migrations/001.sql` is stopped, and `cd apps/web; rm migrations/001.sql` is too. Join the commands with `&&` to say that the second one depends on the first.
 
@@ -223,7 +223,7 @@ A flag in the required command is part of the family: `require: go test -race` i
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.2.2
+      rev: v0.3.0
       hooks:
         - id: ratchet-check
           args: [--staged]
