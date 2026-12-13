@@ -1361,8 +1361,56 @@ mod tests {
         ] {
             assert_ja_proposes(text, &node_pnpm, "no-force-push");
         }
-        let branch_prop = match_enforceable_sentence("CLAUDE.md", 1, "main への強制プッシュは禁止。", &node_pnpm).unwrap();
-        assert!(branch_prop.rule.message.contains("main"), "{}", branch_prop.rule.message);
+        for text in [
+            "main への強制プッシュは禁止。",
+            "`main` では force-push 禁止。",
+            "main ブランチでは強制プッシュしない。",
+            "**main** への強制プッシュは禁止。",
+            "**main** では force-push 禁止。",
+            "**`main`** ブランチでは強制プッシュしない。",
+        ] {
+            let branch_prop = match_enforceable_sentence("CLAUDE.md", 1, text, &node_pnpm).unwrap();
+            assert_eq!(branch_prop.rule.id, "no-force-push", "{text}");
+            assert!(branch_prop.rule.message.contains("main"), "{}", branch_prop.rule.message);
+            assert!(branch_prop.rule.action().unwrap().matcher.pattern.is_some(), "{text}");
+            match crate::commands::run_fixtures(&branch_prop.rule) {
+                crate::commands::FixtureOutcome::Ran { total, failures } => {
+                    assert!(total >= 2 && failures.is_empty(), "{text}: {failures:?}");
+                }
+                other => panic!("{text}: unexpected fixture outcome: {other:?}"),
+            }
+            let mut enforced = branch_prop.rule.clone();
+            enforced.level = Level::Enforce;
+            let plan = ratchet_core::types::Plan {
+                version: 1,
+                rules: vec![enforced],
+                source_hash: String::new(),
+                replaces_personal: false,
+            };
+            assert!(
+                !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse("git push -f origin main")).is_empty(),
+                "{text}: expected `git push -f origin main` to fail"
+            );
+            assert!(
+                ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse("git push -f origin feature/x")).is_empty(),
+                "{text}: expected `git push -f origin feature/x` to be allowed"
+            );
+        }
+        for text in [
+            "release で問題が出たので force push は禁止。",
+            "main ではないブランチでは force push しない。",
+            "main ではなく、作業ブランチでも force push は禁止。",
+            "main ブランチではなくとも force push は禁止。",
+            "release では問題が出たので force push は禁止。",
+            "production では障害が起きたため、全ブランチで force push は禁止。",
+            "--force-with-lease=origin/main に切り替え、--force は使わない。",
+        ] {
+            let global_prop = match_enforceable_sentence("CLAUDE.md", 1, text, &node_pnpm).unwrap();
+            assert_eq!(global_prop.rule.id, "no-force-push", "{text}");
+            let global_matcher = &global_prop.rule.action().unwrap().matcher;
+            assert!(global_matcher.pattern.is_none(), "{text}: expected global matcher");
+            assert!(global_matcher.flags.iter().any(|f| f == "--force"), "{text}: {:?}", global_matcher.flags);
+        }
 
         // 4. `no-verify` / skipping hooks
         for text in [
@@ -1625,6 +1673,7 @@ mod tests {
             // git-hygiene: force push
             (false, "force push しない。", "Never force-push."),
             (false, "main へ force push してはいけない。", "Never force-push to main."),
+            (false, "`main` では force-push 禁止。", "Never force-push on main."),
             (false, "強制プッシュは禁止。", "Never force-push."),
             (false, "`--force` は使わず `--force-with-lease` を使う。", "Never use --force; use --force-with-lease."),
             (false, "force push するときは `--force-with-lease` を使う。", ""),
@@ -1853,6 +1902,17 @@ mod tests {
             (false, "`JSON.parse` は決して呼ばない。", "Never call `JSON.parse`."),
             (false, "`docker system prune` は絶対に使わない。", "Never use `docker system prune`."),
             (false, "`docker system prune` は絶対禁止。", "Never run `docker system prune`."),
+            (false, "force push (--force-with-lease=origin/main) は使わない。", "Never force-push."),
+            (false, "force push は禁止しない。", ""),
+            (true, "リリースビルドは禁止しない。", ""),
+            (false, "--no-verify は禁止しない。", ""),
+            (false, "新規依存関係追加時は`pnpm add`を使用すること。", "Always use `pnpm add` to add new dependencies."),
+            (false, "`.env` は作成してはいけない。", "Never edit `.env`."),
+            (false, "`.env` を作成するのは禁止。", "Never edit `.env`."),
+            (false, "`.env` を作っちゃダメ。", "Never edit `.env`."),
+            (false, "`.env` を作成するな。", "Never edit `.env`."),
+            (false, "本番環境の場合は、マイグレーションは追記のみにする。", ""),
+            (false, "適用済みのマイグレーションは変更不可ではない。", ""),
         ];
         let ids = |text: &str, tc: &Toolchain| -> Vec<String> {
             if text.is_empty() {

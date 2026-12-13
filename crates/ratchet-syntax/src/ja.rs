@@ -412,6 +412,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
         "ない" => {
             stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
                 && !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !descriptive(&format!("{before}ない"))
                 // 「使わないわけにはいかない」: must use.
                 && !before.ends_with("わけにはいか")
@@ -420,6 +422,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
         }
         "ません" => {
             !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !descriptive(&format!("{before}ません"))
                 && forbids_before(after, false, soft)
         }
@@ -431,6 +435,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
             let instruction = (plain_ending(rest) || rest.ends_with("こと") || rest.ends_with("ように"))
                 && !NON_VOLITIONAL_DICT.iter().any(|v| rest.ends_with(v));
             stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !NOT_NEGATIVE_ZU.iter().any(|w| word.ends_with(w))
                 && instruction
                 && forbids_before(after, true, soft)
@@ -554,6 +560,9 @@ pub fn prohibited_verbs(text: &str, stems: &[String], soft: bool) -> Vec<usize> 
 /// 「NG」 and 「認めない」 take (「編集は禁止」「編集するのも禁止」「編集が禁止されている」
 /// 「スキップすることは認めない」「飛ばす → NG」 → 「編集」「編集する」「スキップする」「飛ばす」).
 pub fn forbidden_head(text: &str, at: usize) -> &str {
+    if !text.is_char_boundary(at) {
+        return "";
+    }
     let mut before = text[..at].trim_end();
     if text[at..].starts_with("NG") {
         for arrow in ["→", "->", "=>", ":", "："] {
@@ -657,6 +666,9 @@ fn conjunct_stems(before: &str, stems: &[String]) -> Vec<(usize, usize)> {
 /// (「し、」「て、」「が、」「ば、」) between them? 「ロックファイルは、手で編集しない」
 /// is one clause; 「ロックファイルでインストールし、Wrangler は更新しない」 is two.
 pub fn same_clause(text: &str, from: usize, to: usize) -> bool {
+    if !text.is_char_boundary(from) || !text.is_char_boundary(to) {
+        return false;
+    }
     let (from, to) = (from.min(to), from.max(to));
     let span = &text[from..to];
     // An aside opens or closes between them:
@@ -1035,5 +1047,10 @@ mod tests {
         assert!(same_clause(comma_in_aside, 0, comma_in_aside.find("しない").unwrap()));
         let period_in_aside = "ロックファイル（自動生成。手編集不可）は編集しない";
         assert!(same_clause(period_in_aside, 0, period_in_aside.find("しない").unwrap()));
+        assert_eq!(forbidden_head("編集は禁止", 1), "");
+        assert_eq!(forbidden_head("編集は禁止", 100), "");
+        assert!(!same_clause("編集は禁止", 1, 6));
+        assert!(!same_clause("編集は禁止", 0, 1));
+        assert!(!same_clause("編集は禁止", 0, 100));
     }
 }

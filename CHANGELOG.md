@@ -4,6 +4,9 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **Japanese branch-scoped `no-force-push` and grammar edge cases**: extended `JA_BRANCH_RE` to match `` `main` では `` / `` `main ブランチでは` `` and bold branch names while excluding `ではない` / `ではなく` / `でない` negations and cross-clause/causal branch mentions (`ので` / `ため`), stopped `FORCE_LEASE_RE` from consuming trailing delimiters (`)`, `"`, `'`, `` ` ``), excluded `禁止しない` / `禁止しません` / `禁止せず` in `ja::forbids`, guarded `.env` creation prohibitions (`JA_POS_DOTENV`) and Japanese `migrations` append-only rules (`APPEND_IMMUT`), and added `is_char_boundary` guards to `ja::forbidden_head` / `ja::same_clause`.
+
 ## [0.3.0] - 2026-12-12
 
 Accuracy, security and speed. A `when: write` rule now reads far more of a shell line, `ratchet init` proposes the rule a sentence states in more cases and in Japanese, `ratchet update` checks who built an archive, and `lint` and `check --ci` are faster on large repositories. Two new lint codes and one new starter pack. The crate `ratchet-syntax` has breaking changes, which is why this is 0.3.0 and not 0.2.3.
