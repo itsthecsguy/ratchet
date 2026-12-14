@@ -74,6 +74,32 @@ fn is_ratchet_program(prog: &str) -> bool {
     ratchet_shell::normalize_program(prog).eq_ignore_ascii_case("ratchet")
 }
 
+/// The global options of the `ratchet` CLI that take their value in the
+/// next word (`ratchet --color never off`). A global option may stand
+/// before or after the subcommand. `ratchet-cli` checks this list against
+/// its clap definition, so a new one cannot be missed here.
+pub const GLOBAL_OPTIONS_WITH_VALUE: [&str; 1] = ["--color"];
+
+/// The words of a `ratchet` command that are not flags, with their index.
+/// With `skip_values`, the word after a global option that takes a value
+/// (`never` in `--color never`) is that option's value and left out too.
+/// The guard reads the arguments both ways and denies when either reading
+/// does: clap takes `ratchet --color off` as a bad color and runs nothing,
+/// but the reading without the skip, which 0.3.0 had, denies it.
+fn operands(args: &[String], skip_values: bool) -> impl Iterator<Item = (usize, &str)> {
+    let mut value_next = false;
+    args.iter().enumerate().filter_map(move |(i, a)| {
+        if std::mem::take(&mut value_next) {
+            return None;
+        }
+        if a.starts_with('-') {
+            value_next = skip_values && GLOBAL_OPTIONS_WITH_VALUE.contains(&a.as_str());
+            return None;
+        }
+        Some((i, a.as_str()))
+    })
+}
+
 /// Programs that find a command on the path, or in a package, and run it.
 /// An ordinary rule does not look through them: `npx` or `pnpm dlx` often
 /// runs a package, not the program of the same name. The human-only guard does.
@@ -234,37 +260,41 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
         word_expands(w) || replace_str.is_some_and(|r| !r.is_empty() && w.contains(r))
     };
     let before_dashes = || ratchet_args.iter().take_while(|a| a.as_str() != "--");
-    let mut words = ratchet_args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
-    // No literal subcommand fixed -> stdin supplies the subcommand (`echo off | xargs ratchet`).
-    let Some(sub) = words.next() else {
-        return Some(HumanOnly::Unreadable);
-    };
-    if has_placeholder(sub) {
-        return Some(HumanOnly::Unreadable);
-    }
-    match sub {
-        "approve" => Some(HumanOnly::Approve),
-        "wrong" | "off" | "demote" | "uninstall" => Some(HumanOnly::Lower),
-        "hook" => Some(HumanOnly::HookEntry),
-        "git-hook" | "sync" | "init" | "update" => {
-            // `xargs` injects stdin arguments into these unless a replacement
-            // string is active and unused (e.g. `echo --bin /bin/true | xargs
-            // ratchet sync`, `echo v0.1.0 | xargs ratchet update --version`).
-            if replace_str.is_none() || ratchet_args.iter().any(|a| has_placeholder(a)) {
-                return Some(HumanOnly::Unreadable);
-            }
-            if sub == "git-hook" {
-                return (words.next() == Some("uninstall")).then_some(HumanOnly::Lower);
-            }
-            if sub == "update" {
-                return update_installs_another_release(ratchet_args).then_some(HumanOnly::HookBinary);
-            }
-            before_dashes()
-                .any(|a| a == "--bin" || a.starts_with("--bin="))
-                .then_some(HumanOnly::HookBinary)
+    let reading = |skip_values: bool| {
+        let mut words = operands(ratchet_args, skip_values).map(|(_, w)| w);
+        // No literal subcommand fixed -> stdin supplies the subcommand
+        // (`echo off | xargs ratchet`, `echo off | xargs ratchet --color never`).
+        let Some(sub) = words.next() else {
+            return Some(HumanOnly::Unreadable);
+        };
+        if has_placeholder(sub) {
+            return Some(HumanOnly::Unreadable);
         }
-        _ => None,
-    }
+        match sub {
+            "approve" => Some(HumanOnly::Approve),
+            "wrong" | "off" | "demote" | "uninstall" => Some(HumanOnly::Lower),
+            "hook" => Some(HumanOnly::HookEntry),
+            "git-hook" | "sync" | "init" | "update" => {
+                // `xargs` injects stdin arguments into these unless a replacement
+                // string is active and unused (e.g. `echo --bin /bin/true | xargs
+                // ratchet sync`, `echo v0.1.0 | xargs ratchet update --version`).
+                if replace_str.is_none() || ratchet_args.iter().any(|a| has_placeholder(a)) {
+                    return Some(HumanOnly::Unreadable);
+                }
+                if sub == "git-hook" {
+                    return (words.next() == Some("uninstall")).then_some(HumanOnly::Lower);
+                }
+                if sub == "update" {
+                    return update_installs_another_release(ratchet_args).then_some(HumanOnly::HookBinary);
+                }
+                before_dashes()
+                    .any(|a| a == "--bin" || a.starts_with("--bin="))
+                    .then_some(HumanOnly::HookBinary)
+            }
+            _ => None,
+        }
+    };
+    reading(false).or_else(|| reading(true))
 }
 
 /// Returns the first command, with the reason, where the agent invokes a
@@ -272,8 +302,10 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
 ///
 /// The `ratchet` program is matched by name (including Windows `.exe`/`.cmd`/`.bat`
 /// suffixes, case-insensitively), whatever directory the command runs in; the
-/// subcommand is the first argument that is not a flag (the CLI has no global
-/// flag that takes a value).
+/// subcommand is the first argument that is not a flag, read once as it
+/// stands and once past the value of a global option that takes one
+/// (`ratchet --color never off`, see `GLOBAL_OPTIONS_WITH_VALUE`). Either
+/// reading that names a human-only command denies.
 ///
 /// `ratchet off --help` only prints usage and is let through, but only when
 /// nothing else follows the subcommand, and never for `approve`: the words
@@ -315,8 +347,13 @@ fn human_only_kind(args: &[String], sets_hook_binary: bool) -> Option<HumanOnly>
     if sets_hook_binary {
         return Some(HumanOnly::HookBinary);
     }
+    human_only_reading(args, false).or_else(|| human_only_reading(args, true))
+}
+
+/// `human_only_kind` for one reading of the arguments (see `operands`).
+fn human_only_reading(args: &[String], skip_values: bool) -> Option<HumanOnly> {
     let before_dashes = || args.iter().take_while(|a| a.as_str() != "--");
-    let mut words = args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
+    let mut words = operands(args, skip_values).map(|(_, w)| w);
     let sub = words.next()?;
     if word_expands(sub) {
         return Some(HumanOnly::Unreadable);
@@ -442,14 +479,33 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
 
 /// True when a blank-separated word of `command` is `sub` and the word
 /// before it names `ratchet` or is an expansion, or when `sub` is the value
-/// of a variable (`H=hook; $R $H Stop`).
+/// of a variable (`H=hook; $R $H Stop`). The words are read as they stand,
+/// and once more passing over a global option and its value
+/// (`$R --color never hook`); either reading counts.
 fn follows_the_program(command: &str, sub: &str) -> bool {
+    follows_the_program_reading(command, sub, false) || follows_the_program_reading(command, sub, true)
+}
+
+fn follows_the_program_reading(command: &str, sub: &str, skip_values: bool) -> bool {
     fn bare(word: &str) -> &str {
         word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '{' | '}' | ';' | '&' | '|'))
     }
     let mut prev: Option<&str> = None;
+    let mut value_next = false;
     for word in command.split_whitespace() {
         let word_bare = bare(word);
+        if skip_values {
+            if std::mem::take(&mut value_next) {
+                continue;
+            }
+            if GLOBAL_OPTIONS_WITH_VALUE.contains(&word_bare) {
+                value_next = true;
+                continue;
+            }
+            if word_bare.split_once('=').is_some_and(|(name, _)| GLOBAL_OPTIONS_WITH_VALUE.contains(&name)) {
+                continue;
+            }
+        }
         let assigned = word_bare.split_once('=').is_some_and(|(name, value)| {
             !name.is_empty()
                 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')

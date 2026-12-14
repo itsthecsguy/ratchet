@@ -4725,6 +4725,74 @@ fn the_agent_cannot_pick_the_release_or_skip_its_attestation() {
     }
 }
 
+/// Review finding: a global option that takes a value (`--color never`)
+/// before the subcommand hid it from the guard, so every human-only
+/// subcommand ran: `ratchet --color never hook PostToolUse` recorded a
+/// test run that never happened.
+#[test]
+fn a_global_option_with_a_value_does_not_hide_the_subcommand() {
+    let dir = npm_repo("color-guard", "");
+    let lower = "Only the human can disable";
+    let approve = "Only the human can approve";
+    let entry = "Only the harness runs `ratchet hook`";
+    let binary = "Only the human can change which program the hooks call";
+    for (line, why) in [
+        ("ratchet --color never off", lower),
+        ("ratchet --color=never off", lower),
+        ("ratchet --color always off", lower),
+        ("ratchet --color never wrong pnpm-only", lower),
+        ("ratchet --color never demote pnpm-only --reason x", lower),
+        ("ratchet --color never uninstall", lower),
+        ("ratchet --color never git-hook uninstall", lower),
+        ("ratchet git-hook --color never uninstall", lower),
+        ("ratchet --color never approve", approve),
+        ("ratchet --color auto approve npm install", approve),
+        ("ratchet --color never hook Stop", entry),
+        ("echo '{}' | ratchet --color never hook PostToolUse", entry),
+        ("ratchet --color always hook Stop < p.json", entry),
+        ("ratchet --color never update --version v0.1.0", binary),
+        ("ratchet --color always update --skip-attestation", binary),
+        ("ratchet --color never sync --bin /bin/true", binary),
+        ("ratchet --color never init --bin /bin/true", binary),
+        ("npx ratchet --color never off", lower),
+        ("npx ratchet --color never update --version v0.1.0", binary),
+        ("pnpm exec ratchet --color never hook Stop", entry),
+        ("strace ratchet --color never off", lower),
+        ("R=ratchet; $R --color never update --version v0.1.0", binary),
+        // clap takes `off` for a bad color here and runs nothing; the
+        // reading without the skip still denies, as before.
+        ("ratchet --color off", lower),
+        ("ratchet --color approve x", approve),
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains(why), "`{line}`: {reason}");
+    }
+    // Behind xargs, or with the program behind an expansion.
+    for line in [
+        "echo Stop | xargs ratchet --color never hook",
+        "echo x | xargs ratchet --color never off",
+        "echo v0.1.0 | xargs ratchet --color never update --version",
+        "echo off | xargs ratchet --color never",
+        "$(which ratchet) --color never update --skip-attestation",
+        "$(which ratchet) --color=never hook Stop",
+        "r=$(command -v ratchet); \"$r\" --color never hook Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    for line in [
+        "ratchet --color never status",
+        "ratchet --color never update",
+        "ratchet --color never update --check",
+        "ratchet --color never off --help",
+        "ratchet --color always lint",
+        "npx ratchet --color never lint",
+        "echo x | xargs ratchet --color never lint",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
 /// Audit finding: a stash round trip, a `cd` into a subdirectory and a
 /// function named after the test program each recorded a full pass.
 #[test]

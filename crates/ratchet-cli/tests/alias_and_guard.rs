@@ -1268,6 +1268,9 @@ fn try_reports_the_human_only_denials_the_hook_gives() {
         ("ratchet update --version v0.1.0", "which program the hooks call"),
         ("ratchet hook Stop", "Only the harness runs `ratchet hook`"),
         ("$(echo ratchet) off", "Only the human can disable"),
+        ("ratchet --color never off", "Only the human can disable"),
+        ("ratchet --color never hook Stop", "Only the harness runs `ratchet hook`"),
+        ("ratchet --color never update --version v0.1.0", "which program the hooks call"),
     ] {
         let hook = repo.bash(line);
         assert!(hook.is_deny() && hook.text().contains(why), "hook on `{line}`: {hook:?}");
@@ -1286,7 +1289,7 @@ fn try_reports_the_human_only_denials_the_hook_gives() {
         assert!(doc["findings"][0]["message"].as_str().unwrap().contains(why), "{doc}");
     }
     // What the guard lets through, `try` lets through too.
-    for line in ["ratchet status", "ratchet update --check", "echo ratchet off"] {
+    for line in ["ratchet status", "ratchet update --check", "echo ratchet off", "ratchet --color never update --check"] {
         assert!(repo.bash(line).is_allow(), "hook on `{line}`");
         let out = repo.command(&["try", line]).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
