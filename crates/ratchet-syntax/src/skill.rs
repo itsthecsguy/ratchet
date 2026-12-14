@@ -607,9 +607,28 @@ fn list_items<'a>(block: &'a Block, key: &'a str) -> Vec<(String, Pos)> {
     out
 }
 
+/// The glob inside one pair of matching quotes, as YAML or a shell would
+/// have it: `"**/SKILL.md"` is `**/SKILL.md`. `None` (the item is read as
+/// written) when it is not quoted so, when nothing is inside, or when
+/// what is inside is not a glob that compiles.
+fn unquoted_glob(item: &str) -> Option<&str> {
+    let inner = ['"', '\''].iter().find_map(|q| item.strip_prefix(*q)?.strip_suffix(*q))?.trim();
+    let usable = !inner.is_empty() && !inner.contains(['"', '\'']) && checks::glob_problem(inner).is_none();
+    usable.then_some(inner)
+}
+
+/// The globs of a comma-list key. Values are verbatim, but quotes around a
+/// whole `deny`, `in` or `after` glob are dropped: each of those lists
+/// only makes a rule catch more, and a quoted glob matches no path at all.
+/// `except` keeps its quotes: dropped, an exception that has matched
+/// nothing would start letting paths through.
 fn glob_items(file: &str, block: &Block, key: &'static str, errors: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (item, pos) in list_items(block, key) {
+        let item = match unquoted_glob(&item) {
+            Some(glob) if key != "except" => glob.to_owned(),
+            _ => item,
+        };
         if let Some(why) = checks::glob_problem(&item) {
             errors.push(e001(file, pos, format!("`{key}`: glob `{}` is not valid: {why}", clip(&item, 60))));
         } else if !out.contains(&item) {

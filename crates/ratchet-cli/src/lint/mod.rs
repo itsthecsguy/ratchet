@@ -44,7 +44,7 @@ use contradictions::{
     prose_paragraphs_from_prose, ToolchainStances,
 };
 use facts::Cached;
-use frontmatter::{check_dead_globs, parse_frontmatter};
+use frontmatter::{check_dead_globs, check_quoted_excepts, parse_frontmatter};
 use prose::{
     broken_link_asks, broken_links_asked, check_unchecked_claims_with_prose, link_targets, stale_reference_asks, stale_references_asked,
     LinkTarget,
@@ -613,6 +613,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     diagnostics.extend(file.frontmatter.errors.iter().cloned());
     diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
+    diagnostics.extend(check_quoted_excepts(file));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
     let visible = visible_prose(&file.file);
@@ -1252,6 +1253,50 @@ mod tests {
         }
         let report = one_file("## tests-before-done\nRun the suite.\n\n```rule\nwhen: finish\nrequire: pnpm test\nafter: src/**, test/**\n```\n");
         assert_eq!(report.diagnostics[0].headline(), "CLAUDE.md:4:1: warning[W101]: rule `tests-before-done` has no examples");
+    }
+
+    // ----- W103: files the reader is told to make --------------------------
+
+    #[test]
+    fn a_path_is_where_a_file_is_put_only_after_a_verb_of_its_own_clause() {
+        use super::prose::PutSense;
+        let puts = |line: &str, token: &str| {
+            let at = line.find(&format!("`{token}`")).unwrap();
+            PutSense::of(line).puts_there(at, token)
+        };
+        assert!(puts("2. Write the final report to `reports/week-42.md`.", "reports/week-42.md"));
+        assert!(puts("Save the chart as `reports/chart.png`.", "reports/chart.png"));
+        assert!(puts("Store the raw numbers in `reports/raw.json`.", "reports/raw.json"));
+        assert!(puts("Copy `templates/base.md` to `docs/week-42.md`.", "docs/week-42.md"));
+        assert!(puts("Move it into `archive/2024/`.", "archive/2024/"));
+        // The source of a copy, a directory something is written in, a
+        // verb of another sentence or cell, or one in code: still checked.
+        assert!(!puts("Copy `templates/base.md` to `docs/week-42.md`.", "templates/base.md"));
+        assert!(!puts("Write unit tests in `tests/unit/`.", "tests/unit/"));
+        assert!(!puts("We store the numbers. They go to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("| store | goes to `reports/gone.md` |", "reports/gone.md"));
+        assert!(!puts("Run `write` to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("Read the settings at `conf/app.toml`.", "conf/app.toml"));
+        // The preposition belongs to another word than the verb.
+        assert!(!puts("Write the summary as described in `docs/gone.md`.", "docs/gone.md"));
+        assert!(!puts("Generate the client according to `api/gone.yaml`.", "api/gone.yaml"));
+        assert!(!puts("Then move on to `steps/gone.md`.", "steps/gone.md"));
+    }
+
+    #[test]
+    fn a_list_under_a_create_the_following_files_lead_in_is_files_to_make() {
+        use super::prose::listed_to_create;
+        let text = "# A\n\nCreate the following files:\n\n- `src/a.rs` with\n  the API\n- `src/b.rs`\n\nThen run `scripts/x.sh`.\n- `src/c.rs`\n\n**Add these new files:**\n\n1. `src/d.rs`\n\n## Next\n\n- `src/e.rs`\n\nUpdate the following files:\n\n- `src/f.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [5, 6, 7, 14], "{:?}", file.prose);
+
+        // A lead-in that is a step of a list holds only the items nested
+        // under it; lead-ins that only mention the files hold nothing.
+        let text = "# A\n\n1. Create the following files:\n   - `src/a.rs`\n     the API\n2. Run `scripts/gone.sh`.\n\nMake sure the following files exist:\n\n- `src/b.rs`\n\nAdd tests for the following files:\n\n- `src/c.rs`\n\nCreate the following files in `src/`:\n\n- `src/d.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [4, 5], "{:?}", file.prose);
     }
 
     // ----- W102 -----------------------------------------------------------
@@ -2258,18 +2303,19 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("CLAUDE.md".to_owned()),
         );
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 4, "{report:?}");
 
         // Dry run reports deduplicated insertions without modifying disk.
-        let dry = apply_rule_fixes(&report, true).unwrap();
+        let dry = apply_rule_fixes(&fix_input, &report, true).unwrap();
         assert_eq!(dry.files_modified, 1, "{dry:?}");
         // `no-force-push` is deduplicated across sections -> 3 distinct rules inserted.
         assert_eq!(dry.fixes_applied, 3, "{dry:?}");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         // Real run writes valid inline ```rule blocks atomically.
-        let real = apply_rule_fixes(&report, false).unwrap();
+        let real = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(real, dry);
         let after = std::fs::read_to_string(&claude_path).unwrap();
         assert!(after.contains("```rule\n"), "{after}");
@@ -2301,9 +2347,10 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("AGENTS.md".to_owned()),
         );
-        let s_rep = lint(&input(vec![s_lf]), &DiskFacts, false);
+        let s_input = input(vec![s_lf]);
+        let s_rep = lint(&s_input, &DiskFacts, false);
         assert_eq!(s_rep.summary.enforceable_claims, 2, "{s_rep:?}");
-        let s_fix = apply_rule_fixes(&s_rep, false).unwrap();
+        let s_fix = apply_rule_fixes(&s_input, &s_rep, false).unwrap();
         assert_eq!((s_fix.files_modified, s_fix.fixes_applied), (1, 2), "{s_fix:?}");
         let s_after = std::fs::read_to_string(&single_path).unwrap();
         let s_lf2 = LintFile::new(
@@ -2343,12 +2390,17 @@ Never commit with --no-verify.
 ";
         std::fs::write(&claude_path, original).unwrap();
         let lf = LintFile::new(claude_path.to_str().unwrap(), original, None, None);
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 1);
 
-        let res = apply_rule_fixes(&report, false).unwrap();
+        let res = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(res.files_modified, 0, "{res:?}");
         assert_eq!(res.fixes_applied, 0, "{res:?}");
+        // The block is named, with why it was not written.
+        assert_eq!(res.skipped.len(), 1, "{res:?}");
+        assert_eq!((res.skipped[0].line, res.skipped[0].id.as_str()), (12, "no-verify"), "{res:?}");
+        assert_eq!(res.skipped[0].reason, "the file already has lint errors: fix them first");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2716,6 +2768,21 @@ after: src/**
         // Dead rule block scope in populated repo.
         let dead_rule = one_file("## legacy\n\n```rule\nwhen: commit\npattern: foo\nin: legacy/**\nok: bar\nbad: foo\n```\n");
         assert_eq!(at(&dead_rule, &[Code::W108]), ["6:5 W108"]);
+    }
+
+    /// `deny`, `in` and `after` read `"**/SKILL.md"` without its quotes;
+    /// `except` keeps them, so the exception excepts nothing. It says so.
+    #[test]
+    fn w108_a_quoted_except_glob_excepts_nothing() {
+        let text = "## no-skill-edits\n\n```rule\nwhen: write\ndeny: \"**/SKILL.md\"\nexcept: src/**, \"docs/**\"\nok: README.md\nbad: skills/a/SKILL.md\n```\n";
+        for report in [one_file(text), run_lint(&input(vec![outside("CLAUDE.md", text)]))] {
+            let found: Vec<String> = report.diagnostics.iter().filter(|d| d.code == Code::W108).map(Diagnostic::headline).collect();
+            assert_eq!(
+                found,
+                ["CLAUDE.md:6:17: warning[W108]: rule `no-skill-edits` `except` glob `\"docs/**\"` matches no path: its quotes are part of the glob"]
+            );
+        }
+        assert_eq!(at(&one_file(&text.replace("\"docs/**\"", "docs/**")), &[Code::W108]), none());
     }
 
     #[test]

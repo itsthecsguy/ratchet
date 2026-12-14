@@ -435,6 +435,35 @@ fn path_token(span: &str) -> Option<&str> {
     Some(token)
 }
 
+/// The path of a span that names a place in a file: a line
+/// (`src/main.rs:42`, `src/main.rs:42:7`, `src/main.rs:10-20`), an anchor
+/// (`docs/setup.md#install`, `src/main.rs#L10-L20`) or a test
+/// (`tests/test_x.py::test_y[1-2]`). `None` when the span has no such
+/// suffix. What is left still has to be a `path_token`.
+fn without_place(span: &str) -> Option<&str> {
+    let token = span.trim().trim_end_matches(['.', ',', ';', ':']);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (path, place_ok) = if let Some((path, test)) = token.split_once("::") {
+        (path, !test.is_empty() && test.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '[' | ']' | '-')))
+    } else if let Some((path, anchor)) = token.rsplit_once('#') {
+        (path, !anchor.is_empty() && anchor.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
+    } else if let Some((path, line)) = token.split_once(':') {
+        let (lines, end) = match line.split_once('-') {
+            Some((lines, end)) => (lines, Some(end)),
+            None => (line, None),
+        };
+        let mut numbers = lines.splitn(3, ':');
+        let ok = numbers.next().is_some_and(digits)
+            && numbers.next().is_none_or(digits)
+            && numbers.next().is_none()
+            && end.is_none_or(digits);
+        (path, ok)
+    } else {
+        return None;
+    };
+    (place_ok && !path.is_empty()).then_some(path)
+}
+
 /// `.github/workflows/ci.yml`, `.claude/skills/x/SKILL.md`: a hidden
 /// directory followed by more path.
 fn is_dotfile_path(token: &str) -> bool {
@@ -518,6 +547,146 @@ const MAKES_THE_PATH: &[&str] = &[
     "a", "an", "create", "creates", "created", "creating", "generate", "generates", "generated", "write", "writes", "written",
     "save", "saves", "saved", "output", "outputs", "produce", "produces", "emit", "emits", "add", "adds", "new", "named", "called",
 ];
+
+/// Verbs that put a file where a path says: "Write the final report to
+/// `reports/week-42.md`", "Copy `a` to `b`", "Store the raw numbers in
+/// `reports/raw.json`". Unlike `MAKES_THE_PATH` they count anywhere in the
+/// clause, but only for the path right after `to`, `into`, `as`, `in` or
+/// `at`: the source of a copy is still checked.
+const PUTS_A_FILE: &[&str] = &[
+    "write", "writes", "writing", "wrote", "written", "save", "saves", "saving", "saved", "store", "stores", "storing", "stored",
+    "copy", "copies", "copying", "copied", "move", "moves", "moving", "moved", "rename", "renames", "renaming", "export", "exports",
+    "exporting", "exported", "download", "downloads", "downloading", "downloaded", "generate", "generates", "generating",
+    "generated", "create", "creates", "creating", "created", "output", "outputs", "emit", "emits", "emitting", "emitted", "put",
+    "puts", "putting", "place", "places", "placing", "placed",
+];
+
+/// The words of a lead-in that says to make the files listed under it:
+/// "Create the following files:", "Add these files:".
+const LEAD_IN_VERBS: &[&str] = &["create", "add", "scaffold", "generate", "write"];
+
+/// Where a line says to put a file, worked out once for the line: the
+/// verbs of `PUTS_A_FILE` and the ends of clauses, outside code spans.
+pub(super) struct PutSense {
+    /// The line with its code spans blanked, in lower case.
+    masked: String,
+    /// Byte offsets of `.`, `;`, `:`, `!`, `?` and `|`.
+    bounds: Vec<usize>,
+    /// Byte offsets of the verbs.
+    verbs: Vec<usize>,
+}
+
+impl PutSense {
+    pub(super) fn of(line: &str) -> PutSense {
+        let masked = mask_code(line).to_ascii_lowercase();
+        let bounds = masked.match_indices(['.', ';', ':', '!', '?', '|']).map(|(i, _)| i).collect();
+        let mut verbs = Vec::new();
+        let mut start = None;
+        for (i, c) in masked.char_indices().chain(std::iter::once((masked.len(), ' '))) {
+            match (start, c.is_ascii_alphanumeric() || c == '\'') {
+                (None, true) => start = Some(i),
+                (Some(s), false) => {
+                    if PUTS_A_FILE.contains(&&masked[s..i]) {
+                        verbs.push(s);
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        PutSense { masked, bounds, verbs }
+    }
+
+    /// Is `token`, the path of the span whose backtick is at byte `at`, the
+    /// place a verb earlier in its clause puts a file: the object of `to`,
+    /// `into` or `as`, or of `in` or `at` when it names a file?
+    pub(super) fn puts_there(&self, at: usize, token: &str) -> bool {
+        let Some(before) = self.masked.get(..at) else { return false };
+        let before = before.trim_end_matches('`').trim_end();
+        let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        let leaf = token.trim_end_matches('/').rsplit('/').next().unwrap_or(token);
+        let names_a_file = !token.ends_with('/') && leaf.trim_start_matches('.').contains('.');
+        if !matches!(word, "to" | "into" | "as") && !(matches!(word, "in" | "at") && names_a_file) {
+            return false;
+        }
+        let clause_start = match self.bounds.partition_point(|&b| b < at) {
+            0 => 0,
+            n => self.bounds[n - 1] + 1,
+        };
+        // The last verb of the clause before the path.
+        let Some(&verb) = self.verbs[..self.verbs.partition_point(|&v| v < at)].last().filter(|&&v| v >= clause_start) else {
+            return false;
+        };
+        // The preposition is the verb's own: "Write the final report to",
+        // not "Write the summary as described in", "Generate the client
+        // according to", "move on to".
+        let between = &self.masked[verb..at];
+        let mut words = between.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').filter(|w| !w.is_empty());
+        words.next();
+        let words: Vec<&str> = words.collect();
+        let inner = &words[..words.len().saturating_sub(1)];
+        !inner.iter().any(|w| matches!(*w, "as" | "on" | "per") || (w.len() > 4 && (w.ends_with("ed") || w.ends_with("ing"))))
+    }
+}
+
+/// The lines of a list under a lead-in that says to make the files it
+/// lists ("Create the following files:"), with their continuation lines.
+/// The list ends at a heading or at the first prose line after it that is
+/// not part of it (blank lines are not prose lines). Under a lead-in that
+/// is itself a list item, only the items nested deeper belong to it: the
+/// next step of the outer list is not one of the files.
+pub(super) fn listed_to_create(prose: &[ProseLine]) -> BTreeSet<u32> {
+    let is_item = |t: &str| {
+        t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || {
+            let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+        }
+    };
+    let indent = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
+    let mut out = BTreeSet::new();
+    // (section, the least indentation of a line of the list) while the
+    // list under a lead-in goes on.
+    let mut open: Option<(usize, usize)> = None;
+    let mut in_list = false;
+    for p in prose {
+        if let Some((section, least)) = open {
+            let deep = indent(&p.text) >= least;
+            if p.section == section && deep && (is_item(p.text.trim()) || (in_list && indent(&p.text) > least)) {
+                out.insert(p.line);
+                in_list = true;
+                continue;
+            }
+            open = None;
+            in_list = false;
+        }
+        if is_create_lead_in(&p.text) {
+            let own = indent(&p.text);
+            open = Some((p.section, if is_item(p.text.trim()) { own + 1 } else { own }));
+        }
+    }
+    out
+}
+
+/// "Create the following files:", "2. **Add these new files:**": a verb of
+/// `LEAD_IN_VERBS`, then `(the) following|these (new) file(s)`, then the
+/// colon and nothing else.
+fn is_create_lead_in(text: &str) -> bool {
+    if !text.trim().trim_end_matches(['*', '_']).ends_with(':') || !text.contains(['f', 'F']) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).rev().peekable();
+    let mut next_if = |want: &[&str]| words.next_if(|w| want.contains(w)).is_some();
+    if !next_if(&["files", "file"]) {
+        return false;
+    }
+    next_if(&["new"]);
+    if !next_if(&["following", "these"]) {
+        return false;
+    }
+    next_if(&["the"]);
+    next_if(LEAD_IN_VERBS)
+}
 
 /// "in the website repo", "from our docs repository": the line is about a
 /// named repository other than this one, and its paths and scripts are
@@ -1437,8 +1606,10 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
         return asks;
     }
     let facts = cached.inner;
+    let listed = listed_to_create(prose);
     for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
         let sense = LineSense::of(&line.text);
+        let mut put: Option<PutSense> = None;
         for (at, span) in code_spans(&line.text) {
             if sense.illustrative(at.saturating_sub(1)) {
                 continue;
@@ -1447,7 +1618,12 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
                 for (_, token) in command_script_paths(span) {
                     stale_path_asking(file, cached, token, Some(&mut asks));
                 }
-            } else if let Some(token) = path_token(span).filter(|token| resolve_existing_source_file(file, facts, token).is_none()) {
+            } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
+                .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
+            {
+                if listed.contains(&line.line) || put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token) {
+                    continue;
+                }
                 stale_path_asking(file, cached, token, Some(&mut asks));
             }
         }
@@ -1467,6 +1643,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
         return Vec::new();
     }
     let commands = describes_repo(rel);
+    let listed = listed_to_create(prose);
     let mut out = Vec::new();
     for line in prose {
         if !line.text.as_bytes().contains(&b'`') {
@@ -1474,6 +1651,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
         }
         let spans = code_spans(&line.text);
         let sense = LineSense::of(&line.text);
+        let mut put: Option<PutSense> = None;
         let mut columns = Columns::of(&line.text);
         let mut source_files: Vec<(std::ops::Range<usize>, &str, String)> = Vec::new();
         let mut path_span_offsets: BTreeSet<usize> = BTreeSet::new();
@@ -1498,11 +1676,21 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
                         }
                     }
                 }
-            } else if let Some(token) = path_token(span) {
+            } else if let Some((token, placed)) = match without_place(span) {
+                Some(path) => path_token(path).map(|token| (token, true)),
+                None => path_token(span).map(|token| (token, false)),
+            } {
                 path_span_offsets.insert(at);
                 if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
-                    source_files.push((at..at + span.len(), token, resolved));
-                } else if !sense.illustrative(at.saturating_sub(1)) {
+                    // `src/a.rs:42` is a line of the file, not the file a
+                    // symbol on the line is said to be in.
+                    if !placed {
+                        source_files.push((at..at + span.len(), token, resolved));
+                    }
+                } else if !sense.illustrative(at.saturating_sub(1))
+                    && !listed.contains(&line.line)
+                    && !put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token)
+                {
                     if let Some(mut d) = stale_path(file, cached, token) {
                         d.line = pos.line;
                         d.col = pos.col;
