@@ -58,6 +58,60 @@ const FLAG_ALIASES: &[(&str, &str, &str, &str)] = &[
     ("git", "push", "-f", "--force"),
 ];
 
+/// Programs whose short options are switches that may be combined in any
+/// order: `git clean -fd` is `git clean -df`, `-f -d` and `-fdx`. Not `go`,
+/// `find` or `java`, where `-race`, `-name` and `-jar` are one word. `rm`
+/// is left out because the matcher already reads its clusters.
+const CLUSTER_PROGRAMS: &[&str] = &["git", "docker", "podman", "cp", "mv", "chmod", "chown", "ln", "rsync"];
+
+/// The letters of a quoted short-option cluster (`-fd` -> `f`, `d`) of a
+/// program in `CLUSTER_PROGRAMS`, each once, in order. `None` for a single
+/// letter, a long option, or any other program.
+fn short_cluster(program: &str, flag: &str) -> Option<Vec<char>> {
+    let letters = flag.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    if !CLUSTER_PROGRAMS.contains(&program) || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out: Vec<char> = Vec::new();
+    for c in letters.chars() {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+/// The long spelling of `-<letter>` for `program sub`, from `FLAG_ALIASES`.
+fn long_alias(program: &str, sub: Option<&str>, letter: char) -> Option<&'static str> {
+    FLAG_ALIASES.iter().find_map(|(p, s, short, long)| {
+        (*p == program && Some(*s) == sub && short.strip_prefix('-') == Some(letter.encode_utf8(&mut [0; 4]))).then_some(*long)
+    })
+}
+
+/// A regex for one word that passes `-<letter>`: inside a cluster of short
+/// options or as its long spelling.
+fn letter_word(letter: char, long: Option<&str>) -> String {
+    match long {
+        Some(long) => format!(r"(?:-[A-Za-z]*{letter}[A-Za-z]*|{}(?:=\S*)?)", regex::escape(long)),
+        None => format!(r"-[A-Za-z]*{letter}[A-Za-z]*"),
+    }
+}
+
+/// A regex over a command line that passes every one of `letters` (one or
+/// two), combined in one cluster or in separate words, in either order.
+/// It starts at the space before the first word and ends at a space or the
+/// end of the line.
+fn letters_passed(letters: &[(char, Option<&str>)]) -> String {
+    match letters {
+        [(l, long)] => format!(r"\s{}(?:\s|$)", letter_word(*l, *long)),
+        [(l, l_long), (m, m_long)] => {
+            let (lw, mw) = (letter_word(*l, *l_long), letter_word(*m, *m_long));
+            format!(r"\s(?:-[A-Za-z]*(?:{l}[A-Za-z]*{m}|{m}[A-Za-z]*{l})[A-Za-z]*|{lw}\s(?:\S+\s)*?{mw}|{mw}\s(?:\S+\s)*?{lw})(?:\s|$)")
+        }
+        _ => String::new(),
+    }
+}
+
 const JS_LOCKFILES: [&str; 5] = ["pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock", "package-lock.json"];
 
 fn source_globs(language: Language) -> Vec<String> {
@@ -1847,14 +1901,40 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
+                // A cluster of switches (`git clean -fd`) is every letter in
+                // it, combined or split and in any order: the first letter is
+                // the rule's flag, the pattern requires the others. A rule on
+                // the literal word would pass `-df`, `-f -d` and `-fdx`.
+                let sub = (positional.len() == 1).then(|| positional[0]);
+                let cluster = flags.first().and_then(|f| short_cluster(&program, f));
+                let mut others = String::new();
+                if let Some(letters) = &cluster {
+                    if letters.len() > 3 {
+                        last_defer = Some("quotes a cluster of more than three short flags");
+                        continue;
+                    }
+                    let long = |c: char| long_alias(&program, sub, c);
+                    flags = std::iter::once(format!("-{}", letters[0])).chain(long(letters[0]).map(str::to_string)).collect();
+                    others = letters_passed(&letters[1..].iter().map(|&c| (c, long(c))).collect::<Vec<_>>());
+                }
                 let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
                 match positional.len() {
-                    0 => {}
-                    1 => matcher.subcommand = vec![positional[0].to_string()],
+                    0 | 1 => {
+                        matcher.subcommand = sub.map(|s| vec![s.to_string()]).unwrap_or_default();
+                        matcher.pattern = (!others.is_empty()).then(|| others.clone());
+                    }
                     _ => {
                         let mut parts = vec![regex::escape(&program)];
                         parts.extend(positional.iter().map(|w| regex::escape(w)));
-                        matcher.pattern = Some(format!(r"\b{}\b", parts.join(r"\s+(?:\S+\s+)*?")));
+                        // The last word ends at a space or the end of the line:
+                        // `npm run build` is not `npm run build:web`, and `git
+                        // add .` must still match its own `.`.
+                        let words = parts.join(r"\s+(?:\S+\s+)*?");
+                        matcher.pattern = Some(if others.is_empty() {
+                            format!(r"\b{words}(?:\s|$)")
+                        } else {
+                            format!(r"\b{words}(?:\s\S+)*?{others}")
+                        });
                     }
                 }
                 let narrowed = words.len() > 1;
@@ -1878,9 +1958,30 @@ impl<'a> Builder<'a> {
                 }
                 let mut matching = vec![code.clone(), format!("cd sub && {code}")];
                 matching.extend(alias_fixture);
+                let mut split_flags = String::new();
+                if let Some(letters) = &cluster {
+                    // The same cluster reversed, split, and with one more
+                    // letter; without its last letter it is another command.
+                    let with = |word: String| {
+                        words.iter().map(|w| if w.starts_with('-') { word.as_str() } else { w }).collect::<Vec<_>>().join(" ")
+                    };
+                    let all: String = letters.iter().collect();
+                    let extra = ['x', 'q', 'z'].into_iter().find(|c| !letters.contains(c)).unwrap_or('x');
+                    split_flags = letters.iter().map(|c| format!("-{c}")).collect::<Vec<_>>().join(" ");
+                    matching.push(with(format!("-{}", all.chars().rev().collect::<String>())));
+                    matching.push(with(split_flags.clone()));
+                    matching.push(with(format!("-{all}{extra}")));
+                    no_match.push(with(format!("-{}", &all[..all.len() - 1])));
+                }
                 any_proposed = true;
                 let fix = if let Some(alt) = &inline_alt {
                     format!("Use `{alt}` instead.")
+                } else if cluster.is_some() {
+                    format!(
+                        "Re-run without {} (the same as {split_flags}, in any order or spelling) or use a non-destructive alternative (see {}).",
+                        words.iter().find(|w| w.starts_with('-')).copied().unwrap_or_default(),
+                        self.sentences[i].source
+                    )
                 } else if !matcher.flags.is_empty() {
                     format!(
                         "Re-run without {} or use a non-destructive alternative (see {}).",

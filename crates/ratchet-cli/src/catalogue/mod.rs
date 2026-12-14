@@ -2070,4 +2070,114 @@ mod tests {
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
+
+    /// Does `rule`, at enforce, deny `command`?
+    fn denies(rule: &Rule, command: &str) -> bool {
+        let plan = ratchet_core::types::Plan {
+            version: 1,
+            rules: vec![Rule { level: Level::Enforce, ..rule.clone() }],
+            source_hash: String::new(),
+            replaces_personal: false,
+        };
+        !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(command)).is_empty()
+    }
+
+    /// The one rule proposed for `text` (no package manager detected), after
+    /// its fixtures pass.
+    fn only_rule(text: &str) -> Rule {
+        let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+        let p = propose(&sentences, &Toolchain { package_manager: None, lockfile: None, ..pnpm() });
+        assert_eq!(p.proposals.len(), 1, "{text}: {:?}", p.proposals);
+        let rule = p.proposals[0].rule.clone();
+        match crate::commands::run_fixtures(&rule) {
+            crate::commands::FixtureOutcome::Ran { total, failures } => {
+                assert!(total >= 2 && failures.is_empty(), "{text}: {failures:?}");
+            }
+            other => panic!("{text}: unexpected fixture outcome: {other:?}"),
+        }
+        rule
+    }
+
+    /// A banned cluster of short switches (`git clean -fd`) is every letter
+    /// in it, combined or split, in any order and with more letters: the
+    /// rule does not stop at the literal word, and its fix does not suggest
+    /// another spelling of the same command.
+    #[test]
+    fn a_banned_cluster_of_short_flags_blocks_every_spelling_of_it() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "Do not run `git clean -fd`: it deletes untracked work.",
+                &[
+                    "git clean -fd",
+                    "git clean -df",
+                    "git clean -f -d",
+                    "git clean -d -f",
+                    "git clean -fdx",
+                    "git clean -xdf",
+                    "git clean --force -d",
+                    "git clean -d -e build -f",
+                    "git clean -fd -- src",
+                    "cd sub && git clean -dfx",
+                ],
+                &["git clean -f", "git clean -d", "git clean -n -d", "git clean -nd", "git status", "git clean --dry-run -f"],
+            ),
+            (
+                "`git clean -fdx` を使っちゃダメ。",
+                &["git clean -fdx", "git clean -xfd", "git clean -f -d -x", "git clean -fd -x", "git clean -x -df"],
+                &["git clean -fd", "git clean -fx", "git clean -dx"],
+            ),
+            (
+                "Never run `docker system prune -af`.",
+                &["docker system prune -af", "docker system prune -fa", "docker system prune -a -f", "docker system prune -a --volumes -f"],
+                &["docker system prune -a", "docker system prune -f", "docker image prune -af", "docker system df"],
+            ),
+            // Not a cluster: `go` reads `-race` as one word.
+            ("Never run `go test -race`.", &["go test -race ./..."], &["go test -run X -tags y -cover"]),
+        ];
+        for (text, blocked, allowed) in cases {
+            let rule = only_rule(text);
+            for command in *blocked {
+                assert!(denies(&rule, command), "{text}: `{command}` is allowed: {:?}", rule.action());
+            }
+            for command in *allowed {
+                assert!(!denies(&rule, command), "{text}: `{command}` is denied: {:?}", rule.action());
+            }
+        }
+        let fix = only_rule("Do not run `git clean -fd`.").fix.unwrap();
+        assert!(fix.contains("-f -d, in any order"), "{fix}");
+        // More than three letters is left as prose with a reason.
+        let p = propose(&[sentence(1, "Never run `git clean -fdxq`.")], &pnpm());
+        assert!(p.proposals.is_empty(), "{:?}", p.proposals);
+        assert!(p.left_as_prose[0].reason.contains("more than three"), "{:?}", p.left_as_prose);
+    }
+
+    /// A banned command of several words ends at a space or the end of the
+    /// line: `npm run build` is not `npm run build:web`, and `git add .`
+    /// passes its own fixtures.
+    #[test]
+    fn a_banned_command_of_several_words_ends_where_its_last_word_ends() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "Never run `npm run build`; run `npm run build:web`.",
+                &["npm run build", "npm run build > out.log", "npm run build -- --mode x", "FOO=1 npm run build", "npm --prefix app run build"],
+                &["npm run build:web", "npm run build-storybook", "npm run builder"],
+            ),
+            (
+                "Never run `git add .`; stage files by name.",
+                &["git add .", "git add -A .", "git add src .", "git add . && git commit -m x"],
+                &["git add .gitignore", "git add ./src", "git add src"],
+            ),
+            ("Never run `git checkout .`.", &["git checkout .", "git checkout -- ."], &["git checkout ./a.ts", "git checkout main"]),
+            ("Never run `git restore .`.", &["git restore .", "git restore --staged ."], &["git restore .env.example"]),
+        ];
+        for (text, blocked, allowed) in cases {
+            let rule = only_rule(text);
+            for command in *blocked {
+                assert!(denies(&rule, command), "{text}: `{command}` is allowed: {:?}", rule.action());
+            }
+            for command in *allowed {
+                assert!(!denies(&rule, command), "{text}: `{command}` is denied: {:?}", rule.action());
+            }
+        }
+    }
 }
