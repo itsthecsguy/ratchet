@@ -4846,6 +4846,43 @@ fn a_finish_rule_with_max_blocks_blocks_again_for_the_same_content() {
     assert_eq!(stops.iter().filter(|s| s.blocked).count(), 3);
 }
 
+/// Review finding: with `max_blocks`, an edit in scope before every Stop
+/// gave the rule new content each time, so it blocked every continued Stop
+/// and the turn never ended. One chain of continued Stops now ends after N
+/// blocks, and the next turn starts a chain of its own. Without the key
+/// the rule blocks once and then says it is still open, as in 0.3.0.
+#[test]
+fn a_finish_rule_with_max_blocks_ends_a_continued_turn_whatever_the_agent_edits() {
+    for (tag, key, limit) in [("chain-max", ", max_blocks: 3", 3), ("chain-plain", "", 1)] {
+        let dir = repo(tag, &ENFORCE);
+        let yaml = checks(&ENFORCE).replace("accept_scoped: false }", &format!("accept_scoped: false{key} }}"));
+        write(&dir, ".ratchet/checks.yaml", &yaml);
+        git(&dir, &["commit", "-q", "--allow-empty", "-am", "rules"]);
+        start(&dir, "s1");
+        let mut blocks = 0;
+        for i in 1..=8 {
+            write(&dir, "src/a.ts", &format!("export const a = {};\n", i + 10));
+            let out = stop_with(&dir, "s1", i > 1, "Done.");
+            if i <= limit {
+                assert!(block_message(&out).contains("[tests-fresh]"), "{tag} stop {i}: {out:?}");
+                blocks += 1;
+            } else {
+                assert_eq!(
+                    system_message(&out),
+                    "ratchet: 1 issue still open (tests-fresh). Not blocking again.",
+                    "{tag} stop {i}"
+                );
+            }
+        }
+        assert_eq!(blocks, limit, "{tag}");
+        // The user's next turn is a chain of its own.
+        write(&dir, "src/a.ts", "export const a = 9;\n");
+        assert!(block_message(&stop_with(&dir, "s1", false, "Done.")).contains("[tests-fresh]"), "{tag}");
+        let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
+        assert_eq!(stops.iter().filter(|s| s.continued).count(), 7, "{tag}");
+    }
+}
+
 /// `capture_exit: yes` under Codex: the test call is rewritten, the wrapped
 /// command is run as Codex runs it, and its exit status (not the summary
 /// it prints) decides. Rules and records see the original command.

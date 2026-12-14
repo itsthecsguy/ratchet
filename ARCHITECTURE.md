@@ -40,7 +40,7 @@ Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTr
 
 `ratchet-core/src/stop.rs`
 ```rust
-pub struct StopContext<'a> { stop_hook_active, digest, rule_digests, blocked_keys, warned, last_assistant_message, max_blocks }
+pub struct StopContext<'a> { stop_hook_active, digest, rule_digests, blocked_keys, warned, last_assistant_message, max_blocks, chain_blocks }
 pub fn ends_with_question(last_assistant_message: Option<&str>) -> bool;
 pub fn block_keys(enforce_findings: &[Finding], rule_digests: &BTreeMap<String, String>, fallback: &str) -> Vec<String>; // one "<rule>@<digest of the rule's in-scope changes>" per rule
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision;
@@ -230,7 +230,7 @@ plan.cache.json              the compiled plan with a stamp (mtime, size) per in
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
-                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys"}
+                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
 sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)

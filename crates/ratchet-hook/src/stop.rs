@@ -469,6 +469,25 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // The blocks of each `max_blocks` rule in the chain of continued Stops
+    // this one belongs to: the records back to the last Stop that was not
+    // continued by a block, that one included. Read only for a rule with
+    // the key, from the session already loaded (O(Stops in the session)).
+    let mut chain_blocks: BTreeMap<String, usize> = BTreeMap::new();
+    if input.stop_hook_active && !max_blocks.is_empty() {
+        for s in session.stops.iter().rev() {
+            if s.blocked {
+                for key in &s.block_keys {
+                    let id = key.rsplit_once('@').map_or(key.as_str(), |(id, _)| id);
+                    *chain_blocks.entry(id.to_owned()).or_insert(0) += 1;
+                }
+            }
+            if !s.continued {
+                break;
+            }
+        }
+    }
+
     let mut decision = decide_stop_with_retries(
         &findings,
         &StopContext {
@@ -480,6 +499,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             warned: &session.warned,
             last_assistant_message: input.last_assistant_message.as_deref(),
             max_blocks: &max_blocks,
+            chain_blocks: &chain_blocks,
         },
         &block_counts,
         &retry_keys,
@@ -506,6 +526,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             blocked,
             block_key: decision.block_key.clone(),
             block_keys: decision.block_keys.clone(),
+            continued: input.stop_hook_active,
         }),
     )?;
     if blocked {

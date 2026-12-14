@@ -259,7 +259,7 @@ mod tests {
         let s = SessionState::from_entries([
             SessionEntry::Base(SessionRecord { session_id: "s".into(), base: "a".into(), started_at: 1, started_at_ms: 0, late: false }),
             SessionEntry::Warned { key: "r1".into() },
-            SessionEntry::Stop(StopRecord { ts: 2, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec!["k2".into()] }),
+            SessionEntry::Stop(StopRecord { ts: 2, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec!["k2".into()], continued: true }),
             SessionEntry::Rebase { base: "b".into(), ts: 3 },
         ]);
         assert_eq!(s.record.unwrap().base, "b");

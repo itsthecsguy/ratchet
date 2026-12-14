@@ -165,7 +165,7 @@ deny: npm install, yarn *                       E001: not a cross product (split
 | `after` | 0..n, comma list | `when.changed` and `scope.paths`. Default `**` |
 | `scoped` | 0..1, `yes` or `no` (`true` and `false` are accepted) | `require.accept_scoped`. Default `no` |
 | `capture_exit` | 0..1, `yes` or `no` (`true` and `false` are accepted) | `require.capture_exit`: under Codex on Unix, a test call the rule recognises is wrapped so that its exit status is read back (GUIDE, Codex notes). Default `no` |
-| `max_blocks` | 0..1, a whole number from 1 to 5 | `require.max_blocks`: how many times the rule may block the finish for the same changes. Default 1 |
+| `max_blocks` | 0..1, a whole number from 1 to 5 | `require.max_blocks`: how many times the rule may block the finish for the same changes, and at most in one turn that its blocks keep going. Default 1 |
 | `ok` | 0..n | a trace fixture with `expect: pass` |
 | `bad` | 0..n | a trace fixture with `expect: fail` |
 
