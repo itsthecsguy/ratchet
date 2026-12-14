@@ -18,7 +18,7 @@ use ratchet_core::skill::{
     RULE_TOOL_KEYS, RULE_WRITE_KEYS, SCENARIO_INFO, SCENARIO_KEYS,
 };
 use ratchet_core::types::{
-    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, Expect, Fixtures, FreshnessSpec, Kind, Level, LineCheck,
+    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, Expect, Fixtures, FreshnessSpec, Kind, MAX_BLOCKS_RANGE, Level, LineCheck,
     OpaquePolicy, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 
@@ -473,7 +473,7 @@ fn block_pos(block: &Block) -> Pos {
 }
 
 /// Keys that may appear once in a rule block.
-const RULE_SINGLE_KEYS: [&str; 14] = [
+const RULE_SINGLE_KEYS: [&str; 16] = [
     "id",
     "when",
     "level",
@@ -488,6 +488,8 @@ const RULE_SINGLE_KEYS: [&str; 14] = [
     "command",
     "timeout",
     "scoped",
+    "capture_exit",
+    "max_blocks",
 ];
 /// Keys that may appear once in a scenario block.
 const SCENARIO_SINGLE_KEYS: [&str; 3] = ["name", "task", "timeout"];
@@ -898,8 +900,10 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
         return None;
     }
     if let Some(cmd_entry) = block.first("command") {
-        if let Some(s) = block.first("scoped") {
-            errors.push(e001(file, s.pos, "`scoped` only applies to `require:` rules"));
+        for key in ["scoped", "capture_exit", "max_blocks"] {
+            if let Some(s) = block.first(key) {
+                errors.push(e001(file, s.pos, format!("`{key}` only applies to `require:` rules")));
+            }
         }
         let timeout_secs = parse_timeout_secs(file, block, errors);
         let paths = glob_items(file, block, "after", errors);
@@ -921,14 +925,35 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     if changed.is_empty() {
         changed.push(String::from("**"));
     }
-    let accept_scoped = match block.first("scoped") {
+    let yes_no = |key: &str, errors: &mut Vec<Diagnostic>| match block.first(key) {
         None => false,
         Some(entry) => match entry.value.as_str() {
             "yes" | "true" => true,
             "no" | "false" => false,
             other => {
-                errors.push(e001(file, entry.value_pos, format!("`scoped` must be `yes` or `no`, found `{}`", clip(other, 40))));
+                errors.push(e001(file, entry.value_pos, format!("`{key}` must be `yes` or `no`, found `{}`", clip(other, 40))));
                 false
+            }
+        },
+    };
+    let accept_scoped = yes_no("scoped", errors);
+    let capture_exit = yes_no("capture_exit", errors);
+    let max_blocks = match block.first("max_blocks") {
+        None => None,
+        Some(entry) => match entry.value.parse::<u8>() {
+            Ok(n) if MAX_BLOCKS_RANGE.contains(&n) => Some(n),
+            _ => {
+                errors.push(e001(
+                    file,
+                    entry.value_pos,
+                    format!(
+                        "`max_blocks` must be a whole number from {} to {}, found `{}`",
+                        MAX_BLOCKS_RANGE.start(),
+                        MAX_BLOCKS_RANGE.end(),
+                        clip(&entry.value, 40)
+                    ),
+                ));
+                None
             }
         },
     };
@@ -945,7 +970,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     let scope = Scope { paths: changed.clone(), exclude: Vec::new() };
     Some(Shape {
         kind: Kind::Freshness,
-        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped }),
+        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped, capture_exit, max_blocks }),
         scope,
         tests,
     })
@@ -1857,6 +1882,12 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             if spec.accept_scoped {
                 push_kv(&mut out, "scoped", "yes");
             }
+            if spec.capture_exit {
+                push_kv(&mut out, "capture_exit", "yes");
+            }
+            if let Some(n) = spec.max_blocks.filter(|&n| n != 1) {
+                push_kv(&mut out, "max_blocks", &n.to_string());
+            }
         }
     }
 
@@ -2247,6 +2278,8 @@ mod tests {
                 changed: vec!["src/**".into()],
                 commands: vec!["pnpm test".into()],
                 accept_scoped: true,
+                capture_exit: true,
+                max_blocks: Some(3),
             }),
             tests: Fixtures::Trace(vec![
                 TraceFixture {
@@ -2271,6 +2304,7 @@ mod tests {
         let rendered = render_rule_block(&finish_rule, Some("tests-fresh"));
         assert!(rendered.contains("when: finish\n"), "{rendered}");
         assert!(rendered.contains("scoped: yes\n"), "{rendered}");
+        assert!(rendered.contains("capture_exit: yes\nmax_blocks: 3\n"), "{rendered}");
         let doc = format!("## tests-fresh\nRun tests.\n\n{rendered}");
         let compiled = compile_file(&parse_skill_file("CLAUDE.md", &doc));
         assert!(compiled.diagnostics.is_empty(), "{:?}", compiled.diagnostics);

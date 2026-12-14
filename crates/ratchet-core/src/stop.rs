@@ -29,6 +29,10 @@ pub struct StopContext<'a> {
     pub warned: &'a BTreeSet<String>,
     /// `last_assistant_message` from the payload.
     pub last_assistant_message: Option<&'a str>,
+    /// Rule id -> `max_blocks` of a finish rule that may block more than
+    /// once (`FreshnessSpec::block_limit` above 1). Empty for an async
+    /// handler, which never blocks.
+    pub max_blocks: &'a BTreeMap<String, u8>,
 }
 
 /// Heuristic: the turn ends with a question to the user (the last non-space
@@ -90,7 +94,11 @@ fn still_open_line(findings: &[Finding]) -> String {
 ///   `stop_hook_active`, and not when every rule with a finding already
 ///   blocked in this session with the same digest of its in-scope changes
 ///   (changes outside a rule's scope never make it block again). In both
-///   cases the user gets one line instead.
+///   cases the user gets one line instead;
+/// - a rule in `ctx.max_blocks` may block up to that many times for the
+///   same digest, `stop_hook_active` or not. `decide_stop` has no record
+///   of earlier blocks, so it counts from none; the hook uses
+///   `decide_stop_with_retries`.
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision {
     decide_stop_with_retries(findings, ctx, &BTreeMap::new(), &BTreeSet::new())
 }
@@ -141,7 +149,14 @@ pub fn decide_stop_with_retries(
     let has_retry = keys
         .iter()
         .any(|k| retry_keys.contains(k) && block_counts.get(k).copied().unwrap_or(0) < MAX_BLOCKS_PER_KEY);
-    if (ctx.stop_hook_active || all_seen) && !has_retry {
+    // `max_blocks: N`: the rule blocks again for the same content, also in
+    // a turn a block continued, until its key has blocked N times.
+    let has_repeat = enforce.iter().any(|f| {
+        let limit = usize::from(ctx.max_blocks.get(&f.rule_id).copied().unwrap_or(1));
+        let key = format!("{}@{}", f.rule_id, ctx.rule_digests.get(&f.rule_id).map(String::as_str).unwrap_or(ctx.digest));
+        limit > 1 && block_counts.get(&key).copied().unwrap_or(0) < limit
+    });
+    if (ctx.stop_hook_active || all_seen) && !has_retry && !has_repeat {
         user_lines.push(still_open_line(&enforce));
         return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
     }
@@ -200,6 +215,7 @@ mod tests {
             blocked_keys: blocked,
             warned: Box::leak(Box::new(BTreeSet::new())),
             last_assistant_message: None,
+            max_blocks: Box::leak(Box::new(BTreeMap::new())),
         };
         let digests: &'static BTreeMap<String, String> = Box::leak(Box::new(digests));
         let none: &'static BTreeSet<String> = Box::leak(Box::new(none));
@@ -230,6 +246,7 @@ mod tests {
     fn empty_findings_allow() {
         let empty = BTreeSet::new();
         let no_digests = BTreeMap::new();
+        let no_limits = BTreeMap::new();
         let ctx = StopContext {
             stop_hook_active: false,
             digest: "d",
@@ -237,6 +254,7 @@ mod tests {
             blocked_keys: &empty,
             warned: &empty,
             last_assistant_message: None,
+            max_blocks: &no_limits,
         };
         let d = decide_stop(&[], &ctx);
         assert_eq!(d.outcome, StopOutcome::Allow);
@@ -252,6 +270,7 @@ mod tests {
         let warned = BTreeSet::new();
         let mut counts = BTreeMap::new();
         let retry: BTreeSet<String> = ["tests-fresh@scope1".to_owned()].into();
+        let no_limits = BTreeMap::new();
 
         // 1st stop: normal block (stop_hook_active = false).
         let ctx1 = StopContext {
@@ -261,6 +280,7 @@ mod tests {
             blocked_keys: &blocked,
             warned: &warned,
             last_assistant_message: None,
+            max_blocks: &no_limits,
         };
         let d1 = decide_stop_with_retries(&findings, &ctx1, &counts, &BTreeSet::new());
         assert!(matches!(d1.outcome, StopOutcome::Block { .. }));
@@ -275,6 +295,7 @@ mod tests {
             blocked_keys: &blocked,
             warned: &warned,
             last_assistant_message: None,
+            max_blocks: &no_limits,
         };
         let no_retry = decide_stop_with_retries(&findings, &ctx_active, &counts, &BTreeSet::new());
         assert_eq!(no_retry.outcome, StopOutcome::Allow);
@@ -293,6 +314,58 @@ mod tests {
         assert_eq!(d4.outcome, StopOutcome::Allow);
         assert!(d4.user_lines[0].contains("still open (tests-fresh). Not blocking again."), "{:?}", d4.user_lines);
         assert!(!d4.user_lines[0].contains("CI will check"), "{:?}", d4.user_lines);
+    }
+
+    /// `max_blocks: 3`: the rule blocks three times for the same content,
+    /// also when the turn was continued by a block, then lets the turn end
+    /// with a line saying it is still open. A question ends the turn at once.
+    #[test]
+    fn a_rule_with_max_blocks_blocks_that_many_times_for_the_same_content() {
+        let findings = [enforce("tests-fresh", Kind::Freshness)];
+        let digests: BTreeMap<String, String> = [("tests-fresh".to_owned(), "scope1".to_owned())].into();
+        let limits: BTreeMap<String, u8> = [("tests-fresh".to_owned(), 3)].into();
+        let warned = BTreeSet::new();
+        let mut blocked = BTreeSet::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for stop in 0..3 {
+            let ctx = StopContext {
+                stop_hook_active: stop > 0,
+                digest: "tree1",
+                rule_digests: &digests,
+                blocked_keys: &blocked,
+                warned: &warned,
+                last_assistant_message: None,
+                max_blocks: &limits,
+            };
+            let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
+            assert!(matches!(d.outcome, StopOutcome::Block { .. }), "stop #{} should block", stop + 1);
+            assert_eq!(d.block_keys, ["tests-fresh@scope1"]);
+            *counts.entry("tests-fresh@scope1".to_owned()).or_insert(0) += 1;
+            blocked.extend(d.block_keys);
+        }
+        let ctx = StopContext {
+            stop_hook_active: true,
+            digest: "tree1",
+            rule_digests: &digests,
+            blocked_keys: &blocked,
+            warned: &warned,
+            last_assistant_message: None,
+            max_blocks: &limits,
+        };
+        let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
+        assert_eq!(d.outcome, StopOutcome::Allow);
+        assert_eq!(d.user_lines, ["ratchet: 1 issue still open (tests-fresh). Not blocking again."]);
+
+        let none = BTreeSet::new();
+        let asked = StopContext {
+            stop_hook_active: false,
+            blocked_keys: &none,
+            last_assistant_message: Some("Should I run the tests?"),
+            ..ctx
+        };
+        let d = decide_stop_with_retries(&findings, &asked, &BTreeMap::new(), &BTreeSet::new());
+        assert_eq!(d.outcome, StopOutcome::Allow);
+        assert!(d.block_keys.is_empty(), "{d:?}");
     }
 
     #[test]

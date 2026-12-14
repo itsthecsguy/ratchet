@@ -4423,3 +4423,26 @@ fn test_runs_that_do_not_test_the_changes_leave_the_finish_rule_open() {
     assert!(!state::load_session(&state_of(&dir), "s1").unwrap().evidence.last().unwrap().scoped);
     assert_eq!(stop(&dir, "s1"), HookOutput::silent());
 }
+
+/// `max_blocks: 3` on a finish rule: it blocks three times for the same
+/// content, also in a turn that a block continued, then lets the turn end
+/// with a line saying it is still open. A question still ends the turn.
+#[test]
+fn a_finish_rule_with_max_blocks_blocks_again_for_the_same_content() {
+    let dir = repo("max-blocks", &ENFORCE);
+    let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, max_blocks: 3 }");
+    write(&dir, ".ratchet/checks.yaml", &yaml);
+    git(&dir, &["commit", "-qam", "max_blocks"]);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+
+    let asked = stop_with(&dir, "s1", false, "Should I also update the docs?");
+    assert!(system_message(&asked).contains("the agent asked a question"), "{asked:?}");
+    assert!(block_message(&stop(&dir, "s1")).contains("[tests-fresh]"));
+    assert!(block_message(&stop_with(&dir, "s1", true, "Done.")).contains("[tests-fresh]"));
+    assert!(block_message(&stop_with(&dir, "s1", true, "Done.")).contains("[tests-fresh]"));
+    let last = stop_with(&dir, "s1", true, "Done.");
+    assert_eq!(system_message(&last), "ratchet: 1 issue still open (tests-fresh). Not blocking again.");
+    let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
+    assert_eq!(stops.iter().filter(|s| s.blocked).count(), 3);
+}

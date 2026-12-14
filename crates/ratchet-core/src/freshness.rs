@@ -975,6 +975,7 @@ mod tests {
                 changed: vec!["services/**/*.ts".into()],
                 commands: vec!["pnpm test".into()],
                 accept_scoped,
+                ..FreshnessSpec::default()
             }),
             tests: Fixtures::None,
             demote_reason: None,
@@ -1339,6 +1340,7 @@ mod tests {
                 changed: vec!["services/**".into()],
                 commands: vec!["cargo test".into()],
                 accept_scoped: false,
+                ..FreshnessSpec::default()
             });
             r
         }]);
@@ -1430,6 +1432,7 @@ mod tests {
             changed: vec!["**/*.py".into()],
             commands: vec!["pytest".into(), "pnpm run test".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let handlers = evidence_handlers(&plan(vec![rule("tests-fresh", Level::Warn, false), second]));
         let got: Vec<(HookEventName, Option<&str>)> =
@@ -1504,6 +1507,7 @@ mod tests {
             changed: vec!["**/*.go".into()],
             commands: vec!["go test ./...".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let go_plan = plan(vec![go_rule]);
         for hit in ["go test ./...", "/usr/local/go/bin/go test", "cd pkg && go test", "sh -c 'go test'"] {
@@ -1519,6 +1523,7 @@ mod tests {
             changed: vec!["**/*.py".into()],
             commands: vec!["/usr/local/bin/pytest".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let py_plan = plan(vec![py_rule]);
         assert!(could_match_any_freshness_command(&py_plan, "pytest -q"));

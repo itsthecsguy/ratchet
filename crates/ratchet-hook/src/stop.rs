@@ -457,6 +457,18 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // `max_blocks: N` lets a finish rule block again for the same content.
+    // An async handler cannot block, so it gets no limits.
+    let mut max_blocks: BTreeMap<String, u8> = BTreeMap::new();
+    if !ctx.quiet {
+        for finding in findings.iter().filter(|f| f.level == Level::Enforce && f.kind == Kind::Freshness) {
+            let limit = ctx.plan.rule(&finding.rule_id).and_then(|r| r.freshness()).map_or(1, |spec| spec.block_limit());
+            if limit > 1 {
+                max_blocks.insert(finding.rule_id.clone(), limit);
+            }
+        }
+    }
+
     let mut decision = decide_stop_with_retries(
         &findings,
         &StopContext {
@@ -467,6 +479,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             blocked_keys: &session.blocked_keys,
             warned: &session.warned,
             last_assistant_message: input.last_assistant_message.as_deref(),
+            max_blocks: &max_blocks,
         },
         &block_counts,
         &retry_keys,

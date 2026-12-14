@@ -7,7 +7,7 @@ use ratchet_core::glob::FastGlob;
 use ratchet_core::types::{
     ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, DiffCheck, DiffFixture, ExistedAt, Expect, Fixtures,
     FreshnessSpec, Kind, Level, LineCheck, OpaquePolicy, Plan, Provenance, Rule, RuleSpec, Scope, TraceFixture,
-    TraceStep, MAX_CHECKS_BYTES, SCHEMA_VERSION,
+    TraceStep, MAX_BLOCKS_RANGE, MAX_CHECKS_BYTES, SCHEMA_VERSION,
 };
 use regex::Regex;
 use serde_yaml_ng::Value;
@@ -553,13 +553,31 @@ fn parse_freshness(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Optio
     }
     match f.get("require") {
         Some(raw) => {
-            if let Some(r) = fields(raw, "require", &["commands", "accept_scoped"], p) {
+            if let Some(r) = fields(raw, "require", &["commands", "accept_scoped", "capture_exit", "max_blocks"], p) {
                 spec.commands = word_list(r.get("commands"), "require.commands", p);
                 if spec.commands.is_empty() {
                     p.error("`require.commands` needs at least one test command, e.g. \"pnpm test\"");
                 }
                 spec.accept_scoped =
                     r.get("accept_scoped").and_then(|v| boolean(v, "require.accept_scoped", p)).unwrap_or(false);
+                spec.capture_exit =
+                    r.get("capture_exit").and_then(|v| boolean(v, "require.capture_exit", p)).unwrap_or(false);
+                spec.max_blocks = match r.get("max_blocks") {
+                    None => None,
+                    Some(Value::Number(n))
+                        if n.as_u64().is_some_and(|v| v <= u64::from(u8::MAX) && MAX_BLOCKS_RANGE.contains(&(v as u8))) =>
+                    {
+                        n.as_u64().map(|v| v as u8)
+                    }
+                    Some(_) => {
+                        p.error(format!(
+                            "`require.max_blocks` must be a whole number from {} to {}",
+                            MAX_BLOCKS_RANGE.start(),
+                            MAX_BLOCKS_RANGE.end()
+                        ));
+                        None
+                    }
+                };
             }
         }
         None => p.error("a freshness check needs `require: { commands: [...] }`"),
@@ -1307,10 +1325,17 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
             line(format!("when: {}", flow_map(&[format!("changed: {}", flow_list(&f.changed))])));
             line(format!(
                 "require: {}",
-                flow_map(&[
-                    format!("commands: {}", flow_list(&f.commands)),
-                    format!("accept_scoped: {}", f.accept_scoped)
-                ])
+                flow_map(&{
+                    let mut entries =
+                        vec![format!("commands: {}", flow_list(&f.commands)), format!("accept_scoped: {}", f.accept_scoped)];
+                    if f.capture_exit {
+                        entries.push(String::from("capture_exit: true"));
+                    }
+                    if let Some(n) = f.max_blocks {
+                        entries.push(format!("max_blocks: {n}"));
+                    }
+                    entries
+                })
             ));
         }
     }
@@ -2034,6 +2059,32 @@ checks:
         assert!(parse_checks_lenient(action("").as_bytes()).unwrap().1.is_empty());
         assert!(parse_checks_lenient(b"ratchet: 1\nchecks: 3\n").is_err());
         assert!(parse_checks_lenient(b"checks: [").is_err());
+    }
+
+    #[test]
+    fn freshness_require_takes_capture_exit_and_max_blocks() {
+        let with = |extra: &str| {
+            EXAMPLE.replace(
+                "require: { commands: [\"pnpm test\"], accept_scoped: false }",
+                &format!("require: {{ commands: [\"pnpm test\"], accept_scoped: false{extra} }}"),
+            )
+        };
+        let plan = parse(&with(", capture_exit: true, max_blocks: 4")).plan;
+        let spec = plan.rule("tests-fresh").unwrap().freshness().unwrap().clone();
+        assert!(spec.capture_exit);
+        assert_eq!(spec.max_blocks, Some(4));
+        // Written back and read again.
+        let rendered = render_checks(&plan.rules, &[]);
+        assert!(rendered.contains("accept_scoped: false, capture_exit: true, max_blocks: 4 }"), "{rendered}");
+        assert_eq!(parse(&rendered).plan.rule("tests-fresh").unwrap().freshness(), Some(&spec));
+        // Defaults.
+        let plain = parse(&with("")).plan.rule("tests-fresh").unwrap().freshness().unwrap().clone();
+        assert_eq!((plain.capture_exit, plain.max_blocks), (false, None));
+        for bad in [", max_blocks: 0", ", max_blocks: 6", ", max_blocks: two", ", max_blocks: 2.5"] {
+            let errs = errors(&with(bad));
+            assert!(errs[0].contains("`require.max_blocks` must be a whole number from 1 to 5"), "{bad}: {errs:?}");
+        }
+        assert!(!errors(&with(", capture_exit: maybe")).is_empty());
     }
 
     /// Review finding: the "at most warn" cap of a hedged sentence was only

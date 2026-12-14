@@ -1091,7 +1091,7 @@ impl<'a> Builder<'a> {
             Scope { paths: source_globs(language), exclude: vec![] },
             format!("Files changed after the last passing `{cmd}` ({{{{stale_files}}}}). Run `{cmd}`, fix failures, then finish."),
             Some(format!("Run `{cmd}`, fix any failures, then finish.")),
-            RuleSpec::Freshness(FreshnessSpec { changed: source_globs(language), commands: vec![cmd.clone()], accept_scoped: false }),
+            RuleSpec::Freshness(FreshnessSpec { changed: source_globs(language), commands: vec![cmd.clone()], ..FreshnessSpec::default() }),
             Fixtures::Trace(vec![
                 TraceFixture { trace: vec![edit.clone(), run(&cmd, 0), TraceStep::Stop], expect: Expect::Pass },
                 TraceFixture { trace: vec![run(&cmd, 0), edit.clone(), TraceStep::Stop], expect: Expect::Fail },
