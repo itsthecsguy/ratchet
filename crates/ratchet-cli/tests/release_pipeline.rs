@@ -169,7 +169,8 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 "#;
 
 /// Without a token `gh` exits 4 before it asks anything, as a signed-out
-/// `gh` on a runner does; with one it accepts the attestation.
+/// `gh` on a runner does; with one it accepts the attestation, unless the
+/// file `gh-outage` says the attestation service is down.
 /// FAKE_GH_OLD=1 is a `gh` with no `attestation verify`.
 #[cfg(unix)]
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -178,6 +179,10 @@ printf '%s\n' "$*" >> "$FAKE_ROOT/gh.log"
 if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
   echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
   exit 4
+fi
+if [ -f "$FAKE_ROOT/gh-outage" ]; then
+  echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2
+  exit 1
 fi
 exit 0
 "#;
@@ -390,6 +395,46 @@ fn ci_init_install_step_fails_when_provenance_or_the_installer_cannot_be_had() {
     );
     assert!(!gh.runner_temp().join("ratchet-bin/ratchet").exists(), "installed without a verified provenance");
     assert!(!next.contains("(fixture)"), "{next}");
+}
+
+/// The way on with the checksum alone when the attestation cannot be
+/// checked (an outage, a runner without `gh`) is to replace
+/// RATCHET_REQUIRE_ATTESTATION with RATCHET_SKIP_ATTESTATION: with the
+/// token still there `gh` is signed in, and an outage fails the step
+/// whether RATCHET_REQUIRE_ATTESTATION is set or not. GUIDE.md says so.
+#[cfg(unix)]
+#[test]
+fn ci_init_install_step_goes_on_with_the_checksum_only_when_skip_replaces_require() {
+    let template = ci_template();
+    let require = "RATCHET_REQUIRE_ATTESTATION: \"1\"";
+    assert_eq!(template.matches(require).count(), 1, "{template}");
+    let gh = FakeGitHub::new("ci-install-outage");
+    let tag = pinned_tag();
+    gh.serve_installer(&tag);
+    gh.publish(&tag);
+    fs::write(gh.root.join("gh-outage"), "").unwrap();
+    let installed = gh.runner_temp().join("ratchet-bin/ratchet");
+
+    // As written, and with the line removed: the outage fails the step.
+    for (what, written) in [("as written", template.clone()), ("without the line", template.replace(&format!("          {require}\n"), ""))] {
+        let (out, _) = run_install_step(&gh, &written, None, &[]);
+        assert_ne!(out.code, 0, "{what}: stdout={}\nstderr={}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("could not be verified") && out.stderr.contains("Sigstore"), "{what}: {}", out.stderr);
+        assert!(!installed.exists(), "{what}: installed");
+    }
+
+    // Replaced by RATCHET_SKIP_ATTESTATION: installed on the checksum, and said.
+    let skip = template.replace(require, "RATCHET_SKIP_ATTESTATION: \"1\"");
+    let (out, next) = run_install_step(&gh, &skip, None, &[]);
+    assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("Build provenance not checked: RATCHET_SKIP_ATTESTATION is set"), "{}", out.stdout);
+    assert!(next.contains("(fixture)"), "{next}");
+
+    let guide = fs::read_to_string(workspace_root().join("docs/GUIDE.md")).unwrap();
+    assert!(
+        guide.contains("replace the `RATCHET_REQUIRE_ATTESTATION` line with `RATCHET_SKIP_ATTESTATION: \"1\"`"),
+        "GUIDE.md does not give the way on with the checksum alone"
+    );
 }
 
 /// The template's permissions are the two that reading and verifying need,
