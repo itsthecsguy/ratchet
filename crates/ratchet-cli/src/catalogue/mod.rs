@@ -1951,4 +1951,105 @@ mod tests {
         }
         assert!(ids("yarn を使いこなすには慣れが要る。", &no_pm).is_empty());
     }
+
+    /// What the `no-force-push` rule proposed for `doc` (a whole guidance
+    /// file) blocks: (`git push -f origin <branch>` denied, for each branch).
+    fn force_push_blocks(doc: &str, branches: &[&str]) -> Vec<bool> {
+        let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc);
+        let p = propose(&sentences, &pnpm());
+        let rule = p
+            .proposals
+            .iter()
+            .find(|prop| prop.rule.id == "no-force-push")
+            .unwrap_or_else(|| panic!("no `no-force-push` for {doc:?}: {:?}", p.proposals))
+            .rule
+            .clone();
+        match crate::commands::run_fixtures(&rule) {
+            crate::commands::FixtureOutcome::Ran { total, failures } => {
+                assert!(total >= 2 && failures.is_empty(), "{doc}: {failures:?}");
+            }
+            other => panic!("{doc}: unexpected fixture outcome: {other:?}"),
+        }
+        let plan = ratchet_core::types::Plan {
+            version: 1,
+            rules: vec![Rule { level: Level::Enforce, ..rule }],
+            source_hash: String::new(),
+            replaces_personal: false,
+        };
+        branches
+            .iter()
+            .map(|b| !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(&format!("git push -f origin {b}"))).is_empty())
+            .collect()
+    }
+
+    /// A force-push ban is narrowed to one branch only when every sentence
+    /// that states it names that one branch. A list of branches, a widened
+    /// 「では」, 「production では」 (in production) or a second sentence
+    /// with no branch keeps it on every branch.
+    #[test]
+    fn force_push_ban_is_scoped_to_a_branch_only_when_every_sentence_names_that_branch() {
+        for (doc, branch) in [
+            ("- `main` では force-push 禁止。\n", "main"),
+            ("- main ブランチでは強制プッシュしない。\n", "main"),
+            ("- main ブランチでは、force push は禁止。\n", "main"),
+            ("- `main` では絶対に force push しない。\n", "main"),
+            ("- **main** ではなく **develop** では force push 禁止。\n", "develop"),
+            ("- main へ force push してはいけない。\n", "main"),
+            ("- release ブランチでは特に、force push は厳禁。\n", "release"),
+            ("- Never force-push to main.\n", "main"),
+            ("- main へ force push しない。\n- main では強制プッシュ禁止。\n", "main"),
+        ] {
+            assert_eq!(force_push_blocks(doc, &[branch, "feature/x"]), [true, false], "{doc}");
+        }
+        for doc in [
+            // A list keeps every item, not the last one.
+            "- main / develop では force-push 禁止。\n",
+            "- main と develop では force push しない。\n",
+            "- main や develop では force push しないこと。\n",
+            "- main・release では強制プッシュ禁止。\n",
+            "- dev / main では force push 絶対禁止。\n",
+            "- `git push --force` または `--force-with-lease` は **dev / main では絶対禁止**\n",
+            "- main / develop へ force push しない。\n",
+            "- Never force-push to main or develop.\n",
+            "- Never force-push to `main`/`master`.\n",
+            // 「では」 widened in the same clause or the same bullet.
+            "- main ではもちろん、どのブランチでも force push しない。\n",
+            "- main では当然、他のブランチでも force push は禁止。\n",
+            "- main では squash merge を使い、どのブランチでも force push は禁止。\n",
+            "- main では強制プッシュ禁止、develop も同様。\n",
+            "- main では force push は禁止。他のブランチでも同様。\n",
+            "- main では全ブランチと同じく force push 禁止。\n",
+            "- main 以外の作業ブランチも含め、main では force push しない。\n",
+            // 「production では」「release では」: in production, at release.
+            "- production では force push しない。\n",
+            "- release では force push は禁止。\n",
+            // A ban with no branch elsewhere in the file stays.
+            "- force push は禁止。\n- 特に main では force push 絶対禁止。\n",
+            "- 特に main では force push 絶対禁止。\n- force push は禁止。\n",
+            "- Never force-push.\n- Never force-push to main.\n",
+            // Two sentences about two branches: neither is the only one.
+            "- main へ force push しない。\n- develop では強制プッシュ禁止。\n",
+        ] {
+            let blocks = force_push_blocks(doc, &["main", "develop", "release", "dev", "feature/x"]);
+            assert_eq!(blocks, [true; 5], "{doc}");
+        }
+    }
+
+    /// Pairing branches with force-push keywords is linear: a 30 KB line of
+    /// branch names and keywords is read in well under a second, where
+    /// pairing every branch with every keyword took minutes.
+    #[test]
+    fn a_long_line_of_branches_and_force_push_keywords_is_read_in_linear_time() {
+        let started = std::time::Instant::now();
+        for (unit, tail) in [("main ではため force push ため", " force push は禁止。"), ("main では ", "force push は禁止。")] {
+            let line = format!("- {}{tail}\n", unit.repeat(30_000 / unit.len()));
+            assert!(line.len() >= 29_000, "{}", line.len());
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &line);
+            let p = propose(&sentences, &pnpm());
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "no-force-push"), "{:?}", p.proposals);
+            let text = line.trim_start_matches("- ").trim_end();
+            assert!(match_enforceable_sentence("CLAUDE.md", 1, text, &pnpm()).is_some());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
 }

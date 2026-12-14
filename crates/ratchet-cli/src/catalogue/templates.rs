@@ -153,6 +153,81 @@ fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String
     })
 }
 
+/// Words that widen a 「では」 scope to more than the branch it names:
+/// 「main ではもちろん、どのブランチでも」「全ブランチで」「他のブランチでも」
+/// 「main 以外も」「develop も同様」.
+const JA_WIDENING: &[&str] = &["でも", "どの", "全", "他の", "すべて", "以外", "同様"];
+
+/// The branch a Japanese force-push ban is scoped to (「main への強制プッシュは
+/// 禁止」「main ブランチでは force push しない」), or `None` for every branch.
+/// `text` has `--force-with-lease=<ref>` removed. A branch counts when a
+/// force-push keyword stands next to it in the same clause, with no reason
+/// (「ので」「ため」) between them. `None` when two branches are named, when
+/// the branch is the last item of a list (「main / develop では」「main と
+/// develop へ」), when 「では」 is widened (`JA_WIDENING`, or `likewise_next`:
+/// the next sentence of the bullet says 「同様」), and for 「production では」
+/// 「release では」 without 「ブランチ」, which usually mean "in production" or
+/// "at release". Linear in the length of `text`: the keywords are found
+/// once, each branch is paired with its nearest keyword on either side, and
+/// a sentence that names more branches than `MAX_BRANCHES` is not scoped.
+fn ja_force_push_branch(text: &str, keyword: &BytesRegex, likewise_next: bool) -> Option<String> {
+    static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b[`*_]*\s*(?:ブランチ)?\s*(?:へ|に|では)")
+    });
+    const MAX_BRANCHES: usize = 8;
+    let keywords: Vec<(usize, usize)> = keyword.find_iter(text.as_bytes()).map(|m| (m.start(), m.end())).collect();
+    let pairs = |lo: usize, hi: usize| {
+        let between = &text[lo..hi];
+        ja::same_clause(text, lo, hi) && !between.contains("ので") && !between.contains("ため")
+    };
+    let mut found: Option<String> = None;
+    for (n, c) in JA_BRANCH_RE.captures_iter(text.as_bytes()).enumerate() {
+        if n == MAX_BRANCHES {
+            return None;
+        }
+        let (Some(full), Some(name)) = (c.get(0), c.get(1)) else { continue };
+        let (start, end) = (full.start(), full.end());
+        let name = text[name.start()..name.end()].to_ascii_lowercase();
+        let de_wa = text[..end].ends_with("では");
+        // 「main ではない」「main ではなく」.
+        if de_wa && text[end..].starts_with('な') {
+            continue;
+        }
+        if de_wa && matches!(name.as_str(), "production" | "release") && !text[start..end].contains("ブランチ") {
+            continue;
+        }
+        // The nearest keyword on each side, or one that overlaps the branch.
+        let next = keywords.partition_point(|&(_, kw_end)| kw_end <= start);
+        let overlaps = keywords.get(next).is_some_and(|&(kw_start, _)| kw_start < end);
+        let paired = overlaps
+            || next.checked_sub(1).is_some_and(|k| pairs(keywords[k].1, start))
+            || keywords.get(next).is_some_and(|&(kw_start, _)| pairs(end, kw_start));
+        if !paired {
+            continue;
+        }
+        if de_wa && (likewise_next || JA_WIDENING.iter().any(|w| text.contains(w))) {
+            return None;
+        }
+        // The last item of a list: 「main / develop」「main と develop」「main・release」.
+        let before = text[..start].trim_end_matches([' ', '\u{3000}', '`', '*', '_', '\t']);
+        let joined = ["/", "／", "・", "と", "や", "および", "及び", "または", "又は"]
+            .iter()
+            .find_map(|j| before.strip_suffix(j))
+            .is_some_and(|b| !b.trim_end().is_empty())
+            || [",", "、", "，"].iter().find_map(|j| before.strip_suffix(j)).is_some_and(|b| {
+                b.trim_end_matches([' ', '\u{3000}', '`', '*', '_', '\t']).ends_with(|ch: char| ch.is_ascii_alphanumeric())
+            });
+        if joined {
+            return None;
+        }
+        match &found {
+            Some(other) if *other != name => return None,
+            _ => found = Some(name),
+        }
+    }
+    found
+}
+
 /// Words that end a verb's object: what follows says why or when ("remove
 /// assertions *so* the tests pass"), not what the verb acts on. A
 /// preposition does not end it: "make changes *to* existing migrations",
@@ -667,6 +742,31 @@ impl<'a> Builder<'a> {
         );
     }
 
+    /// The one branch a force-push ban in sentence `i` is about, or `None`
+    /// for every branch. `None` when the sentence names no branch, names
+    /// several (「main / develop では」, "to main or master"), or widens a
+    /// 「では」 scope (「main ではもちろん、どのブランチでも」「develop も同様」).
+    fn force_push_branch(&self, i: usize, lease: &BytesRegex, keyword: &BytesRegex) -> Option<String> {
+        static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
+        // "to main or develop", "to main/master": a list of branches.
+        static EN_LIST_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[`*_]*\s*(?:,|/|&|\bor\b|\band\b)\s*(?:(?:to|on|onto)\s+)?(?:the\s+)?[`*_]*(?:main|master|trunk|develop|development|dev|staging|production|prod|release)\b")
+        });
+        let s = &self.sentences[i];
+        let text = s.text.as_bytes();
+        if let Some(c) = BRANCH_RE.captures(text) {
+            if EN_LIST_RE.is_match(&text[c.get(0)?.end()..]) {
+                return None;
+            }
+            return std::str::from_utf8(&c[1]).ok().map(str::to_ascii_lowercase);
+        }
+        let cleaned = lease.replace_all(text, &b""[..]);
+        let cleaned = String::from_utf8_lossy(&cleaned);
+        // 「他のブランチでも同様。」 in the next sentence of the same bullet.
+        let likewise_next = self.sentences.get(i + 1).is_some_and(|n| n.source == s.source && n.line == s.line && n.text.contains("同様"));
+        ja_force_push_branch(&cleaned, keyword, likewise_next)
+    }
+
     pub(super) fn git_hygiene(&mut self) {
         if self.any_eligible_contains(&[b"verify", b"hook", b"pre-commit", b"pre-push", "フック".as_bytes()]) {
             static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b[^.;:()]{0,40}\bhooks?\b"));
@@ -812,45 +912,16 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        // "Never force-push to main" / "main への強制プッシュは禁止": only that branch is protected.
-        static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
-        // 「main へ force push しない」「main ブランチに強制プッシュしない」.
-        static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b[`*_]*\s*(?:ブランチ)?\s*(?:へ|に|では)")
-        });
-        let named = hits.iter().find_map(|&i| {
-            let text = self.sentences[i].text.as_bytes();
-            BRANCH_RE
-                .captures(text)
-                .and_then(|c| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
-                .or_else(|| {
-                    let cleaned = FORCE_LEASE_RE.replace_all(text, &b""[..]);
-                    let cleaned_str = String::from_utf8_lossy(&cleaned);
-                    JA_BRANCH_RE.captures_iter(cleaned_str.as_bytes()).find_map(|c| {
-                        let full = c.get(0)?;
-                        let rest = &cleaned_str[full.end()..];
-                        if cleaned_str[..full.end()].ends_with("では") && rest.starts_with('な') {
-                            return None;
-                        }
-                        let same_force = FORCE_KW.find_iter(cleaned_str.as_bytes()).any(|kw| {
-                            let (lo, hi) = if full.end() <= kw.start() {
-                                (full.end(), kw.start())
-                            } else if kw.end() <= full.start() {
-                                (kw.end(), full.start())
-                            } else {
-                                return true;
-                            };
-                            let between = &cleaned_str[lo..hi];
-                            ja::same_clause(&cleaned_str, lo, hi)
-                                && !between.contains("ので")
-                                && !between.contains("ため")
-                        });
-                        same_force
-                            .then(|| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
-                            .flatten()
-                    })
-                })
-        });
+        // "Never force-push to main" / "main への強制プッシュは禁止": only that
+        // branch is protected, when every sentence that bans force-pushing
+        // names that one branch. A sentence that names no branch, lists
+        // several or widens the ban keeps the rule on every branch: one
+        // sentence about main does not lift a ban stated elsewhere.
+        let scopes: Vec<Option<String>> = hits.iter().map(|&i| self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW)).collect();
+        let named = match scopes.first() {
+            Some(Some(branch)) if scopes.iter().all(|s| s.as_deref() == Some(branch.as_str())) => Some((hits[0], branch.clone())),
+            _ => None,
+        };
         if let Some((chosen, branch)) = named {
             self.cover(&hits);
             // A force flag, the branch as a refspec target, and `+<branch>`.
@@ -903,7 +974,7 @@ impl<'a> Builder<'a> {
                     ],
                 },
             );
-        } else if let Some(&chosen) = hits.first() {
+        } else if let Some(chosen) = hits.iter().zip(&scopes).find(|(_, s)| s.is_none()).map(|(&i, _)| i).or(hits.first().copied()) {
             self.cover(&hits);
             self.push(
                 "git-hygiene",
