@@ -79,3 +79,40 @@ fn a_rule_on_a_cluster_of_switches_stops_every_spelling_of_it() {
     let lint = repo.run(&["lint", "AGENTS.md"]);
     assert_eq!(lint.code, 0, "{}", lint.combined());
 }
+
+const STRICT_NPM: &str = "when: run\nlevel: enforce\ndeny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n";
+
+/// Audit finding (unwrap-12): with `on_opaque: deny`, a git shell alias
+/// (`alias.p='!npm i'`) ran the command the rule is about.
+#[test]
+fn a_strict_rule_reads_a_git_shell_alias_and_a_named_value() {
+    let repo = repo("alias", &rule("no-npm", "Use pnpm, never npm.", STRICT_NPM));
+    for line in [
+        "git -c alias.p='!npm i' p",
+        "git config alias.x '!npm i' && git x",
+        "git config --global alias.x '!npm install lodash'",
+        "git -c alias.p='!sh -c \"npm i\"' p",
+        "git -c alias.n='!npm' n install",
+        "mytool X='npm i'",
+        "mytool --run='!npm i'",
+        // As in 0.3.0: the whole word, read as a script.
+        "mytool MSG='run npm i'",
+        "mytool --run='npm install'",
+    ] {
+        let reason = bash(&repo, line);
+        assert!(is_deny(&reason), "{line} was allowed");
+        assert!(reason.stdout.contains("no-npm") && reason.stdout.contains("on_opaque: deny"), "{line}: {}", reason.stdout);
+    }
+    for line in [
+        "git -c core.editor=vim commit",
+        "git -c alias.p='!pnpm i' p",
+        "git config alias.st status",
+        "git commit -m '!npm i is gone'",
+        "mytool --registry=npm install",
+        "mytool --note '!important: we moved from npm to pnpm'",
+        "mytool X=npm",
+        "pnpm install",
+    ] {
+        assert!(!is_deny(&bash(&repo, line)), "{line} was denied");
+    }
+}

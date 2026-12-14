@@ -1742,6 +1742,36 @@ fn script_in(word: &str) -> Option<&str> {
     text.contains(char::is_whitespace).then_some(text)
 }
 
+/// How many readings of one word `scripts_in` gives.
+const READINGS: usize = 4;
+
+/// The parts of `word` that may be scripts of their own. The first is the
+/// reading `script_in` gives; the others are read beside it, never in its
+/// place:
+///
+/// - the value of a name that is not an option, when it has a blank in it
+///   (`alias.p=!npm i`, as `git -c` and `git config` take an alias;
+///   `X='npm i'`);
+/// - text that starts with `!`, without the `!`, blank or not: git runs an
+///   alias written so (`alias.p='!npm i'`, `alias.n='!npm'`) through the
+///   shell.
+fn scripts_in(word: &str) -> [Option<&str>; READINGS] {
+    fn bang(text: &str) -> Option<&str> {
+        text.strip_prefix('!').filter(|rest| !rest.trim().is_empty())
+    }
+    let (own, named) = match word.split_once('=') {
+        Some((option, value)) if option.starts_with('-') => (value, None),
+        Some((name, value)) if !name.is_empty() => (word, Some(value)),
+        _ => (word, None),
+    };
+    [
+        script_in(word),
+        named.filter(|value| value.contains(char::is_whitespace)),
+        bang(own),
+        named.and_then(bang),
+    ]
+}
+
 /// What a rule with `on_opaque: ask` or `deny` may be missing behind a
 /// program Ratchet does not read through: `mytool run npm install`, for a
 /// rule that denies `npm *`.
@@ -1772,8 +1802,9 @@ pub fn evaluate_behind_unknown(
 ///
 /// - its words, from one of them on, are a command the rule matches, or
 /// - one of its words is text with a blank in it (for an option written
-///   with `=`, its value), and a command of that text read as a script
-///   (`commands_of`, the lexer) is one the rule matches. The words of such
+///   with `=`, its value; see `scripts_in` for the other readings: the
+///   value of `name=value`, a git `!` alias), and a command of that text
+///   read as a script (`commands_of`, the lexer) is one the rule matches. The words of such
 ///   a command are not read a second time: a sentence that names the
 ///   program (`--note 'we moved from npm to pnpm'`) is not a command.
 ///   Where the lexer could not read the text in full (`ScriptRead::complete`
@@ -1788,7 +1819,8 @@ pub fn evaluate_behind_unknown(
 /// plan: one strict rule does not make every other rule's program name a
 /// reason to stop. A rule with no program (a bare `pattern:`) is matched
 /// against the whole text of a command already. At most `BEHIND_WORDS`
-/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command.
+/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command, and
+/// as much again for the readings `scripts_in` adds.
 ///
 /// One finding per rule and command, at `ask` or `enforce` by the rule's
 /// `on_opaque`. A plan with no such rule costs one pass over its rules.
@@ -1818,10 +1850,13 @@ pub fn evaluate_behind_unknown_scripts(
         if only_takes_words(cmd) || reads_through(&cmd.program) {
             continue;
         }
-        // The scripts among the words of this command, lexed once for
-        // every rule and only when a rule gets that far.
-        let mut scripts: Vec<Option<ScriptRead>> = Vec::new();
+        // The scripts among the words of this command (`scripts_in`), lexed
+        // once for every rule and only when a rule gets that far. The first
+        // reading of a word has the budget it had in 0.3.0; the others have
+        // a budget of their own, so they never take a later word's place.
+        let mut scripts: Vec<[Option<ScriptRead>; READINGS]> = Vec::new();
         let mut budget = BEHIND_SCRIPT_BYTES;
+        let mut other_budget = BEHIND_SCRIPT_BYTES;
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
@@ -1829,25 +1864,28 @@ pub fn evaluate_behind_unknown_scripts(
             }
             let mut found = command_in_words(cmd, spec, matcher, program_of);
             if found.is_none() {
-                for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
-                    let Some(script) = script_in(word) else { continue };
-                    if scripts.len() <= i {
-                        scripts.resize(i + 1, None);
-                    }
-                    if scripts[i].is_none() {
-                        if script.len() > budget {
-                            continue;
+                'words: for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+                    for (k, script) in scripts_in(word).into_iter().enumerate() {
+                        let Some(script) = script else { continue };
+                        if scripts.len() <= i {
+                            scripts.resize(i + 1, Default::default());
                         }
-                        budget -= script.len();
-                        scripts[i] = Some(commands_of(script));
-                    }
-                    let Some(read) = &scripts[i] else { continue };
-                    found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
-                    if found.is_none() && !read.complete {
-                        found = command_in_script_words(script, spec, matcher, program_of);
-                    }
-                    if found.is_some() {
-                        break;
+                        if scripts[i][k].is_none() {
+                            let left = if k == 0 { &mut budget } else { &mut other_budget };
+                            if script.len() > *left {
+                                continue;
+                            }
+                            *left -= script.len();
+                            scripts[i][k] = Some(commands_of(script));
+                        }
+                        let Some(read) = &scripts[i][k] else { continue };
+                        found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
+                        if found.is_none() && !read.complete {
+                            found = command_in_script_words(script, spec, matcher, program_of);
+                        }
+                        if found.is_some() {
+                            break 'words;
+                        }
                     }
                 }
             }
@@ -4267,6 +4305,47 @@ mod tests {
         let race = rule("race", Level::Enforce, race);
         assert!(rule_matches_commands(&race, &[cmd("go", &["test", "-race", "./..."])]));
         assert!(!rule_matches_commands(&race, &[cmd("go", &["test", "-run", "X", "-tags", "y", "-cover"])]));
+    }
+
+    /// Audit finding (unwrap-12): a git shell alias behind `git -c` or
+    /// `git config` was lexed as the program `alias.p=!npm`.
+    #[test]
+    fn a_strict_rule_reads_the_value_of_a_name_and_a_bang_alias() {
+        assert_eq!(scripts_in("alias.p=!npm i"), [Some("alias.p=!npm i"), Some("!npm i"), None, Some("npm i")]);
+        assert_eq!(scripts_in("!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("!npm"), [None, None, Some("npm"), None]);
+        assert_eq!(scripts_in("--run=!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("X=npm i"), [Some("X=npm i"), Some("npm i"), None, None]);
+        assert_eq!(scripts_in("--registry=npm"), [None; READINGS]);
+        assert_eq!(scripts_in("core.editor=vim"), [None; READINGS]);
+        assert_eq!(scripts_in("!"), [None; READINGS]);
+        assert_eq!(scripts_in("=npm i"), [Some("=npm i"), None, None, None]);
+
+        // A stand-in for the lexer: `;` ends a command, blanks part words.
+        let lex = |script: &str| ScriptRead {
+            commands: script
+                .split(';')
+                .filter_map(|part| {
+                    let mut words = part.split_whitespace();
+                    let program = words.next()?.to_owned();
+                    Some(SimpleCommand { program, args: words.map(str::to_owned).collect(), ..SimpleCommand::default() })
+                })
+                .collect(),
+            complete: true,
+        };
+        let mut strict = rule("no-npm", Level::Enforce, programs(&["npm"]));
+        strict.on_opaque = crate::types::OpaquePolicy::Deny;
+        let p = plan(vec![strict]);
+        let behind = |c: SimpleCommand| evaluate_behind_unknown_scripts(&p, &[c], &|_| false, &|w| w.to_owned(), &lex);
+        assert_eq!(behind(cmd("git", &["-c", "alias.p=!npm i", "p"])).len(), 1);
+        assert_eq!(behind(cmd("git", &["config", "alias.n", "!npm"])).len(), 1);
+        assert!(behind(cmd("git", &["-c", "alias.p=!pnpm i", "p"])).is_empty());
+        // The readings added here have a budget of their own: the script
+        // that 0.3.0 read after a long `name=value` word is still read.
+        let long = format!("k={}", "a ".repeat(15_000));
+        let script = format!("{}; npm i", "b ".repeat(15_000));
+        assert!(long.len() + script.len() <= BEHIND_SCRIPT_BYTES && 2 * long.len() + script.len() > BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("mytool", &[&long, &script])).len(), 1);
     }
 
     #[test]
