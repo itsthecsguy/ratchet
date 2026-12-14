@@ -2599,6 +2599,9 @@ impl Frame {
                     }
                     None => {}
                 },
+                Unwrap::Opaque(why) => {
+                    opaque.insert(why);
+                }
             }
         }
         if !exported.is_empty() {
@@ -3510,6 +3513,9 @@ enum Unwrap {
     Mixed { script: String, ranges: Vec<Range> },
     /// A shell that reads its script from standard input.
     Stdin { pipefail: bool },
+    /// What it runs is not followed (`alias n=npm`, `pwsh
+    /// -EncodedCommand ...`): the line is opaque.
+    Opaque(Opaque),
 }
 
 /// Shells that read a POSIX script: `sh -c 'script'`, or one on standard
@@ -3947,6 +3953,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             }
         }
         "script" => return script_command(args),
+        // `alias n=npm` and then `n i` on a later line: bash (with
+        // `expand_aliases`) and zsh run `npm i`, which is not followed.
+        "alias" if args.iter().any(|w| w.text.contains('=')) => return Unwrap::Opaque(Opaque::Syntax),
         "watch" => return watch_command(args),
         "setarch" => return setarch_command(args),
         "arch" => return arch_command(args),
@@ -4567,13 +4576,30 @@ fn is_ps_value_flag(flag: &str) -> bool {
     )
 }
 
+/// `-EncodedCommand` (`-e`, `-ec`, `-enc`, ...) and `-EncodedArguments`
+/// (`-ea`): a base64 script or arguments.
+fn is_ps_encoded_flag(flag: &str) -> bool {
+    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+        return false;
+    };
+    let lower = rest.to_ascii_lowercase();
+    matches!(lower.as_str(), "e" | "ec" | "ea")
+        || (lower.len() >= 2 && "encodedcommand".starts_with(&lower))
+        || (lower.len() >= 8 && "encodedarguments".starts_with(&lower))
+}
+
 /// `powershell -Command <script>` / `pwsh -c <script>` (case-insensitive).
+/// An encoded script (`-EncodedCommand`) is not decoded: the line is
+/// opaque.
 fn powershell_script(args: &[Word]) -> Unwrap {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--" {
             break;
+        }
+        if is_ps_encoded_flag(t.split_once(':').map_or(t, |(flag, _)| flag)) {
+            return Unwrap::Opaque(Opaque::Syntax);
         }
         if let Some((flag, attached)) = t.split_once(':') {
             if is_ps_command_flag(flag) {

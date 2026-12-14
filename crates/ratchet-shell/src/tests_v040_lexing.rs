@@ -317,3 +317,31 @@ fn a_launcher_that_changes_directory_places_its_command_there_too() {
     assert_eq!(place("env -u C rm 001.sql", "rm"), known(&[]));
     assert_eq!(place("doas -C conf rm 001.sql", "rm"), known(&[]));
 }
+
+#[test]
+fn an_alias_definition_makes_the_line_opaque() {
+    let syntax = |s: &str| lex(s).opaque.contains(&Opaque::Syntax);
+    assert!(syntax("shopt -s expand_aliases\nalias n=npm\nn i"));
+    assert!(syntax("alias n='npm i'"));
+    assert!(syntax("alias ll='ls -l' n=npm"));
+    // Listing or printing aliases defines none.
+    assert!(!lex("alias").is_opaque());
+    assert!(!lex("alias ll").is_opaque());
+    assert!(!lex("alias -p").is_opaque());
+}
+
+#[test]
+fn an_encoded_powershell_command_makes_the_line_opaque() {
+    let syntax = |s: &str| lex(s).opaque.contains(&Opaque::Syntax);
+    assert!(syntax("powershell -EncodedCommand bgBwAG0AIABpAA=="));
+    assert!(syntax("powershell -enc bgBwAG0AIABpAA=="));
+    assert!(syntax("pwsh -e bgBwAG0AIABpAA=="));
+    assert!(syntax("pwsh -ec !!!"));
+    assert!(syntax("pwsh -NoProfile -NonInteractive -EncodedCommand bgBwAG0AIABpAA=="));
+    assert!(syntax("powershell.exe /EncodedCommand:bgBwAG0AIABpAA=="));
+    assert!(syntax("pwsh -EncodedArguments YQA= -c 'Write-Host $args'"));
+    // Other options are read as before.
+    assert!(!lex("pwsh -ExecutionPolicy Bypass -c 'npm i'").is_opaque());
+    assert!(has("pwsh -ExecutionPolicy Bypass -c 'npm i'", "npm"));
+    assert!(!lex("powershell -NoProfile -File build.ps1").is_opaque());
+}
