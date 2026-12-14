@@ -1620,6 +1620,49 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
     }
 }
 
+/// The highest level of the plan's `when: write` and `when: read` path
+/// rules (with `content_pattern` ones when `with_content`), if above shadow.
+fn path_rule_level(plan: &Plan, with_content: bool) -> Option<Level> {
+    plan.rules_of(Kind::Action)
+        .filter(|rule| {
+            rule.action().is_some_and(|spec| {
+                (spec.matcher.is_path_write() && (with_content || spec.matcher.content_pattern.is_none()))
+                    || spec.matcher.is_path_read()
+            })
+        })
+        .map(|rule| rule.level)
+        .max()
+        .filter(|level| *level > Level::Shadow)
+}
+
+/// The finding for a shell line whose paths could not all be resolved
+/// through their symbolic links within one hook call's budget: past it,
+/// paths were judged as typed only, and one of them may be a link to a
+/// file a rule protects. It reads as an opaque command, at the highest
+/// level of the plan's `when: write` and `when: read` path rules (the rules
+/// that were asked), so the default policy denies it under an enforced
+/// rule. `None` when none of those rules is above shadow.
+pub fn unresolved_paths_finding(plan: &Plan, command: &str) -> Option<Finding> {
+    let level = path_rule_level(plan, false)?;
+    Some(opaque_finding(
+        level,
+        command,
+        "it names more paths through symbolic links than one hook call resolves; split it into shorter commands",
+    ))
+}
+
+/// `unresolved_paths_finding` for the one path of a file tool's call (a
+/// write or a read) that leads through more symbolic links than one hook
+/// call resolves. Its content rules were not asked either, so they count.
+pub fn unresolved_path_finding(plan: &Plan, path: &str) -> Option<Finding> {
+    let level = path_rule_level(plan, true)?;
+    let mut finding = opaque_finding(level, path, "");
+    finding.message = String::from(
+        "The path leads through more symbolic links than one hook call resolves, so the file it reaches is not known.",
+    );
+    Some(finding)
+}
+
 /// Programs that are given words and do not run them. A rule's program
 /// after one of these is a word, not a command: `which npm`, `ls
 /// node_modules/.bin/npm`, `grep npm package.json`.

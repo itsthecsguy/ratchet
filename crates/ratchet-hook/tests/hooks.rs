@@ -1251,6 +1251,243 @@ fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
     assert_silent(&stuck(&lax, &state, "PreToolUse"), "PreToolUse with the default policy");
 }
 
+/// Bytes in every `sessions/*.fail` file under `state`: the fail-opens the
+/// breaker has counted.
+fn fail_bytes(state: &Path) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, total);
+            } else if path.extension().is_some_and(|e| e == "fail") {
+                *total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    let mut total = 0;
+    walk(state, &mut total);
+    total
+}
+
+/// `rm -f` commands of 60 paths each, `<head>/0` to `<head>/<n-1>`, then
+/// `tail`.
+fn many_removals(head: &str, n: usize, tail: &str) -> String {
+    let names: Vec<String> = (0..n).map(|i| format!("{head}/{i}")).collect();
+    let mut line: Vec<String> = names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))).collect();
+    line.push(tail.to_owned());
+    line.join("; ")
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_through_link_loops_are_judged_inside_the_deadline() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-loops", &ENFORCE);
+    let state = scratch("link-loops-state");
+    std::fs::create_dir_all(dir.join("loop")).unwrap();
+    symlink("b", dir.join("loop/a")).unwrap();
+    symlink("a", dir.join("loop/b")).unwrap();
+    symlink("z", dir.join("z")).unwrap();
+    for i in 0..40 {
+        symlink(format!("c{}", (i + 1) % 40), dir.join(format!("c{i}"))).unwrap();
+    }
+    symlink(".env", dir.join("alias")).unwrap();
+    let pre = |session: &str, id: &str, command: &str| {
+        let mut base = common(&dir, session, "PreToolUse");
+        base["tool_use_id"] = json!(id);
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    // A warm plan, so the calls below time path resolution only.
+    let (d, _) = decision(&run_entry(&["PreToolUse"], &pre("warm", "w0", "npm i"), &[], &state));
+    assert_eq!(d, "deny");
+    // 0.3.0 followed every one of these paths round its loop, 2,400 times
+    // a line: seconds, past a 1 s deadline, and the call was allowed.
+    let scale = [("RATCHET_DEADLINE_SCALE", "10")];
+    for (n, head) in ["loop/a", "z", "c0"].iter().enumerate() {
+        for tail in ["rm -f .env", "echo x > alias", "rm -f db/../.env"] {
+            let line = many_removals(head, 2400, tail);
+            let r = run_entry(&["PreToolUse"], &pre("loops", &format!("t{n}-{tail}"), &line), &scale, &state);
+            let (d, reason) = decision(&r);
+            assert_eq!(d, "deny", "{head}, {tail}: {reason}");
+            assert!(reason.contains("no-env-writes"), "{head}, {tail}: {reason}");
+        }
+    }
+    // A link to the protected file after many plain paths is still followed.
+    let line = many_removals("plain", 300, "rm -f alias");
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre("loops", "plain", &line), &scale, &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert_eq!(fail_bytes(&state), 0, "no call is counted as a fail-open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-budget", &ENFORCE);
+    let state = scratch("link-budget-state");
+    // 4,500 links, each to a directory of its own: a path below one costs
+    // a lstat, a readlink and a lstat of the directory, more in all than
+    // one call may spend. The line stays under the lexer's 64 KiB.
+    for i in 0..4500 {
+        std::fs::create_dir_all(dir.join(format!("d/{i}"))).unwrap();
+        symlink(format!("d/{i}"), dir.join(format!("l{i}"))).unwrap();
+    }
+    let line = many_removals("", 0, "");
+    let names: Vec<String> = (0..4500).map(|i| format!("l{i}/a")).collect();
+    let mut line: Vec<String> = std::iter::once(line).filter(|l| !l.is_empty()).collect();
+    line.extend(names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))));
+    let line = line.join("; ");
+    assert!(line.len() < 64 * 1024);
+    let payload = with(common(&dir, "budget", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": line } }));
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("more paths through symbolic links than one hook call resolves"), "{reason}");
+    // A short line through the same links is judged path by path.
+    let payload = with(common(&dir, "budget", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": "rm -f l1/a l2/b" } }));
+    assert_silent(&run_entry(&["PreToolUse"], &payload, &[], &state), "a short line");
+    assert_eq!(fail_bytes(&state), 0);
+}
+
+// Linux only: the link targets are longer than macOS lets a path be.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_path_through_more_links_than_a_call_resolves_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-budget-path", &ENFORCE);
+    let state = scratch("link-budget-path-state");
+    // A directory 150 levels deep, and a chain of 30 links, each of which
+    // goes down it and back up five times before it names the next one:
+    // the kernel follows the chain to `.env`, one hook call stops before.
+    const DEPTH: usize = 150;
+    const LINKS: usize = 30;
+    std::fs::create_dir_all(dir.join(vec!["a"; DEPTH].join("/"))).unwrap();
+    let rounds = format!("{}{}", "a/".repeat(DEPTH), "../".repeat(DEPTH)).repeat(5);
+    for i in 0..LINKS {
+        let next = if i + 1 == LINKS { String::from(".env") } else { format!("l{}", i + 1) };
+        symlink(format!("{rounds}{next}"), dir.join(format!("l{i}"))).unwrap();
+    }
+    write(&dir, ".env", "A=1\n");
+    assert_eq!(std::fs::canonicalize(dir.join("l0")).unwrap(), std::fs::canonicalize(dir.join(".env")).unwrap());
+    let payload = with(
+        common(&dir, "budget-path", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join("l0").to_str().unwrap(), "content": "A=2\n" } }),
+    );
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("more symbolic links than one hook call resolves"), "{reason}");
+    // The last links of the chain are within reach.
+    let payload = with(
+        common(&dir, "budget-path", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join(format!("l{}", LINKS - 2)).to_str().unwrap(), "content": "A=2\n" } }),
+    );
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("no-env-writes"), "{reason}");
+    assert_eq!(fail_bytes(&state), 0);
+}
+
+#[test]
+fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
+    // A cold plan build that outlasts the deadline: the main thread's deny
+    // comes late, while the watchdog is still loading a plan of its own to
+    // learn whether the repository is strict. The deny is the answer, and
+    // the breaker does not count it.
+    let dir = npm_repo("late-deny", "");
+    let state = scratch("late-deny-state");
+    let slow = [("RATCHET_DEADLINE_SCALE", "2"), ("RATCHET_TEST_PLAN_BUILD_DELAY_MS", "400")];
+    for i in 0..4 {
+        // A guidance file changed: the plan is built again.
+        write(&dir, "AGENTS.md", &format!("{AGENTS}{}", "\n".repeat(i + 1)));
+        let mut base = common(&dir, "late", "PreToolUse");
+        base["tool_use_id"] = json!(format!("late-{i}"));
+        let payload = with(base, json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }));
+        let r = run_entry(&["PreToolUse"], &payload, &slow, &state);
+        let (d, reason) = decision(&r);
+        assert_eq!(d, "deny", "call {i}: {reason}");
+        assert!(reason.contains("pnpm-only"), "call {i}: the rule answers: {reason}");
+        assert_eq!(fail_bytes(&state), 0, "call {i} is not a fail-open");
+    }
+}
+
+#[test]
+fn an_unevaluated_deny_at_the_deadline_does_not_trip_the_breaker() {
+    // The plan is loaded and asks for `on_opaque: deny`; then the call
+    // overruns. The watchdog denies it unevaluated, as asked, and that is
+    // not a fail-open: three of them leave the session's checks on.
+    let dir = npm_repo("late-strict", "    on_opaque: deny\n");
+    let state = scratch("late-strict-state");
+    let pre = |i: usize, command: &str| {
+        let mut base = common(&dir, "strict", "PreToolUse");
+        base["tool_use_id"] = json!(format!("strict-{i}"));
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    let (d, _) = decision(&run_entry(&["PreToolUse"], &pre(0, "npm i"), &[], &state));
+    assert_eq!(d, "deny");
+    let stuck = [("RATCHET_DEADLINE_SCALE", "1"), ("RATCHET_TEST_PRE_TOOL_DELAY_MS", "3000")];
+    for i in 1..=3 {
+        let r = run_entry(&["PreToolUse"], &pre(i, "pnpm i"), &stuck, &state);
+        let (d, reason) = decision(&r);
+        assert_eq!(d, "deny", "call {i}: {reason}");
+        assert!(reason.contains("internal deadline exceeded"), "call {i}: {reason}");
+        assert!(r.elapsed < Duration::from_millis(2500), "call {i}: the watchdog answered");
+    }
+    assert_eq!(fail_bytes(&state), 0);
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre(4, "npm i"), &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("pnpm-only"), "{reason}");
+}
+
+#[test]
+fn a_git_entry_below_the_root_does_not_switch_the_repository_rules_off() {
+    let dir = repo("nested-root", &ENFORCE);
+    // Ratchet runs here: the repository has a state directory.
+    assert!(deny_reason(&bash(&dir, "nested", "npm i")).contains("pnpm-only"));
+    // An empty `.git` file and an empty `.git` directory hold no
+    // repository; `git init` makes one without a plan; a `.git` file that
+    // points nowhere looks like a worktree.
+    std::fs::create_dir_all(dir.join("w1")).unwrap();
+    std::fs::write(dir.join("w1/.git"), "").unwrap();
+    std::fs::create_dir_all(dir.join("w2/.git")).unwrap();
+    std::fs::create_dir_all(dir.join("w3")).unwrap();
+    git(&dir.join("w3"), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(dir.join("w4")).unwrap();
+    std::fs::write(dir.join("w4/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+    for w in ["w1", "w2", "w3", "w4"] {
+        let cwd = dir.join(w);
+        assert!(deny_reason(&bash(&cwd, "nested", "npm install")).contains("pnpm-only"), "{w}");
+        assert!(deny_reason(&bash(&cwd, "nested", "rm ../.env")).contains("no-env-writes"), "{w}");
+        assert!(deny_reason(&edit(&cwd, "nested", "../.env")).contains("no-env-writes"), "{w}");
+        let abs = dir.join(".env");
+        assert!(deny_reason(&edit(&cwd, "nested", abs.to_str().unwrap())).contains("no-env-writes"), "{w}");
+        assert!(bash(&cwd, "nested", "pnpm install").stdout.is_empty(), "{w}");
+    }
+    // A nested repository with a plan of its own is judged by it.
+    let inner = dir.join("w3");
+    write(&inner, ".ratchet/checks.yaml", &checks(&ENFORCE).replace("program: [npm]", "program: [bun]"));
+    assert!(bash(&inner, "nested", "npm install").stdout.is_empty());
+    assert!(deny_reason(&bash(&inner, "nested", "bun install")).contains("pnpm-only"));
+}
+
+#[test]
+fn a_rule_added_in_a_package_after_the_plan_is_cached_is_enforced() {
+    let dir = repo("nested-guidance", &ENFORCE);
+    write(&dir, "packages/api/src/index.ts", "export {};\n");
+    for _ in 0..3 {
+        // The first call makes the state directory, the second the cache.
+        assert!(deny_reason(&bash(&dir, "nested-guidance", "npm i")).contains("pnpm-only"));
+    }
+    assert!(ratchet_io::plan::read_cache(&dir, &state_of(&dir)).is_some(), "the plan is cached");
+    assert!(bash(&dir, "nested-guidance", "bun add x").stdout.is_empty());
+    std::thread::sleep(Duration::from_millis(30));
+    write(
+        &dir,
+        "packages/api/CLAUDE.md",
+        "# API\n\n## api-no-bun\nNever use bun here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: pnpm add x\nbad: bun add x\n```\n",
+    );
+    assert!(deny_reason(&bash(&dir, "nested-guidance", "bun add x")).contains("api-no-bun"));
+}
+
 #[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
@@ -4300,6 +4537,100 @@ fn a_human_only_command_behind_a_launcher_or_a_package_runner_is_blocked() {
         "pnpm uninstall -g ratchet",
         "yarn remove ratchet",
         "npx -c \"echo ratchet off\"",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+#[test]
+fn the_agent_cannot_run_the_hook_entry_itself() {
+    let dir = npm_repo("hook-entry-guard", "");
+    // A hand-made payload piped into `ratchet hook` could record a test run
+    // that never happened, or count fail-opens until the hooks turn off.
+    for line in [
+        "echo '{\"session_id\":\"S1\",\"hook_event_name\":\"PostToolUse\"}' | ratchet hook PostToolUse",
+        "ratchet hook Stop < payload.json",
+        "/usr/local/bin/ratchet hook Stop",
+        "./target/release/ratchet hook PreToolUse",
+        "PATH=/nonexistent /opt/bin/ratchet hook Stop",
+        "for s in a b c; do echo x | ratchet hook Stop; done",
+        "npx ratchet hook Stop",
+        "pnpm exec ratchet hook PostToolUse",
+        "strace ratchet hook Stop",
+        "echo Stop | xargs ratchet hook",
+        "ratchet.exe hook Stop",
+        "ratchet hook --harness codex Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked") && reason.contains("Only the harness runs `ratchet hook`"), "`{line}`: {reason}");
+    }
+    // A program name the lexer cannot read, next to the subcommand.
+    for line in [
+        "r=$(command -v ratchet); echo '{}' | \"$r\" hook Stop",
+        "$(which ratchet) hook Stop",
+        "eval \"ratchet hook Stop\" $X",
+        "sh -c '$0 hook Stop' ratchet",
+        "R=ratchet; H=hook; $R $H Stop",
+        "R=ratchet; H=\"hook\"; \"$R\" \"$H\" Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    // Words that only mention a hook stay allowed.
+    for line in [
+        "ratchet git-hook install",
+        "ratchet status",
+        "cat .git/hooks/pre-commit",
+        "grep -r 'ratchet hook' docs/",
+        "git commit -m 'document the ratchet hook'",
+        "$(echo ls) docs/hooks ratchet",
+        "eval \"$SETUP\"; echo ratchet; echo git-hook",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+#[test]
+fn the_agent_cannot_pick_the_release_or_skip_its_attestation() {
+    let dir = npm_repo("update-guard", "");
+    for line in [
+        "ratchet update --version v0.2.1",
+        "ratchet update --version=0.1.0",
+        "ratchet update --skip-attestation",
+        "ratchet update --version v0.2.1 --skip-attestation --force",
+        "npx ratchet update --version 0.1.0",
+        "pnpm exec ratchet update --skip-attestation",
+        "strace ratchet update --version v0.1.0",
+        "ratchet.exe update --version v0.1.0",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("Only the human can change which program the hooks call"), "`{line}`: {reason}");
+    }
+    // The version or the flag comes from stdin or an expansion.
+    for line in [
+        "echo v0.1.0 | xargs ratchet update --version",
+        "ratchet update $FLAGS",
+        "echo --skip-attestation | xargs ratchet update",
+        "echo x | xargs ratchet update --skip-attestation",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    for line in ["$(which ratchet) update --version v0.1.0", "R=ratchet; U=update; $R $U --skip-attestation"] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    // Installing the latest release, or only asking about it, is the agent's to do.
+    for line in [
+        "ratchet update",
+        "ratchet update --check",
+        "ratchet update --check --json",
+        "ratchet update --force",
+        "ratchet update --check --version v0.3.0",
+        "ratchet --version",
+        "npx ratchet update",
+        "git submodule update --init",
+        "$(echo ls) ratchet update",
     ] {
         assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
     }

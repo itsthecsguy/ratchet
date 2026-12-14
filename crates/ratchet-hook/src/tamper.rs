@@ -1,7 +1,8 @@
 //! Self-tamper protection: prevents an agent from self-approving, disabling,
 //! demoting, or redirecting Ratchet hooks via Bash commands.
 
-use ratchet_core::types::SimpleCommand;
+use ratchet_core::render;
+use ratchet_core::types::{SimpleCommand, DENY_MAX_BYTES};
 
 /// Why a `ratchet` command is the human's to run, not the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,9 +12,14 @@ pub(crate) enum HumanOnly {
     /// `wrong`, `off`, `demote`, `uninstall`, `git-hook uninstall`: lowers
     /// or removes a guardrail.
     Lower,
-    /// `sync --bin`, `init --bin`, or a `RATCHET_BIN=` assignment: points
-    /// every hook at another program.
+    /// `sync --bin`, `init --bin`, a `RATCHET_BIN=` assignment, or `update`
+    /// with `--version` or `--skip-attestation`: points every hook at
+    /// another program.
     HookBinary,
+    /// `hook`: the entry the harness starts. Run by hand, a made-up payload
+    /// can record a test run that never happened, or count fail-opens
+    /// until the hooks switch themselves off.
+    HookEntry,
     /// The subcommand, or an argument of `sync` / `init` / `git-hook`, is an
     /// expansion (`ratchet $cmd`, `ratchet sync $flag`), so it cannot be read.
     Unreadable,
@@ -24,10 +30,44 @@ impl HumanOnly {
         match self {
             HumanOnly::Approve => "Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself.",
             HumanOnly::Lower => "Only the human can disable, mute, or demote Ratchet rules. Tell the user why the rule fired so they can run the override themselves. Do not run it yourself.",
-            HumanOnly::HookBinary => "Only the human can change which program the hooks call. Run `ratchet sync` without `--bin` or `RATCHET_BIN`, or tell the user. Do not run it yourself.",
+            HumanOnly::HookBinary => "Only the human can change which program the hooks call. Run `ratchet sync` without `--bin` or `RATCHET_BIN`, or `ratchet update` without `--version` or `--skip-attestation`, or tell the user. Do not run it yourself.",
+            HumanOnly::HookEntry => "Only the harness runs `ratchet hook`: it reports a tool call, and a payload written by hand would be taken for one. Do not run it yourself.",
             HumanOnly::Unreadable => "This `ratchet` command hides its subcommand or a flag behind an expansion, so it cannot be checked. Write it literally.",
         }
     }
+}
+
+/// What the human-only guard answers for a shell line it blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanOnlyDenial {
+    /// The command it blocks as typed, or the whole line when the line
+    /// could not be read.
+    pub command: String,
+    /// Why that command is the human's to run.
+    pub why: &'static str,
+}
+
+impl HumanOnlyDenial {
+    /// The deny reason the hook prints (at most `DENY_MAX_BYTES`).
+    pub fn reason(&self) -> String {
+        let text = render::sanitize(&self.command);
+        render::truncate_bytes(&format!("ratchet: blocked `{text}`\n  why    {}", self.why), DENY_MAX_BYTES)
+    }
+}
+
+/// The guard's answer for a shell line already lexed: a human-only
+/// command among its commands, or, on a line the lexer could not read in
+/// full, the words of one.
+pub(crate) fn denial(lexed: &ratchet_shell::Lexed, command: &str) -> Option<HumanOnlyDenial> {
+    if let Some((cmd, kind)) = self_tamper_command(&lexed.commands) {
+        return Some(HumanOnlyDenial { command: cmd.text.clone(), why: kind.why() });
+    }
+    if lexed.is_opaque() {
+        if let Some(kind) = looks_like_opaque_self_tamper(command) {
+            return Some(HumanOnlyDenial { command: command.to_owned(), why: kind.why() });
+        }
+    }
+    None
 }
 
 fn is_ratchet_program(prog: &str) -> bool {
@@ -205,14 +245,19 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
     match sub {
         "approve" => Some(HumanOnly::Approve),
         "wrong" | "off" | "demote" | "uninstall" => Some(HumanOnly::Lower),
-        "git-hook" | "sync" | "init" => {
-            // `xargs` injects stdin arguments into `sync`/`init`/`git-hook` unless
-            // a replacement string is active and unused (e.g. `echo --bin /bin/true | xargs ratchet sync`).
+        "hook" => Some(HumanOnly::HookEntry),
+        "git-hook" | "sync" | "init" | "update" => {
+            // `xargs` injects stdin arguments into these unless a replacement
+            // string is active and unused (e.g. `echo --bin /bin/true | xargs
+            // ratchet sync`, `echo v0.1.0 | xargs ratchet update --version`).
             if replace_str.is_none() || ratchet_args.iter().any(|a| has_placeholder(a)) {
                 return Some(HumanOnly::Unreadable);
             }
             if sub == "git-hook" {
                 return (words.next() == Some("uninstall")).then_some(HumanOnly::Lower);
+            }
+            if sub == "update" {
+                return update_installs_another_release(ratchet_args).then_some(HumanOnly::HookBinary);
             }
             before_dashes()
                 .any(|a| a == "--bin" || a.starts_with("--bin="))
@@ -254,6 +299,16 @@ pub(crate) fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&Simple
     })
 }
 
+/// `ratchet update` that installs a release the agent picked (`--version`)
+/// or one whose build provenance is not checked (`--skip-attestation`).
+/// Installing the latest release, and `--check`, which installs nothing,
+/// stay the agent's to run.
+fn update_installs_another_release(args: &[String]) -> bool {
+    let before_dashes = || args.iter().take_while(|a| a.as_str() != "--");
+    !before_dashes().any(|a| a == "--check")
+        && before_dashes().any(|a| a == "--version" || a.starts_with("--version=") || a == "--skip-attestation")
+}
+
 /// What the arguments of a `ratchet` command ask for, when that is the
 /// human's to ask.
 fn human_only_kind(args: &[String], sets_hook_binary: bool) -> Option<HumanOnly> {
@@ -269,14 +324,17 @@ fn human_only_kind(args: &[String], sets_hook_binary: bool) -> Option<HumanOnly>
     let kind = match sub {
         "approve" => HumanOnly::Approve,
         "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
+        "hook" => HumanOnly::HookEntry,
         // These take only flags and fixed words, so an expansion among
-        // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
-        "git-hook" | "sync" | "init" if args.iter().any(|a| word_expands(a)) => HumanOnly::Unreadable,
+        // their arguments can only be hiding one (`sync $f`, `git-hook $x`,
+        // `update $flags`).
+        "git-hook" | "sync" | "init" | "update" if args.iter().any(|a| word_expands(a)) => HumanOnly::Unreadable,
         "git-hook" => match words.next() {
             Some("uninstall") => HumanOnly::Lower,
             _ => return None,
         },
         "sync" | "init" if before_dashes().any(|a| a == "--bin" || a.starts_with("--bin=")) => HumanOnly::HookBinary,
+        "update" if update_installs_another_release(args) => HumanOnly::HookBinary,
         _ => return None,
     };
     let only_usage =
@@ -333,6 +391,7 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
     let mut has_lower = false;
     let mut has_sync_or_init = false;
     let mut has_bin_flag = false;
+    let mut has_update_flag = false;
 
     for token in command.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.') {
         if token.is_empty() {
@@ -348,6 +407,7 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
                 "wrong" | "off" | "demote" | "uninstall" => has_lower = true,
                 "sync" | "init" => has_sync_or_init = true,
                 "--bin" | "bin" => has_bin_flag = true,
+                "--version" | "--skip-attestation" => has_update_flag = true,
                 _ => {}
             }
         }
@@ -368,5 +428,46 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
     if has_sync_or_init && has_bin_flag {
         return Some(HumanOnly::HookBinary);
     }
+    // `hook` and `update` are ordinary words, so they count only right
+    // after the program: a word naming `ratchet`, or one the shell expands
+    // (`"$r" hook Stop`, `$(which ratchet) update --version v0.1.0`).
+    if follows_the_program(command, "hook") {
+        return Some(HumanOnly::HookEntry);
+    }
+    if has_update_flag && follows_the_program(command, "update") {
+        return Some(HumanOnly::HookBinary);
+    }
     None
+}
+
+/// True when a blank-separated word of `command` is `sub` and the word
+/// before it names `ratchet` or is an expansion, or when `sub` is the value
+/// of a variable (`H=hook; $R $H Stop`).
+fn follows_the_program(command: &str, sub: &str) -> bool {
+    fn bare(word: &str) -> &str {
+        word.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '{' | '}' | ';' | '&' | '|'))
+    }
+    let mut prev: Option<&str> = None;
+    for word in command.split_whitespace() {
+        let word_bare = bare(word);
+        let assigned = word_bare.split_once('=').is_some_and(|(name, value)| {
+            !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && value.trim_matches(|c| c == '"' || c == '\'') == sub
+        });
+        if assigned {
+            return true;
+        }
+        if word_bare == sub {
+            if let Some(p) = prev {
+                let program = bare(p);
+                let last = program.rsplit(['/', '\\']).next().unwrap_or(program);
+                if is_ratchet_program(last) || p.contains('$') || p.contains('`') {
+                    return true;
+                }
+            }
+        }
+        prev = Some(word);
+    }
+    false
 }

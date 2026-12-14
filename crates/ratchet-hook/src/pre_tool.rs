@@ -17,7 +17,12 @@ use serde::Deserialize;
 
 use crate::runtime::{log_event, log_finding, user_output, Ctx, ToolExtra};
 use crate::supports_native_ask;
-use crate::tamper::{looks_like_opaque_self_tamper, self_tamper_command};
+use crate::tamper;
+
+/// How many symlink aliases of a call's paths are tried against the
+/// approvals on record (each try reads them). An approval recorded under a
+/// later alias is not looked for: the call stays denied.
+const MAX_ALIAS_TRIES: usize = 64;
 use crate::translate::extract_write_content_from_value;
 
 /// Builds an escalated denial reason on 2nd+ repeat attempt of the same
@@ -194,6 +199,7 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// plus the pending label), or silence. Unknown tools and shapes are allowed.
 /// No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+    ratchet_io::test_delay("RATCHET_TEST_PRE_TOOL_DELAY_MS");
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // Only Claude Code's `Grep` is read for its `path` (`SEARCH_TOOLS`): a
@@ -256,22 +262,16 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
     // typed and as resolved through symlinks) when symlink resolution yields
     // more than one in-repo target. Empty when no symlinks are involved.
     let mut path_aliases: Vec<String> = Vec::new();
+    // Where the call's paths land through symbolic links, resolved once per
+    // path and within one budget for the whole call.
+    let resolver = paths::Resolver::new(ctx.root);
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
             // Unconditionally prevent an agent from self-approving or disabling Ratchet guardrails.
             if ctx.pattern.is_none() || ctx.pattern == Some("ratchet") {
-                if let Some((cmd, kind)) = self_tamper_command(&lexed.commands) {
-                    let text = render::sanitize(&cmd.text);
-                    let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
-                    return Ok(HookOutput::deny(&render::truncate_bytes(&reason, DENY_MAX_BYTES)));
-                }
-                if lexed.is_opaque() {
-                    if let Some(kind) = looks_like_opaque_self_tamper(&command) {
-                        let text = render::sanitize(&command);
-                        let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
-                        return Ok(HookOutput::deny(&render::truncate_bytes(&reason, DENY_MAX_BYTES)));
-                    }
+                if let Some(denied) = tamper::denial(&lexed, &command) {
+                    return Ok(HookOutput::deny(&denied.reason()));
                 }
             }
             // A handler started for `Bash(<program> *)` answers for that
@@ -303,13 +303,14 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     }
                 }
             };
-            // Past the first `RESOLVED_WRITE_TARGETS` of a command, a
-            // target is judged as typed: no file system.
+            // The first `RESOLVED_WRITE_TARGETS` of a command are resolved
+            // within the call's budget; past them a target is judged as
+            // typed: no file system.
             let write_findings = action::evaluate_command_writes_with(
                 ctx.plan,
                 &commands,
                 |raw| {
-                    let targets = paths::repo_relative_targets(ctx.root, cwd, raw);
+                    let targets = resolver.targets(cwd, raw);
                     record_aliases(&targets);
                     targets
                 },
@@ -323,9 +324,8 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // `cmd < .env`) against `when: read` rules. Only when the plan
             // has one.
             if ctx.plan.has_read_rules() {
-                let links = paths::LinkChecks::default();
                 let read_findings = action::evaluate_command_reads(ctx.plan, &commands, |raw| {
-                    let targets = links.targets(ctx.root, cwd, raw);
+                    let targets = resolver.read_targets(cwd, raw);
                     record_aliases(&targets);
                     targets
                 });
@@ -333,6 +333,12 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     findings.extend(read_findings);
                     ratchet_core::types::sort_findings(&mut findings);
                 }
+            }
+            // Paths past the resolver's budget were judged as typed only:
+            // one may be a link to a protected file.
+            if resolver.gave_up() {
+                findings.extend(action::unresolved_paths_finding(ctx.plan, &command));
+                ratchet_core::types::sort_findings(&mut findings);
             }
             path_aliases = bash_aliases.into_inner();
             // A rule that sets `on_opaque` itself is also asked about a
@@ -393,7 +399,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
             let mut findings = Vec::new();
             let mut seen_rules = BTreeSet::new();
-            let write_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            let write_targets = resolver.targets(cwd, &file_path);
             if write_targets.len() > 1 {
                 path_aliases = write_targets.clone();
             }
@@ -403,6 +409,10 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             } else {
                 None
             };
+            // Past the resolver's budget the path was judged as typed.
+            if resolver.gave_up() {
+                findings.extend(action::unresolved_path_finding(ctx.plan, &file_path));
+            }
             for rel in &write_targets {
                 let rel = rel.as_str();
                 let mut target_findings = action::evaluate_write(ctx.plan, &tool, rel);
@@ -431,9 +441,12 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // resolves to as well.
             let mut findings = Vec::new();
             let mut seen_rules = BTreeSet::new();
-            let read_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            let read_targets = resolver.targets(cwd, &file_path);
             if read_targets.len() > 1 {
                 path_aliases = read_targets.clone();
+            }
+            if resolver.gave_up() {
+                findings.extend(action::unresolved_path_finding(ctx.plan, &file_path));
             }
             for rel in &read_targets {
                 let mut target_findings = action::evaluate_read(ctx.plan, &tool, rel);
@@ -489,14 +502,29 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // An approval stands in for a finding only when both name the same
             // file AND carry the same approval kind (`read` vs `write` remain
             // strictly separate).
-            for alias in &path_aliases {
+            // Each name resolved once, and at most `MAX_ALIAS_TRIES` aliases
+            // tried, so a line with many aliased paths stays inside the
+            // deadline; an approval under a later alias is not looked for.
+            let aliases: Vec<(&str, Option<std::path::PathBuf>)> = path_aliases
+                .iter()
+                .take(MAX_ALIAS_TRIES)
+                .map(|a| (a.as_str(), resolver.resolve_rel(a)))
+                .collect();
+            let subjects: Vec<Option<std::path::PathBuf>> = needed
+                .iter()
+                .map(|&(_, subject, kind)| (kind == "write" || kind == "read").then(|| resolver.resolve_rel(subject)).flatten())
+                .collect();
+            let same = |i: usize, alias: &(&str, Option<std::path::PathBuf>)| {
+                let (_, subject, kind) = needed[i];
+                (kind == "write" || kind == "read")
+                    && (subject == alias.0
+                        || subjects[i].as_ref().is_some_and(|p| alias.1.as_ref().is_some_and(|q| p.as_os_str() == q.as_os_str())))
+            };
+            for alias in &aliases {
                 let by_alias: Vec<(&str, &str, &str)> = needed
                     .iter()
-                    .map(|&(rule, subject, kind)| {
-                        let same =
-                            (kind == "write" || kind == "read") && paths::same_write_target(ctx.root, subject, alias);
-                        (rule, if same { alias.as_str() } else { subject }, kind)
-                    })
+                    .enumerate()
+                    .map(|(i, &(rule, subject, kind))| (rule, if same(i, alias) { alias.0 } else { subject }, kind))
                     .collect();
                 if by_alias != needed && state::consume_waiver_batch(ctx.state_dir, &by_alias, tool_use_id, now) {
                     approved = true;
@@ -506,15 +534,9 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             if !approved && needed.len() > 1 {
                 let all_aliased: Vec<(&str, &str, &str)> = needed
                     .iter()
-                    .map(|&(rule, subject, kind)| {
-                        let replacement = (kind == "write" || kind == "read")
-                            .then(|| {
-                                path_aliases
-                                    .iter()
-                                    .find(|a| a.as_str() != subject && paths::same_write_target(ctx.root, subject, a))
-                                    .map(String::as_str)
-                            })
-                            .flatten();
+                    .enumerate()
+                    .map(|(i, &(rule, subject, kind))| {
+                        let replacement = aliases.iter().find(|a| a.0 != subject && same(i, a)).map(|a| a.0);
                         (rule, replacement.unwrap_or(subject), kind)
                     })
                     .collect();

@@ -49,14 +49,13 @@ pub(crate) fn normalize_cli_path(root: &Path, cwd: &Path, raw: &str) -> String {
 /// The repo-relative paths a `--write` / `--read` argument names, as the
 /// hook would see a tool call made from `cwd`: as typed, then as resolved
 /// through symlinks. Never empty: a path outside the repository is kept as
-/// written.
-fn cli_path_targets(root: &Path, cwd: &Path, raw: &str) -> Vec<String> {
-    let targets = paths::repo_relative_targets(root, cwd, raw);
-    if targets.is_empty() {
-        vec![normalize_cli_path(root, cwd, raw)]
-    } else {
-        targets
-    }
+/// written. True with them when the path leads through more links than
+/// one hook call resolves, as the hook would find.
+fn cli_path_targets(root: &Path, cwd: &Path, raw: &str) -> (Vec<String>, bool) {
+    let resolver = paths::Resolver::new(root);
+    let targets = resolver.targets(cwd, raw);
+    let targets = if targets.is_empty() { vec![normalize_cli_path(root, cwd, raw)] } else { targets };
+    (targets, resolver.gave_up())
 }
 
 /// Everything the `PreToolUse` hook would find in one shell line: command
@@ -90,18 +89,22 @@ pub(crate) fn shell_line_findings(
         }
         targets
     };
-    // As the hook: the first targets of a command resolved, the rest as typed.
+    // As the hook: one resolver for the line, with the hook's budget, for
+    // the first targets of each command; the rest are judged as typed.
+    let resolver = paths::Resolver::new(root);
     findings.extend(action::evaluate_command_writes_with(
         plan,
         &lexed.commands,
-        |raw| collect(paths::repo_relative_targets(root, cwd, raw)),
+        |raw| collect(resolver.targets(cwd, raw)),
         |raw| paths::repo_relative(root, cwd, raw).into_iter().collect(),
     ));
     if plan.has_read_rules() {
-        let links = paths::LinkChecks::default();
         findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {
-            collect(links.targets(root, cwd, raw))
+            collect(resolver.read_targets(cwd, raw))
         }));
+    }
+    if resolver.gave_up() {
+        findings.extend(action::unresolved_paths_finding(plan, cmd_str));
     }
     findings.extend(action::evaluate_behind_unknown_scripts(
         plan,
@@ -128,21 +131,74 @@ pub(crate) fn shell_line_findings(
     (findings, lexed, path_aliases.into_inner())
 }
 
+/// `ratchet try` on a line the hook's human-only guard blocks: the deny the
+/// hook gives, whatever the rules say. Exit 1, as for an enforced rule.
+fn print_human_only(cmd_str: &str, denied: &ratchet_hook::HumanOnlyDenial, json: bool) -> Result<i32> {
+    const ID: &str = "human-only";
+    if json {
+        let doc = serde_json::json!({
+            "version": 1,
+            "mode": "command",
+            "input": cmd_str,
+            "decision": "deny",
+            "findings": [{
+                "rule_id": ID,
+                "level": "enforce",
+                "configured_level": "enforce",
+                "origin": null,
+                "locked": false,
+                "overridden": false,
+                "waived": false,
+                "message": denied.why,
+                "fix": null,
+                "observed": denied.command,
+                "source": "ratchet",
+                "line": null,
+            }],
+            "freshness": [],
+        });
+        crate::style::out_json(&doc)?;
+    } else {
+        outln!(
+            "  {}  {}  {}",
+            style::level_padded(Level::Enforce, 7),
+            style::styled_pad(ID, ID.len(), style::bold),
+            denied.why,
+        );
+        outln!(
+            "{} (dry-run — would block tool call; command not executed; the human-only guard blocks `{}`, whatever the rules say)",
+            style::err("deny"),
+            ratchet_core::render::sanitize(&denied.command),
+        );
+    }
+    Ok(1)
+}
+
 pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     if opts.write.is_none() && opts.read.is_none() && opts.tool.is_none() && opts.command.is_empty() {
         bail!("specify a shell command, `--write <PATH>`, `--read <PATH>`, or `--tool <NAME>`");
     }
     let root = find_root()?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+    if opts.write.is_none() && opts.read.is_none() && opts.tool.is_none() {
+        // The hook answers these before any rule, waiver or override.
+        let cmd_str = join_try_command(opts.command);
+        if let Some(denied) = ratchet_hook::human_only_denial(&cmd_str) {
+            return print_human_only(&cmd_str, &denied, opts.json);
+        }
+    }
     let loaded = load(&root)?;
     let state_dir = paths::state_dir(&root);
     let overrides = state::load_overrides(&state_dir);
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
     let (mode, input_str, findings, freshness_matches, path_aliases) = if let Some(raw_path) = opts.write {
-        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let (targets, gave_up) = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
         let mut findings: Vec<Finding> = Vec::new();
+        if gave_up {
+            findings.extend(action::unresolved_path_finding(&loaded.plan, raw_path));
+        }
         for target in &targets {
             let mut found = compiled.evaluate_write("Write", target);
             if let Some(text) = opts.content {
@@ -157,9 +213,12 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
         ratchet_core::types::sort_findings(&mut findings);
         ("write", rel, findings, Vec::new(), targets)
     } else if let Some(raw_path) = opts.read {
-        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let (targets, gave_up) = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
         let mut findings: Vec<Finding> = Vec::new();
+        if gave_up {
+            findings.extend(action::unresolved_path_finding(&loaded.plan, raw_path));
+        }
         for target in &targets {
             for f in action::evaluate_read(&loaded.plan, "Read", target) {
                 if !findings.iter().any(|have| have.rule_id == f.rule_id) {
