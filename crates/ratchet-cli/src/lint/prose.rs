@@ -563,7 +563,7 @@ const PUTS_A_FILE: &[&str] = &[
 
 /// The words of a lead-in that says to make the files listed under it:
 /// "Create the following files:", "Add these files:".
-const LEAD_IN_VERBS: &[&str] = &["create", "add", "scaffold", "generate", "write", "make"];
+const LEAD_IN_VERBS: &[&str] = &["create", "add", "scaffold", "generate", "write"];
 
 /// Where a line says to put a file, worked out once for the line: the
 /// verbs of `PUTS_A_FILE` and the ends of clauses, outside code spans.
@@ -613,15 +613,28 @@ impl PutSense {
             0 => 0,
             n => self.bounds[n - 1] + 1,
         };
-        let first = self.verbs.partition_point(|&v| v < clause_start);
-        self.verbs.get(first).is_some_and(|&v| v < at)
+        // The last verb of the clause before the path.
+        let Some(&verb) = self.verbs[..self.verbs.partition_point(|&v| v < at)].last().filter(|&&v| v >= clause_start) else {
+            return false;
+        };
+        // The preposition is the verb's own: "Write the final report to",
+        // not "Write the summary as described in", "Generate the client
+        // according to", "move on to".
+        let between = &self.masked[verb..at];
+        let mut words = between.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').filter(|w| !w.is_empty());
+        words.next();
+        let words: Vec<&str> = words.collect();
+        let inner = &words[..words.len().saturating_sub(1)];
+        !inner.iter().any(|w| matches!(*w, "as" | "on" | "per") || (w.len() > 4 && (w.ends_with("ed") || w.ends_with("ing"))))
     }
 }
 
 /// The lines of a list under a lead-in that says to make the files it
 /// lists ("Create the following files:"), with their continuation lines.
 /// The list ends at a heading or at the first prose line after it that is
-/// not part of it. (Blank lines are not prose lines.)
+/// not part of it (blank lines are not prose lines). Under a lead-in that
+/// is itself a list item, only the items nested deeper belong to it: the
+/// next step of the outer list is not one of the files.
 pub(super) fn listed_to_create(prose: &[ProseLine]) -> BTreeSet<u32> {
     let is_item = |t: &str| {
         t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || {
@@ -629,13 +642,16 @@ pub(super) fn listed_to_create(prose: &[ProseLine]) -> BTreeSet<u32> {
             digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
         }
     };
+    let indent = |t: &str| t.len() - t.trim_start_matches([' ', '\t']).len();
     let mut out = BTreeSet::new();
-    // The section of the lead-in, while the list under it goes on.
-    let mut open: Option<usize> = None;
+    // (section, the least indentation of a line of the list) while the
+    // list under a lead-in goes on.
+    let mut open: Option<(usize, usize)> = None;
     let mut in_list = false;
     for p in prose {
-        if let Some(section) = open {
-            if p.section == section && (is_item(p.text.trim()) || (in_list && p.text.starts_with([' ', '\t']))) {
+        if let Some((section, least)) = open {
+            let deep = indent(&p.text) >= least;
+            if p.section == section && deep && (is_item(p.text.trim()) || (in_list && indent(&p.text) > least)) {
                 out.insert(p.line);
                 in_list = true;
                 continue;
@@ -644,24 +660,32 @@ pub(super) fn listed_to_create(prose: &[ProseLine]) -> BTreeSet<u32> {
             in_list = false;
         }
         if is_create_lead_in(&p.text) {
-            open = Some(p.section);
+            let own = indent(&p.text);
+            open = Some((p.section, if is_item(p.text.trim()) { own + 1 } else { own }));
         }
     }
     out
 }
 
-/// "Create the following files:", "**Add these files:**".
+/// "Create the following files:", "2. **Add these new files:**": a verb of
+/// `LEAD_IN_VERBS`, then `(the) following|these (new) file(s)`, then the
+/// colon and nothing else.
 fn is_create_lead_in(text: &str) -> bool {
     if !text.trim().trim_end_matches(['*', '_']).ends_with(':') || !text.contains(['f', 'F']) {
         return false;
     }
-    let masked = mask_code(text).to_ascii_lowercase();
-    let words: Vec<&str> = masked.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let Some(verb) = words.iter().position(|w| LEAD_IN_VERBS.contains(w)) else { return false };
-    // "the following files", "these new files".
-    (verb + 1..words.len()).any(|i| {
-        matches!(words[i], "following" | "these") && words[i + 1..].iter().take(2).any(|w| matches!(*w, "files" | "file"))
-    })
+    let lower = text.to_ascii_lowercase();
+    let mut words = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).rev().peekable();
+    let mut next_if = |want: &[&str]| words.next_if(|w| want.contains(w)).is_some();
+    if !next_if(&["files", "file"]) {
+        return false;
+    }
+    next_if(&["new"]);
+    if !next_if(&["following", "these"]) {
+        return false;
+    }
+    next_if(&["the"]);
+    next_if(LEAD_IN_VERBS)
 }
 
 /// "in the website repo", "from our docs repository": the line is about a

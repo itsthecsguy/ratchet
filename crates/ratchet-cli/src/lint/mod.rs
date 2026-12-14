@@ -1277,6 +1277,10 @@ mod tests {
         assert!(!puts("| store | goes to `reports/gone.md` |", "reports/gone.md"));
         assert!(!puts("Run `write` to `reports/gone.md`.", "reports/gone.md"));
         assert!(!puts("Read the settings at `conf/app.toml`.", "conf/app.toml"));
+        // The preposition belongs to another word than the verb.
+        assert!(!puts("Write the summary as described in `docs/gone.md`.", "docs/gone.md"));
+        assert!(!puts("Generate the client according to `api/gone.yaml`.", "api/gone.yaml"));
+        assert!(!puts("Then move on to `steps/gone.md`.", "steps/gone.md"));
     }
 
     #[test]
@@ -1286,6 +1290,13 @@ mod tests {
         let file = skill::parse_skill_file("AGENTS.md", text);
         let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
         assert_eq!(listed, [5, 6, 7, 14], "{:?}", file.prose);
+
+        // A lead-in that is a step of a list holds only the items nested
+        // under it; lead-ins that only mention the files hold nothing.
+        let text = "# A\n\n1. Create the following files:\n   - `src/a.rs`\n     the API\n2. Run `scripts/gone.sh`.\n\nMake sure the following files exist:\n\n- `src/b.rs`\n\nAdd tests for the following files:\n\n- `src/c.rs`\n\nCreate the following files in `src/`:\n\n- `src/d.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [4, 5], "{:?}", file.prose);
     }
 
     // ----- W102 -----------------------------------------------------------
