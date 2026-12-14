@@ -851,11 +851,11 @@ fn what_a_read_rule_does_not_follow_is_pinned() {
         let out = repo.bash(command);
         assert!(out.is_allow(), "`{command}` is a documented limit: {out:?}");
     }
-    // Symlinks are resolved for the first 256 file arguments of a line;
-    // past that an argument is judged as typed, so a link there is missed
-    // and a plain name is not.
+    // Symlinks are resolved for every file argument of a line, within the
+    // budget of one hook call: a link named after 300 others is no longer
+    // missed (0.3.0 and 0.4.0-rc.1 judged the 257th and later as typed).
     let filler = (0..300).map(|i| format!("f{i}")).collect::<Vec<_>>().join(" ");
-    assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_allow());
+    assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_deny());
     assert!(repo.bash(&format!("cat {filler} .env")).is_deny());
     assert!(repo.bash(&format!("cat src/alias.txt {filler}")).is_deny());
 }
