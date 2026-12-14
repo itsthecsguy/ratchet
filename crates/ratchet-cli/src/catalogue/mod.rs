@@ -2332,4 +2332,39 @@ mod tests {
             assert!(!p.proposals.iter().any(|prop| prop.rule.id == "no-lockfile-edits"), "{text}: {:?}", p.proposals);
         }
     }
+
+    /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
+    /// when the sentence bans them, and are allowed when the guidance says
+    /// to use them instead.
+    #[test]
+    fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
+        let rust = Toolchain { language: Language::Rust, ..pnpm() };
+        let cases: &[(&Toolchain, &str, &str, bool)] = &[
+            (&pnpm(), "NEVER use `as any`, `@ts-ignore`, or `@ts-expect-error`.", "// @ts-expect-error legacy", true),
+            (&pnpm(), "`@ts-ignore` や `@ts-expect-error` を書かない。", "// @ts-expect-error legacy", true),
+            (&pnpm(), "Never use `@ts-ignore`; use `@ts-expect-error` instead.", "// @ts-expect-error legacy", false),
+            (&pnpm(), "Do not add @ts-ignore or eslint-disable comments.", "// @ts-expect-error legacy", false),
+            (&rust, "Do not add `#[allow(clippy::...)]` or `#[expect(clippy::...)]` to silence lints.", "#[expect(clippy::all)]", true),
+            (&rust, "Never add `#[allow(...)]` to silence lints; prefer `#[expect(...)]` with a reason.", "#[expect(clippy::all)]", false),
+            (&rust, "Do not add lint suppressions.", "#[expect(clippy::all)]", false),
+        ];
+        for (tc, text, line, flagged) in cases {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), tc);
+            let rule = &p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "no-new-suppressions")
+                .unwrap_or_else(|| panic!("{text}: {:?}", p.proposals))
+                .rule;
+            match crate::commands::run_fixtures(rule) {
+                crate::commands::FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
+                other => panic!("{text}: {other:?}"),
+            }
+            let RuleSpec::Artifact(ArtifactCheck::Line(check)) = &rule.spec else { panic!("{text}: {:?}", rule.spec) };
+            assert_eq!(Regex::new(&check.pattern).unwrap().is_match(line), *flagged, "{text}: {} on {line}", check.pattern);
+            // The other suppression is flagged either way.
+            let other = if line.starts_with('#') { "#[allow(dead_code)]" } else { "// @ts-ignore" };
+            assert!(Regex::new(&check.pattern).unwrap().is_match(other), "{text}");
+        }
+    }
 }

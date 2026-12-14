@@ -215,6 +215,34 @@ fn ja_adopted_rule(text: &str) -> bool {
     end.ends_with("とした") || end.ends_with("としました")
 }
 
+/// How `text` names the suppression `token` (`@ts-expect-error`,
+/// `#[expect(...)]`): `Some(true)` as banned ("never use `@ts-ignore` or
+/// `@ts-expect-error`"), `Some(false)` as the form to use instead ("use
+/// `@ts-expect-error` instead", "prefer `#[expect]` over `#[allow]`",
+/// 「`@ts-ignore` ではなく `@ts-expect-error` を使う」), `None` if not at all.
+fn suppression_named(text: &str, token: &BytesRegex) -> Option<bool> {
+    static NEGATIVE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid\w*|ban\w*|disallow\w*)\b"));
+    static USE_BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)\b(?:use|using|prefer\w*|switch\w*\s+to|replace\w*(?:\s+\S+)?\s+with|in\s+favou?r\s+of)\b")
+    });
+    static USE_AFTER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)^[^\s,;.]*[`'\x22]?\s*(?:\binstead\b|\bover\b|\brather\b|\bis\s+(?:fine|ok|allowed|preferred)\b|を\s*使|を\s*使用|を\s*利用|に置き換|を推奨)")
+    });
+    let mut named = None;
+    for m in token.find_iter(text.as_bytes()) {
+        let before = &text[..m.start()];
+        let clause = &before[before.rfind([',', ';', '.', '、', '。']).map_or(0, |at| at + 1)..];
+        let recommended = (!NEGATIVE.is_match(clause.as_bytes()) && USE_BEFORE.is_match(clause.as_bytes()))
+            || USE_AFTER.is_match(&text.as_bytes()[m.end()..]);
+        if recommended {
+            return Some(false);
+        }
+        named = Some(true);
+    }
+    named
+}
+
 /// Words that widen a 「では」 scope to more than the branch it names:
 /// 「main ではもちろん、どのブランチでも」「全ブランチで」「他のブランチでも」
 /// 「main 以外も」「develop も同様」.
@@ -1454,6 +1482,23 @@ impl<'a> Builder<'a> {
                 .collect();
             let message = "{{file}}:{{line}} adds a lint or type suppression. Fix the underlying problem instead.";
             let artifact_exclude = strs(ARTIFACT_EXCLUDES);
+            // `@ts-expect-error` and `#[expect(...)]` are what linters
+            // recommend in place of `@ts-ignore` and `#[allow(...)]`: banned
+            // only when a sentence names them so, and no sentence says to
+            // use them.
+            static TS_EXPECT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"@?ts-expect-error"));
+            static RS_EXPECT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"#!?\[expect\b"));
+            let named = |token: &BytesRegex| -> Option<bool> {
+                let all: Vec<Option<bool>> = (0..self.sentences.len())
+                    .filter(|&i| self.eligible(i))
+                    .map(|i| suppression_named(&self.sentences[i].text, token))
+                    .collect();
+                if all.contains(&Some(false)) {
+                    Some(false)
+                } else {
+                    suppress_hits.iter().any(|&i| suppression_named(&self.sentences[i].text, token) == Some(true)).then_some(true)
+                }
+            };
             match language {
                 Language::Python => self.line_rule_from_hits(
                     "test-integrity",
@@ -1466,17 +1511,40 @@ impl<'a> Builder<'a> {
                     &["import os  # noqa", "x = f()  # type: ignore"],
                     &["import os"],
                 ),
-                Language::Rust => self.line_rule_from_hits(
-                    "test-integrity",
-                    "no-new-suppressions",
-                    &suppress_hits,
-                    Scope { paths: strs(&["**/*.rs"]), exclude: artifact_exclude },
-                    r"#!?\[allow\(",
-                    message,
-                    "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
-                    &["#[allow(dead_code)]"],
-                    &["#[derive(Debug)]"],
-                ),
+                Language::Rust => {
+                    let expect = named(&RS_EXPECT);
+                    let (pattern, fix, invalid, valid): (&str, &str, &[&str], &[&str]) = match expect {
+                        Some(true) => (
+                            r"#!?\[(?:allow|expect)\(",
+                            "Remove `#[allow(...)]` / `#[expect(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
+                            &["#[allow(dead_code)]", "#[expect(clippy::all)]"],
+                            &["#[derive(Debug)]"],
+                        ),
+                        Some(false) => (
+                            r"#!?\[allow\(",
+                            "Replace `#[allow(...)]` at {{file}}:{{line}} with a fix for the warning, or `#[expect(...)]` with a reason.",
+                            &["#[allow(dead_code)]"],
+                            &["#[derive(Debug)]", "#[expect(dead_code, reason = \"kept for the FFI\")]"],
+                        ),
+                        None => (
+                            r"#!?\[allow\(",
+                            "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
+                            &["#[allow(dead_code)]"],
+                            &["#[derive(Debug)]"],
+                        ),
+                    };
+                    self.line_rule_from_hits(
+                        "test-integrity",
+                        "no-new-suppressions",
+                        &suppress_hits,
+                        Scope { paths: strs(&["**/*.rs"]), exclude: artifact_exclude },
+                        pattern,
+                        message,
+                        fix,
+                        invalid,
+                        valid,
+                    )
+                }
                 Language::Go => self.line_rule_from_hits(
                     "test-integrity",
                     "no-new-suppressions",
@@ -1499,17 +1567,40 @@ impl<'a> Builder<'a> {
                     &["@SuppressWarnings(\"unchecked\")"],
                     &["@Override"],
                 ),
-                Language::Node => self.line_rule_from_hits(
-                    "test-integrity",
-                    "no-new-suppressions",
-                    &suppress_hits,
-                    Scope { paths: source_globs(Language::Node), exclude: artifact_exclude },
-                    r"@ts-ignore|@ts-nocheck|eslint-disable",
-                    message,
-                    "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
-                    &["// @ts-ignore", "/* eslint-disable no-console */"],
-                    &["const x: number = 1;"],
-                ),
+                Language::Node => {
+                    let expect = named(&TS_EXPECT);
+                    let (pattern, fix, invalid, valid): (&str, &str, &[&str], &[&str]) = match expect {
+                        Some(true) => (
+                            r"@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `@ts-expect-error` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */", "// @ts-expect-error legacy"],
+                            &["const x: number = 1;"],
+                        ),
+                        Some(false) => (
+                            r"@ts-ignore|@ts-nocheck|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly, or use `@ts-expect-error` with a reason.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */"],
+                            &["const x: number = 1;", "// @ts-expect-error the types lag the API"],
+                        ),
+                        None => (
+                            r"@ts-ignore|@ts-nocheck|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */"],
+                            &["const x: number = 1;"],
+                        ),
+                    };
+                    self.line_rule_from_hits(
+                        "test-integrity",
+                        "no-new-suppressions",
+                        &suppress_hits,
+                        Scope { paths: source_globs(Language::Node), exclude: artifact_exclude },
+                        pattern,
+                        message,
+                        fix,
+                        invalid,
+                        valid,
+                    )
+                }
                 Language::Unknown => {
                     if !suppress_hits.is_empty() {
                         self.defer(&suppress_hits, "language not detected; cannot choose suppression pattern");
