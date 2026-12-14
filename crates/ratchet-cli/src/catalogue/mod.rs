@@ -2506,6 +2506,53 @@ mod tests {
         }
     }
 
+    /// A ban that holds for two commands run as a pair, in the main
+    /// checkout, or for what the subject of the sentence does ("smoke
+    /// scripts must ..., never `tail -1`") is narrower than a rule on the
+    /// command: the rule is proposed and goes no higher than warn, from
+    /// `init` and from `lint --fix --rules` alike. The first two are from
+    /// msrbuilds/elementor-mcp AGENTS.md:76 and :455, as written.
+    #[test]
+    fn a_ban_limited_to_a_pair_the_main_checkout_or_a_subject_is_capped_at_warn() {
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        let capped = [
+            ("**Templates library store.** Tests that seed the `CACHE_KEY` transient exercise only the legacy branch. Never run `git stash` / `git stash pop` as a pair in the main repo to test a clean tree: with only `pro/` dirty nothing is stashed and the pop applies an old unrelated stash (`backup-before-canonical-3.15.1-sync`). Tests: `pro/tests/unit/library/TemplatesStoreTest.php`.", "no-git-stash"),
+            ("- **WP-CLI output carries other plugins' PHP notices on stdout** (Elementor's deprecations here); smoke scripts must filter captured values to their expected shape, never `tail -1`.", "no-tail-1"),
+            ("Never run `git stash` / `git stash pop` as a pair in the main repo to test a clean tree.", "no-git-stash"),
+            ("Smoke scripts must filter captured values to the last JSON line, never `tail -1`.", "no-tail-1"),
+            ("Smoke scripts must never call `tail -1`.", "no-tail-1"),
+            ("Never run `git stash` and `git stash pop` together.", "no-git-stash"),
+            ("Never run `cargo update` together with other changes.", "no-cargo-update"),
+            ("Never run `git clean -fdx` to reset files in the main worktree.", "no-git-clean-fdx"),
+            ("To test a clean tree, never run `git stash` in the main repository.", "no-git-stash"),
+            ("Release scripts must build first, never `make deploy`.", "no-make-deploy"),
+        ];
+        for (line, id) in capped {
+            let sentences = ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n"));
+            let p = propose(&sentences, &tc);
+            let rule = p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{line}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.max_level, Some(Level::Warn), "{line}");
+            assert!(rule.hedged, "{line}");
+            let sentence = sentences.iter().find(|s| s.text.contains(&format!("`{}", rule.rule.action().unwrap().matcher.program[0]))).unwrap();
+            let hint = match_enforceable_sentence("AGENTS.md", 1, &sentence.text, &tc).unwrap_or_else(|| panic!("{line}: no W102 proposal"));
+            assert_eq!((hint.rule.id.as_str(), hint.rule.max_level), (id, Some(Level::Warn)), "{line}");
+        }
+        // The whole repository, the agent as the subject, or no qualifier: no cap.
+        for (line, id) in [
+            ("Never run `git stash`.", "no-git-stash"),
+            ("Never run `git stash`; commit to a branch instead.", "no-git-stash"),
+            ("You must ask first, never `make deploy`.", "no-make-deploy"),
+            ("Agents must open a pull request, never `make deploy`.", "no-make-deploy"),
+            ("Contributors must use the release workflow, never `make deploy`.", "no-make-deploy"),
+            ("We must keep history linear; never run `git merge --no-ff`.", "no-git-merge-no-ff"),
+            ("Never run `make deploy`; deploys go together with the release.", "no-make-deploy"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n")), &tc);
+            let rule = p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{line}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.max_level, None, "{line}");
+        }
+    }
+
     /// 「Don’t」 pasted from an editor reads as `Don't` for every template,
     /// and the rule still quotes the sentence as written.
     #[test]

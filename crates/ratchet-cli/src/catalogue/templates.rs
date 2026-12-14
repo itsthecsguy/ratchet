@@ -2212,6 +2212,28 @@ impl<'a> Builder<'a> {
         static RUN_LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
         });
+        // Right after the command list (`a` / `b`): the ban is on the
+        // commands run together, not on each alone.
+        static RUN_PAIRED: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^(?:\s*(?:/|,|\+|&&|and|then|or)\s*`[^`]+`)*[\s)*_,]*(?:as\s+a\s+pair|in\s+pairs?|together|in\s+combination|in\s+tandem|back[\s-]to[\s-]back|one\s+after\s+the\s+other)\b")
+        });
+        // Anywhere in the clause: the ban holds in the main checkout, and a
+        // rule would hold in every worktree too.
+        static RUN_MAIN_TREE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\bin\s+the\s+main\s+(?:repo(?:sitory)?|work(?:ing)?[\s-]?tree|checkout|clone)\b")
+        });
+        // The clause starts with what its subject must do: "smoke scripts
+        // must filter ..., never `tail -1`" is about the scripts. Group 1
+        // is the subject; the agent as the subject is no limit.
+        static RUN_SUBJECT: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\W*(?:(?:the|all|any|our|each|every|these|those|this|that|its|their|your)\s+)?([\w`./-]+(?:\s+[\w`./-]+){0,3}?)\s+(?:must|should|shall|needs?\s+to|ha(?:ve|s)\s+to|(?:are|is)\s+to)\b")
+        });
+        const AGENT_SUBJECTS: &[&str] = &[
+            "you", "we", "i", "one", "agent", "agents", "assistant", "assistants", "ai", "claude", "codex", "gemini", "copilot",
+            "cursor", "llm", "llms", "model", "models", "bot", "bots", "contributor", "contributors", "developer", "developers",
+            "dev", "devs", "engineer", "engineers", "maintainer", "maintainers", "people", "everyone", "everybody", "everything",
+            "anyone", "anybody", "nobody",
+        ];
         // 「テストが通るまで `git commit` は実行しない」「リリース前に」
         // 「CI 以外で」「本番の場合は」.
         static JA_RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
@@ -2293,7 +2315,23 @@ impl<'a> Builder<'a> {
                     let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
                     let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
                         || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
-                    (conditional, scoped)
+                    // The clause of the ban: from the last `;`, `:` or
+                    // sentence end before it to the first one after.
+                    let is_break = |s: &[u8], i: usize| match s[i] {
+                        b';' | b':' => true,
+                        b'.' => s.get(i + 1).is_none_or(|b| b.is_ascii_whitespace()),
+                        _ => false,
+                    };
+                    let clause_before = &before[(0..before.len()).rev().find(|&i| is_break(before, i)).map_or(0, |i| i + 1)..];
+                    let clause_after = &after[..(0..after.len()).find(|&i| is_break(after, i)).unwrap_or(after.len())];
+                    let paired = RUN_PAIRED.is_match(after);
+                    let main_tree = RUN_MAIN_TREE.is_match(clause_after) || RUN_MAIN_TREE.is_match(clause_before);
+                    let subject = RUN_SUBJECT.captures(clause_before).and_then(|c| c.get(1)).is_some_and(|m| {
+                        let head = m.as_bytes().rsplit(|b| b.is_ascii_whitespace()).next().unwrap_or_default();
+                        let head = String::from_utf8_lossy(head).trim_matches('`').to_ascii_lowercase();
+                        !AGENT_SUBJECTS.contains(&head.as_str())
+                    });
+                    (conditional, scoped || paired || main_tree || subject)
                 } else {
                     (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
                 };
