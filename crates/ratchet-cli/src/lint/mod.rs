@@ -496,6 +496,7 @@ fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Unknown,
             migration_dirs: Vec::new(),
         };
@@ -539,7 +540,8 @@ fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
             }
         }
     }
-    Toolchain { package_manager, lockfile, test_command, language, migration_dirs: Vec::new() }
+    // The facts know a script's name, not what it runs.
+    Toolchain { package_manager, lockfile, test_command, test_runner: None, language, migration_dirs: Vec::new() }
 }
 
 struct PerFileResult {

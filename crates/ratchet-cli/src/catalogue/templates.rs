@@ -255,10 +255,23 @@ pub(super) fn is_other_runner_reason(reason: &str) -> bool {
     reason.starts_with("the sentence names `") && reason.contains(OTHER_RUNNER)
 }
 
+/// `words` without a package manager in front of a package's binary:
+/// `pnpm vitest`, `pnpm exec vitest`, `yarn jest`, `npm exec jest`,
+/// `bun x vitest` are `vitest` or `jest`. (`npx` and `bunx` are gone
+/// already, see [`runner_words`].)
+fn without_package_runner<'w>(words: &'w [&'w str]) -> &'w [&'w str] {
+    match words {
+        ["pnpm" | "yarn" | "npm" | "bun", "exec" | "dlx" | "x", rest @ ..] if !rest.is_empty() => rest,
+        ["pnpm" | "yarn", rest @ ..] if !rest.is_empty() => rest,
+        _ => words,
+    }
+}
+
 /// A test runner in backticks that is not `cmd` (compared on its first two
 /// words, so `go test ./internal/...` is `go test ./...`), when the sentence
-/// does not also name `cmd`.
-fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
+/// does not also name `cmd`. `runner` is what `cmd` runs, from the `test`
+/// script (`jest`): a span that names it, however wrapped, names `cmd`.
+fn other_test_runner(text: &str, cmd: &str, runner: Option<&str>) -> Option<String> {
     static CODE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\n]+)`"));
     static RUNNER: LazyLock<BytesRegex> = LazyLock::new(|| {
         compile_re(
@@ -270,12 +283,16 @@ fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
     }
     let want = runner_words(cmd);
     let n = want.len().min(2);
+    let script_runner: Vec<&str> = runner.map(|r| r.split_whitespace().collect()).unwrap_or_default();
     let mut named = None;
     for caps in CODE.captures_iter(text.as_bytes()) {
         let Ok(span) = std::str::from_utf8(&caps[1]) else { continue };
         let span = span.trim();
         let words = runner_words(span);
         if n > 0 && words.len() >= n && words[..n] == want[..n] {
+            return None;
+        }
+        if !script_runner.is_empty() && without_package_runner(&words).starts_with(&script_runner) {
             return None;
         }
         if named.is_none() && RUNNER.is_match(span.as_bytes()) {
@@ -1462,7 +1479,7 @@ impl<'a> Builder<'a> {
         // requiring `cmd` would block an agent that did what it says.
         let mut kept = Vec::with_capacity(hits.len());
         for i in hits {
-            match other_test_runner(&self.sentences[i].text, &cmd) {
+            match other_test_runner(&self.sentences[i].text, &cmd, self.tc.test_runner.as_deref()) {
                 Some(named) => self.defer(&[i], &other_runner_reason(&named, &cmd)),
                 None => kept.push(i),
             }

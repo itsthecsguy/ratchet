@@ -350,6 +350,10 @@ pub struct Toolchain {
     pub lockfile: Option<String>,
     /// The test-command family head, e.g. `pnpm test`.
     pub test_command: Option<String>,
+    /// The test runner that `test_command` runs, when package.json's
+    /// `test` script says (`jest`, `vitest`, `mocha`, `ava`, `node --test`):
+    /// a sentence that names it names the detected command.
+    pub test_runner: Option<String>,
     pub language: Language,
     /// Directories named `migrations` (repo-relative, sorted, at most 8).
     pub migration_dirs: Vec<String>,
@@ -454,7 +458,47 @@ struct DirProbe {
     package_manager: Option<String>,
     lockfile: Option<String>,
     test_command: Option<String>,
+    test_runner: Option<String>,
     language: Language,
+}
+
+/// The JavaScript test runners a `test` script can name, and a sentence
+/// with them: what [`test_script_runner`] gives.
+const SCRIPT_RUNNERS: [&str; 4] = ["jest", "vitest", "mocha", "ava"];
+
+/// The test runner a package.json `test` script runs: its first command's
+/// program after `VAR=value` words and the wrappers that run a package's
+/// binary (`npx`, `bunx`, `pnpm exec`, `yarn`, ...), when that is one of
+/// [`SCRIPT_RUNNERS`] or `node --test`. `jest --coverage` is `jest`,
+/// `pnpm exec vitest run` is `vitest`, `tsc && jest` is none.
+pub(crate) fn test_script_runner(script: &str) -> Option<String> {
+    let mut words = script.split_whitespace().skip_while(|w| {
+        w.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    let mut first = words.next()?;
+    loop {
+        let skip = match first {
+            "npx" | "bunx" | "yarn" => 0,
+            "pnpm" | "npm" | "bun" => match words.clone().next() {
+                Some("exec" | "dlx" | "x") => 1,
+                _ => return None,
+            },
+            _ => break,
+        };
+        for _ in 0..skip {
+            words.next();
+        }
+        // `yarn exec jest`, `yarn dlx jest`.
+        first = match words.next()? {
+            "exec" | "dlx" if first == "yarn" => words.next()?,
+            next => next,
+        };
+    }
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if program == "node" {
+        return words.any(|w| w == "--test").then(|| "node --test".to_string());
+    }
+    SCRIPT_RUNNERS.contains(&program).then(|| program.to_string())
 }
 
 fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
@@ -515,6 +559,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
     };
 
     let mut test_command = None;
+    let mut test_runner = None;
     if let Some(script) = package_json
         .as_ref()
         .and_then(|v| v.get("scripts"))
@@ -527,6 +572,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
                 .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
                 .unwrap_or("npm");
             test_command = Some(format!("{pm} test"));
+            test_runner = test_script_runner(script);
         }
     }
     if test_command.is_none() && exists("Cargo.toml") {
@@ -552,7 +598,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
         test_command = Some("make test".to_string());
     }
 
-    DirProbe { package_manager, lockfile, test_command, language }
+    DirProbe { package_manager, lockfile, test_command, test_runner, language }
 }
 
 /// Scans up to 2 levels of immediate subdirectories (sorted) to detect a
@@ -608,6 +654,7 @@ pub fn detect_toolchain_fast(root: &Path) -> Toolchain {
             }
             if probe.test_command.is_none() {
                 probe.test_command = sub.test_command;
+                probe.test_runner = sub.test_runner;
             }
         }
     }
@@ -616,6 +663,7 @@ pub fn detect_toolchain_fast(root: &Path) -> Toolchain {
         package_manager: probe.package_manager,
         lockfile: probe.lockfile,
         test_command: probe.test_command,
+        test_runner: probe.test_runner,
         language: probe.language,
         migration_dirs: Vec::new(),
     }
@@ -770,6 +818,43 @@ mod tests {
             [".claude/skills/a/SKILL.md", ".claude/skills/b/SKILL.md", "AGENTS.md", "CLAUDE.md", "pkg/api/CLAUDE.md"]
         );
         assert_eq!(describe_guidance(&find_guidance(&root)), "AGENTS.md, 2 CLAUDE.md files, 2 skills");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The runner a `test` script runs, behind the wrappers that run a
+    /// package's binary; a script that starts with something else has none.
+    #[test]
+    fn test_script_runner_names_the_runner_the_script_runs() {
+        for (script, want) in [
+            ("jest", Some("jest")),
+            ("jest --coverage", Some("jest")),
+            ("vitest run", Some("vitest")),
+            ("npx jest", Some("jest")),
+            ("bunx vitest run", Some("vitest")),
+            ("pnpm exec vitest", Some("vitest")),
+            ("pnpm dlx vitest", Some("vitest")),
+            ("npm exec mocha", Some("mocha")),
+            ("yarn jest", Some("jest")),
+            ("yarn exec ava", Some("ava")),
+            ("NODE_ENV=test jest --ci", Some("jest")),
+            ("./node_modules/.bin/mocha test/", Some("mocha")),
+            ("node --test", Some("node --test")),
+            ("node --experimental-strip-types --test test/", Some("node --test")),
+            ("node test/run.js", None),
+            ("tsc && jest", None),
+            ("npm run lint && jest", None),
+            ("pnpm vitest", None),
+            ("cross-env NODE_ENV=test jest", None),
+            ("echo ok", None),
+            ("", None),
+        ] {
+            assert_eq!(test_script_runner(script).as_deref(), want, "{script:?}");
+        }
+        let root = tmp("runner");
+        write(&root, "package.json", r#"{"scripts":{"test":"npx jest --ci"}}"#);
+        write(&root, "package-lock.json", "{}");
+        let t = detect_toolchain(&root);
+        assert_eq!((t.test_command.as_deref(), t.test_runner.as_deref()), (Some("npm test"), Some("jest")));
         let _ = fs::remove_dir_all(root);
     }
 

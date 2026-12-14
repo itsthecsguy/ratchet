@@ -451,6 +451,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
                 package_manager: None,
                 lockfile: None,
                 test_command: None,
+                test_runner: None,
                 language: Language::Unknown,
                 migration_dirs: Vec::new(),
             },

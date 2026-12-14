@@ -419,6 +419,7 @@ mod tests {
                     package_manager: Some(pm.into()),
                     lockfile: Some(lock.into()),
                     test_command: Some(test_cmd.into()),
+                    test_runner: None,
                     language,
                     migration_dirs: vec![],
                 };
@@ -473,6 +474,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: None,
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         }
@@ -586,6 +588,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: None,
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };

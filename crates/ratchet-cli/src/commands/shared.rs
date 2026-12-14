@@ -320,6 +320,7 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
             detect::Language::Unknown
         };
         let mut test_command = None;
+        let mut test_runner = None;
         if let Some(script) = package_json
             .as_ref()
             .and_then(|v| v.get("scripts"))
@@ -332,6 +333,7 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
                     .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
                     .unwrap_or("npm");
                 test_command = Some(format!("{pm} test"));
+                test_runner = detect::test_script_runner(script);
             }
         }
         if test_command.is_none() && exists("Cargo.toml") {
@@ -360,6 +362,7 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
             package_manager,
             lockfile,
             test_command,
+            test_runner,
             language,
             migration_dirs: Vec::new(),
         }
@@ -403,6 +406,7 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
                 }
                 if tc.test_command.is_none() {
                     tc.test_command = sub.test_command;
+                    tc.test_runner = sub.test_runner;
                 }
                 break;
             }
@@ -625,6 +629,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -664,6 +669,7 @@ mod tests {
             package_manager: Some("npm".into()),
             lockfile: Some("package-lock.json".into()),
             test_command: Some("npm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };

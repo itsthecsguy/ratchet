@@ -195,6 +195,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec!["services/api/migrations".into()],
         }
@@ -279,7 +280,7 @@ mod tests {
 
     #[test]
     fn missing_toolchain_leaves_sentences_as_prose_with_a_reason() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, language: Language::Unknown, migration_dirs: vec![] };
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
         let p = propose(&[sentence(1, "Never run npm."), sentence(2, "Tests must pass before you finish.")], &tc);
         assert!(p.proposals.is_empty());
         assert!(p.left_as_prose[0].reason.contains("lockfile"));
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn package_manager_can_come_from_the_sentence() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, language: Language::Node, migration_dirs: vec![] };
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Node, migration_dirs: vec![] };
         let p = propose(&[sentence(1, "Always use yarn, never npm.")], &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
         assert_eq!(ids, ["yarn-only"]);
@@ -374,6 +375,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Unknown,
             migration_dirs: vec![],
         };
@@ -738,6 +740,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -837,6 +840,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -844,6 +848,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -945,6 +950,7 @@ mod tests {
             package_manager: Some("bun".into()),
             lockfile: Some("bun.lock".into()),
             test_command: Some("bun test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -1009,6 +1015,7 @@ mod tests {
                     package_manager: Some("uv".into()),
                     lockfile: Some("uv.lock".into()),
                     test_command: Some("uv run pytest".into()),
+                    test_runner: None,
                     language: Language::Python,
                     migration_dirs: vec![],
                 },
@@ -1019,6 +1026,7 @@ mod tests {
                     package_manager: Some("poetry".into()),
                     lockfile: Some("poetry.lock".into()),
                     test_command: Some("poetry run pytest".into()),
+                    test_runner: None,
                     language: Language::Python,
                     migration_dirs: vec![],
                 },
@@ -1029,6 +1037,7 @@ mod tests {
                     package_manager: Some("cargo".into()),
                     lockfile: Some("Cargo.lock".into()),
                     test_command: Some("cargo test".into()),
+                    test_runner: None,
                     language: Language::Rust,
                     migration_dirs: vec![],
                 },
@@ -1039,6 +1048,7 @@ mod tests {
                     package_manager: None,
                     lockfile: None,
                     test_command: Some("go test ./...".into()),
+                    test_runner: None,
                     language: Language::Go,
                     migration_dirs: vec![],
                 },
@@ -1049,6 +1059,7 @@ mod tests {
                     package_manager: None,
                     lockfile: None,
                     test_command: Some("mvn test".into()),
+                    test_runner: None,
                     language: Language::Java,
                     migration_dirs: vec![],
                 },
@@ -1076,6 +1087,7 @@ mod tests {
                 package_manager: Some(pm.into()),
                 lockfile: Some(lock.into()),
                 test_command: None,
+                test_runner: None,
                 language: if matches!(pm, "uv" | "poetry") { Language::Python } else { Language::Node },
                 migration_dirs: vec![],
             };
@@ -1109,6 +1121,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1167,6 +1180,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1226,6 +1240,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -1254,6 +1269,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("go test ./...".into()),
+            test_runner: None,
             language: Language::Go,
             migration_dirs: vec![],
         };
@@ -1270,6 +1286,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("mvn test".into()),
+            test_runner: None,
             language: Language::Java,
             migration_dirs: vec![],
         };
@@ -1289,6 +1306,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -1296,6 +1314,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -1303,6 +1322,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1585,7 +1605,7 @@ mod tests {
             propose(&[sentence(1, text)], tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
         }
         let none: Vec<String> = Vec::new();
-        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, language, migration_dirs: vec![] };
+        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language, migration_dirs: vec![] };
         let yarn = Toolchain { package_manager: Some("yarn".into()), lockfile: Some("yarn.lock".into()), ..bare(Language::Node) };
 
         // What is removed is the assertions, not the tests.
@@ -1644,6 +1664,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1976,6 +1997,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -2281,6 +2303,7 @@ mod tests {
             package_manager: None,
             lockfile: Some("bun.lockb".into()),
             test_command: Some("npm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -2387,6 +2410,55 @@ mod tests {
         ] {
             let p = propose_for(text, tc);
             assert!(p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?} {:?}", p.proposals, p.left_as_prose);
+        }
+    }
+
+    /// A sentence that names the runner the detected test command runs
+    /// names that command: with `"test": "jest"`, `npx jest` is `npm test`,
+    /// and with `"test": "vitest"`, `pnpm vitest` is `pnpm test`. A runner
+    /// the script does not run is still another runner.
+    #[test]
+    fn a_test_sentence_that_names_the_runner_of_the_test_script_requires_the_detected_command() {
+        let npm = Toolchain {
+            package_manager: Some("npm".into()),
+            lockfile: Some("package-lock.json".into()),
+            test_command: Some("npm test".into()),
+            test_runner: Some("jest".into()),
+            ..pnpm()
+        };
+        let vitest = Toolchain { test_runner: Some("vitest".into()), ..pnpm() };
+        let node = Toolchain { test_runner: Some("node --test".into()), ..npm.clone() };
+        let guide = |text: &str| format!("# A\n\n{text}\n\nNever run `make deploy`.\n");
+        for (text, tc, cmd) in [
+            ("Always run the tests (`npx jest`) before you finish.", &npm, "npm test"),
+            ("Always run the tests (`jest`) before you finish.", &npm, "npm test"),
+            ("Always run the tests (`jest --coverage`) before you finish.", &npm, "npm test"),
+            ("Run the test suite with `yarn jest` before you finish.", &npm, "npm test"),
+            ("Run the test suite with `pnpm vitest` before you finish.", &vitest, "pnpm test"),
+            ("Run the test suite with `pnpm exec vitest run` before you finish.", &vitest, "pnpm test"),
+            ("Run the tests with `npx vitest` before you finish.", &vitest, "pnpm test"),
+            ("Run the tests with `node --test` before you finish.", &node, "npm test"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &guide(text)), tc);
+            let rule = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "tests-fresh")
+                .unwrap_or_else(|| panic!("{text}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            let RuleSpec::Freshness(spec) = &rule.rule.spec else { panic!("not a freshness rule") };
+            assert_eq!(spec.commands, [cmd], "{text}");
+            assert_eq!(rule.rule.from.quote, text);
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "no-make-deploy"), "{text}: {:?}", p.proposals);
+        }
+        // Another runner than the script's, or no script runner known.
+        for (text, tc) in [
+            ("Run the test suite with `pnpm vitest` before you finish.", &npm),
+            ("Always run the tests (`npx mocha`) before you finish.", &npm),
+            ("Always run the tests (`npx jest`) before you finish.", &Toolchain { test_runner: None, ..npm.clone() }),
+            ("Run the tests with `pytest` before you finish.", &npm),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &guide(text)), tc);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?}", p.proposals);
         }
     }
 
