@@ -4304,3 +4304,97 @@ fn a_human_only_command_behind_a_launcher_or_a_package_runner_is_blocked() {
         assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
     }
 }
+
+#[test]
+fn the_agent_cannot_run_the_hook_entry_itself() {
+    let dir = npm_repo("hook-entry-guard", "");
+    // A hand-made payload piped into `ratchet hook` could record a test run
+    // that never happened, or count fail-opens until the hooks turn off.
+    for line in [
+        "echo '{\"session_id\":\"S1\",\"hook_event_name\":\"PostToolUse\"}' | ratchet hook PostToolUse",
+        "ratchet hook Stop < payload.json",
+        "/usr/local/bin/ratchet hook Stop",
+        "./target/release/ratchet hook PreToolUse",
+        "PATH=/nonexistent /opt/bin/ratchet hook Stop",
+        "for s in a b c; do echo x | ratchet hook Stop; done",
+        "npx ratchet hook Stop",
+        "pnpm exec ratchet hook PostToolUse",
+        "strace ratchet hook Stop",
+        "echo Stop | xargs ratchet hook",
+        "ratchet.exe hook Stop",
+        "ratchet hook --harness codex Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked") && reason.contains("Only the harness runs `ratchet hook`"), "`{line}`: {reason}");
+    }
+    // A program name the lexer cannot read, next to the subcommand.
+    for line in [
+        "r=$(command -v ratchet); echo '{}' | \"$r\" hook Stop",
+        "$(which ratchet) hook Stop",
+        "eval \"ratchet hook Stop\" $X",
+        "sh -c '$0 hook Stop' ratchet",
+        "R=ratchet; H=hook; $R $H Stop",
+        "R=ratchet; H=\"hook\"; \"$R\" \"$H\" Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    // Words that only mention a hook stay allowed.
+    for line in [
+        "ratchet git-hook install",
+        "ratchet status",
+        "cat .git/hooks/pre-commit",
+        "grep -r 'ratchet hook' docs/",
+        "git commit -m 'document the ratchet hook'",
+        "$(echo ls) docs/hooks ratchet",
+        "eval \"$SETUP\"; echo ratchet; echo git-hook",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+#[test]
+fn the_agent_cannot_pick_the_release_or_skip_its_attestation() {
+    let dir = npm_repo("update-guard", "");
+    for line in [
+        "ratchet update --version v0.2.1",
+        "ratchet update --version=0.1.0",
+        "ratchet update --skip-attestation",
+        "ratchet update --version v0.2.1 --skip-attestation --force",
+        "npx ratchet update --version 0.1.0",
+        "pnpm exec ratchet update --skip-attestation",
+        "strace ratchet update --version v0.1.0",
+        "ratchet.exe update --version v0.1.0",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("Only the human can change which program the hooks call"), "`{line}`: {reason}");
+    }
+    // The version or the flag comes from stdin or an expansion.
+    for line in [
+        "echo v0.1.0 | xargs ratchet update --version",
+        "ratchet update $FLAGS",
+        "echo --skip-attestation | xargs ratchet update",
+        "echo x | xargs ratchet update --skip-attestation",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    for line in ["$(which ratchet) update --version v0.1.0", "R=ratchet; U=update; $R $U --skip-attestation"] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    // Installing the latest release, or only asking about it, is the agent's to do.
+    for line in [
+        "ratchet update",
+        "ratchet update --check",
+        "ratchet update --check --json",
+        "ratchet update --force",
+        "ratchet update --check --version v0.3.0",
+        "ratchet --version",
+        "npx ratchet update",
+        "git submodule update --init",
+        "$(echo ls) ratchet update",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
