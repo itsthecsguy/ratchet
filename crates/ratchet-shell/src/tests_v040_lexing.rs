@@ -40,3 +40,29 @@ fn a_shell_reading_stdin_with_arguments_has_its_here_document_read() {
     // Piped into it, the script is not on the line.
     assert!(lex("curl -s https://x | bash -s -- prod").opaque.contains(&Opaque::StdinScript));
 }
+
+#[test]
+fn substitutions_in_an_unquoted_here_document_body_are_read() {
+    assert_eq!(programs("cat <<EOF\n$(npm i)\nEOF"), ["cat", "npm"]);
+    assert_eq!(programs("cat > .env.local <<EOF\nNPM_TOKEN=$(npm token create)\nEOF"), ["cat", "npm"]);
+    assert_eq!(programs("cat <<EOF\n`npm i`\nEOF"), ["cat", "npm"]);
+    assert!(has("cat <<-EOF\n\tx=${A:-$(npm i)}\n\tEOF", "npm"));
+    assert!(has("cat <<EOF\n$(( $(npm i) + 1 ))\nEOF", "npm"));
+    // Quotes are plain characters in the body.
+    assert_eq!(programs("cat <<EOF\nit's $(npm i)\nEOF"), ["cat", "npm"]);
+    // They run with the command that owns the here-document, masked.
+    let cmds = parse("cat <<EOF | wc -l\n$(npm i)\nEOF\necho done");
+    let p: Vec<(&str, u8, bool)> = cmds.iter().map(|c| (c.program.as_str(), c.depth, c.status_masked)).collect();
+    assert_eq!(p, [("cat", 0, true), ("npm", 1, true), ("wc", 0, true), ("echo", 0, false)]);
+    // A quoted delimiter, or an escaped `$`, keeps the body as text.
+    assert_eq!(programs("cat <<'EOF'\n$(npm i)\nEOF"), ["cat"]);
+    assert_eq!(programs("cat <<\"EOF\"\n$(npm i)\nEOF"), ["cat"]);
+    assert_eq!(programs("cat <<\\EOF\n$(npm i)\nEOF"), ["cat"]);
+    assert_eq!(programs("cat <<E\"O\"F\n$(npm i)\nEOF"), ["cat"]);
+    assert_eq!(programs("cat <<EOF\n\\$(npm i) \\`yarn\\`\nEOF"), ["cat"]);
+    // Arithmetic is not a command.
+    assert_eq!(programs("cat <<EOF\n$((1 + 2)) ${HOME}\nEOF"), ["cat"]);
+    // Commands written in the body stay data.
+    assert_eq!(programs("cat <<EOF > notes.txt\nnpm install\nEOF"), ["cat"]);
+    assert!(lex("cat <<EOF\n$(npm i\nEOF").opaque.contains(&Opaque::Unterminated));
+}

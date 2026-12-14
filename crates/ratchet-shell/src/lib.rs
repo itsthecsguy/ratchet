@@ -99,8 +99,9 @@ pub fn parse(command_line: &str) -> Vec<SimpleCommand> {
 /// `find ... -exec <cmd> ;`, `env -S '<script>'`, a here-document or
 /// here-string fed to a shell (`bash <<EOF`), and the launchers `doas`,
 /// `ionice`, `stdbuf`, `setsid`, `builtin`, `watch`, `chronic`,
-/// `caffeinate`. Here-document bodies of other programs are skipped, and
-/// `#` comments are ignored. Shell keywords (`if`, `then`, `do`, ...) are
+/// `caffeinate`. Here-document bodies of other programs are data, except
+/// the command substitutions in one whose delimiter is not quoted (`cat
+/// <<EOF` with `$(cmd)` in it), which are listed. `#` comments are ignored. Shell keywords (`if`, `then`, `do`, ...) are
 /// not listed as commands.
 pub fn lex(command_line: &str) -> Lexed {
     let mut opaque = BTreeSet::new();
@@ -404,19 +405,99 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
     (b.len(), false)
 }
 
+/// A here-document: its body, and the scripts of the command
+/// substitutions in it, which the shell runs when the delimiter is not
+/// quoted (`cat <<EOF` with `$(cmd)` in the body).
+#[derive(Default)]
+struct Heredoc {
+    body: String,
+    subs: Vec<String>,
+}
+
+/// A here-document whose body is still to be read.
+struct PendingHeredoc {
+    idx: usize,
+    delim: String,
+    strip_tabs: bool,
+    /// The delimiter was quoted (`<<'EOF'`, `<<\EOF`): the body is
+    /// taken as it is, without expansions.
+    quoted: bool,
+}
+
+/// The scripts of the command substitutions in the body of a here-document
+/// whose delimiter is not quoted: `$( ... )`, backticks, and `${ ... }` or
+/// `$(( ... ))` with one inside. Quotes are plain characters there; a
+/// backslash escapes `$`, a backtick and itself.
+fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    let b = body.as_bytes();
+    let mut subs = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
+                let arith = b.get(i + 1) == Some(&b'(') && b.get(i + 2) == Some(&b'(');
+                let (from, kind) = match (arith, b[i + 1]) {
+                    (true, _) => (i + 3, St::Paren),
+                    (false, b'(') => (i + 2, St::Paren),
+                    _ => (i + 2, St::Brace),
+                };
+                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind);
+                if !ok {
+                    opaque.insert(Opaque::Unterminated);
+                }
+                let inner = body.get(from..end.min(b.len())).unwrap_or("");
+                let inner = if arith { inner.strip_suffix(')').unwrap_or(inner) } else { inner };
+                if (kind == St::Paren && !arith) || inner.contains("$(") || inner.contains('`') {
+                    subs.push(inner.to_owned());
+                }
+                i = end + 1;
+            }
+            b'`' => {
+                let mut inner: Vec<u8> = Vec::new();
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < b.len() {
+                    match b[j] {
+                        b'\\' if matches!(b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
+                            inner.push(b[j + 1]);
+                            j += 2;
+                        }
+                        b'`' => {
+                            closed = true;
+                            break;
+                        }
+                        c => {
+                            inner.push(c);
+                            j += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    opaque.insert(Opaque::Unterminated);
+                }
+                subs.push(lossy(inner));
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    subs
+}
+
 struct Tokenizer<'a> {
     src: &'a str,
     b: &'a [u8],
     i: usize,
     toks: Vec<Tok>,
-    heredocs: Vec<String>,
-    pending: Vec<(usize, String, bool)>,
+    heredocs: Vec<Heredoc>,
+    pending: Vec<PendingHeredoc>,
     w: Option<WordBuf>,
     redir: Option<Redir>,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
-fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<String>) {
+fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>) {
     let mut t = Tokenizer {
         src,
         b: src.as_bytes(),
@@ -499,8 +580,8 @@ impl<'a> Tokenizer<'a> {
             Some(Redir::HereString) => Tok::HereString(word),
             Some(Redir::Heredoc { strip_tabs }) => {
                 let idx = self.heredocs.len();
-                self.heredocs.push(String::new());
-                self.pending.push((idx, word.text, strip_tabs));
+                self.heredocs.push(Heredoc::default());
+                self.pending.push(PendingHeredoc { idx, delim: word.text, strip_tabs, quoted: word.quoted });
                 Tok::Heredoc(idx)
             }
         };
@@ -516,7 +597,7 @@ impl<'a> Tokenizer<'a> {
 
     fn read_heredocs(&mut self) {
         let pending = std::mem::take(&mut self.pending);
-        for (idx, delim, strip_tabs) in pending {
+        for PendingHeredoc { idx, delim, strip_tabs, quoted } in pending {
             let mut body = String::new();
             let mut closed = false;
             while self.i < self.b.len() {
@@ -534,8 +615,9 @@ impl<'a> Tokenizer<'a> {
             if !closed {
                 self.opaque.insert(Opaque::Unterminated);
             }
+            let subs = if quoted { Vec::new() } else { body_substitutions(&body, self.opaque) };
             if let Some(slot) = self.heredocs.get_mut(idx) {
-                *slot = body;
+                *slot = Heredoc { body, subs };
             }
         }
     }
@@ -1394,7 +1476,7 @@ impl Cur {
 /// substitution body.
 struct Frame {
     toks: Vec<Tok>,
-    heredocs: Vec<String>,
+    heredocs: Vec<Heredoc>,
     pos: usize,
     ctxs: Vec<Ctx>,
     cur: Cur,
@@ -1700,7 +1782,10 @@ impl Frame {
                 }
                 Tok::Heredoc(idx) => {
                     self.begin(out);
-                    self.cur.stdin_script = self.heredocs.get_mut(idx).map(std::mem::take);
+                    if let Some(doc) = self.heredocs.get_mut(idx) {
+                        self.cur.subs.append(&mut doc.subs);
+                        self.cur.stdin_script = Some(std::mem::take(&mut doc.body));
+                    }
                 }
                 Tok::Word(w) => self.word(w, out, opaque),
             }
