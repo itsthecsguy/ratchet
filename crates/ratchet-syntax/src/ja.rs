@@ -559,6 +559,8 @@ pub fn prohibited_verbs(text: &str, stems: &[String], soft: bool) -> Vec<usize> 
 /// the text before it, less the particle or 「こと」 that 「禁止」「避ける」
 /// 「NG」 and 「認めない」 take (「編集は禁止」「編集するのも禁止」「編集が禁止されている」
 /// 「スキップすることは認めない」「飛ばす → NG」 → 「編集」「編集する」「スキップする」「飛ばす」).
+/// An `at` that is past the end of `text` or not on a character boundary
+/// gives `""` (nothing is forbidden) instead of panicking.
 pub fn forbidden_head(text: &str, at: usize) -> &str {
     if !text.is_char_boundary(at) {
         return "";
@@ -665,6 +667,8 @@ fn conjunct_stems(before: &str, stems: &[String]) -> Vec<(usize, usize)> {
 /// no unmatched parenthesis boundary, and no comma that closes a clause
 /// (「し、」「て、」「が、」「ば、」) between them? 「ロックファイルは、手で編集しない」
 /// is one clause; 「ロックファイルでインストールし、Wrangler は更新しない」 is two.
+/// An offset past the end of `text` or not on a character boundary gives
+/// `false` instead of panicking.
 pub fn same_clause(text: &str, from: usize, to: usize) -> bool {
     if !text.is_char_boundary(from) || !text.is_char_boundary(to) {
         return false;
