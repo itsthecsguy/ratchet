@@ -285,10 +285,11 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
 
     // 2. `ci init --print`, `ci init`, and `init --git-hook --ci`.
     let printed = repo.ok(&["ci", "init", "--print"]);
-    // The action is pinned to a commit, with its version beside it.
+    // The action is pinned to a commit, with its version beside it, and
+    // leaves no token in the workspace's git config.
     assert!(
         printed.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
-            && printed.contains("fetch-depth: 0"),
+            && printed.contains("fetch-depth: 0\n          persist-credentials: false\n"),
         "{printed}"
     );
     assert!(printed.contains("permissions:") && printed.contains("contents: read"), "{printed}");

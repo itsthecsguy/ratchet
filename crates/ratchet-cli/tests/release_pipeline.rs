@@ -408,6 +408,72 @@ fn ci_init_gives_the_token_to_the_install_step_only() {
     assert!(!template.contains("command -v ratchet"), "{template}");
 }
 
+/// `git` with no configuration of the machine running the tests.
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) {
+    let out = output(
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    );
+    assert_eq!(out.code, 0, "git {args:?}: {}", out.stderr);
+}
+
+/// The checkout leaves the job's token out of the workspace's git config,
+/// where the later steps, which read the files of the pull request, could
+/// find it. `check --ci` needs the full history and nothing else: it
+/// compares against the base branch the checkout fetched, and never asks
+/// the remote again.
+#[cfg(unix)]
+#[test]
+fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
+    let template = ci_template();
+    let steps = template.split("    steps:\n").nth(1).unwrap();
+    let checkout = steps.split("\n\n").next().unwrap();
+    assert!(checkout.starts_with("      - uses: actions/checkout@"), "{checkout}");
+    assert!(checkout.ends_with("        with:\n          fetch-depth: 0\n          persist-credentials: false"), "{checkout}");
+
+    // What a full-history checkout of a pull request leaves: the base
+    // branch as `origin/main`. The remote is then out of reach.
+    let dir = scratch("ci-no-fetch");
+    let upstream = dir.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let rule = "# Agents\n\n## no-local-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: cargo publish *\nok: cargo build\nbad: cargo publish -p x\n```\n";
+    fs::write(upstream.join("AGENTS.md"), rule).unwrap();
+    git(&upstream, &["add", "AGENTS.md"]);
+    git(&upstream, &["commit", "-q", "-m", "base"]);
+    git(&upstream, &["checkout", "-q", "-b", "feature"]);
+    fs::write(upstream.join("notes.txt"), "a change\n").unwrap();
+    git(&upstream, &["add", "notes.txt"]);
+    git(&upstream, &["commit", "-q", "-m", "change"]);
+    let work = dir.join("work");
+    git(&dir, &["clone", "-q", "--branch", "feature", upstream.to_str().unwrap(), work.to_str().unwrap()]);
+    git(&work, &["remote", "set-url", "origin", dir.join("gone.git").to_str().unwrap()]);
+    fs::remove_dir_all(&upstream).unwrap();
+
+    let out = output(
+        Command::new(BIN)
+            .args(["check", "--ci"])
+            .current_dir(&work)
+            .env("HOME", dir.join("home"))
+            .env("RATCHET_STATE_DIR", dir.join("state"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GITHUB_BASE_REF", "main")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_BEFORE"),
+    );
+    assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("origin/main"), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // scripts/install.sh
 
