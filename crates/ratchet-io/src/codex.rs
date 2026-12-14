@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ratchet_core::types::{HookEventName, Plan, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::types::{HookEventName, Kind, Level, Plan, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
 
 use crate::harness::json_store::{
@@ -172,6 +172,12 @@ fn entries_for(
         })
     };
 
+    // `capture_exit: yes` rewrites a test call in `PreToolUse`, so the shell
+    // handler is needed even without a command rule.
+    let captures_exit = plan
+        .rules_of(Kind::Freshness)
+        .any(|rule| rule.level != Level::Shadow && rule.freshness().is_some_and(|spec| spec.capture_exit));
+
     let mut out = Vec::new();
     let mut count = 0usize;
 
@@ -189,7 +195,7 @@ fn entries_for(
         ));
         count += 1;
     } else {
-        if has(HookEventName::PreToolUse, &["Bash"]) {
+        if has(HookEventName::PreToolUse, &["Bash"]) || captures_exit {
             out.push((
                 "PreToolUse",
                 json!({
@@ -463,6 +469,26 @@ mod tests {
         );
         assert_eq!(find_stamp(&doc).as_deref(), Some("0123456789abcdef"));
         assert_eq!(find_binaries(&doc), vec!["/abs/ratchet".to_owned()]);
+    }
+
+    /// A `warn` finish rule with `capture_exit: yes` and no command rule
+    /// still gets the shell `PreToolUse` handler, which rewrites its test
+    /// calls (an `enforce` one has it already).
+    #[test]
+    fn a_capture_exit_rule_registers_the_shell_pre_tool_handler() {
+        let pre_matchers = |p: &Plan| {
+            let (doc, _) = apply_hooks_block(&json!({}), p, "/abs/ratchet", "0123456789abcdef");
+            doc["hooks"]["PreToolUse"]
+                .as_array()
+                .map(|entries| entries.iter().map(|e| e["matcher"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let warn = FRESH.replace("level: enforce", "level: warn");
+        assert!(pre_matchers(&plan(&[&warn])).is_empty());
+        let capture = warn.replace("accept_scoped: false }", "accept_scoped: false, capture_exit: true }");
+        assert_eq!(pre_matchers(&plan(&[&capture])), [SHELL_MATCHER]);
+        let shadow = capture.replace("level: warn", "level: shadow");
+        assert!(pre_matchers(&plan(&[&shadow])).is_empty());
     }
 
     #[test]

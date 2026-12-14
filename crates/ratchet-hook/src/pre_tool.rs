@@ -191,8 +191,15 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// records violations / warns / shadow hits in `events.jsonl`, and returns the
 /// deny, the ask prompt, the warn `systemMessage` (once per session per rule,
 /// plus the pending label), or silence. Unknown tools and shapes are allowed.
-/// No children, no writes on a pass.
+/// No children, no writes on a pass. Under Codex, a test call of a
+/// `capture_exit` rule that passes with nothing to say is rewritten
+/// (`codex::capture_exit`).
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+    let output = evaluate_pre_tool_use(ctx, input)?;
+    Ok(crate::codex::capture_exit(ctx, input, output))
+}
+
+fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only

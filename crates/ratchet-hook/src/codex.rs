@@ -14,12 +14,19 @@
 //! - `PreToolUse` Deny -> exit 0 + `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}`;
 //! - `Stop` Block -> exit 0 + `{"decision":"block","reason":"..."}`;
 //! - `Warn` / user notices -> exit 0 + `{"systemMessage":"..."}`;
-//! - `Allow` / `PostToolUse` / errors -> empty stdout/stderr + exit 0.
+//! - `Allow` / `PostToolUse` / errors -> empty stdout/stderr + exit 0;
+//! - `capture_exit: yes` on a `require:` rule (Unix): a test call that rule
+//!   recognises, allowed with nothing to say, -> exit 0 +
+//!   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{...}}}`
+//!   with the command wrapped so its exit status is printed on a last line
+//!   that `PostToolUse` reads (see `capture_exit`).
 
 use std::time::Instant;
 
-use ratchet_core::types::{HookEventName, HookOutput, READ_TOOLS, WRITE_TOOLS};
+use ratchet_core::freshness;
+use ratchet_core::types::{HookEventName, HookOutput, Kind, Level, PreToolUseInput, READ_TOOLS, WRITE_TOOLS};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::translate::{
     extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
@@ -27,6 +34,7 @@ use crate::translate::{
     take_post_response, translate_input_bytes, EventMeta, HookTranslator, NormalizedTool,
     PreToolDecision, TranslatedEvent, Translation,
 };
+use crate::runtime::{Ctx, ToolExtra};
 use crate::{Harness, Options};
 
 pub use ratchet_io::codex::HARNESS_ARG;
@@ -135,6 +143,131 @@ fn mark_exit_unknown(response: &mut Option<Value>) {
     }
 }
 
+/// The last line of a wrapped test call starts with this, then the exit
+/// status: a digest of the session, the tool call and the original command,
+/// so output of another call, or a line the command prints itself, is not
+/// taken for it.
+fn exit_marker(session_id: &str, tool_use_id: &str, command: &str) -> String {
+    let mut hash = Sha256::new();
+    for field in [session_id, tool_use_id, command] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("__RATCHET_EXIT_{:x}__=", hash.finalize())
+}
+
+const WRAP_HEAD: &str = "( eval '";
+const WRAP_STATUS: &str = "' )\nratchet_exit=$?\n";
+
+/// `command` run in a subshell through `eval` of its single-quoted text (so
+/// nothing in it can close the subshell early), then the marker line with
+/// its exit status, then that status again as the call's own.
+fn wrap_command(command: &str, marker: &str) -> String {
+    format!(
+        "{WRAP_HEAD}{}{WRAP_STATUS}printf '\\n%s%s\\n' '{marker}' \"$ratchet_exit\"\nexit \"$ratchet_exit\"",
+        command.replace('\'', "'\\''")
+    )
+}
+
+/// The original command of a call `capture_exit` wrapped for this session
+/// and tool call: `None` unless re-wrapping it gives `command` exactly.
+fn unwrap_command(command: &str, session_id: &str, tool_use_id: &str) -> Option<String> {
+    let (quoted, _) = command.strip_prefix(WRAP_HEAD)?.rsplit_once(WRAP_STATUS)?;
+    let original = quoted.replace("'\\''", "'");
+    (wrap_command(&original, &exit_marker(session_id, tool_use_id, &original)) == command).then_some(original)
+}
+
+/// `PostToolUse` of a shell call: the original command when `capture_exit`
+/// wrapped it, and the exit status from the last line of the output when
+/// that line is the marker of this call. The marker line is taken out of
+/// the output.
+fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&mut Value>) -> (Option<String>, Option<i64>) {
+    let Some(id) = meta.tool_use_id.as_deref().filter(|id| !id.is_empty() && !meta.session_id.is_empty()) else {
+        return (None, None);
+    };
+    let original = unwrap_command(command, &meta.session_id, id);
+    let marker = exit_marker(&meta.session_id, id, original.as_deref().unwrap_or(command));
+    let text = match response {
+        Some(Value::String(s)) => Some(s),
+        Some(Value::Object(map)) => match map.get_mut("stdout") {
+            Some(Value::String(s)) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    };
+    let status = text.and_then(|text| {
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let (head, last) = body.rsplit_once('\n').unwrap_or(("", body));
+        let status = i64::from(last.strip_prefix(marker.as_str())?.parse::<u8>().ok()?);
+        // The line break before the marker is the wrapper's own.
+        text.truncate(head.len());
+        Some(status)
+    });
+    (original, status)
+}
+
+/// `capture_exit: yes`: a `Bash` call with a command string that a
+/// `require:` rule with the key recognises as its test run, and that the
+/// rules let through with nothing to say, is allowed with its command
+/// wrapped (`wrap_command`). The other fields of the input are kept. A
+/// denied, asked or warned call, or one that carries a notice, is never
+/// rewritten. Unix only; never from an async handler.
+///
+/// Cost on the hook path: nothing unless the plan has such a rule; then the
+/// substring prefilter, and for a call it lets through one more lex of the
+/// command and one SHA-256 of it (O(command length)).
+pub(crate) fn capture_exit(ctx: &Ctx<'_>, input: &PreToolUseInput, output: HookOutput) -> HookOutput {
+    if !cfg!(unix)
+        || ctx.harness != Harness::Codex
+        || ctx.quiet
+        || ctx.pattern.is_some()
+        || output.exit_code != 0
+        || !output.stdout.is_empty()
+        || !output.stderr.is_empty()
+    {
+        return output;
+    }
+    let ToolExtra::Adapter { tool_input: Some(raw), .. } = ctx.tool_extra() else { return output };
+    let Some(command) = input.tool_input.command.as_deref() else { return output };
+    if raw.get("command").and_then(Value::as_str) != Some(command) || input.session_id.is_empty() {
+        return output;
+    }
+    let Some(id) = input.tool_use_id.as_deref().filter(|id| !id.is_empty()) else { return output };
+    let mut specs = ctx
+        .plan
+        .rules_of(Kind::Freshness)
+        .filter(|rule| rule.level != Level::Shadow)
+        .filter_map(|rule| rule.freshness())
+        .filter(|spec| spec.capture_exit)
+        .peekable();
+    if specs.peek().is_none() || !freshness::could_match_any_freshness_command(ctx.plan, command) {
+        return output;
+    }
+    let commands = ratchet_shell::parse(command);
+    if !specs.any(|spec| freshness::classify_test_run(&commands, &spec.commands).is_some()) {
+        return output;
+    }
+    let mut updated = Value::clone(raw);
+    updated["command"] = Value::String(wrap_command(command, &exit_marker(&input.session_id, id, command)));
+    json_output(json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "updatedInput": updated,
+        }
+    }))
+}
+
+/// A `capture_exit` rewrite: passed to Codex as it is.
+fn is_rewrite(output: &HookOutput) -> bool {
+    output.exit_code == 0
+        && output.stdout.contains("\"updatedInput\"")
+        && serde_json::from_str::<Value>(&output.stdout).is_ok_and(|v| {
+            v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str) == Some("allow")
+                && v.pointer("/hookSpecificOutput/updatedInput/command").is_some_and(Value::is_string)
+        })
+}
+
 fn patch_text_of(tool_input: &Value) -> Option<&str> {
     match tool_input {
         Value::String(s) if !s.is_empty() => Some(s.as_str()),
@@ -222,7 +355,12 @@ impl HookTranslator for CodexTranslator {
                 if SHELL_TOOLS.contains(&tool_name.as_str()) {
                     let (line, legacy) = shell_command_forms(&tool_input)?;
                     let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
-                    let first = meta.clone().pre_tool(NormalizedTool::bash(line, bg));
+                    let mut first = meta.clone().pre_tool(NormalizedTool::bash(line, bg));
+                    // Only a `Bash` call with a command string can be
+                    // rewritten (`capture_exit`); its input is kept for that.
+                    if tool_name == "Bash" && legacy.is_none() && tool_input.get("command").is_some_and(Value::is_string) {
+                        first.extra_tool_input = Some(tool_input);
+                    }
                     // Both readings of an argv array are checked; a deny of
                     // either stands.
                     return Some(match legacy {
@@ -238,7 +376,16 @@ impl HookTranslator for CodexTranslator {
                     return None;
                 }
                 let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
-                let norm = normalize_codex_single(&tool_name, tool_input)?;
+                let mut norm = normalize_codex_single(&tool_name, tool_input)?;
+                // `capture_exit`: rules and records see the original command,
+                // and the status comes from the marker line of this call only.
+                let (original, captured) = match norm.tool_input.command.as_deref() {
+                    Some(command) => take_captured_exit(&meta, command, payload.get_mut("tool_response")),
+                    None => (None, None),
+                };
+                if original.is_some() {
+                    norm.tool_input.command = original;
+                }
                 let ev = if event == HookEventName::PostToolUseFailure {
                     meta.post_tool_failure(norm, payload.get("error").and_then(non_empty_error))
                 } else {
@@ -250,7 +397,8 @@ impl HookTranslator for CodexTranslator {
                     // (and without an error) nothing says the command passed,
                     // so the event is marked and the test output decides, as
                     // it does for a piped run.
-                    let exit_code = codex_exit_code(payload);
+                    let reported = codex_exit_code(payload);
+                    let exit_code = reported.filter(|&code| code != 0).or(captured).or(reported);
                     let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
                         exit_code.filter(|&code| code != 0).map(|code| format!("Exit code {code}"))
                     });
@@ -297,6 +445,7 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
     let sys_msg = |msg: String| json_output(json!({ "systemMessage": msg }));
 
     match event {
+        HookEventName::PreToolUse if is_rewrite(output) => output.clone(),
         HookEventName::PreToolUse => match parse_claude_pre_tool_output(output) {
             PreToolDecision::Deny(reason) | PreToolDecision::Ask(reason) => json_output(json!({
                 "hookSpecificOutput": {
@@ -353,6 +502,153 @@ checks:
       match: ["db/migrations/001.sql"]
       no_match: ["src/a.ts"]
 "#;
+
+    const CAPTURE_EXIT: &str = r#"ratchet: 1
+checks:
+  - id: no-publish
+    kind: action
+    from: { source: AGENTS.md, quote: "Never run cargo publish" }
+    level: enforce
+    match: { program: [cargo], subcommand: [publish] }
+    message: "The release workflow publishes."
+    tests:
+      match: ["cargo publish -p x"]
+      no_match: ["cargo build"]
+  - id: no-yarn
+    kind: action
+    from: { source: AGENTS.md, quote: "Do not use yarn." }
+    level: warn
+    match: { program: [yarn] }
+    message: "This repo uses pnpm."
+    tests:
+      match: ["yarn add x"]
+      no_match: ["pnpm add x"]
+  - id: tests-fresh
+    kind: freshness
+    from: { source: AGENTS.md, quote: "cargo test must pass." }
+    level: enforce
+    when: { changed: ["src/**"] }
+    require: { commands: ["cargo test"], accept_scoped: false, capture_exit: true }
+    message: "Run cargo test."
+    tests:
+      - { trace: [{ edit: src/a.rs }, { run: "cargo test", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ run: "cargo test", exit: 0 }, { edit: src/a.rs }, { stop: {} }], expect: fail }
+"#;
+
+    fn rewritten(out: &HookOutput) -> Option<Value> {
+        let v: Value = serde_json::from_str(&out.stdout).ok()?;
+        (v["hookSpecificOutput"]["permissionDecision"] == "allow").then(|| v["hookSpecificOutput"]["updatedInput"].clone())
+    }
+
+    /// `capture_exit: yes`: a test call the rule recognises is allowed with
+    /// its command wrapped and the rest of its input kept. A denied or
+    /// warned call, another command, an argv array, another shell tool and
+    /// a call without an id are left as they are, and so is everything
+    /// without the key.
+    #[test]
+    fn a_capture_exit_test_call_is_allowed_with_its_command_wrapped() {
+        let dir = temp_repo_with("capture", CAPTURE_EXIT);
+        let out = codex_pre(&dir, "Bash", json!({ "command": "cargo test", "workdir": "/w", "timeout_ms": 600 }));
+        if cfg!(unix) {
+            let updated = rewritten(&out).unwrap_or_else(|| panic!("{out:?}"));
+            let wrapped = wrap_command("cargo test", &exit_marker("cx-argv", "c1", "cargo test"));
+            assert_eq!(updated, json!({ "command": wrapped, "workdir": "/w", "timeout_ms": 600 }));
+            assert!(wrapped.starts_with("( eval 'cargo test' )\nratchet_exit=$?\n"), "{wrapped}");
+            assert_eq!(out.exit_code, 0);
+        } else {
+            assert_eq!(out, HookOutput::silent());
+        }
+
+        let denied = codex_pre(&dir, "Bash", json!({ "command": "cargo test && cargo publish" }));
+        assert!(is_denied(&denied) && rewritten(&denied).is_none(), "{denied:?}");
+        let warned = codex_pre(&dir, "Bash", json!({ "command": "cargo test && yarn add x" }));
+        assert!(warned.stdout.contains("systemMessage") && !warned.stdout.contains("updatedInput"), "{warned:?}");
+        assert_eq!(codex_pre(&dir, "Bash", json!({ "command": "cargo build" })), HookOutput::silent());
+        assert_eq!(codex_pre(&dir, "Bash", json!({ "command": ["bash", "-lc", "cargo test"] })), HookOutput::silent());
+        assert_eq!(codex_pre(&dir, "shell", json!({ "command": "cargo test" })), HookOutput::silent());
+        let no_id = json!({
+            "session_id": "cx-argv",
+            "cwd": dir,
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+        });
+        let opts = Options { harness: Harness::Codex, ..Options::default() };
+        assert_eq!(handle(HookEventName::PreToolUse, &serde_json::to_vec(&no_id).unwrap(), &opts), HookOutput::silent());
+
+        let without = temp_repo_with("no-capture", &CAPTURE_EXIT.replace(", capture_exit: true", ""));
+        assert_eq!(codex_pre(&without, "Bash", json!({ "command": "cargo test" })), HookOutput::silent());
+    }
+
+    /// `PostToolUse` of a wrapped call: rules and records see the original
+    /// command, and the status is read only from a last line that carries
+    /// the marker of this session, call and command.
+    #[test]
+    fn a_captured_exit_status_is_read_from_the_last_line_of_its_own_call() {
+        let command = "cargo test";
+        let marker = exit_marker("s1", "c1", command);
+        let wrapped = wrap_command(command, &marker);
+        let post = |input: &str, id: &str, tool_response: Value| {
+            let payload = json!({
+                "session_id": "s1",
+                "cwd": "/repo",
+                "tool_name": "Bash",
+                "tool_use_id": id,
+                "tool_input": { "command": input },
+                "tool_response": tool_response
+            });
+            let (event, bytes) =
+                translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&payload).unwrap()).unwrap();
+            (event, serde_json::from_slice::<Value>(&bytes).unwrap())
+        };
+        let key = crate::stop::EXIT_STATUS_UNKNOWN;
+
+        let (event, failed) = post(&wrapped, "c1", json!(format!("test result: FAILED\n\n{marker}101\n")));
+        assert_eq!(event, HookEventName::PostToolUseFailure);
+        assert_eq!(failed["tool_input"]["command"], command);
+        assert_eq!(failed["error"], "Exit code 101");
+
+        let (event, passed) = post(&wrapped, "c1", json!(format!("test result: ok\n\n{marker}0\n")));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert_eq!(passed["tool_input"]["command"], command);
+        assert_eq!(passed["tool_response"]["stdout"], "test result: ok\n");
+        assert!(passed["tool_response"].get(key).is_none(), "{passed}");
+        // Codex may report the input as the agent wrote it.
+        let (event, original) = post(command, "c1", json!(format!("ok\n{marker}0")));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert!(original["tool_response"].get(key).is_none(), "{original}");
+
+        // A marker line that is not the last line, or that belongs to another
+        // call, says nothing.
+        let (_, not_last) = post(&wrapped, "c1", json!(format!("{marker}0\nmore output\n")));
+        assert_eq!(not_last["tool_response"][key], true);
+        let (_, other_call) = post(&wrapped, "c2", json!(format!("ok\n{marker}0\n")));
+        assert_eq!(other_call["tool_response"][key], true);
+        assert_eq!(other_call["tool_input"]["command"], wrapped, "not this call's wrapper: left as it is");
+        let (_, edited) = post(&wrapped.replace("cargo test", "cargo test; true"), "c1", json!(format!("ok\n{marker}0\n")));
+        assert_eq!(edited["tool_response"][key], true);
+        // A reported failure still wins over the marker.
+        let (event, _) = post(&wrapped, "c1", json!({ "stdout": format!("ok\n{marker}0\n"), "exit_code": 1 }));
+        assert_eq!(event, HookEventName::PostToolUseFailure);
+    }
+
+    #[test]
+    fn a_wrapped_command_unwraps_to_itself_whatever_quotes_it_holds() {
+        for command in ["cargo test", "echo 'it'\\''s' && cargo test", "cargo test -- --nocapture\n# done", "x' )\nratchet_exit=$?\n"] {
+            let marker = exit_marker("s", "c", command);
+            let wrapped = wrap_command(command, &marker);
+            assert_eq!(unwrap_command(&wrapped, "s", "c").as_deref(), Some(command), "{wrapped}");
+            assert_eq!(unwrap_command(&wrapped, "s", "other"), None);
+        }
+        assert_eq!(unwrap_command("cargo test", "s", "c"), None);
+    }
+
+    #[test]
+    fn a_rewrite_is_passed_to_codex_as_it_is() {
+        let out = json_output(json!({
+            "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": { "command": "x" } }
+        }));
+        assert_eq!(translate_output(HookEventName::PreToolUse, &out), out);
+    }
 
     fn temp_repo_with(tag: &str, checks: &str) -> PathBuf {
         let dir = temp_write_rule_repo(tag);
