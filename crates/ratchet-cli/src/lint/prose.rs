@@ -11,6 +11,7 @@ use ratchet_syntax::guidance;
 use regex::{Regex, RegexBuilder};
 
 use crate::catalogue;
+use crate::commands::{run_fixtures, FixtureOutcome};
 use crate::detect::Toolchain;
 
 use super::contradictions::stance_clause_before;
@@ -305,7 +306,11 @@ pub(super) fn check_unchecked_claims_with_prose(
                 Pos::new(line.line, col),
                 format!("unchecked claim: \"{}\"", clip(&sentence.text, 140)),
             );
-            if let Some(prop) = catalogue::match_enforceable_sentence(&file.path, line.line, &sentence.text, tc) {
+            // A rule whose own examples fail is a block `--fix --rules`
+            // would skip (E003/E004): the claim is not enforceable by it.
+            if let Some(prop) = catalogue::match_enforceable_sentence(&file.path, line.line, &sentence.text, tc)
+                .filter(|prop| !matches!(run_fixtures(&prop.rule), FixtureOutcome::Ran { failures, .. } if !failures.is_empty()))
+            {
                 d = d.with_hint(catalogue::format_rule_hint(&prop.rule));
                 enforceable.insert((file.path.clone(), line.line, col));
             }

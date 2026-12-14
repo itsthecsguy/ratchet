@@ -1710,6 +1710,20 @@ mod tests {
 
     const MIXED: &str = "# Project\n\n## pnpm-only\nUse pnpm.\n\n```rule\nwhen: run\ndeny: npm *\nok:   pnpm add ms\nbad:  yarnpkg add ms\n```\n\n## Other\nNever commit with --no-verify. See `scripts/release.sh`.\n";
 
+    /// W102 calls a claim enforceable only when `--fix --rules` would write
+    /// its block: a rule whose own examples fail (E003) would be skipped,
+    /// so its claim gets the plain hint and is not counted as enforceable.
+    #[test]
+    fn a_claim_whose_rule_fails_its_own_examples_is_not_called_enforceable() {
+        let report = one_file("# Project\n\nNever run `./deploy.sh prod`.\n\nNever run `npm publish`.\n");
+        let w102: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W102).collect();
+        assert_eq!(w102.len(), 2, "{report:?}");
+        let deploy = w102.iter().find(|d| d.message.contains("deploy.sh")).unwrap();
+        assert!(!deploy.hint.as_deref().unwrap_or_default().contains("enforceable") && !report.is_enforceable_w102(deploy), "{deploy:?}");
+        let publish = w102.iter().find(|d| d.message.contains("npm publish")).unwrap();
+        assert!(publish.hint.as_deref().is_some_and(|h| h.starts_with("enforceable as `no-npm-publish`")) && report.is_enforceable_w102(publish), "{publish:?}");
+    }
+
     #[test]
     fn text_output() {
         let report = one_file(MIXED);

@@ -2344,7 +2344,19 @@ impl<'a> Builder<'a> {
                         last_defer = Some("quoted command contains a placeholder ellipsis");
                         continue;
                     }
-                    let words: Vec<&str> = code.split_whitespace().collect();
+                    // `--` ends the options: it is no flag, a command may pass
+                    // it or not, and what follows it is an argument however
+                    // it looks (`npm run build -- --prod`).
+                    let mut words: Vec<&str> = code.split_whitespace().collect();
+                    let dashes = words.iter().position(|w| *w == "--");
+                    if let Some(at) = dashes {
+                        words.remove(at);
+                    }
+                    let options_end = dashes.unwrap_or(words.len());
+                    if options_end == 0 {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
                     if words.is_empty() {
                         last_defer = Some("the quoted text is not a plain command");
                         continue;
@@ -2394,7 +2406,8 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let program = words[0].to_string();
-                    let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
+                    let mut flags: Vec<String> =
+                        words[1..options_end].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
                     // A rule matches when any one of its flags is passed, so
                     // "do not call `claude -p --resume`" would also block
                     // `claude -p`, which the sentence does not forbid.
@@ -2402,7 +2415,12 @@ impl<'a> Builder<'a> {
                         last_defer = Some("quotes several flags together; a rule would block each of them alone");
                         continue;
                     }
-                    let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
+                    let positional: Vec<&str> = words[1..options_end]
+                        .iter()
+                        .copied()
+                        .filter(|w| !w.starts_with('-'))
+                        .chain(words[options_end..].iter().copied())
+                        .collect();
                     // The other spelling of a quoted flag means the same thing:
                     // "never use `git add -A`" also covers `git add --all`.
                     let mut alias_fixture = None;
@@ -2475,6 +2493,9 @@ impl<'a> Builder<'a> {
                         no_match.push(format!("{program} --help"));
                     }
                     let mut matching = vec![code.clone(), format!("cd sub && {code}")];
+                    if dashes.is_some() {
+                        matching.push(words.join(" "));
+                    }
                     matching.extend(alias_fixture);
                     let mut split_flags = String::new();
                     if let Some(letters) = &cluster {

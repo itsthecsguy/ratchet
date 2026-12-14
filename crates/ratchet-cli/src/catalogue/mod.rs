@@ -2553,6 +2553,31 @@ mod tests {
         }
     }
 
+    /// `--` in a quoted command ends the options; it is no flag. The rule
+    /// is built from the other words, catches the command with and without
+    /// `--`, and its own examples hold, so `lint --fix --rules` writes it.
+    #[test]
+    fn a_bare_double_dash_in_a_quoted_command_is_not_a_flag() {
+        use crate::commands::{run_fixtures, FixtureOutcome};
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        for (text, id, without) in [
+            ("Never run `git add -- .`.", "no-git-add", "git add ."),
+            ("Never run `git checkout -- .`.", "no-git-checkout", "git checkout ."),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("{text}\n")), &tc);
+            let rule = &p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{text}: {:?} / {:?}", p.proposals, p.left_as_prose)).rule;
+            let spec = rule.action().unwrap();
+            assert!(!spec.matcher.flags.iter().any(|f| f == "--"), "{text}: {:?}", spec.matcher);
+            let Fixtures::Action { matching, .. } = &rule.tests else { panic!("not action fixtures") };
+            assert!(matching.iter().any(|m| m == without) && matching.iter().any(|m| m.ends_with("-- .")), "{text}: {matching:?}");
+            match run_fixtures(rule) {
+                FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
+                other => panic!("{text}: {other:?}"),
+            }
+            assert_eq!(match_enforceable_sentence("CLAUDE.md", 1, text, &tc).map(|p| p.rule.id), Some(id.to_string()));
+        }
+    }
+
     /// 「Don’t」 pasted from an editor reads as `Don't` for every template,
     /// and the rule still quotes the sentence as written.
     #[test]
