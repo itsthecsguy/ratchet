@@ -9,7 +9,10 @@
 # installed and signed in, its build provenance attestation is verified too:
 # built by this repository's release workflow, from the tag. An archive that
 # fails that check is not installed. RATCHET_SKIP_ATTESTATION=1 installs on
-# the checksum alone.
+# the checksum alone. RATCHET_REQUIRE_ATTESTATION=1 installs nothing unless
+# `gh` verified the attestation (no `gh`, signed out, an old `gh`, a release
+# before v0.2.1 or RATCHET_SKIP_ATTESTATION all stop the install); the
+# workflow `ratchet ci init` writes sets it.
 
 set -eu
 
@@ -70,6 +73,14 @@ else
             exit 1
             ;;
     esac
+    # /releases/latest never names a prerelease; one there was published as
+    # a release by mistake, and is installed only when asked for by name.
+    case "${VERSION%%+*}" in
+        *-*)
+            echo "ratchet install: the latest release resolves to ${VERSION}, a prerelease; a prerelease is installed only when asked for: RATCHET_VERSION=${VERSION}" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 ARCHIVE="ratchet-${VERSION}-${TARGET}.tar.gz"
@@ -123,14 +134,15 @@ attested() {
 
 # The checksum comes from the same release as the archive, so it says the
 # download is whole, not who built it. The attestation says that.
+NOT_CHECKED=""
 if [ -n "${RATCHET_SKIP_ATTESTATION:-}" ]; then
-    echo "Verified: SHA-256. Build provenance not checked: RATCHET_SKIP_ATTESTATION is set."
+    NOT_CHECKED="RATCHET_SKIP_ATTESTATION is set"
 elif ! attested; then
-    echo "Verified: SHA-256. Build provenance not checked: releases before v0.2.1 have no attestation."
+    NOT_CHECKED="releases before v0.2.1 have no attestation"
 elif ! command -v gh >/dev/null 2>&1; then
-    echo "Verified: SHA-256. Build provenance not checked: \`gh\` is not installed."
+    NOT_CHECKED="\`gh\` is not installed"
 elif ! gh attestation verify --help >/dev/null 2>&1; then
-    echo "Verified: SHA-256. Build provenance not checked: this \`gh\` has no \`attestation verify\` (update \`gh\`)."
+    NOT_CHECKED="this \`gh\` has no \`attestation verify\` (update \`gh\`)"
 else
     GH_CODE=0
     GH_ERR="$(GH_PROMPT_DISABLED=1 NO_COLOR=1 gh attestation verify "${TMP_DIR}/${ARCHIVE}" \
@@ -138,11 +150,9 @@ else
         --signer-workflow "${REPO}/.github/workflows/release.yml" \
         --source-ref "refs/tags/${VERSION}" 2>&1 >/dev/null </dev/null)" || GH_CODE=$?
     case "$GH_CODE" in
-        0)
-            echo "Verified: SHA-256, and the build provenance attestation (release workflow of ${REPO} at ${VERSION})."
-            ;;
+        0) ;;
         4)
-            echo "Verified: SHA-256. Build provenance not checked: \`gh\` is not signed in to github.com (\`gh auth login\`)."
+            NOT_CHECKED="\`gh\` is not signed in to github.com (\`gh auth login\`)"
             ;;
         *)
             echo "ratchet install: the build provenance of ${ARCHIVE} could not be verified: \`gh attestation verify\` exited ${GH_CODE}" >&2
@@ -151,6 +161,15 @@ else
             exit 1
             ;;
     esac
+fi
+if [ -z "$NOT_CHECKED" ]; then
+    echo "Verified: SHA-256, and the build provenance attestation (release workflow of ${REPO} at ${VERSION})."
+elif [ -n "${RATCHET_REQUIRE_ATTESTATION:-}" ]; then
+    echo "ratchet install: the build provenance of ${ARCHIVE} was not checked: ${NOT_CHECKED}." >&2
+    echo "Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set, so an archive is installed only once \`gh\` has verified it. In GitHub Actions, give the step the job's token (GH_TOKEN: \${{ github.token }}) and \`attestations: read\`." >&2
+    exit 1
+else
+    echo "Verified: SHA-256. Build provenance not checked: ${NOT_CHECKED}."
 fi
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"

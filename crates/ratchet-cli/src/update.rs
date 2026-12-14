@@ -354,12 +354,28 @@ fn require_cmd(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// True for a tag with a semver prerelease part (`v0.4.0-rc.1`); build
+/// metadata (`+...`) is not one.
+fn is_prerelease_tag(tag: &str) -> bool {
+    tag.split('+').next().unwrap_or(tag).contains('-')
+}
+
+/// `/releases/latest` names the newest release that is not a prerelease, so
+/// a prerelease there was published as a release by mistake. It is not
+/// offered as an update: a prerelease is installed when asked for by name.
+fn refuse_prerelease_as_latest(tag: String) -> Result<String> {
+    if is_prerelease_tag(&tag) {
+        bail!("the latest release resolves to {tag}, a prerelease; a prerelease is installed only when asked for: `ratchet update --version {tag}`");
+    }
+    Ok(tag)
+}
+
 fn resolve_latest_tag(base_url: &str) -> Result<String> {
     if let Some(dir) = base_url.strip_prefix("file://") {
         let latest_file = Path::new(dir).join("latest.txt");
         let text = fs::read_to_string(&latest_file)
             .with_context(|| format!("reading {}", latest_file.display()))?;
-        return normalize_tag(text.trim());
+        return refuse_prerelease_as_latest(normalize_tag(text.trim())?);
     }
     require_cmd("curl")?;
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -388,7 +404,7 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
     if !raw_tag.starts_with('v') {
         bail!("could not parse latest release tag from redirect URL `{url}` (try `--version v{CURRENT_VERSION}`)");
     }
-    normalize_tag(raw_tag)
+    refuse_prerelease_as_latest(normalize_tag(raw_tag)?)
 }
 
 fn download_file(url: &str, dest: &Path) -> Result<()> {
@@ -837,6 +853,16 @@ mod tests {
         assert!(!is_newer("0.1.1", "v0.1.1"));
         assert!(!is_newer("0.2.0", "v0.1.1"));
         assert!(!is_newer("0.1.1", "v0.1.1-rc.1"));
+    }
+
+    #[test]
+    fn only_a_semver_prerelease_part_makes_a_prerelease_tag() {
+        assert!(is_prerelease_tag("v0.4.0-rc.1"));
+        assert!(is_prerelease_tag("v0.4.0-rc.1+build.5"));
+        assert!(!is_prerelease_tag("v0.4.0"));
+        assert!(!is_prerelease_tag("v0.4.0+build-5"));
+        assert!(refuse_prerelease_as_latest("v0.4.0-rc.1".to_owned()).is_err());
+        assert_eq!(refuse_prerelease_as_latest("v0.4.0".to_owned()).unwrap(), "v0.4.0");
     }
 
     #[test]

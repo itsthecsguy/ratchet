@@ -12,6 +12,15 @@ SUMS="$2"
 VERSION="${TAG#v}"
 REPO="itsthecsguy/ratchet"
 
+# `brew upgrade` takes whatever the tap names, so the tap follows releases
+# only: a prerelease (v0.4.0-rc.1) is not rendered.
+case "${TAG%%+*}" in
+  *-*)
+    echo "error: ${TAG} is a prerelease; the Homebrew formula is rendered for releases only" >&2
+    exit 1
+    ;;
+esac
+
 sha_for() {
   local target="$1"
   local file="ratchet-${TAG}-${target}.tar.gz"
