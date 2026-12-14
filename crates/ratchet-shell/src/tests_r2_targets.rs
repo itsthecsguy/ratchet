@@ -127,3 +127,72 @@ fn the_names_util_linux_links_to_setarch_are_read_as_it() {
     // A strict rule still reads the words after them one by one.
     assert!(!reads_through("x86_64") && !reads_through("uname26") && reads_through("linux64"));
 }
+
+fn dynamic(line: &str) -> bool {
+    lex(line).opaque.contains(&Opaque::DynamicTarget)
+}
+
+#[test]
+fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
+    // `+=` adds to the value.
+    assert!(writes("F=.en; F+=v; echo x > \"$F\"", "echo", ".env"));
+    assert!(writes("F=.en\nF+=v\necho x > \"$F\"", "echo", ".env"));
+    assert!(writes("for f in a b; do f+=.sql; rm \"$f\"; done", "rm", "b.sql"));
+    // A variable is put in when it is assigned: a later assignment of it
+    // does not change the value.
+    assert!(writes("D=migrations; F=$D/001.sql; D=src; rm \"$F\"", "rm", "migrations/001.sql"));
+    assert!(writes("F=.env; G=$F; F=src/x; echo x > \"$G\"", "echo", ".env"));
+    assert!(writes("for d in migrations; do F=$d/001.sql; done; d=src; rm \"$F\"", "rm", "migrations/001.sql"));
+    // The value as typed is still read where the path is, as before.
+    assert!(writes("D=src; F=$D/x; D=migrations; rm \"$F\"", "rm", "migrations/x"));
+    assert!(writes("F=x; F+=.env; rm \"$F\"", "rm", ".env"));
+    // `declare` and its kind set a value as `export` does.
+    for line in [
+        "declare F=.env; echo x > \"$F\"",
+        "local F=.env; echo x > \"$F\"",
+        "readonly F=.env; echo x > \"$F\"",
+        "typeset F=.env; echo x > \"$F\"",
+        "declare -x F=.env; echo x > \"$F\"",
+        "declare -g -r F=.env; echo x > \"$F\"",
+        "export -n F=.env; echo x > \"$F\"",
+    ] {
+        assert!(writes(line, "echo", ".env"), "{line}");
+        assert!(!dynamic(line), "{line}");
+    }
+    // ... and carry it to the commands after it.
+    assert!(parse("declare -x HUSKY=0; git commit")[1].env.contains(&("HUSKY".to_owned(), "0".to_owned())));
+    // A value the line does not spell out: judged as typed, and opaque.
+    for line in [
+        "printf -v F %s .env; echo x > \"$F\"",
+        "printf -vF %s .env; echo x > \"$F\"",
+        "read F; echo x > \"$F\"",
+        "read -r -p 'file? ' F; echo x > \"$F\"",
+        "read; echo x > \"$REPLY\"",
+        "read -a A; echo x > \"${A}\"",
+        "mapfile -t L < list; rm \"$L\"",
+        "readarray; rm \"$MAPFILE\"",
+        "echo .env | while read -r f; do rm \"$f\"; done",
+        "F=.env; read F; echo x > \"$F\"",
+        "declare -n F=G; echo x > \"$F\"",
+        "declare -u F=.env; echo x > \"$F\"",
+        "local -a F=(.env); rm \"$F\"",
+        "G+=.env; echo x > \"$G\"",
+        "F=$(echo .env); G=$F; echo x > \"$G\"",
+        "D=a; F=$D/$(ls); rm \"$F\"",
+    ] {
+        assert!(dynamic(line), "{line}: {:?}", lex(line));
+    }
+    // Until it is assigned again.
+    assert!(!dynamic("read F; F=.env; echo x > \"$F\""));
+    assert!(writes("read F; F=.env; echo x > \"$F\"", "echo", ".env"));
+    // Nothing is opaque until such a variable names a path.
+    assert!(!lex("read F; echo \"$F\"").is_opaque());
+    assert!(!lex("X=$(date); Y=\"$X-x\"; echo \"$Y\"").is_opaque());
+    // Not bound on the line, and not read: as typed and not opaque.
+    assert_eq!(targets("F=$HOME/x; rm \"$F\"", "rm"), ["$F", "$HOME/x"]);
+    assert_eq!(targets("printf '%s' x > \"$F\"", "printf"), ["$F"]);
+    assert!(!dynamic("printf '%s' x > \"$F\""));
+    // A value that names itself still stops.
+    assert!(lex("F='$F/x'; rm \"$F\"").opaque.contains(&Opaque::TooDeep));
+    assert!(writes("F=a; F=$F/b; rm \"$F\"", "rm", "a/b"));
+}

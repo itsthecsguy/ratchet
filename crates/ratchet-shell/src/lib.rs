@@ -393,6 +393,11 @@ impl Word {
         let (name_end, val_start) = self.assign?;
         Some((self.text.get(..name_end)?.to_owned(), self.text.get(val_start..)?.to_owned()))
     }
+
+    /// `NAME+=value`: the value is added to what `NAME` holds.
+    fn appends(&self) -> bool {
+        self.assign.is_some_and(|(name_end, val_start)| val_start == name_end + 2)
+    }
 }
 
 #[derive(Debug)]
@@ -1963,6 +1968,8 @@ fn mask(out: &mut [SimpleCommand], from: usize, to: usize) {
 struct Cur {
     started: bool,
     env: Vec<(String, String)>,
+    /// For each of `env`: it was written `NAME+=value`.
+    env_appends: Vec<bool>,
     words: Vec<Word>,
     subs: Vec<String>,
     /// Output redirection target paths attached to this simple command.
@@ -2396,6 +2403,83 @@ impl Frame {
         all
     }
 
+    /// `name=value` (or `name+=value`) in this shell, up to a subshell: it
+    /// is carried to the commands after it, and a path a later command
+    /// names through `name` is judged as `assigned_values` says.
+    fn assign(&mut self, name: &str, value: &str, appends: bool, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
+        let bound = self.assigned_values(name, value, appends, carry);
+        for ctx in self.ctxs.iter_mut().rev() {
+            set_env(&mut ctx.shell_env, name.to_owned(), value.to_owned(), opaque);
+            if ctx.kind == Group::Paren {
+                break;
+            }
+        }
+        match bound {
+            Some(bound) => bind_loop_var(&mut self.ctxs, name, &Rc::new(bound), opaque),
+            None => unbind_loop_var(&mut self.ctxs, name),
+        }
+    }
+
+    /// What `name` holds after `name=value` (or `name+=value`), for a path
+    /// a later command names through it, when the value as typed does not
+    /// say it all: the value with the variables the line binds put in now,
+    /// as the shell does (`D=a; F=$D/x; D=b`: `F` is `a/x`), after what
+    /// `name` held for `+=`. The value as typed is kept among them and read
+    /// where the path is, as 0.4.0-rc.1 read it (`b/x`, and `+=` as `=`),
+    /// so that no path read before is missed. Unknown, which makes such a
+    /// path opaque, when the value holds a command's output or a variable
+    /// that does, when `+=` adds to a value the line does not set, or past
+    /// `MAX_LOOP_WORDS` values. `None` when the value as typed is all
+    /// there is. O(length of the value) and the values it takes, within
+    /// `SUBSTITUTION_BUDGET`.
+    fn assigned_values(&self, name: &str, value: &str, appends: bool, carry: &mut Carry) -> Option<Bound> {
+        let ctx = self.ctxs.last()?;
+        let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+        // What could not be followed in the value counts where `name` is
+        // used, not here.
+        let mut missed = BTreeSet::new();
+        let now = if value.contains('$') && !vars.is_empty() {
+            bound_paths(value, &vars, &mut carry.substitutions, &mut missed)
+        } else {
+            Vec::new()
+        };
+        if !appends && now.is_empty() && missed.is_empty() {
+            return None;
+        }
+        let mut bound = Bound {
+            values: Vec::new(),
+            unknown: !missed.is_empty() || value.contains("$(") || value.contains('`'),
+        };
+        let made = if now.is_empty() { vec![value.to_owned()] } else { now };
+        let add = |bound: &mut Bound, v: String| {
+            if bound.values.len() >= MAX_LOOP_WORDS {
+                bound.unknown = true;
+            } else if !bound.values.contains(&v) {
+                bound.values.push(v);
+            }
+        };
+        if appends {
+            match vars.get(name) {
+                Some((before, before_unknown)) => {
+                    bound.unknown |= before_unknown;
+                    for b in &before {
+                        for m in &made {
+                            add(&mut bound, format!("{b}{m}"));
+                        }
+                    }
+                }
+                // What it held before the line is not known.
+                None => bound.unknown = true,
+            }
+        } else {
+            for m in made {
+                add(&mut bound, m);
+            }
+        }
+        add(&mut bound, value.to_owned());
+        Some(bound)
+    }
+
     fn word(&mut self, mut w: Word, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
         self.after_group = !self.swallow && !self.cur.started && w.plain() && matches!(w.text.as_str(), "fi" | "done" | "esac" | "}");
         if self.swallow {
@@ -2482,6 +2566,7 @@ impl Frame {
         if self.cur.words.is_empty() {
             if let Some(pair) = w.assignment() {
                 self.cur.env.push(pair);
+                self.cur.env_appends.push(w.appends());
                 return;
             }
         }
@@ -2549,16 +2634,8 @@ impl Frame {
         // them forward to subsequent commands in the same shell scope so they
         // cannot bypass env/pattern rules.
         if words.is_empty() && !cur.env.is_empty() {
-            for ctx in self.ctxs.iter_mut().rev() {
-                for (k, v) in &cur.env {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
-                }
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
-            for (k, _) in &cur.env {
-                unbind_loop_var(&mut self.ctxs, k);
+            for (n, (k, v)) in cur.env.iter().enumerate() {
+                self.assign(k, v, cur.env_appends.get(n).copied().unwrap_or(false), carry, opaque);
             }
         }
         if words.is_empty() && (!cur.write_targets.is_empty() || !cur.input_files.is_empty()) {
@@ -2583,8 +2660,11 @@ impl Frame {
         let mut queue: VecDeque<Queued> = VecDeque::new();
         queue.push_back((0, words.len(), merge_env(base_env, std::mem::take(&mut cur.env), opaque), conditional, None));
         let mut emitted = 0;
-        let mut exported: Vec<(String, String)> = Vec::new();
+        // (name, value, `+=`) set by `export`, `declare` and their kind.
+        let mut exported: Vec<(String, String, bool)> = Vec::new();
         let mut unset_names: Vec<String> = Vec::new();
+        // Names set to what the line does not spell out (`read F`).
+        let mut unknown_names: Vec<String> = Vec::new();
         // Commands a launcher started in a directory of its own.
         let mut moved: Vec<(usize, Vec<Place>)> = Vec::new();
         while let Some((a, b, env, conditional, places)) = queue.pop_front() {
@@ -2602,12 +2682,10 @@ impl Frame {
             if w0.dynamic && (base.is_empty() || w0.text.len() - base.len() < w0.last_dyn_end) {
                 opaque.insert(Opaque::DynamicProgram);
             }
-            if emitted == 1 && program == "export" {
-                for w in &words[a + 1..b] {
-                    if let Some(pair) = w.assignment() {
-                        exported.push(pair);
-                    }
-                }
+            if emitted == 1 && matches!(program.as_str(), "export" | "declare" | "typeset" | "local" | "readonly") {
+                declared(&program, &words[a + 1..b], &mut exported, &mut unknown_names);
+            } else if emitted == 1 && matches!(program.as_str(), "read" | "mapfile" | "readarray" | "printf") {
+                read_into(&program, &words[a + 1..b], &mut unknown_names);
             } else if emitted == 1 && program == "unset" {
                 for w in &words[a + 1..b] {
                     if !w.text.starts_with('-') {
@@ -2777,17 +2855,13 @@ impl Frame {
                 }
             }
         }
-        if !exported.is_empty() {
-            for ctx in self.ctxs.iter_mut().rev() {
-                for (k, v) in &exported {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
-                }
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
-            for (k, _) in &exported {
-                unbind_loop_var(&mut self.ctxs, k);
+        for (k, v, appends) in &exported {
+            self.assign(k, v, *appends, carry, opaque);
+        }
+        if !unknown_names.is_empty() {
+            let unknown = Rc::new(Bound { values: Vec::new(), unknown: true });
+            for k in &unknown_names {
+                bind_loop_var(&mut self.ctxs, k, &unknown, opaque);
             }
         }
         if !unset_names.is_empty() {
@@ -2881,6 +2955,101 @@ impl Frame {
             top.flush_or(out);
         }
         top.last = (first, out.len());
+    }
+}
+
+/// A shell variable name (`F`, `_x1`).
+fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// The `NAME=value` words of `export`, `declare`, `typeset`, `local` and
+/// `readonly`, after their options, into `assigned` (with whether each is
+/// `+=`). A name the options make hold what the line does not spell out
+/// goes into `unknown` instead: a reference to another name (`-n`), an
+/// array (`-a`, `-A`), a number worked out (`-i`), a value whose case is
+/// changed (`-l`, `-u`, `-c`). `export -n` only stops exporting.
+fn declared(program: &str, args: &[Word], assigned: &mut Vec<(String, String, bool)>, unknown: &mut Vec<String>) {
+    let mut options = true;
+    let mut changes = false;
+    for w in args {
+        if options {
+            if w.text == "--" {
+                options = false;
+                continue;
+            }
+            if w.text.len() > 1 && w.text.starts_with(['-', '+']) {
+                changes |= program != "export" && w.text.starts_with('-') && w.text[1..].contains(['n', 'a', 'A', 'i', 'l', 'u', 'c']);
+                continue;
+            }
+            options = false;
+        }
+        if let Some((name, value)) = w.assignment() {
+            if changes {
+                unknown.push(name);
+            } else {
+                let appends = w.appends();
+                assigned.push((name, value, appends));
+            }
+        }
+    }
+}
+
+/// The names `read`, `mapfile` / `readarray` and `printf -v` set to what
+/// they read or print, which the line does not spell out: into `unknown`.
+fn read_into(program: &str, args: &[Word], unknown: &mut Vec<String>) {
+    // The element of an array (`a[1]`) names the array.
+    let mut add = |name: &str| {
+        let name = name.split('[').next().unwrap_or(name);
+        if is_name(name) {
+            unknown.push(name.to_owned());
+        }
+    };
+    if program == "printf" {
+        match args.first().map(|w| w.text.as_str()) {
+            Some("-v") => args.get(1).into_iter().for_each(|w| add(&w.text)),
+            Some(t) if t.len() > 2 && t.starts_with("-v") => add(&t[2..]),
+            _ => {}
+        }
+        return;
+    }
+    // Options that take a value; `read -a NAME` names an array.
+    let (takes, default) = if program == "read" { ("adinNptu", "REPLY") } else { ("dnOsuCc", "MAPFILE") };
+    let mut named = false;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        if t.len() < 2 || !t.starts_with('-') {
+            i -= 1;
+            break;
+        }
+        for (at, c) in t[1..].char_indices() {
+            if takes.contains(c) {
+                let attached = &t[1 + at + c.len_utf8()..];
+                let value = if attached.is_empty() {
+                    i += 1;
+                    args.get(i - 1).map(|w| w.text.as_str())
+                } else {
+                    Some(attached)
+                };
+                if c == 'a' && program == "read" {
+                    value.into_iter().for_each(&mut add);
+                    named = true;
+                }
+                break;
+            }
+        }
+    }
+    for w in args.get(i..).unwrap_or_default() {
+        add(&w.text);
+        named = true;
+    }
+    if !named {
+        add(default);
     }
 }
 
