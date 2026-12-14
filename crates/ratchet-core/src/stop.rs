@@ -144,21 +144,27 @@ pub fn decide_stop_with_retries(
         return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
     }
 
-    let keys = block_keys(&enforce, ctx.rule_digests, ctx.digest);
+    let mut keys = block_keys(&enforce, ctx.rule_digests, ctx.digest);
     let all_seen = keys.iter().all(|k| ctx.blocked_keys.contains(k));
     let has_retry = keys
         .iter()
         .any(|k| retry_keys.contains(k) && block_counts.get(k).copied().unwrap_or(0) < MAX_BLOCKS_PER_KEY);
     // `max_blocks: N`: the rule blocks again for the same content, also in
     // a turn a block continued, until its key has blocked N times.
-    let has_repeat = enforce.iter().any(|f| {
+    let may_repeat = |f: &Finding| {
         let limit = usize::from(ctx.max_blocks.get(&f.rule_id).copied().unwrap_or(1));
         let key = format!("{}@{}", f.rule_id, ctx.rule_digests.get(&f.rule_id).map(String::as_str).unwrap_or(ctx.digest));
         limit > 1 && block_counts.get(&key).copied().unwrap_or(0) < limit
-    });
-    if (ctx.stop_hook_active || all_seen) && !has_retry && !has_repeat {
-        user_lines.push(still_open_line(&enforce));
-        return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
+    };
+    if (ctx.stop_hook_active || all_seen) && !has_retry {
+        if !enforce.iter().any(may_repeat) {
+            user_lines.push(still_open_line(&enforce));
+            return StopDecision { outcome: StopOutcome::Allow, user_lines, newly_warned, block_key: None, block_keys: Vec::new() };
+        }
+        // Only `max_blocks` makes this a block: it names the rules that have
+        // blocks left, and only their keys count it.
+        enforce.retain(|f| may_repeat(f));
+        keys = block_keys(&enforce, ctx.rule_digests, ctx.digest);
     }
 
     StopDecision {
@@ -366,6 +372,48 @@ mod tests {
         let d = decide_stop_with_retries(&findings, &asked, &BTreeMap::new(), &BTreeSet::new());
         assert_eq!(d.outcome, StopOutcome::Allow);
         assert!(d.block_keys.is_empty(), "{d:?}");
+    }
+
+    /// A block that only `max_blocks` brings names the rules that have
+    /// blocks left: a rule without the key, or one that used its blocks up,
+    /// does not block again with it.
+    #[test]
+    fn a_repeat_block_names_only_the_rules_with_blocks_left() {
+        let findings = [
+            enforce("plain", Kind::Freshness),
+            enforce("twice", Kind::Freshness),
+            enforce("five", Kind::Freshness),
+        ];
+        let digests: BTreeMap<String, String> =
+            ["plain", "twice", "five"].iter().map(|id| ((*id).to_owned(), "s".to_owned())).collect();
+        let limits: BTreeMap<String, u8> = [("twice".to_owned(), 2), ("five".to_owned(), 5)].into();
+        let warned = BTreeSet::new();
+        let mut blocked = BTreeSet::new();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut named = Vec::new();
+        for stop in 0..6 {
+            let ctx = StopContext {
+                stop_hook_active: stop > 0,
+                digest: "tree",
+                rule_digests: &digests,
+                blocked_keys: &blocked,
+                warned: &warned,
+                last_assistant_message: None,
+                max_blocks: &limits,
+            };
+            let d = decide_stop_with_retries(&findings, &ctx, &counts, &BTreeSet::new());
+            if let StopOutcome::Block { message } = &d.outcome {
+                assert_eq!(d.block_keys.len(), ["plain", "twice", "five"].iter().filter(|id| message.contains(&format!("[{id}]"))).count());
+            } else {
+                assert_eq!(d.user_lines, ["ratchet: 3 issues still open (five, plain, twice). Not blocking again."]);
+            }
+            for key in &d.block_keys {
+                *counts.entry(key.clone()).or_insert(0) += 1;
+            }
+            named.push(d.block_keys.join(" "));
+            blocked.extend(d.block_keys);
+        }
+        assert_eq!(named, ["five@s plain@s twice@s", "five@s twice@s", "five@s", "five@s", "five@s", ""]);
     }
 
     #[test]
