@@ -344,8 +344,9 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///   (`git commit -m -n`, `git commit --message -n`);
 /// - anything else must be equal.
 ///
-/// Which options take a value is known for `git commit` and `git push`;
-/// other commands are read as plain clusters.
+/// Which options take a value is known for `git commit` and `git push`
+/// (and, for the switches, `git clean` and `git rm`); other commands are
+/// read as plain clusters.
 fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
     if cmd.program == "rm" {
         return rm_flag_present(flag, cmd);
