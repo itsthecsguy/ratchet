@@ -1350,6 +1350,57 @@ fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
 }
 
 #[test]
+fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
+    // A cold plan build that outlasts the deadline: the main thread's deny
+    // comes late, while the watchdog is still loading a plan of its own to
+    // learn whether the repository is strict. The deny is the answer, and
+    // the breaker does not count it.
+    let dir = npm_repo("late-deny", "");
+    let state = scratch("late-deny-state");
+    let slow = [("RATCHET_DEADLINE_SCALE", "2"), ("RATCHET_TEST_PLAN_BUILD_DELAY_MS", "400")];
+    for i in 0..4 {
+        // A guidance file changed: the plan is built again.
+        write(&dir, "AGENTS.md", &format!("{AGENTS}{}", "\n".repeat(i + 1)));
+        let mut base = common(&dir, "late", "PreToolUse");
+        base["tool_use_id"] = json!(format!("late-{i}"));
+        let payload = with(base, json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }));
+        let r = run_entry(&["PreToolUse"], &payload, &slow, &state);
+        let (d, reason) = decision(&r);
+        assert_eq!(d, "deny", "call {i}: {reason}");
+        assert!(reason.contains("pnpm-only"), "call {i}: the rule answers: {reason}");
+        assert_eq!(fail_bytes(&state), 0, "call {i} is not a fail-open");
+    }
+}
+
+#[test]
+fn an_unevaluated_deny_at_the_deadline_does_not_trip_the_breaker() {
+    // The plan is loaded and asks for `on_opaque: deny`; then the call
+    // overruns. The watchdog denies it unevaluated, as asked, and that is
+    // not a fail-open: three of them leave the session's checks on.
+    let dir = npm_repo("late-strict", "    on_opaque: deny\n");
+    let state = scratch("late-strict-state");
+    let pre = |i: usize, command: &str| {
+        let mut base = common(&dir, "strict", "PreToolUse");
+        base["tool_use_id"] = json!(format!("strict-{i}"));
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    let (d, _) = decision(&run_entry(&["PreToolUse"], &pre(0, "npm i"), &[], &state));
+    assert_eq!(d, "deny");
+    let stuck = [("RATCHET_DEADLINE_SCALE", "1"), ("RATCHET_TEST_PRE_TOOL_DELAY_MS", "3000")];
+    for i in 1..=3 {
+        let r = run_entry(&["PreToolUse"], &pre(i, "pnpm i"), &stuck, &state);
+        let (d, reason) = decision(&r);
+        assert_eq!(d, "deny", "call {i}: {reason}");
+        assert!(reason.contains("internal deadline exceeded"), "call {i}: {reason}");
+        assert!(r.elapsed < Duration::from_millis(2500), "call {i}: the watchdog answered");
+    }
+    assert_eq!(fail_bytes(&state), 0);
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre(4, "npm i"), &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("pnpm-only"), "{reason}");
+}
+
+#[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
     let state = scratch("speed-state");

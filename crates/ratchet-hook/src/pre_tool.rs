@@ -198,6 +198,7 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// plus the pending label), or silence. Unknown tools and shapes are allowed.
 /// No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+    ratchet_io::test_delay("RATCHET_TEST_PRE_TOOL_DELAY_MS");
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only

@@ -124,6 +124,21 @@ impl FailTarget {
             self.call.as_deref(),
         );
     }
+
+    /// The watchdog answered for the repository's strictness (a deny or a
+    /// block, unevaluated) after `elapsed`: a slow hook, not a fail-open.
+    fn record_late_answer(&self, event: HookEventName, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let budget_ms = effective_deadline(event).as_millis();
+        state::record_slow_hook(
+            &self.state_dir,
+            &self.session_id,
+            self.surface,
+            None,
+            ms,
+            &format!("{ms} ms (budget {budget_ms} ms): internal deadline exceeded, answered unevaluated"),
+        );
+    }
 }
 
 /// Extra lazy input passed to `pre_tool_use` for `when: write` `content_pattern`
@@ -408,12 +423,6 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
     watchdog::arm_with_exit(
         remaining,
         Box::new(move || {
-            // `try_lock`: never wait on a main thread that is stuck.
-            if let Ok(guard) = WATCHDOG_TARGET.try_lock() {
-                if let Some(target) = guard.as_ref() {
-                    target.record("internal deadline exceeded");
-                }
-            }
             let (ev, h) = WATCHDOG_CONTEXT.try_lock().map(|g| *g).unwrap_or((event, harness));
             // What the main thread stored, when it got as far as loading the
             // plan; otherwise the plan is loaded here, within a bound.
@@ -424,9 +433,25 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
             if strict == Strictness::default() {
                 strict = strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR);
             }
-            let Some(mut out) = strict.unevaluated(ev, h, "internal deadline exceeded") else {
+            let answer = strict.unevaluated(ev, h, "internal deadline exceeded");
+            // The main thread may have answered while the plan loaded: then
+            // its answer stands, and nothing failed open.
+            if !watchdog::claim_for_watchdog() {
+                return 0;
+            }
+            // `try_lock`: never wait on a main thread that is stuck.
+            let target = WATCHDOG_TARGET.try_lock().ok().and_then(|guard| guard.clone());
+            let Some(mut out) = answer else {
+                if let Some(target) = &target {
+                    target.record("internal deadline exceeded");
+                }
                 return 0;
             };
+            // Denied (or blocked) unevaluated, as the repository asks: the
+            // call did not fail open, so the breaker does not count it.
+            if let Some(target) = &target {
+                target.record_late_answer(ev, started.elapsed());
+            }
             if h == Harness::Copilot {
                 out.exit_code = 0;
             }
@@ -469,7 +494,10 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             std::process::exit(0);
         }
-        watchdog::disarm();
+        // The other side has the answer: it writes it and ends the process.
+        if !watchdog::claim_for_this_thread() {
+            watchdog::wait_for_watchdog();
+        }
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -525,7 +553,11 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         }))
         .unwrap_or_default()
     });
-    watchdog::disarm();
+    // Past the deadline the watchdog may have answered already; then that
+    // answer stands and this one is not written.
+    if !watchdog::disarm() {
+        watchdog::wait_for_watchdog();
+    }
     let code = if output.exit_code == 2 { 2 } else { 0 };
     write_and_flush(&output);
     std::process::exit(code);

@@ -233,7 +233,7 @@ sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys"}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
-sessions/<session-id>.fail   one byte per internal error; >= 3 bytes = breaker tripped (one stat)
+sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)
 sessions/<session-id>.open   one line per fail-open not yet labelled
 manifest.json                what init/sync wrote, for uninstall
 ```

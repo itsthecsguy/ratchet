@@ -176,7 +176,7 @@ Hooks that finish without timing out yet exceed half of their per-event deadline
 
 ### Exit discipline & fail-open guarantees
 
-- Internal error, malformed stdin, or watchdog overrun: exit 0, no output, logged locally (`ratchet doctor` surfaces it). Three internal errors in a session trip a circuit breaker.
+- Internal error, malformed stdin, or watchdog overrun: exit 0, no output, logged locally (`ratchet doctor` surfaces it). Three internal errors in a session trip a circuit breaker. An overrun counts only when the call was let through: a decision that comes after the deadline, and a call denied unevaluated at the deadline (`on_opaque: deny`, `fail_closed: true`, below), are logged as slow hooks instead.
 - Deny: structured JSON on exit 0 (≤ 600 bytes of reason) containing blocked action, rule ID, verbatim quote, concrete `fix:`, and `ratchet wrong <id>`. Repeat denies of the same `(rule_id, action)` in a session escalate (`Blocked again (attempt #N)... Do not retry`) to break agent retry loops.
 - Finish block: exit 2 with stderr reason (≤ 1,500 bytes), at most once per session for unchanged scoped file content, never when `stop_hook_active` is set, and never when a turn ends with a question.
 - `RATCHET=0` exits before reading stdin; files modified before session start are never blamed on the agent.

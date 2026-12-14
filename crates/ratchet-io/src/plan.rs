@@ -1330,6 +1330,7 @@ fn read_cache_with(
 /// the files are read (a write during the build then leaves a stale stamp
 /// and the next call rebuilds). Does not write.
 pub fn build_cache(root: &Path) -> Result<PlanCache> {
+    crate::test_delay("RATCHET_TEST_PLAN_BUILD_DELAY_MS");
     let gathered = gather(root)?;
     let result = lenient(
         gathered.checks.as_deref(),
