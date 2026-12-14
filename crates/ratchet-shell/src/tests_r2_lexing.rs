@@ -208,10 +208,14 @@ fn next_random(state: &mut u64) -> u64 {
 
 #[test]
 fn the_arithmetic_test_finds_what_a_scan_from_each_parenthesis_finds() {
-    let alphabet = b"(((()))$${}\"'`\\ a";
+    // Each alphabet is weighted towards `(`; `#` and `$'` are read by the
+    // tokenizer and not by the scan, the way a line can make them differ.
+    let alphabets: [&[u8]; 3] = [b"(((()))$${}\"'`\\ a", b"((((()$#\"'\n {}`", b"(((($\"\"#\n'')){}``\\a"];
     let mut state = 0x9e37_79b9_7f4a_7c15;
-    for _ in 0..3000 {
-        let len = (next_random(&mut state) % 40) as usize;
+    let mut most = 0.0f64;
+    for round in 0..9000 {
+        let alphabet = alphabets[round % alphabets.len()];
+        let len = (next_random(&mut state) % 120) as usize;
         let b: Vec<u8> = (0..len).map(|_| alphabet[(next_random(&mut state) % alphabet.len() as u64) as usize]).collect();
         let opens: Vec<usize> = (0..b.len()).filter(|&k| b[k] == b'(').collect();
         // In order, as the tokenizer asks, and from the end.
@@ -220,12 +224,17 @@ fn the_arithmetic_test_finds_what_a_scan_from_each_parenthesis_finds() {
             for &k in &order {
                 let (end, ok) = scan_balanced(&b, k + 1, St::Paren);
                 let want = ok.then_some(end);
-                if let Ok(got) = memo.close(&b, k) {
-                    assert_eq!(got, want, "{:?} at {k}", String::from_utf8_lossy(&b));
-                }
+                let got = memo.close(&b, k).unwrap_or_else(|()| panic!("gave up on {:?}", String::from_utf8_lossy(&b)));
+                assert_eq!(got, want, "{:?} at {k}", String::from_utf8_lossy(&b));
+            }
+            if !b.is_empty() {
+                most = most.max(memo.work as f64 / b.len() as f64);
             }
         }
     }
+    // The whole test reads each byte a few times at most, well within its
+    // share.
+    assert!(most <= ParenMemo::WORK_PER_BYTE as f64, "{most} reads a byte");
 }
 
 #[test]
@@ -253,20 +262,21 @@ fn many_double_parentheses_are_read_in_linear_time() {
 }
 
 #[test]
-fn when_the_arithmetic_test_gives_up_no_here_document_is_opened() {
-    // The tokenizer reads `#` as a comment and the test does not, so each
-    // `((` the test reads after the first is inside a double-quoted
-    // string, one level deeper each line: nothing it read can be reused.
-    let mut line = String::new();
-    for _ in 0..3000 {
-        line.push_str("(( a #\"$(\n");
+fn the_arithmetic_test_reads_lines_a_scan_reads_differently_in_linear_time() {
+    // The tokenizer reads `#` as a comment and the scan does not, so each
+    // `((` the scan meets after the first is inside a string or `${ }`
+    // the tokenizer does not see, one level deeper each line. The test
+    // still reads each part once, and finds what a scan from each `(`
+    // finds: the here-document is opened, and the command after it is
+    // read, on a short line as on a long one.
+    for each in ["(( a #\"$(\n", "(( a #${\n", "(( a #\"`\n", "(( a #\"${\n"] {
+        for n in [4, 10, 40, 400, 4000] {
+            let line = format!("{}cat <<E\n'\nE\nnpm i\n{}", each.repeat(n), ")".repeat(2 * n));
+            let lexed = lex_in_time(&line);
+            assert!(lexed.commands.iter().any(|c| c.program == "npm"), "{each:?} x {n}: {:?}", lexed.opaque);
+            assert!(lexed.opaque.is_empty(), "{each:?} x {n}: {:?}", lexed.opaque);
+        }
     }
-    line.push_str("cat <<EOF\nnpm i\nEOF\n");
-    let lexed = lex_in_time(&line);
-    // Past its share it stops, and `<<` is read as a shift from there on:
-    // the lines after it are read as commands, and the line is opaque.
-    assert!(lexed.commands.iter().any(|c| c.program == "npm"));
-    assert!(lexed.opaque.contains(&Opaque::Syntax), "{:?}", lexed.opaque);
 }
 
 fn stdin_script(line: &str) -> bool {

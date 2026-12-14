@@ -142,6 +142,10 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
     let lines = [
         ("loop substitutions", format!("npm i; for f in {letters}; do : >\"$f$f$f/{}\"; done", "p".repeat(2400))),
         ("double parentheses", format!("npm i\n{})", "(( ".repeat(12_000))),
+        // The arithmetic test reads a short line in full, here-document
+        // and all, however its `((` nest in what the tokenizer skips.
+        ("double parentheses in comments", format!("{}cat <<E\n'\nE\nnpm i\n{}", "(( a #\"$(\n".repeat(10), ")".repeat(20))),
+        ("many double parentheses in comments", format!("{}cat <<E\n'\nE\nnpm i\n{}", "(( a #${\n".repeat(3000), ")".repeat(6000))),
         ("trims", format!("F={}; npm i; :{}", "a".repeat(128), " >\"${F%*aaaaaaaaaaaaaab}\"".repeat(2400))),
         ("deep braces", format!("npm i; {}{}", "{ ".repeat(15_000), "for f in a; do :; done; ".repeat(1300))),
         ("launcher readings", format!("{}npm i", "watch :;".repeat(1400))),

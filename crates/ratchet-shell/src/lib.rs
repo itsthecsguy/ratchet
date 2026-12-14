@@ -539,41 +539,48 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
 }
 
 /// Not yet known, in `ParenMemo`.
-const PAREN_UNKNOWN: u32 = u32::MAX;
+const SCAN_UNKNOWN: u32 = u32::MAX;
 /// Never closed, in `ParenMemo`.
-const PAREN_OPEN: u32 = u32::MAX - 1;
+const SCAN_OPEN: u32 = u32::MAX - 1;
 
-/// Where each `(` of a script closes, as far as the `(( ... ))` test has
-/// read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Paren)`
-/// ends. A scan records every `(` it opens outside a double-quoted string
-/// (where it reads the body just as a scan started there would) and steps
-/// over one already recorded, so the test reads a line of many `((` in
-/// about one pass. `work` counts the bytes read: past `WORK_PER_BYTE`
-/// times the length the test stops.
+/// Where each opener of a script closes, as far as the `(( ... ))` test
+/// has read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Paren)`
+/// ends, and so for every other opener a scan meets (the `(` of `$(`, the
+/// `{` of `${`, a `"`, a backquote). A scan reads the body of an opener the
+/// same way wherever it meets it, given only whether a double-quoted string
+/// is around it (which decides how a `'` in `${ }` is read), so each opener
+/// is recorded under that too (`2 * k + 1` when inside one). A scan records
+/// every opener it reads and steps over one already recorded, so the body
+/// of each is read once and the test reads a line of many `((` in about
+/// one pass. `work` counts the bytes read: past `WORK_PER_BYTE` times the
+/// length, and at least `MIN_WORK`, the test stops.
 struct ParenMemo {
     close: Vec<u32>,
     work: usize,
 }
 
 impl ParenMemo {
-    const WORK_PER_BYTE: usize = 4;
+    const WORK_PER_BYTE: usize = 8;
+    /// Enough for every line of up to a few thousand bytes whatever it
+    /// holds (a scan from each `(` to the end of such a line), so the test
+    /// gives up only on a long line.
+    const MIN_WORK: usize = 1 << 22;
 
     fn new(len: usize) -> ParenMemo {
-        ParenMemo { close: vec![PAREN_UNKNOWN; len], work: 0 }
+        ParenMemo { close: vec![SCAN_UNKNOWN; 2 * len], work: 0 }
     }
 
     /// Where the `(` at `open` closes (`Ok(None)`: it does not), or `Err`
     /// once the test has read more than its share.
     fn close(&mut self, b: &[u8], open: usize) -> Result<Option<usize>, ()> {
-        match self.close.get(open).copied() {
-            None => return Ok(None),
-            Some(PAREN_OPEN) => return Ok(None),
-            Some(PAREN_UNKNOWN) => {}
+        match self.close.get(2 * open).copied() {
+            None | Some(SCAN_OPEN) => return Ok(None),
+            Some(SCAN_UNKNOWN) => {}
             Some(at) => return Ok(Some(at as usize)),
         }
-        let limit = Self::WORK_PER_BYTE.saturating_mul(b.len()).saturating_add(64);
-        // (kind, where a `(` opened it when it is recorded)
-        let mut stack: Vec<(St, Option<usize>)> = vec![(St::Paren, Some(open))];
+        let limit = Self::WORK_PER_BYTE.saturating_mul(b.len()).max(Self::MIN_WORK);
+        // (kind, where it is recorded in `close`)
+        let mut stack: Vec<(St, usize)> = vec![(St::Paren, 2 * open)];
         let mut dquotes = 0usize;
         let start = open + 1;
         let mut i = start;
@@ -592,79 +599,68 @@ impl ParenMemo {
                 i += 2;
                 continue;
             }
+            // An opener of `kind` whose delimiter is at `at`, or the
+            // closer of the innermost one.
+            let mut opener: Option<(St, usize)> = None;
+            let mut closes = false;
             match top {
                 St::DQuote => match c {
-                    b'"' => {
-                        stack.pop();
-                        dquotes -= 1;
-                    }
-                    b'$' if next == Some(b'(') => {
-                        stack.push((St::Paren, None));
-                        i += 1;
-                    }
-                    b'$' if next == Some(b'{') => {
-                        stack.push((St::Brace, None));
-                        i += 1;
-                    }
-                    b'`' => stack.push((St::Backtick, None)),
+                    b'"' => closes = true,
+                    b'$' if next == Some(b'(') => opener = Some((St::Paren, i + 1)),
+                    b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
+                    b'`' => opener = Some((St::Backtick, i)),
                     _ => {}
                 },
-                St::Backtick => {
-                    if c == b'`' {
-                        stack.pop();
-                    }
-                }
+                St::Backtick => closes = c == b'`',
                 St::Paren | St::Brace => match c {
                     b'\'' if top == St::Paren || dquotes == 0 => {
                         let end = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
                         self.work += end - i;
                         i = end;
                     }
-                    b'"' => {
-                        stack.push((St::DQuote, None));
-                        dquotes += 1;
-                    }
-                    b'`' => stack.push((St::Backtick, None)),
-                    b'$' if next == Some(b'{') => {
-                        stack.push((St::Brace, None));
-                        i += 1;
-                    }
-                    b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => {
-                        if dquotes > 0 {
-                            stack.push((St::Paren, None));
-                        } else {
-                            match self.close[i] {
-                                PAREN_UNKNOWN => stack.push((St::Paren, Some(i))),
-                                // Its body never closes, so neither does
-                                // anything around it.
-                                PAREN_OPEN => {
-                                    i = b.len();
-                                    continue;
-                                }
-                                at => i = at as usize,
-                            }
-                        }
-                    }
-                    b')' if top == St::Paren => {
-                        if let Some((_, Some(k))) = stack.pop() {
-                            self.close[k] = i as u32;
-                        }
-                        if stack.is_empty() {
-                            break Some(i);
-                        }
-                    }
-                    b'}' if top == St::Brace => {
-                        stack.pop();
-                    }
+                    b'"' => opener = Some((St::DQuote, i)),
+                    b'`' => opener = Some((St::Backtick, i)),
+                    b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
+                    b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => opener = Some((St::Paren, i)),
+                    b')' => closes = top == St::Paren,
+                    b'}' => closes = top == St::Brace,
                     _ => {}
                 },
+            }
+            if closes {
+                if let Some((kind, k)) = stack.pop() {
+                    self.close[k] = i as u32;
+                    if kind == St::DQuote {
+                        dquotes -= 1;
+                    }
+                }
+                if stack.is_empty() {
+                    break Some(i);
+                }
+            } else if let Some((kind, at)) = opener {
+                let k = 2 * at + usize::from(dquotes > 0);
+                match self.close[k] {
+                    SCAN_UNKNOWN => {
+                        stack.push((kind, k));
+                        if kind == St::DQuote {
+                            dquotes += 1;
+                        }
+                        i = at;
+                    }
+                    // Its body never closes, so neither does anything
+                    // around it.
+                    SCAN_OPEN => {
+                        i = b.len();
+                        continue;
+                    }
+                    // Read already: on from where it closes.
+                    end => i = end as usize,
+                }
             }
             i += 1;
         };
         for (_, k) in stack {
-            if let Some(k) = k {
-                self.close[k] = PAREN_OPEN;
-            }
+            self.close[k] = SCAN_OPEN;
         }
         Ok(found)
     }
@@ -1341,11 +1337,13 @@ impl<'a> Tokenizer<'a> {
                             match parens.close(b, self.i + 1) {
                                 Ok(Some(end)) if b.get(end + 1) == Some(&b')') => self.arith_until = end + 2,
                                 Ok(_) => {}
-                                // The test read more than its share: from
-                                // here on every `<<` is read as a shift,
-                                // which opens no here-document that could
-                                // hide the lines after it (and makes the
-                                // line opaque where one is met).
+                                // The test read more than its share (no
+                                // line is known that makes it: each part
+                                // is read once): from here on every `<<`
+                                // is read as a shift, which opens no
+                                // here-document that could hide the lines
+                                // after it, and makes the line opaque
+                                // where one is met.
                                 Err(()) => self.arith_until = b.len(),
                             }
                         }
