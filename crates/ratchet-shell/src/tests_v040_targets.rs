@@ -277,3 +277,38 @@ fn git_rm_cached_writes_no_file() {
     }
     assert_eq!(targets("git clean -f --cached .env"), [".env"]);
 }
+
+#[test]
+fn wget_spider_saves_nothing_unless_it_recurses() {
+    let none: [&str; 0] = [];
+    for line in [
+        "wget --spider https://x/.env",
+        "wget -q --spider https://x/.env",
+        "wget --spider -P migrations https://x/001.sql",
+        "wget --spider -nv https://x/a.tgz https://x/b.tgz",
+        "wget --spider --tries 3 https://x/.env",
+    ] {
+        assert_eq!(targets(line), none, "{line}");
+    }
+    assert_eq!(targets("wget https://x/.env"), [".env"]);
+    for line in [
+        "wget --spider -r https://x/.env",
+        "wget -r --spider https://x/.env",
+        "wget --spider -qr https://x/.env",
+        "wget --spider --recursive https://x/.env",
+        "wget --spider --recur https://x/.env",
+        "wget --spider -m https://x/.env",
+        "wget --spider --mirror https://x/.env",
+        "wget --spider -e recursive=on https://x/.env",
+        "wget --spider --no-spider https://x/.env",
+        "wget --spider --execute=recursive=on https://x/.env",
+        // An abbreviation of `--spider` is not taken for it.
+        "wget --spid https://x/.env",
+    ] {
+        assert_eq!(targets(line), [".env"], "{line}");
+    }
+    // A file named with `-O` is written either way.
+    assert_eq!(targets("wget --spider -O out.html https://x/.env"), ["out.html"]);
+    // curl has no such option.
+    assert_eq!(targets("curl --spider -O https://x/.env"), [".env"]);
+}

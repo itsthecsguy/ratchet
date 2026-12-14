@@ -3303,7 +3303,9 @@ fn url_file_name(url: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-/// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`.
+/// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`. `wget
+/// --spider` checks that a page is there and saves nothing, unless it
+/// recurses (`-r`, `-m`): then it saves the pages it follows links in.
 fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String>) {
     let curl = program == "curl";
     // Options that take a value, so that the value is not read as a URL.
@@ -3311,6 +3313,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
     let mut dir: Option<&str> = None;
     let mut named: Vec<&str> = Vec::new();
     let mut remote_names = !curl;
+    let (mut spider, mut recursive) = (false, false);
     let mut urls: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -3320,6 +3323,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
             match option {
                 "--output" | "--output-document" => named.push(value),
                 "--output-dir" | "--directory-prefix" => dir = Some(value),
+                _ if !curl && option.len() >= 4 && "--execute".starts_with(option) => recursive = true,
                 _ => {}
             }
             i += 1;
@@ -3328,6 +3332,13 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 "--output" | "--output-document" => named.extend(next),
                 "--output-dir" | "--directory-prefix" => dir = next,
                 "--remote-name" | "--remote-name-all" => remote_names = true,
+                "--spider" if !curl => spider = true,
+                "--no-spider" if !curl => spider = false,
+                // Also abbreviated; `--execute` runs a wgetrc command, which
+                // may turn recursion on.
+                _ if !curl && arg.len() >= 4 && ["--recursive", "--mirror", "--execute"].iter().any(|o| o.starts_with(arg)) => {
+                    recursive = true
+                }
                 _ => {}
             }
             let takes = matches!(
@@ -3362,7 +3373,10 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 } else if !curl && c == 'n' {
                     // `-nc`, `-nd`, `-nv`: one option of two letters.
                     break;
+                } else if !curl && matches!(c, 'r' | 'm') {
+                    recursive = true;
                 } else if val_short.contains(c) {
+                    recursive |= !curl && c == 'e';
                     took = attached.is_empty();
                     break;
                 }
@@ -3381,7 +3395,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
         for name in named {
             push_write_target(out, if curl { place(name) } else { name.to_owned() });
         }
-    } else if remote_names {
+    } else if remote_names && !(spider && !recursive) {
         for name in urls.iter().filter_map(|url| url_file_name(url)) {
             push_write_target(out, place(name));
         }
