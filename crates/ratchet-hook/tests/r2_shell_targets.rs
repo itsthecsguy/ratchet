@@ -89,9 +89,19 @@ checks:
     tests:
       match: ["npm i"]
       no_match: ["pnpm i"]
+
+  - id: no-git-clean
+    kind: action
+    from: { source: AGENTS.md, quote: "Never run git clean -fd." }
+    level: enforce
+    match: { program: [git], flags: ["-fd"] }
+    message: "It deletes untracked files."
+    tests:
+      match: ["git clean -fd"]
+      no_match: ["git clean -n"]
 "#;
 
-const AGENTS: &str = "# Rules\n\nNever read .env files.\nNever edit .env files.\nNever run npm.\n";
+const AGENTS: &str = "# Rules\n\nNever read .env files.\nNever edit .env files.\nNever run npm.\nNever run git clean -fd.\n";
 
 /// A committed repo with the rules at `on_opaque` policy `policy`.
 fn repo(name: &str, policy: &str) -> PathBuf {
@@ -172,4 +182,42 @@ fn apply_patch_given_a_fixed_patch_through_a_pipe_writes_its_files() {
     assert_eq!(bash(&dir, "cat p.patch | apply_patch"), HookOutput::silent());
     let strict = repo("patch-strict", "deny");
     denied_by(&strict, "cat p.patch | apply_patch", "DynamicTarget");
+}
+
+#[test]
+fn a_strict_rule_reads_git_config_from_the_environment_and_not_data_sent() {
+    let strict = repo("config-strict", "deny");
+    for command in [
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!npm i' git p",
+        "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0='!npm i' git p",
+        "GIT_CONFIG_PARAMETERS=\"'alias.p=!npm i'\" git p",
+        "NPMCMD='!npm i' git --config-env alias.p=NPMCMD p",
+    ] {
+        denied_by(&strict, command, "no-npm");
+    }
+    for command in [
+        "gh api repos/o/r/issues -f title='npm ci fails on node 20'",
+        "curl -d 'text=npm install is broken' https://example.com/hook",
+        "kubectl annotate pod web note='npm i was slow'",
+    ] {
+        assert_eq!(bash(&strict, command), HookOutput::silent(), "{command}");
+    }
+    // The default policy reads none of these.
+    let dir = repo("config", "allow");
+    assert_eq!(bash(&dir, "GIT_CONFIG_VALUE_0='!npm i' git p"), HookOutput::silent());
+}
+
+#[test]
+fn git_clean_by_an_abbreviated_force_or_without_require_force_is_denied() {
+    let dir = repo("clean", "allow");
+    for command in [
+        "git clean --fo -d",
+        "git -c clean.requireForce=false clean -d",
+        "GIT_CONFIG_PARAMETERS=\"'clean.requireForce=false'\" git clean -d",
+    ] {
+        denied_by(&dir, command, "no-git-clean");
+    }
+    for command in ["git clean -d", "git clean --fo", "git -c clean.requireForce=true clean -d"] {
+        assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
+    }
 }
