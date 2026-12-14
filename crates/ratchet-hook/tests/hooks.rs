@@ -1251,6 +1251,104 @@ fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
     assert_silent(&stuck(&lax, &state, "PreToolUse"), "PreToolUse with the default policy");
 }
 
+/// Bytes in every `sessions/*.fail` file under `state`: the fail-opens the
+/// breaker has counted.
+fn fail_bytes(state: &Path) -> u64 {
+    fn walk(dir: &Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, total);
+            } else if path.extension().is_some_and(|e| e == "fail") {
+                *total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    let mut total = 0;
+    walk(state, &mut total);
+    total
+}
+
+/// `rm -f` commands of 60 paths each, `<head>/0` to `<head>/<n-1>`, then
+/// `tail`.
+fn many_removals(head: &str, n: usize, tail: &str) -> String {
+    let names: Vec<String> = (0..n).map(|i| format!("{head}/{i}")).collect();
+    let mut line: Vec<String> = names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))).collect();
+    line.push(tail.to_owned());
+    line.join("; ")
+}
+
+#[cfg(unix)]
+#[test]
+fn paths_through_link_loops_are_judged_inside_the_deadline() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-loops", &ENFORCE);
+    let state = scratch("link-loops-state");
+    std::fs::create_dir_all(dir.join("loop")).unwrap();
+    symlink("b", dir.join("loop/a")).unwrap();
+    symlink("a", dir.join("loop/b")).unwrap();
+    symlink("z", dir.join("z")).unwrap();
+    for i in 0..40 {
+        symlink(format!("c{}", (i + 1) % 40), dir.join(format!("c{i}"))).unwrap();
+    }
+    symlink(".env", dir.join("alias")).unwrap();
+    let pre = |session: &str, id: &str, command: &str| {
+        let mut base = common(&dir, session, "PreToolUse");
+        base["tool_use_id"] = json!(id);
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    // A warm plan, so the calls below time path resolution only.
+    let (d, _) = decision(&run_entry(&["PreToolUse"], &pre("warm", "w0", "npm i"), &[], &state));
+    assert_eq!(d, "deny");
+    // 0.3.0 followed every one of these paths round its loop, 2,400 times
+    // a line: seconds, past a 1 s deadline, and the call was allowed.
+    let scale = [("RATCHET_DEADLINE_SCALE", "10")];
+    for (n, head) in ["loop/a", "z", "c0"].iter().enumerate() {
+        for tail in ["rm -f .env", "echo x > alias", "rm -f db/../.env"] {
+            let line = many_removals(head, 2400, tail);
+            let r = run_entry(&["PreToolUse"], &pre("loops", &format!("t{n}-{tail}"), &line), &scale, &state);
+            let (d, reason) = decision(&r);
+            assert_eq!(d, "deny", "{head}, {tail}: {reason}");
+            assert!(reason.contains("no-env-writes"), "{head}, {tail}: {reason}");
+        }
+    }
+    // A link to the protected file after many plain paths is still followed.
+    let line = many_removals("plain", 300, "rm -f alias");
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre("loops", "plain", &line), &scale, &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert_eq!(fail_bytes(&state), 0, "no call is counted as a fail-open");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-budget", &ENFORCE);
+    let state = scratch("link-budget-state");
+    // 4,500 links, each to a directory of its own: a path below one costs
+    // a lstat, a readlink and a lstat of the directory, more in all than
+    // one call may spend. The line stays under the lexer's 64 KiB.
+    for i in 0..4500 {
+        std::fs::create_dir_all(dir.join(format!("d/{i}"))).unwrap();
+        symlink(format!("d/{i}"), dir.join(format!("l{i}"))).unwrap();
+    }
+    let line = many_removals("", 0, "");
+    let names: Vec<String> = (0..4500).map(|i| format!("l{i}/a")).collect();
+    let mut line: Vec<String> = std::iter::once(line).filter(|l| !l.is_empty()).collect();
+    line.extend(names.chunks(60).map(|chunk| format!("rm -f {}", chunk.join(" "))));
+    let line = line.join("; ");
+    assert!(line.len() < 64 * 1024);
+    let payload = with(common(&dir, "budget", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": line } }));
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("more paths through symbolic links than one hook call resolves"), "{reason}");
+    // A short line through the same links is judged path by path.
+    let payload = with(common(&dir, "budget", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": "rm -f l1/a l2/b" } }));
+    assert_silent(&run_entry(&["PreToolUse"], &payload, &[], &state), "a short line");
+    assert_eq!(fail_bytes(&state), 0);
+}
+
 #[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);

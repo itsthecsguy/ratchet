@@ -90,14 +90,18 @@ pub(crate) fn shell_line_findings(
         }
         targets
     };
+    // One resolver for the line, with the hook's budget.
+    let resolver = paths::Resolver::new(root);
     findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| {
-        collect(paths::repo_relative_targets(root, cwd, raw))
+        collect(resolver.targets(cwd, raw))
     }));
     if plan.has_read_rules() {
-        let links = paths::LinkChecks::default();
         findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {
-            collect(links.targets(root, cwd, raw))
+            collect(resolver.read_targets(cwd, raw))
         }));
+    }
+    if resolver.gave_up() {
+        findings.extend(action::unresolved_paths_finding(plan, cmd_str));
     }
     findings.extend(action::evaluate_behind_unknown_scripts(
         plan,

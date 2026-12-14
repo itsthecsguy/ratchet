@@ -1530,6 +1530,31 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
     }
 }
 
+/// The finding for a shell line whose paths could not all be resolved
+/// through their symbolic links within one hook call's budget: past it,
+/// paths were judged as typed only, and one of them may be a link to a
+/// file a rule protects. It reads as an opaque command, at the highest
+/// level of the plan's `when: write` and `when: read` path rules (the rules
+/// that were asked), so the default policy denies it under an enforced
+/// rule. `None` when none of those rules is above shadow.
+pub fn unresolved_paths_finding(plan: &Plan, command: &str) -> Option<Finding> {
+    let level = plan
+        .rules_of(Kind::Action)
+        .filter(|rule| {
+            rule.action().is_some_and(|spec| {
+                (spec.matcher.is_path_write() && spec.matcher.content_pattern.is_none()) || spec.matcher.is_path_read()
+            })
+        })
+        .map(|rule| rule.level)
+        .max()
+        .filter(|level| *level > Level::Shadow)?;
+    Some(opaque_finding(
+        level,
+        command,
+        "it names more paths through symbolic links than one hook call resolves; split it into shorter commands",
+    ))
+}
+
 /// Programs that are given words and do not run them. A rule's program
 /// after one of these is a word, not a command: `which npm`, `ls
 /// node_modules/.bin/npm`, `grep npm package.json`.
