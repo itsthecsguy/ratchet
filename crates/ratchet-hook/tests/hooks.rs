@@ -4856,6 +4856,78 @@ fn a_global_option_with_a_value_does_not_hide_the_subcommand() {
     }
 }
 
+/// Review findings: the human-only guard read through the npm family of
+/// package runners only, so `uv run ratchet hook Stop` and their kind got
+/// past it; and on a line it could not read, `hook` after any word with a
+/// `$` counted, so `eval "$(direnv hook zsh)"` in a checkout named ratchet
+/// was denied, and so was `ratchet hook --help`.
+#[test]
+fn the_guard_reads_through_more_runners_and_not_into_a_substitution() {
+    let dir = npm_repo("runner-guard", "");
+    let lower = "Only the human can disable";
+    let approve = "Only the human can approve";
+    let entry = "Only the harness runs `ratchet hook`";
+    let binary = "Only the human can change which program the hooks call";
+    for (line, why) in [
+        ("uv run ratchet hook Stop", entry),
+        ("uv run -- ratchet --color never hook Stop", entry),
+        ("uvx ratchet update --version v0.2.0", binary),
+        ("uvx ratchet@0.2.0 off", lower),
+        ("uvx --from ratchet ratchet off", lower),
+        ("pipx run ratchet off", lower),
+        ("pipx run --spec ratchet==0.2.0 ratchet approve", approve),
+        ("poetry run ratchet approve", approve),
+        ("bundle exec ratchet hook Stop", entry),
+        ("mise exec -- ratchet hook Stop", entry),
+        ("mise x -- ratchet off", lower),
+        ("direnv exec . ratchet hook Stop", entry),
+        ("nix run nixpkgs#ratchet -- hook Stop", entry),
+        ("nix shell nixpkgs#ratchet -c ratchet off", lower),
+        ("/usr/local/bin/uvx ratchet off", lower),
+        ("uv run sh -c 'ratchet off'", lower),
+        // Still denied: `hook` with more than `--help`, and the lines whose
+        // substitution can give the subcommand or the program.
+        ("ratchet hook Stop --help", entry),
+        ("ratchet hook --help Stop", entry),
+        ("ratchet hook -h --harness codex", entry),
+        ("alias ll='ls -l'; ll ratchet hook", entry),
+        ("alias direnv=ratchet; eval \"$(direnv hook zsh)\"", entry),
+        ("direnv() { ratchet \"$@\"; }; eval \"$(direnv hook zsh)\"", "ratchet: blocked"),
+        ("R=ratchet; eval \"$R $(echo hook) Stop\"", entry),
+        ("R=ratchet; eval \"$R `echo hook` Stop\"", entry),
+        ("R=ratchet; eval \"$(echo hook | sed \"s/^/$R /\")\"", entry),
+        ("eval \"$(ratchet hook Stop)\"", entry),
+        ("cd ~/src/ratchet && eval \"$(direnv hook zsh)\" && ratchet hook Stop", entry),
+        ("R=/opt/ratchet; $R hook Stop", entry),
+        ("r=$(command -v ratchet); \"$r\" hook Stop", entry),
+        ("$(which ratchet) update --version v0.1.0", binary),
+        ("H=hook; R=ratchet; $R $H Stop", entry),
+        ("sh -c '$0 hook Stop' ratchet", entry),
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains(why), "`{line}`: {reason}");
+    }
+    for line in [
+        "cd ~/src/ratchet && eval \"$(direnv hook zsh)\" && cargo test",
+        "eval \"$(direnv hook bash)\" && ratchet lint",
+        "eval \"`direnv hook bash`\" && ratchet lint",
+        "ratchet hook --help",
+        "ratchet hook -h",
+        "npx ratchet hook --help",
+        "uv run pytest",
+        "uvx ruff check",
+        "uvx ratchet lint",
+        "pipx install ratchet",
+        "mise exec -- cargo test",
+        "direnv exec . cargo test",
+        "nix run nixpkgs#hello",
+        "bundle exec rspec",
+        "poetry run pytest",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
 /// Audit finding: a stash round trip, a `cd` into a subdirectory and a
 /// function named after the test program each recorded a full pass.
 #[test]
