@@ -183,3 +183,84 @@ fn ansi_c_strings_end_where_bash_ends_them() {
     assert!(lexed.opaque.contains(&Opaque::Unterminated));
     assert_eq!(programs("echo $'abc\\"), ["echo"]);
 }
+
+/// Lexes `line`, failing when that takes longer than a generous bound for
+/// a debug build (the cost these tests pin was seconds, or more).
+fn lex_in_time(line: &str) -> Lexed {
+    let started = std::time::Instant::now();
+    let lexed = lex(line);
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{} bytes took {took:?}", line.len());
+    lexed
+}
+
+/// A small deterministic generator for the equivalence tests.
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn the_arithmetic_test_finds_what_a_scan_from_each_parenthesis_finds() {
+    let alphabet = b"(((()))$${}\"'`\\ a";
+    let mut state = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..3000 {
+        let len = (next_random(&mut state) % 40) as usize;
+        let b: Vec<u8> = (0..len).map(|_| alphabet[(next_random(&mut state) % alphabet.len() as u64) as usize]).collect();
+        let opens: Vec<usize> = (0..b.len()).filter(|&k| b[k] == b'(').collect();
+        // In order, as the tokenizer asks, and from the end.
+        for order in [opens.clone(), opens.iter().rev().copied().collect()] {
+            let mut memo = ParenMemo::new(b.len());
+            for &k in &order {
+                let (end, ok) = scan_balanced(&b, k + 1, St::Paren);
+                let want = ok.then_some(end);
+                if let Ok(got) = memo.close(&b, k) {
+                    assert_eq!(got, want, "{:?} at {k}", String::from_utf8_lossy(&b));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn many_double_parentheses_are_read_in_linear_time() {
+    // Unbalanced: each `((` once scanned to the end of the line.
+    for n in [6000, 12000] {
+        let line = format!("npm i\n{})", "(( ".repeat(n));
+        let lexed = lex_in_time(&line);
+        assert_eq!(lexed.commands.first().map(|c| c.program.as_str()), Some("npm"));
+        assert!(lexed.opaque.contains(&Opaque::Unterminated), "{:?}", lexed.opaque);
+        let line = format!("ratchet off\n{})", "(( ".repeat(n));
+        assert_eq!(lex_in_time(&line).commands.first().map(|c| c.program.as_str()), Some("ratchet"));
+    }
+    // Balanced, where no `((` is arithmetic.
+    let line = format!("npm i; {}true{}", "(".repeat(8000), " )".repeat(8000));
+    let lexed = lex_in_time(&line);
+    assert_eq!(programs(&line), ["npm", "true"]);
+    assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
+    // Balanced arithmetic, nested deep, then a command.
+    let line = format!("(({}1{})) && npm i", "(".repeat(8000), ")".repeat(8000));
+    assert!(lex_in_time(&line).commands.iter().any(|c| c.program == "npm"));
+    // The test still tells arithmetic from nested subshells.
+    assert!(lex("(( x = 1 << 2 ))\nnpm i").opaque.contains(&Opaque::Syntax));
+    assert_eq!(programs("(( x (( y ))\n(cat) <<EOF\nnpm i\nEOF"), ["x", "y", "cat"]);
+}
+
+#[test]
+fn when_the_arithmetic_test_gives_up_no_here_document_is_opened() {
+    // The tokenizer reads `#` as a comment and the test does not, so each
+    // `((` the test reads after the first is inside a double-quoted
+    // string, one level deeper each line: nothing it read can be reused.
+    let mut line = String::new();
+    for _ in 0..3000 {
+        line.push_str("(( a #\"$(\n");
+    }
+    line.push_str("cat <<EOF\nnpm i\nEOF\n");
+    let lexed = lex_in_time(&line);
+    // Past its share it stops, and `<<` is read as a shift from there on:
+    // the lines after it are read as commands, and the line is opaque.
+    assert!(lexed.commands.iter().any(|c| c.program == "npm"));
+    assert!(lexed.opaque.contains(&Opaque::Syntax), "{:?}", lexed.opaque);
+}

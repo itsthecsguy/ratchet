@@ -516,6 +516,138 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
     (b.len(), false)
 }
 
+/// Not yet known, in `ParenMemo`.
+const PAREN_UNKNOWN: u32 = u32::MAX;
+/// Never closed, in `ParenMemo`.
+const PAREN_OPEN: u32 = u32::MAX - 1;
+
+/// Where each `(` of a script closes, as far as the `(( ... ))` test has
+/// read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Paren)`
+/// ends. A scan records every `(` it opens outside a double-quoted string
+/// (where it reads the body just as a scan started there would) and steps
+/// over one already recorded, so the test reads a line of many `((` in
+/// about one pass. `work` counts the bytes read: past `WORK_PER_BYTE`
+/// times the length the test stops.
+struct ParenMemo {
+    close: Vec<u32>,
+    work: usize,
+}
+
+impl ParenMemo {
+    const WORK_PER_BYTE: usize = 4;
+
+    fn new(len: usize) -> ParenMemo {
+        ParenMemo { close: vec![PAREN_UNKNOWN; len], work: 0 }
+    }
+
+    /// Where the `(` at `open` closes (`Ok(None)`: it does not), or `Err`
+    /// once the test has read more than its share.
+    fn close(&mut self, b: &[u8], open: usize) -> Result<Option<usize>, ()> {
+        match self.close.get(open).copied() {
+            None => return Ok(None),
+            Some(PAREN_OPEN) => return Ok(None),
+            Some(PAREN_UNKNOWN) => {}
+            Some(at) => return Ok(Some(at as usize)),
+        }
+        let limit = Self::WORK_PER_BYTE.saturating_mul(b.len()).saturating_add(64);
+        // (kind, where a `(` opened it when it is recorded)
+        let mut stack: Vec<(St, Option<usize>)> = vec![(St::Paren, Some(open))];
+        let mut dquotes = 0usize;
+        let start = open + 1;
+        let mut i = start;
+        let found = loop {
+            if i >= b.len() {
+                break None;
+            }
+            self.work += 1;
+            if self.work > limit {
+                return Err(());
+            }
+            let c = b[i];
+            let next = b.get(i + 1).copied();
+            let top = stack.last().map_or(St::Paren, |f| f.0);
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            match top {
+                St::DQuote => match c {
+                    b'"' => {
+                        stack.pop();
+                        dquotes -= 1;
+                    }
+                    b'$' if next == Some(b'(') => {
+                        stack.push((St::Paren, None));
+                        i += 1;
+                    }
+                    b'$' if next == Some(b'{') => {
+                        stack.push((St::Brace, None));
+                        i += 1;
+                    }
+                    b'`' => stack.push((St::Backtick, None)),
+                    _ => {}
+                },
+                St::Backtick => {
+                    if c == b'`' {
+                        stack.pop();
+                    }
+                }
+                St::Paren | St::Brace => match c {
+                    b'\'' if top == St::Paren || dquotes == 0 => {
+                        let end = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
+                        self.work += end - i;
+                        i = end;
+                    }
+                    b'"' => {
+                        stack.push((St::DQuote, None));
+                        dquotes += 1;
+                    }
+                    b'`' => stack.push((St::Backtick, None)),
+                    b'$' if next == Some(b'{') => {
+                        stack.push((St::Brace, None));
+                        i += 1;
+                    }
+                    b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => {
+                        if dquotes > 0 {
+                            stack.push((St::Paren, None));
+                        } else {
+                            match self.close[i] {
+                                PAREN_UNKNOWN => stack.push((St::Paren, Some(i))),
+                                // Its body never closes, so neither does
+                                // anything around it.
+                                PAREN_OPEN => {
+                                    i = b.len();
+                                    continue;
+                                }
+                                at => i = at as usize,
+                            }
+                        }
+                    }
+                    b')' if top == St::Paren => {
+                        if let Some((_, Some(k))) = stack.pop() {
+                            self.close[k] = i as u32;
+                        }
+                        if stack.is_empty() {
+                            break Some(i);
+                        }
+                    }
+                    b'}' if top == St::Brace => {
+                        stack.pop();
+                    }
+                    _ => {}
+                },
+            }
+            i += 1;
+        };
+        for (_, k) in stack {
+            if let Some(k) = k {
+                self.close[k] = PAREN_OPEN;
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// A here-document: its body, and the scripts of the command
 /// substitutions in it, which the shell runs when the delimiter is not
 /// quoted (`cat <<EOF` with `$(cmd)` in the body).
@@ -750,6 +882,8 @@ struct Tokenizer<'a> {
     /// The end of an arithmetic command `(( ... ))` being read, where
     /// `<<` shifts and opens no here-document.
     arith_until: usize,
+    /// For the `(( ... ))` test, made at the first `((`.
+    parens: Option<ParenMemo>,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
@@ -764,6 +898,7 @@ fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>
         w: None,
         redir: None,
         arith_until: 0,
+        parens: None,
         opaque,
     };
     t.run();
@@ -1174,9 +1309,17 @@ impl<'a> Tokenizer<'a> {
                         if next == Some(b'(') && self.i >= self.arith_until {
                             // `(( ... ))`, when the second parenthesis closes
                             // right before a `)`, is arithmetic (bash's test).
-                            let (end, ok) = scan_balanced(self.b, self.i + 2, St::Paren);
-                            if ok && self.b.get(end + 1) == Some(&b')') {
-                                self.arith_until = end + 2;
+                            let b = self.b;
+                            let parens = self.parens.get_or_insert_with(|| ParenMemo::new(b.len()));
+                            match parens.close(b, self.i + 1) {
+                                Ok(Some(end)) if b.get(end + 1) == Some(&b')') => self.arith_until = end + 2,
+                                Ok(_) => {}
+                                // The test read more than its share: from
+                                // here on every `<<` is read as a shift,
+                                // which opens no here-document that could
+                                // hide the lines after it (and makes the
+                                // line opaque where one is met).
+                                Err(()) => self.arith_until = b.len(),
                             }
                         }
                         self.redir = None;
