@@ -115,3 +115,15 @@ fn powershell_reads_a_switch_written_with_two_dashes() {
     assert!(!lex("pwsh -- x").is_opaque());
     assert_eq!(programs("pwsh --File 'npm i'"), ["pwsh"]);
 }
+
+#[test]
+fn the_names_util_linux_links_to_setarch_are_read_as_it() {
+    for line in ["x86_64 npm i", "i386 npm i", "uname26 npm i", "x86_64 -R npm i", "ppc64 --uname-2.6 -B npm i", "s390x npm i"] {
+        assert_eq!(programs(line).last().map(String::as_str), Some("npm"), "{line}");
+    }
+    assert_eq!(programs("x86_64 --list"), ["x86_64"]);
+    // Through `setarch` itself: the architecture is the link again.
+    assert!(programs("setarch -v x86_64 npm i").contains(&"npm".to_owned()));
+    // A strict rule still reads the words after them one by one.
+    assert!(!reads_through("x86_64") && !reads_through("uname26") && reads_through("linux64"));
+}

@@ -4025,6 +4025,12 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("exec", "a", &[], 0, false),
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
+    // The names util-linux links to `setarch` (`i386`, `x86_64`,
+    // `linux64`, `uname26`, `ppc64`, ...), which then takes no
+    // architecture: `x86_64 [options] command`. None of its options takes
+    // a value.
+    launcher("i386", "", &[], 0, false),
+    launcher("ia64", "", &[], 0, false),
     launcher("ionice", "cn", &["--class", "--classdata"], 0, false),
     launcher("linux32", "", &[], 0, false),
     launcher("linux64", "", &[], 0, false),
@@ -4035,6 +4041,9 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         false,
     ),
+    launcher("mips", "", &[], 0, false),
+    launcher("mips32", "", &[], 0, false),
+    launcher("mips64", "", &[], 0, false),
     launcher("nice", "n", &["--adjustment"], 0, false),
     // zsh's precommand modifiers.
     launcher("nocorrect", "", &[], 0, false),
@@ -4043,7 +4052,13 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("not", "", &[], 0, false),
     launcher("nsenter", "tSG", &["--target", "--setuid", "--setgid"], 0, false),
     launcher("or", "", &[], 0, false),
+    launcher("parisc", "", &[], 0, false),
+    launcher("parisc32", "", &[], 0, false),
+    launcher("parisc64", "", &[], 0, false),
     launcher("pkexec", "", &["--user"], 0, false),
+    launcher("ppc", "", &[], 0, false),
+    launcher("ppc32", "", &[], 0, false),
+    launcher("ppc64", "", &[], 0, false),
     launcher("prlimit", "op", &["--output", "--pid"], 0, false),
     launcher(
         "run0",
@@ -4074,6 +4089,8 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         false,
     ),
+    launcher("s390", "", &[], 0, false),
+    launcher("s390x", "", &[], 0, false),
     launcher(
         "setpriv",
         "",
@@ -4101,6 +4118,10 @@ const LAUNCHERS: &[Launcher] = &[
         false,
     ),
     launcher("setsid", "", &[], 0, false),
+    launcher("sparc", "", &[], 0, false),
+    launcher("sparc32", "", &[], 0, false),
+    launcher("sparc32bash", "", &[], 0, false),
+    launcher("sparc64", "", &[], 0, false),
     launcher("stdbuf", "ioe", &["--input", "--output", "--error"], 0, false),
     launcher(
         "strace",
@@ -4184,6 +4205,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("time", "fo", &["--format", "--output"], 0, false),
     launcher("timeout", "sk", &["--signal", "--kill-after"], 1, false),
     launcher("toybox", "", &[], 0, false),
+    launcher("uname26", "", &[], 0, false),
     launcher("unbuffer", "", &[], 0, false),
     launcher(
         "unshare",
@@ -4209,6 +4231,7 @@ const LAUNCHERS: &[Launcher] = &[
     // Read by `watch_command`.
     launcher("watch", "nqs", &["--interval", "--equexit", "--shotsdir"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
+    launcher("x86_64", "", &[], 0, false),
     launcher(
         "xargs",
         "IEnPLsda",
@@ -4327,7 +4350,33 @@ fn full_long_option<'w>(program: &str, word: &'w str) -> Cow<'w, str> {
 /// still reads the words after them one by one, as it does after a
 /// program the lexer does not follow, so that it misses nothing it found
 /// before.
-const NEW_LAUNCHERS: &[&str] = &["arch", "nocorrect", "noglob", "sem", "setarch", "sg"];
+const NEW_LAUNCHERS: &[&str] = &[
+    "arch",
+    "i386",
+    "ia64",
+    "mips",
+    "mips32",
+    "mips64",
+    "nocorrect",
+    "noglob",
+    "parisc",
+    "parisc32",
+    "parisc64",
+    "ppc",
+    "ppc32",
+    "ppc64",
+    "s390",
+    "s390x",
+    "sem",
+    "setarch",
+    "sg",
+    "sparc",
+    "sparc32",
+    "sparc32bash",
+    "sparc64",
+    "uname26",
+    "x86_64",
+];
 
 fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     if SHELLS.contains(&program) {
