@@ -1426,9 +1426,9 @@ impl<'a> Builder<'a> {
                 }
                 None
             };
-            for i in 0..self.sentences.len() {
+            for (i, t) in texts.iter().enumerate() {
                 if self.eligible(i) && !hits.contains(&i) {
-                    let t = &*texts[i];
+                    let t = &**t;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
                         if ja::is_japanese(t) {
                             if ja::is_non_instruction(t) || ja::conditional_governs(t, at) {
