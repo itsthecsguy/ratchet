@@ -217,3 +217,103 @@ fn a_command_after_an_array_element_assignment_is_read() {
     assert_eq!(programs("echo a[0]=x npm"), ["echo"]);
     assert_eq!(programs("a[0] npm"), ["a[0]"]);
 }
+
+fn find<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
+    cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
+}
+
+#[test]
+fn watch_runs_its_words_through_a_shell() {
+    assert!(has("watch -n 5 'npm run build'", "npm"));
+    assert!(has("watch 'npm i'", "npm"));
+    let cmds = parse("watch -n 5 \"npm run build && npm publish\"");
+    assert!(cmds.iter().any(|c| c.text == "npm publish"), "{cmds:?}");
+    assert!(has("sudo watch 'npm i'", "npm"));
+    // `-d` takes a value only when attached; `-q` and `-s` take one.
+    assert!(has("watch -d npm outdated", "npm"));
+    assert!(has("watch -dpermanent npm outdated", "npm"));
+    assert!(has("watch -q 1 npm i", "npm"));
+    assert!(has("watch --equexit 1 npm i", "npm"));
+    assert!(has("watch -s /tmp npm i", "npm"));
+    // With `-x` the words are a command as they are.
+    assert!(!has("watch -x 'npm i'", "npm"));
+    assert!(has("watch -x npm i", "npm"));
+    // The commands may not run, and 0.3.0's reading is kept.
+    assert!(find(&parse("watch 'npm i'"), "npm").conditional);
+    assert!(has("watch -d x npm i", "npm"));
+    assert!(has("watch -q npm i", "npm"));
+}
+
+#[test]
+fn launcher_options_that_take_a_value_are_skipped_with_it() {
+    assert!(has("env -a x npm i", "npm"));
+    assert!(has("env --argv0 x npm i", "npm"));
+    assert!(has("env -ia x npm i", "npm"));
+    assert!(has("echo a | xargs --process-slot-var X npm i", "npm"));
+    // The command that runs is not conditional; 0.3.0's reading of the
+    // same words is kept as one that may not run.
+    let cmds = parse("env -a x npm i");
+    assert!(!find(&cmds, "npm").conditional);
+    assert!(find(&cmds, "x").conditional);
+    assert!(has("env -a npm i", "npm"));
+    assert!(has("xargs --process-slot-var npm i", "npm"));
+    assert!(has("env -a x -S 'npm i'", "npm"));
+}
+
+#[test]
+fn more_launchers_of_the_listed_kind_are_read() {
+    assert!(has("setarch x86_64 npm i", "npm"));
+    assert!(has("setarch -R npm i", "npm"));
+    assert!(has("setarch x86_64 -R --uname-2.6 npm i", "npm"));
+    assert_eq!(programs("setarch --list"), ["setarch"]);
+    assert!(has("arch -x86_64 npm install", "npm"));
+    assert!(has("arch -arch arm64 -e A=1 -d B npm i", "npm"));
+    assert!(has("noglob npm i", "npm"));
+    assert!(has("nocorrect npm i", "npm"));
+    assert!(has("sem npm i", "npm"));
+    assert!(has("sem --id build -j 2 npm i", "npm"));
+    assert_eq!(programs("sem --wait"), ["sem"]);
+    assert!(has("sg docker -c 'npm i'", "npm"));
+    assert!(has("sg docker 'npm i'", "npm"));
+    assert!(has("sg - docker -c 'npm i'", "npm"));
+    // A strict rule still reads the words after them one by one.
+    for p in NEW_LAUNCHERS {
+        assert!(!reads_through(p), "{p}");
+    }
+    assert!(reads_through("env") && reads_through("watch") && reads_through("bash"));
+}
+
+fn place(line: &str, program: &str) -> (Vec<String>, bool) {
+    let cmds = parse(line);
+    let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
+    (c.dirs.clone(), c.dir_unknown)
+}
+
+fn known(dirs: &[&str]) -> (Vec<String>, bool) {
+    (dirs.iter().map(|d| (*d).to_owned()).collect(), false)
+}
+
+#[test]
+fn a_launcher_that_changes_directory_places_its_command_there_too() {
+    // Where it starts, as before, and the directory it names.
+    assert_eq!(place("env -C migrations touch 002.sql", "touch"), known(&["", "migrations"]));
+    assert_eq!(place("env -Cmigrations rm 001.sql", "rm"), known(&["", "migrations"]));
+    assert_eq!(place("env -iC migrations rm 001.sql", "rm"), known(&["", "migrations"]));
+    assert_eq!(place("env --chdir=migrations sed -i s/a/b/ 001.sql", "sed"), known(&["", "migrations"]));
+    assert_eq!(place("env --chdir migrations rm 001.sql", "rm"), known(&["", "migrations"]));
+    assert_eq!(place("sudo -D migrations touch 002.sql", "touch"), known(&["", "migrations"]));
+    assert_eq!(place("sudo --chdir=migrations touch 002.sql", "touch"), known(&["", "migrations"]));
+    assert_eq!(place("run0 --chdir=migrations touch 002.sql", "touch"), known(&["", "migrations"]));
+    assert_eq!(place("run0 -D migrations touch 002.sql", "touch"), known(&["", "migrations"]));
+    // Into a script it starts, through another launcher, after a `cd`.
+    assert_eq!(place("env -C migrations sh -c 'echo x > 001.sql'", "echo"), known(&["", "migrations"]));
+    assert_eq!(place("sudo -D migrations nice rm 001.sql", "rm"), known(&["", "migrations"]));
+    assert_eq!(place("cd db && env -C migrations rm 001.sql", "rm"), known(&["db", "db/migrations"]));
+    // The launcher itself runs where the line is.
+    assert_eq!(place("env -C migrations touch 002.sql", "env"), known(&[]));
+    // A directory the line does not spell out.
+    assert_eq!(place("env -C \"$D\" rm 001.sql", "rm"), (Vec::new(), true));
+    // `-u` takes a value that is not a directory.
+    assert_eq!(place("env -u C rm 001.sql", "rm"), known(&[]));
+    assert_eq!(place("doas -C conf rm 001.sql", "rm"), known(&[]));
+}

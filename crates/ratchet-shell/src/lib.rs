@@ -1635,8 +1635,12 @@ fn cd_operand(rest: &[Word]) -> Move {
         operand = Some(w);
     }
     let Some(w) = operand else { return Move::Unknown };
-    let text = w.text.as_str();
-    let plain = !w.dynamic
+    move_to(&w.text, w.dynamic)
+}
+
+/// Where a directory as written goes: there, when it is a plain path.
+fn move_to(text: &str, dynamic: bool) -> Move {
+    let plain = !dynamic
         && !text.is_empty()
         && text.len() <= MAX_PLACE_BYTES
         && !text.starts_with(['-', '+', '~'])
@@ -2426,12 +2430,16 @@ impl Frame {
                 ..SimpleCommand::default()
             });
         }
-        let mut queue: VecDeque<(WrappedRange, bool)> = VecDeque::new();
-        queue.push_back(((0, words.len(), merge_env(base_env, std::mem::take(&mut cur.env), opaque)), conditional));
+        // (start, end, environment, may not run, where a launcher started
+        // it when that is not where the line is)
+        let mut queue: VecDeque<Queued> = VecDeque::new();
+        queue.push_back((0, words.len(), merge_env(base_env, std::mem::take(&mut cur.env), opaque), conditional, None));
         let mut emitted = 0;
         let mut exported: Vec<(String, String)> = Vec::new();
         let mut unset_names: Vec<String> = Vec::new();
-        while let Some(((a, b, env), conditional)) = queue.pop_front() {
+        // Commands a launcher started in a directory of its own.
+        let mut moved: Vec<(usize, Vec<Place>)> = Vec::new();
+        while let Some((a, b, env, conditional, places)) = queue.pop_front() {
             if a >= b || b > words.len() {
                 continue;
             }
@@ -2500,6 +2508,14 @@ impl Frame {
                 write_trees,
                 ..SimpleCommand::default()
             });
+            if let Some(places) = &places {
+                moved.push((out.len() - 1, places.clone()));
+            }
+            // Where a script this command starts begins.
+            let script_dirs = match &places {
+                Some(places) => Some(Box::new(DirState::starting_at(places.clone()))),
+                None => nested_dirs.clone(),
+            };
             let cmd_env = &out[out.len() - 1].env;
             let rest = &words[a + 1..b];
             // These run their command zero or many times, or forever.
@@ -2516,9 +2532,10 @@ impl Frame {
             match unwrap {
                 Unwrap::None => {}
                 Unwrap::Wrapped(ranges) => {
-                    for (s, e, wrap_env) in ranges {
-                        let env = merge_env(carry.copy(cmd_env, opaque), wrap_env, opaque);
-                        queue.push_back(((a + 1 + s, a + 1 + e, env), inner_conditional));
+                    for r in ranges {
+                        let env = merge_env(carry.copy(cmd_env, opaque), r.env, opaque);
+                        let places = launched_places(&places, &nested_dirs, r.chdir.as_ref());
+                        queue.push_back((a + 1 + r.start, a + 1 + r.end, env, inner_conditional || r.maybe, places));
                     }
                 }
                 Unwrap::Script { script, pipefail } => {
@@ -2533,7 +2550,7 @@ impl Frame {
                         conditional: inner_conditional,
                         pipefail,
                         shell_env: carry.copy(cmd_env, opaque),
-                        dirs: nested_dirs.clone(),
+                        dirs: script_dirs.clone(),
                         same_shell: program == "eval",
                         loop_vars: loop_vars.clone(),
                     });
@@ -2541,9 +2558,10 @@ impl Frame {
                 }
                 Unwrap::Mixed { script, ranges } => {
                     // At most one of the two runs.
-                    for (s, e, wrap_env) in ranges {
-                        let env = merge_env(carry.copy(cmd_env, opaque), wrap_env, opaque);
-                        queue.push_back(((a + 1 + s, a + 1 + e, env), true));
+                    for r in ranges {
+                        let env = merge_env(carry.copy(cmd_env, opaque), r.env, opaque);
+                        let places = launched_places(&places, &nested_dirs, r.chdir.as_ref());
+                        queue.push_back((a + 1 + r.start, a + 1 + r.end, env, true, places));
                     }
                     nested.push(Nested {
                         script,
@@ -2552,7 +2570,7 @@ impl Frame {
                         conditional: true,
                         pipefail: false,
                         shell_env: carry.copy(cmd_env, opaque),
-                        dirs: nested_dirs.clone(),
+                        dirs: script_dirs.clone(),
                         same_shell: false,
                         loop_vars: loop_vars.clone(),
                     });
@@ -2570,7 +2588,7 @@ impl Frame {
                             conditional,
                             pipefail,
                             shell_env: carry.copy(cmd_env, opaque),
-                            dirs: nested_dirs.clone(),
+                            dirs: script_dirs.clone(),
                             same_shell: false,
                             loop_vars: loop_vars.clone(),
                         });
@@ -2613,6 +2631,11 @@ impl Frame {
                     c.dirs = dirs.clone();
                     c.dir_unknown = unknown;
                 }
+            }
+        }
+        for (at, places) in moved {
+            if let Some(c) = out.get_mut(at) {
+                (c.dirs, c.dir_unknown) = DirState::starting_at(places).places();
             }
         }
         // `a || exit 1` keeps a's failure; anything else after `||` hides it.
@@ -3430,19 +3453,61 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
 // Wrappers: shells, launchers, eval, find -exec
 // ---------------------------------------------------------------------------
 
-/// Start and end in a word list, plus the environment given to the command.
-type WrappedRange = (usize, usize, Vec<(String, String)>);
+/// A command of its own among a wrapper's arguments.
+struct Range {
+    start: usize,
+    end: usize,
+    /// The environment assignments the wrapper gives it.
+    env: Vec<(String, String)>,
+    /// The directory the wrapper starts it in (`env -C dir`, `sudo -D
+    /// dir`).
+    chdir: Option<Move>,
+    /// One of two readings of the words, kept so that nothing read before
+    /// is missed (`env -a npm i` runs `i` where `-a` takes a value, and
+    /// 0.3.0 read `npm i`): the command may not run.
+    maybe: bool,
+}
+
+impl Range {
+    fn new(start: usize, end: usize, env: Vec<(String, String)>) -> Range {
+        Range { start, end, env, chdir: None, maybe: false }
+    }
+}
+
+/// A command waiting in `Frame::finish`: start, end, environment, whether
+/// it may not run, and where a launcher started it when that is not where
+/// the line is.
+type Queued = (usize, usize, Vec<(String, String)>, bool, Option<Vec<Place>>);
+
+/// Where a command runs that a launcher starts: where the launcher runs
+/// (`places`, or the scope's `scope` when the line put it nowhere else),
+/// and, with `chdir`, in that directory too. The launcher's own directory
+/// stays among the places, as it was read before a launcher's directory
+/// was followed, so that nothing judged from there is missed.
+fn launched_places(places: &Option<Vec<Place>>, scope: &Option<Box<DirState>>, chdir: Option<&Move>) -> Option<Vec<Place>> {
+    let Some(to) = chdir else { return places.clone() };
+    let base = match (places, scope) {
+        (Some(places), _) => places.clone(),
+        (None, Some(scope)) => scope.at.clone(),
+        (None, None) => vec![Some(String::new())],
+    };
+    let mut at = base.clone();
+    for place in &base {
+        add_place(&mut at, to.from(place));
+    }
+    Some(at)
+}
 
 enum Unwrap {
     None,
     /// Ranges of the argument list that are commands of their own, each with
     /// the environment assignments the wrapper gives it.
-    Wrapped(Vec<WrappedRange>),
+    Wrapped(Vec<Range>),
     /// A script to lex one level deeper.
     Script { script: String, pipefail: bool },
     /// Both, where two programs of one name read the same words in two
     /// ways (`script` of util-linux and of BSD).
-    Mixed { script: String, ranges: Vec<WrappedRange> },
+    Mixed { script: String, ranges: Vec<Range> },
     /// A shell that reads its script from standard input.
     Stdin { pipefail: bool },
 }
@@ -3592,7 +3657,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("command", "", &[], 0, false),
     launcher("coproc", "", &[], 0, false),
     launcher("doas", "uC", &[], 0, false),
-    launcher("env", "uC", &["--unset", "--chdir"], 0, true),
+    launcher("env", "auC", &["--argv0", "--unset", "--chdir"], 0, true),
     launcher("exec", "a", &[], 0, false),
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
@@ -3607,6 +3672,9 @@ const LAUNCHERS: &[Launcher] = &[
         false,
     ),
     launcher("nice", "n", &["--adjustment"], 0, false),
+    // zsh's precommand modifiers.
+    launcher("nocorrect", "", &[], 0, false),
+    launcher("noglob", "", &[], 0, false),
     launcher("nohup", "", &[], 0, false),
     launcher("not", "", &[], 0, false),
     launcher("nsenter", "tSG", &["--target", "--setuid", "--setgid"], 0, false),
@@ -3774,8 +3842,33 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         false,
     ),
-    launcher("watch", "nd", &["--interval"], 0, false),
+    // Read by `watch_command`.
+    launcher("watch", "nqs", &["--interval", "--equexit", "--shotsdir"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
+    launcher(
+        "xargs",
+        "IEnPLsda",
+        &[
+            "--max-args",
+            "--max-procs",
+            "--max-lines",
+            "--max-chars",
+            "--delimiter",
+            "--arg-file",
+            "--eof",
+            "--process-slot-var",
+        ],
+        0,
+        false,
+    ),
+];
+
+/// The rows of `LAUNCHERS` as 0.3.0 had them, for the launchers whose
+/// options have been read differently since. Where this reading puts the
+/// command elsewhere, it is kept too, so that nothing 0.3.0 read is missed.
+const OLD_LAUNCHERS: &[Launcher] = &[
+    launcher("env", "uC", &["--unset", "--chdir"], 0, true),
+    launcher("watch", "nd", &["--interval"], 0, false),
     launcher(
         "xargs",
         "IEnPLsda",
@@ -3784,6 +3877,12 @@ const LAUNCHERS: &[Launcher] = &[
         false,
     ),
 ];
+
+/// Launchers read since 0.4.0. A rule with `on_opaque: ask` or `deny`
+/// still reads the words after them one by one, as it does after a
+/// program the lexer does not follow, so that it misses nothing it found
+/// before.
+const NEW_LAUNCHERS: &[&str] = &["arch", "nocorrect", "noglob", "sem", "setarch", "sg"];
 
 fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     if SHELLS.contains(&program) {
@@ -3820,7 +3919,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
                         end += 1;
                     }
                     if end > start {
-                        ranges.push((start, end, Vec::new()));
+                        ranges.push(Range::new(start, end, Vec::new()));
                     }
                     i = end;
                 }
@@ -3829,7 +3928,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             return if ranges.is_empty() { Unwrap::None } else { Unwrap::Wrapped(ranges) };
         }
         "trap" => return trap_script(args),
-        "parallel" => return parallel_script(args),
+        "parallel" => return parallel_reading(args, &[]),
         "su" | "runuser" => {
             const VAL_LONG: &[&str] = &["--user", "--group", "--supp-group", "--shell", "--whitelist-environment"];
             // `runuser -u user [--] command ...` starts the command itself,
@@ -3848,11 +3947,52 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             }
         }
         "script" => return script_command(args),
+        "watch" => return watch_command(args),
+        "setarch" => return setarch_command(args),
+        "arch" => return arch_command(args),
+        "sg" => return sg_script(args),
+        // GNU parallel's `--semaphore`. With no command it waits; it does
+        // not read one from standard input.
+        "sem" => {
+            return match parallel_reading(args, &["--id", "--semaphorename", "--semaphoretimeout", "--st"]) {
+                Unwrap::Stdin { .. } => Unwrap::None,
+                other => other,
+            }
+        }
         _ => {}
     }
     let Some(l) = LAUNCHERS.iter().find(|l| l.name == program || (l.name == "wsl" && program.eq_ignore_ascii_case("wsl"))) else {
         return Unwrap::None;
     };
+    let reading = launcher_reading(program, l, args);
+    // Where 0.3.0 read this launcher's options with another table and put
+    // the command elsewhere, that reading is kept as one that may not run.
+    let old = OLD_LAUNCHERS
+        .iter()
+        .find(|o| o.name == program)
+        .and_then(|o| launcher_reading(program, o, args).ok())
+        .filter(|o| reading.as_ref().map_or(true, |r| r.start != o.start))
+        .map(|o| Range { maybe: true, ..o });
+    match (reading, old) {
+        (Ok(r), Some(o)) => Unwrap::Wrapped(vec![r, o]),
+        (Ok(r), None) => Unwrap::Wrapped(vec![r]),
+        (Err(Unwrap::None), Some(o)) => Unwrap::Wrapped(vec![o]),
+        (Err(Unwrap::Script { script, .. }), Some(o)) => Unwrap::Mixed { script, ranges: vec![o] },
+        (Err(other), _) => other,
+    }
+}
+
+/// Where the command of launcher `l` starts among `args`, with the
+/// assignments and the directory its options give it; or, as `Err`, what
+/// the launcher does instead (`env -S '...'`, `command -v`, nothing).
+fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range, Unwrap> {
+    // The option that starts the command in a directory.
+    let chdir_short = match program {
+        "env" => Some('C'),
+        "sudo" | "run0" => Some('D'),
+        _ => None,
+    };
+    let mut chdir: Option<Move> = None;
     let mut env = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -3871,11 +4011,18 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         }
         if let Some(long) = t.strip_prefix("--") {
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
-                return env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]);
+                return Err(env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
             }
             if matches!(program, "taskset" | "chrt" | "prlimit") && (t == "--pid" || t.starts_with("--pid=")) {
                 // These act on a running process; nothing is started.
-                return Unwrap::None;
+                return Err(Unwrap::None);
+            }
+            if chdir_short.is_some() {
+                if let Some(dir) = long.strip_prefix("chdir=") {
+                    chdir = Some(move_to(dir, w.dynamic));
+                } else if t == "--chdir" {
+                    chdir = args.get(i + 1).map(|d| move_to(&d.text, d.dynamic));
+                }
             }
             i += if !t.contains('=') && l.val_long.contains(&t) { 2 } else { 1 };
             continue;
@@ -3889,24 +4036,31 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             let cluster = &t[1..];
             if program == "command" && cluster.contains(['v', 'V']) {
                 // `command -v npm` looks a program up; it does not run it.
-                return Unwrap::None;
+                return Err(Unwrap::None);
             }
             if matches!(program, "taskset" | "chrt" | "prlimit") && cluster.contains('p') {
-                return Unwrap::None;
+                return Err(Unwrap::None);
             }
             if program == "env" {
                 if let Some(p) = cluster.find('S') {
-                    return env_split_string(&cluster[p + 1..], &args[i + 1..]);
+                    return Err(env_split_string(&cluster[p + 1..], &args[i + 1..]));
                 }
             }
             // A value-taking option at the end of the cluster consumes the
             // next word; anywhere else the rest of the word is its value.
-            let takes = cluster.chars().position(|c| l.val_short.contains(c));
-            let last = cluster.chars().count().saturating_sub(1);
+            let takes = cluster.char_indices().find(|(_, c)| l.val_short.contains(*c));
+            let at_end = takes.is_some_and(|(p, c)| p + c.len_utf8() == cluster.len());
+            if let Some((p, c)) = takes.filter(|(_, c)| Some(*c) == chdir_short) {
+                chdir = if at_end {
+                    args.get(i + 1).map(|d| move_to(&d.text, d.dynamic))
+                } else {
+                    Some(move_to(&cluster[p + c.len_utf8()..], w.dynamic))
+                };
+            }
             // `ltrace -d` is a flag in one ltrace and takes a depth in
             // another: a number after it is the depth.
             let depth = program == "ltrace" && cluster.ends_with('d') && args.get(i + 1).is_some_and(is_number);
-            i += if takes == Some(last) || depth { 2 } else { 1 };
+            i += if at_end || depth { 2 } else { 1 };
             continue;
         }
         break;
@@ -3922,10 +4076,10 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     }
     if program == "flock" && args.get(i).is_some_and(|w| matches!(w.text.as_str(), "-c" | "--command")) {
         // `flock file -c 'script'`: one string, run through the shell.
-        return match args.get(i + 1) {
+        return Err(match args.get(i + 1) {
             Some(w) => Unwrap::Script { script: w.text.clone(), pipefail: false },
             None => Unwrap::None,
-        };
+        });
     }
     if program == "coproc" {
         // `coproc [NAME] { list; }`: the first command of the group follows
@@ -3938,9 +4092,136 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         }
     }
     if i < args.len() {
-        Unwrap::Wrapped(vec![(i, args.len(), env)])
+        Ok(Range { start: i, end: args.len(), env, chdir, maybe: false })
+    } else {
+        Err(Unwrap::None)
+    }
+}
+
+/// procps `watch [options] command`: the words of the command are joined
+/// and run with `sh -c`, or run as they are with `-x`. The reading of
+/// 0.3.0, which took them as a command after other options, is kept as
+/// one that may not run.
+fn watch_command(args: &[Word]) -> Unwrap {
+    let mut exec = false;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            match long {
+                "exec" => exec = true,
+                // `--differences[=permanent]` takes a value only after `=`.
+                "interval" | "equexit" | "shotsdir" => i += 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let mut step = 1;
+            let cluster = &t[1..];
+            for (p, c) in cluster.char_indices() {
+                match c {
+                    'x' => exec = true,
+                    // `-d[permanent]`: the rest of the word is its value.
+                    'd' => break,
+                    'n' | 'q' | 's' => {
+                        if p + 1 == cluster.len() {
+                            step = 2;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            i += step;
+            continue;
+        }
+        break;
+    }
+    let old = OLD_LAUNCHERS
+        .iter()
+        .find(|o| o.name == "watch")
+        .and_then(|o| launcher_reading("watch", o, args).ok())
+        .map(|o| Range { maybe: true, ..o });
+    if exec {
+        let mut ranges = Vec::new();
+        if i < args.len() {
+            ranges.push(Range::new(i, args.len(), Vec::new()));
+        }
+        ranges.extend(old.filter(|o| o.start != i));
+        return if ranges.is_empty() { Unwrap::None } else { Unwrap::Wrapped(ranges) };
+    }
+    let words: Vec<&str> = args.get(i..).unwrap_or_default().iter().map(|w| w.text.as_str()).collect();
+    match (words.is_empty(), old) {
+        (false, Some(o)) => Unwrap::Mixed { script: words.join(" "), ranges: vec![o] },
+        (false, None) => Unwrap::Script { script: words.join(" "), pipefail: false },
+        (true, Some(o)) => Unwrap::Wrapped(vec![o]),
+        (true, None) => Unwrap::None,
+    }
+}
+
+/// util-linux `setarch [arch] [options] [command [argument ...]]`: the
+/// first word is the architecture unless it is an option.
+fn setarch_command(args: &[Word]) -> Unwrap {
+    let mut i = usize::from(args.first().is_some_and(|w| !w.text.starts_with('-')));
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(t, "--list" | "-h" | "--help" | "-V" | "--version") {
+            return Unwrap::None;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < args.len() {
+        Unwrap::Wrapped(vec![Range::new(i, args.len(), Vec::new())])
     } else {
         Unwrap::None
+    }
+}
+
+/// macOS `arch [-x86_64 | -arm64 | -arch name ...] [-c] [-d name] [-e
+/// name=value] command`.
+fn arch_command(args: &[Word]) -> Unwrap {
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        if t.len() < 2 || !t.starts_with('-') {
+            break;
+        }
+        i += if matches!(t, "-arch" | "-d" | "-e") { 2 } else { 1 };
+    }
+    if i < args.len() {
+        Unwrap::Wrapped(vec![Range::new(i, args.len(), Vec::new())])
+    } else {
+        Unwrap::None
+    }
+}
+
+/// shadow `sg [-] [group [-c] command]`: the command is run with `sh -c`.
+fn sg_script(args: &[Word]) -> Unwrap {
+    let mut i = usize::from(args.first().is_some_and(|w| w.text == "-"));
+    // The group.
+    i += 1;
+    if args.get(i).is_some_and(|w| w.text == "-c") {
+        i += 1;
+    }
+    let words: Vec<&str> = args.get(i..).unwrap_or_default().iter().map(|w| w.text.as_str()).collect();
+    if words.is_empty() {
+        Unwrap::None
+    } else {
+        Unwrap::Script { script: words.join(" "), pipefail: false }
     }
 }
 
@@ -3974,7 +4255,7 @@ fn element_assignment_command(rest: &[Word]) -> Unwrap {
         i += 1;
     }
     if i < rest.len() {
-        Unwrap::Wrapped(vec![(i, rest.len(), env)])
+        Unwrap::Wrapped(vec![Range::new(i, rest.len(), env)])
     } else {
         Unwrap::None
     }
@@ -3991,9 +4272,11 @@ pub fn is_launcher(program: &str) -> bool {
 /// Whether the lexer reads the command `program` starts: a launcher, a
 /// shell, or one of the programs it follows in a way of its own. The
 /// command inside is in `Lexed::commands` (or the line is marked opaque),
-/// so the words after `program` need no second reading.
+/// so the words after `program` need no second reading. The launchers of
+/// `NEW_LAUNCHERS` are read and still get it, as they did before they
+/// were read.
 pub fn reads_through(program: &str) -> bool {
-    is_launcher(program)
+    (is_launcher(program) && !NEW_LAUNCHERS.contains(&program))
         || SHELLS.contains(&program)
         || other_shell(program).is_some()
         || matches!(program, "eval" | "find" | "parallel" | "runuser" | "script" | "su" | "trap")
@@ -4017,7 +4300,7 @@ fn script_command(args: &[Word]) -> Unwrap {
     let script = command_option(own, VAL_SHORT, VAL_LONG, &["--command"]);
     let mut ranges = Vec::new();
     match dashes {
-        Some(d) if d + 1 < args.len() => ranges.push((d + 1, args.len(), Vec::new())),
+        Some(d) if d + 1 < args.len() => ranges.push(Range::new(d + 1, args.len(), Vec::new())),
         Some(_) => {}
         None => {
             // BSD: the options, the file, then the command and all that
@@ -4041,7 +4324,7 @@ fn script_command(args: &[Word]) -> Unwrap {
             // A command does not start with a dash: `script out.log -c
             // 'cmd'` is the first program's.
             if args.get(i + 1).is_some_and(|w| !w.text.starts_with('-')) {
-                ranges.push((i + 1, args.len(), Vec::new()));
+                ranges.push(Range::new(i + 1, args.len(), Vec::new()));
             }
         }
     }
@@ -4126,7 +4409,7 @@ fn trap_script(args: &[Word]) -> Unwrap {
 /// GNU `parallel [options] command ... ::: arguments`: the command words are
 /// joined and run through a shell. With no command, the lines of standard
 /// input are the commands.
-fn parallel_script(args: &[Word]) -> Unwrap {
+fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
     const VAL_SHORT: &str = "aCdEIJjLnNPsS";
     const VAL_LONG: &[&str] = &[
         "--arg-file",
@@ -4196,7 +4479,7 @@ fn parallel_script(args: &[Word]) -> Unwrap {
             if matches!(t, "--help" | "--version" | "--citation") {
                 return Unwrap::None;
             }
-            i += if VAL_LONG.contains(&t) { 2 } else { 1 };
+            i += if VAL_LONG.contains(&t) || more_val_long.contains(&t) { 2 } else { 1 };
             continue;
         }
         if t.len() > 1 && t.starts_with('-') {
