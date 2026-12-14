@@ -2439,6 +2439,8 @@ const MAX_READ_TARGETS: usize = 32_768;
 /// a script or a filter is not a file, and neither is the value of a flag
 /// unless that flag names a file to read (`grep -f patterns.txt`). For `cp`,
 /// `scp` and `rsync` the destination is left out; for `dd` only `if=` counts.
+/// Then `SimpleCommand::bound_reads`: the files those arguments name
+/// through the line's variables.
 pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     let program = cmd.program.as_str();
     let mut out: Vec<String> = cmd.input_files.clone();
@@ -2500,6 +2502,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
                 push(p);
             }
         }
+        for p in &cmd.bound_reads {
+            push(p);
+        }
         return out;
     }
     if !SHELL_READERS.contains(&program) {
@@ -2510,6 +2515,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
             if let Some(path) = arg.strip_prefix("if=") {
                 push(path);
             }
+        }
+        for p in &cmd.bound_reads {
+            push(p);
         }
         return out;
     }
@@ -2596,6 +2604,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     }
     for f in files.into_iter().chain(plain) {
         push(f);
+    }
+    for p in &cmd.bound_reads {
+        push(p);
     }
     out
 }

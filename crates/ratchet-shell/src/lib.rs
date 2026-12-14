@@ -190,6 +190,7 @@ pub fn lex(command_line: &str) -> Lexed {
         dedup_paths(&mut cmd.write_targets);
         dedup_paths(&mut cmd.write_trees);
         dedup_paths(&mut cmd.input_files);
+        dedup_paths(&mut cmd.bound_reads);
     }
     note_new_links(&out, &mut opaque);
     Lexed { commands: out, opaque }
@@ -2727,7 +2728,7 @@ impl Frame {
                 }
             }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
-            out.push(SimpleCommand {
+            let mut cmd = SimpleCommand {
                 program: program.clone(),
                 program_raw: w0.text.clone(),
                 args,
@@ -2739,10 +2740,17 @@ impl Frame {
                 operator_after: None,
                 conditional,
                 write_targets,
-                input_files,
                 write_trees,
                 ..SimpleCommand::default()
-            });
+            };
+            // `cat "$f"` in `for f in a b`: the files `$f` names too (the
+            // `< "$f"` redirects have theirs already).
+            if let Some(ctx) = self.ctxs.last() {
+                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+                cmd.bound_reads = bound_reads(&cmd, &vars, &mut carry.substitutions, opaque);
+            }
+            cmd.input_files = input_files;
+            out.push(cmd);
             if let Some(places) = &places {
                 moved.push((out.len() - 1, places.clone()));
             }
@@ -3062,6 +3070,31 @@ fn is_ignored_write_target(target: &str) -> bool {
         || target == "-"
         || target.starts_with('&')
         || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty")
+}
+
+/// The files the file arguments of `cmd` (as `shell_read_targets` takes
+/// them) name through the variables the line binds, for
+/// `SimpleCommand::bound_reads`: as `bound_paths` puts them in, so a
+/// variable whose values the line does not spell out makes the line
+/// opaque. Nothing is done for a line that binds no variable, or a command
+/// with no `$` in its arguments; otherwise O(arguments) and the paths put
+/// in, within `SUBSTITUTION_BUDGET`.
+fn bound_reads(cmd: &SimpleCommand, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    let mut found = Vec::new();
+    if vars.is_empty() || !cmd.args.iter().any(|a| a.contains('$')) {
+        return found;
+    }
+    for raw in ratchet_core::action::shell_read_targets(cmd) {
+        if !raw.contains('$') {
+            continue;
+        }
+        for path in bound_paths(&raw, vars, left, opaque) {
+            if !is_ignored_input_file(&path) {
+                push_path(&mut found, path);
+            }
+        }
+    }
+    found
 }
 
 fn is_ignored_input_file(source: &str) -> bool {

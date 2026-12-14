@@ -196,3 +196,54 @@ fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
     assert!(lex("F='$F/x'; rm \"$F\"").opaque.contains(&Opaque::TooDeep));
     assert!(writes("F=a; F=$F/b; rm \"$F\"", "rm", "a/b"));
 }
+
+fn reads(line: &str, program: &str) -> Vec<String> {
+    let cmds = parse(line);
+    let cmd = cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("{line}: no {program} in {cmds:?}"));
+    ratchet_core::action::shell_read_targets(cmd)
+}
+
+#[test]
+fn a_file_a_command_reads_through_a_variable_the_line_sets_is_its_value() {
+    for (line, program) in [
+        ("F=.env; cat \"$F\"", "cat"),
+        ("F=.env; cat $F", "cat"),
+        ("F=.env; grep KEY \"$F\"", "grep"),
+        ("F=.env; head -1 \"$F\"", "head"),
+        ("F=.env; source \"$F\"", "source"),
+        ("F=.env; cp \"$F\" /tmp/x", "cp"),
+        ("F=.env; dd if=\"$F\" of=/tmp/x", "dd"),
+        ("F=.env; Get-Content \"$F\"", "Get-Content"),
+        ("for f in .env .env.local; do cat \"$f\"; done", "cat"),
+        ("for f in .env; do grep -n KEY \"$f\"; done", "grep"),
+        ("for f in .env; do\n  cat \"$f\"\ndone", "cat"),
+        ("D=.; cat \"$D/.env\"", "cat"),
+        ("F=.env; sudo cat \"$F\"", "cat"),
+        ("F=.env; sh -c 'cat \"$F\"'", "cat"),
+    ] {
+        let r = reads(line, program);
+        assert!(r.iter().any(|p| p == ".env" || p == "./.env"), "{line}: {r:?}");
+        assert!(!lex(line).is_opaque(), "{line}");
+    }
+    // The argument as typed is kept.
+    assert_eq!(reads("F=src/a.ts; cat \"$F\"", "cat"), ["$F", "src/a.ts"]);
+    // A pattern, a script or a flag's value is not a file, through a
+    // variable either.
+    assert_eq!(reads("P=.env; grep \"$P\" README.md", "grep"), ["README.md"]);
+    assert_eq!(reads("P=.env; echo \"$P\"", "echo"), Vec::<String>::new());
+    assert!(!lex("P=$(cat x); grep \"$P\" README.md").is_opaque());
+    // A variable that holds a command's output makes the line opaque.
+    for line in [
+        "F=$(echo .env); cat \"$F\"",
+        "f=$(ls); cat \"$f\"",
+        "for f in $(ls -a); do cat \"$f\"; done",
+        "git ls-files | while read -r f; do grep KEY \"$f\"; done",
+    ] {
+        assert!(dynamic(line), "{line}: {:?}", lex(line));
+    }
+    // Not when it names no file, or holds a new temporary path.
+    assert!(!dynamic("for f in $(ls); do echo \"$f\"; done"));
+    assert!(!dynamic("f=$(mktemp); cat \"$f\""));
+    // `/dev/null` through a variable reads nothing.
+    assert_eq!(reads("F=/dev/null; cat \"$F\"", "cat"), ["$F"]);
+}
