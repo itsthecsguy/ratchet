@@ -1696,6 +1696,40 @@ struct Ctx {
     dirs: Option<Box<DirState>>,
     /// The loop variables in scope (`for f in a b`).
     loop_vars: LoopVars,
+    /// The text the latest simple command writes into the pipe after it,
+    /// when that text is fixed (`echo 'x' | sh`), with its member number.
+    piped_text: Option<(u32, String)>,
+}
+
+/// What a simple command writes to its standard output, for the few forms
+/// where that text is fixed and known exactly: `echo` with words that hold
+/// no option, backslash or anything the shell expands, `printf` with one
+/// such format whose only escape is `\n`, and `cat` reading only a
+/// here-document or here-string. Anything else gives `None`.
+fn fixed_output(cur: &Cur) -> Option<String> {
+    let (first, rest) = cur.words.split_first()?;
+    if !first.plain() {
+        return None;
+    }
+    let fixed = |w: &Word, text: &str| {
+        !w.dynamic && !text.starts_with('-') && !text.bytes().any(|b| matches!(b, b'\\' | b'*' | b'?' | b'[' | b'{' | b'~'))
+    };
+    match first.text.as_str() {
+        "echo" if cur.redirects == 0 && !rest.is_empty() && rest.iter().all(|w| fixed(w, &w.text)) => {
+            let mut text = rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            text.push('\n');
+            Some(text)
+        }
+        "printf" if cur.redirects == 0 => match rest {
+            [format] => {
+                let text = format.text.replace("\\n", "\n");
+                (fixed(format, &text) && !text.contains('%')).then_some(text)
+            }
+            _ => None,
+        },
+        "cat" if cur.redirects == 1 && rest.is_empty() => cur.stdin_script.clone(),
+        _ => None,
+    }
 }
 
 /// `exit`, `exit 1`, `return 2`: leaves with a failure status.
@@ -1727,6 +1761,7 @@ impl Ctx {
             or_mark: None,
             dirs: None,
             loop_vars: Vec::new(),
+            piped_text: None,
         }
     }
 
@@ -1833,6 +1868,8 @@ struct Cur {
     input_files: Vec<String>,
     /// Here-document body or here-string text.
     stdin_script: Option<String>,
+    /// Redirections of any kind seen for it (`>&2` included).
+    redirects: u32,
 }
 
 impl Cur {
@@ -2147,12 +2184,14 @@ impl Frame {
                     self.after_group = true;
                 }
                 Tok::Redirect(w) => {
+                    self.cur.redirects += 1;
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
                     }
                 }
                 Tok::InputRedirect(w) => {
+                    self.cur.redirects += 1;
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
@@ -2160,6 +2199,7 @@ impl Frame {
                     self.note_input_file(out, w.text, carry, opaque);
                 }
                 Tok::OutputRedirect(w) => {
+                    self.cur.redirects += 1;
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
@@ -2167,6 +2207,7 @@ impl Frame {
                     self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::ReadWriteRedirect(w) => {
+                    self.cur.redirects += 1;
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
@@ -2175,11 +2216,13 @@ impl Frame {
                     self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::HereString(w) => {
+                    self.cur.redirects += 1;
                     self.begin(out);
                     self.cur.subs.extend(w.subs);
                     self.cur.stdin_script = Some(w.text);
                 }
                 Tok::Heredoc(idx) => {
+                    self.cur.redirects += 1;
                     self.begin(out);
                     if let Some(doc) = self.heredocs.get_mut(idx) {
                         self.cur.subs.append(&mut doc.subs);
@@ -2363,6 +2406,13 @@ impl Frame {
             _ => None,
         };
         let ctx = self.top();
+        // A fixed text the member before this one wrote into the pipe, and
+        // the one this command writes for the next.
+        let member = ctx.members;
+        let mut fed = ctx.piped_text.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
+        if matches!(next_op, Some(Operator::Pipe)) {
+            ctx.piped_text = fixed_output(&cur).map(|text| (member, text));
+        }
         let depth = ctx.depth;
         let inner_depth = depth.saturating_add(1);
         let later_member = ctx.members > 1;
@@ -2596,6 +2646,22 @@ impl Frame {
                     }
                     None if later_member => {
                         opaque.insert(Opaque::StdinScript);
+                        // `echo 'npm i' | sh`: the text is read as well,
+                        // as commands that may run. The line stays opaque.
+                        if let Some(script) = fed.take().filter(|_| other_shell(&program).is_none()) {
+                            nested.push(Nested {
+                                script,
+                                depth: inner_depth,
+                                force_masked: false,
+                                conditional: true,
+                                pipefail,
+                                shell_env: carry.copy(cmd_env, opaque),
+                                dirs: script_dirs.clone(),
+                                same_shell: false,
+                                loop_vars: loop_vars.clone(),
+                            });
+                            self.extend_last = true;
+                        }
                     }
                     None => {}
                 },

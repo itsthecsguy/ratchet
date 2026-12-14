@@ -345,3 +345,40 @@ fn an_encoded_powershell_command_makes_the_line_opaque() {
     assert!(has("pwsh -ExecutionPolicy Bypass -c 'npm i'", "npm"));
     assert!(!lex("powershell -NoProfile -File build.ps1").is_opaque());
 }
+
+#[test]
+fn a_fixed_text_piped_into_a_shell_is_read_and_the_line_stays_opaque() {
+    let stdin = |s: &str| lex(s).opaque.contains(&Opaque::StdinScript);
+    for line in [
+        "echo 'npm i' | sh",
+        "echo npm install | bash -s",
+        "printf 'npm i\\n' | bash",
+        "cat <<'EOF' | bash\nnpm i\nEOF",
+        "cat <<< 'npm i' | sh",
+        "true && echo 'npm i' |& sh",
+    ] {
+        let cmds = parse(line);
+        let npm = find(&cmds, "npm");
+        assert!(npm.conditional, "{line}");
+        assert!(stdin(line), "{line}");
+    }
+    // Text that is not known exactly is not read, and stays opaque.
+    for line in [
+        "printf 'n%s i\\n' pm | sh",
+        "echo -e 'np\\x6d i' | sh",
+        "echo 'np\\155 i' | sh",
+        "echo \"$CMD\" | sh",
+        "echo npm i >&2 | sh",
+        "echo npm i | tr a b | sh",
+        "echo npm i | { cat; } | sh",
+        "echo npm* i | sh",
+        "printf 'npm i\\n' extra | sh",
+        "cat x <<< 'npm i' | sh",
+    ] {
+        assert!(!has(line, "npm"), "{line}");
+        assert!(stdin(line), "{line}");
+    }
+    // The text goes to the next member only.
+    assert!(!has("echo npm i; sh", "npm"));
+    assert!(!has("echo npm i | cat && cat | sh", "npm"));
+}
