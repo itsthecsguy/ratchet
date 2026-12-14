@@ -136,6 +136,59 @@ fn sample_source(language: Language) -> &'static str {
     }
 }
 
+/// The words of a test command without the wrappers that run the same tool:
+/// `uv run pytest -x` is `pytest -x`, `npm run test` is `npm test`,
+/// `./vendor/bin/phpunit` is `phpunit`.
+fn runner_words(command: &str) -> Vec<&str> {
+    let mut words: Vec<&str> = command.split_whitespace().collect();
+    loop {
+        let wrapper = match words.as_slice() {
+            ["uv" | "poetry" | "pdm" | "hatch", "run", ..] | ["python" | "python3", "-m", ..] | ["bundle", "exec", ..] => 2,
+            ["npx" | "bunx", ..] => 1,
+            _ => break,
+        };
+        words.drain(..wrapper);
+    }
+    if let ["npm" | "pnpm" | "yarn" | "bun", "run", ..] = words.as_slice() {
+        words.remove(1);
+    }
+    if let Some(first) = words.first_mut() {
+        let word: &str = *first;
+        *first = word.trim_start_matches("./").trim_start_matches("vendor/bin/");
+    }
+    words
+}
+
+/// A test runner in backticks that is not `cmd` (compared on its first two
+/// words, so `go test ./internal/...` is `go test ./...`), when the sentence
+/// does not also name `cmd`.
+fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
+    static CODE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\n]+)`"));
+    static RUNNER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"^(?:(?:uv|poetry|pdm|hatch)\s+run\s+|python3?\s+-m\s+|bundle\s+exec\s+|npx\s+|bunx\s+|pnpm\s+(?:exec\s+)?|yarn\s+)?(?:\./)?(?:vendor/bin/)?(?:pytest|phpunit|pest|jest|vitest|rspec|mocha|ava|tox|nox)\b|^(?:\./)?(?:npm|pnpm|yarn|bun|deno|cargo|go|mix|dotnet|gradlew|gradle|mvnw|mvn|composer|make|swift|flutter|dart)\s+(?:run\s+)?(?:test|tests|nextest|spec)\b",
+        )
+    });
+    if text.contains(cmd) {
+        return None;
+    }
+    let want = runner_words(cmd);
+    let n = want.len().min(2);
+    let mut named = None;
+    for caps in CODE.captures_iter(text.as_bytes()) {
+        let Ok(span) = std::str::from_utf8(&caps[1]) else { continue };
+        let span = span.trim();
+        let words = runner_words(span);
+        if n > 0 && words.len() >= n && words[..n] == want[..n] {
+            return None;
+        }
+        if named.is_none() && RUNNER.is_match(span.as_bytes()) {
+            named = Some(span.to_string());
+        }
+    }
+    named
+}
+
 // Japanese guidance puts the object first and the negation in the verb
 // ending (「ロックファイルは編集しない」), so a template's English
 // "negation, verb, target" reads "target, verb, prohibitive ending" here.
@@ -1254,11 +1307,26 @@ impl<'a> Builder<'a> {
             }
             hits.sort_unstable();
         }
-        let Some(&first) = hits.first() else { return };
+        if hits.is_empty() {
+            return;
+        }
         let Some(cmd) = self.tc.test_command.clone() else {
             self.defer(&hits, "no test command detected (package.json, Cargo.toml, pyproject.toml, Makefile)");
             return;
         };
+        // 「Run tests from the plugin root: `phpunit`.」 is about another runner:
+        // requiring `cmd` would block an agent that did what it says.
+        let mut kept = Vec::with_capacity(hits.len());
+        for i in hits {
+            match other_test_runner(&self.sentences[i].text, &cmd) {
+                Some(named) => {
+                    self.defer(&[i], &format!("the sentence names `{named}`; the detected test command is `{cmd}`"))
+                }
+                None => kept.push(i),
+            }
+        }
+        let hits = kept;
+        let Some(&first) = hits.first() else { return };
         // Prefer the sentence that names the command itself.
         let chosen = hits.iter().copied().find(|&i| self.sentences[i].text.contains(cmd.as_str())).unwrap_or(first);
         self.cover(&hits);

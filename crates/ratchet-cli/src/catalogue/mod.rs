@@ -2336,6 +2336,45 @@ mod tests {
     /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
     /// when the sentence bans them, and are allowed when the guidance says
     /// to use them instead.
+    /// A sentence that says to run another test runner is not a rule that
+    /// requires the detected command: the agent that runs `phpunit`, as told,
+    /// is not blocked until it runs `npm test`.
+    #[test]
+    fn a_test_sentence_that_names_another_runner_does_not_require_the_detected_command() {
+        let npm = Toolchain { package_manager: Some("npm".into()), lockfile: Some("package-lock.json".into()), test_command: Some("npm test".into()), ..pnpm() };
+        let propose_for = |text: &str, tc: &Toolchain| propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{text}\n")), tc);
+        for text in [
+            "Run tests from the plugin root: `phpunit`.",
+            "Always run the tests with `./vendor/bin/phpunit` before finishing.",
+            "- `npm run test:schema` -- Run schema validation tests only",
+            "Run the tests with `pytest` before you finish.",
+        ] {
+            let p = propose_for(text, &npm);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?}", p.proposals);
+            // (The package-manager template reads the npm entry first and
+            // gives its own reason.)
+            assert!(
+                text.contains("npm")
+                    || p.left_as_prose.iter().any(|l| l.reason.ends_with("the detected test command is `npm test`")),
+                "{text}: {:?}",
+                p.left_as_prose
+            );
+        }
+        // The detected command, a spelling of it, or no command at all still
+        // gives the rule.
+        let uv = Toolchain { test_command: Some("uv run pytest".into()), language: Language::Python, ..npm.clone() };
+        for (text, tc) in [
+            ("Run the tests before you finish.", &npm),
+            ("Always run `npm run test` before finishing.", &npm),
+            ("Run `npm test` before finishing; the PHP tests run with `phpunit`.", &npm),
+            ("Run the tests with `pytest -x` before you finish.", &uv),
+            ("Run tests with `./gradlew test` before finishing.", &Toolchain { test_command: Some("gradlew test".into()), ..npm.clone() }),
+        ] {
+            let p = propose_for(text, tc);
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?} {:?}", p.proposals, p.left_as_prose);
+        }
+    }
+
     #[test]
     fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
         let rust = Toolchain { language: Language::Rust, ..pnpm() };
