@@ -15,9 +15,10 @@ fn ansi_c_quoting_decodes_unicode_and_control_escapes() {
     assert_eq!(parse("echo $'\\u00e9'")[0].args, ["é"]);
     assert_eq!(parse("echo $'a\\bb\\fc\\vd'")[0].args, ["a\u{8}b\u{c}c\u{b}d"]);
     assert_eq!(parse("echo $'\\ca'")[0].args, ["\u{1}"]);
-    // No digits, or no such character: as written.
+    // No digits: as written. A surrogate is encoded as bash encodes it,
+    // which is not UTF-8.
     assert_eq!(parse("echo $'\\uzz'")[0].args, ["\\uzz"]);
-    assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\\UD800x"]);
+    assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\u{fffd}\u{fffd}\u{fffd}x"]);
 }
 
 fn has(s: &str, program: &str) -> bool {
@@ -173,18 +174,25 @@ fn a_write_target_held_in_a_variable_the_line_cannot_spell_out_is_opaque() {
     assert!(lex("F='$F/x'; rm \"$F\"").opaque.contains(&Opaque::TooDeep));
 }
 
+fn trim(value: &str, op: &str) -> Option<String> {
+    match apply_op(value, op, usize::MAX) {
+        Applied::Value(trimmed, _) => Some(trimmed),
+        _ => None,
+    }
+}
+
 #[test]
 fn trimming_a_value_works_out_shortest_and_longest_matches() {
-    assert_eq!(apply_op("a/b.tar.gz", "%.*").as_deref(), Some("a/b.tar"));
-    assert_eq!(apply_op("a/b.tar.gz", "%%.*").as_deref(), Some("a/b"));
-    assert_eq!(apply_op("a/b/c", "#*/").as_deref(), Some("b/c"));
-    assert_eq!(apply_op("a/b/c", "##*/").as_deref(), Some("c"));
-    assert_eq!(apply_op("a/b/c", "%/*").as_deref(), Some("a/b"));
-    assert_eq!(apply_op("abc", "%x").as_deref(), Some("abc"));
-    assert_eq!(apply_op("é.ts", "%?ts").as_deref(), Some("é"));
-    assert_eq!(apply_op("abc", "/a/b"), None);
-    assert_eq!(apply_op("abc", ":-x"), None);
-    assert_eq!(apply_op("abc", "%[a]"), None);
+    assert_eq!(trim("a/b.tar.gz", "%.*"), Some(String::from("a/b.tar")));
+    assert_eq!(trim("a/b.tar.gz", "%%.*"), Some(String::from("a/b")));
+    assert_eq!(trim("a/b/c", "#*/"), Some(String::from("b/c")));
+    assert_eq!(trim("a/b/c", "##*/"), Some(String::from("c")));
+    assert_eq!(trim("a/b/c", "%/*"), Some(String::from("a/b")));
+    assert_eq!(trim("abc", "%x"), Some(String::from("abc")));
+    assert_eq!(trim("é.ts", "%?ts"), Some(String::from("é")));
+    assert_eq!(trim("abc", "/a/b"), None);
+    assert_eq!(trim("abc", ":-x"), None);
+    assert_eq!(trim("abc", "%[a]"), None);
 }
 
 #[test]
