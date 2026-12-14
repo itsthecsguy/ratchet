@@ -3139,11 +3139,61 @@ fn in_git_dir(dir: &str, path: &str) -> String {
     }
 }
 
+/// False for `git restore --staged <paths>` (also `-S`), which changes the
+/// index and leaves the files alone; true with `--worktree` (`-W`) as well,
+/// or with neither, where the files are written. The last of
+/// `--[no-]staged` and `--[no-]worktree` counts. Where the words could be
+/// read either way the answer is true: `--staged` counts only in full, and
+/// any abbreviation of `--worktree` or `--no-staged` counts.
+fn restore_writes_files(args: &[String]) -> bool {
+    let (mut staged, mut worktree) = (false, None);
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg.starts_with("--") {
+            match arg {
+                "--staged" => staged = true,
+                "--no-worktree" => worktree = Some(false),
+                _ if arg.starts_with("--no-s") => staged = false,
+                _ if arg.len() >= 3 && "--worktree".starts_with(arg) => worktree = Some(true),
+                _ => {}
+            }
+            // An option that takes a value, also abbreviated (`--sou HEAD`).
+            let valued = ["--source", "--pathspec-from-file", "--conflict", "--unified", "--inter-hunk-context"];
+            if !arg.contains('=') && arg.len() >= 4 && valued.iter().any(|v| v.starts_with(arg)) {
+                i += 1;
+            }
+        } else if arg.len() > 1 && arg.starts_with('-') {
+            let cluster = &arg[1..];
+            for (at, c) in cluster.char_indices() {
+                match c {
+                    'S' => staged = true,
+                    'W' => worktree = Some(true),
+                    // `-s <tree>`, `-U <n>`: the rest of the word, or the next.
+                    's' | 'U' => {
+                        if at + 1 == cluster.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    worktree.unwrap_or(!staged)
+}
+
 /// What `git rm`, `git mv`, `git checkout`, `git restore` and `git clean`
 /// name. A pathspec that is not one path (`.`, `:/`, a glob) is not
 /// followed, and neither is what a command rewrites without naming it
 /// (`git checkout <branch>`, `git reset --hard`, `git stash`, `git apply`),
-/// nor the one operand of `git checkout <name>`.
+/// nor the one operand of `git checkout <name>`. `git restore --staged`
+/// changes the index only and names no file it writes.
 fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
     let Some((sub, rest, dir)) = git_subcommand(args) else { return };
     let one_path = |p: &str| !p.is_empty() && !matches!(p, "." | "./" | "..") && !p.starts_with(':') && !p.contains(['*', '?', '[']);
@@ -3182,6 +3232,9 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
             }
         }
         "restore" => {
+            if !restore_writes_files(rest) {
+                return;
+            }
             let (before, after) = split("s", &["--source", "--pathspec-from-file", "--conflict", "--unified", "--inter-hunk-context"]);
             for p in before.into_iter().chain(after).filter(|p| one_path(p)) {
                 push_write_tree(out, trees, in_git_dir(&dir, p));

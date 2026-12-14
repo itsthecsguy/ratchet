@@ -216,3 +216,47 @@ fn find_that_removes_from_where_it_runs_writes_that_directory() {
     assert_eq!(trees("find . -type f"), none);
     assert_eq!(trees("find"), none);
 }
+
+#[test]
+fn git_restore_staged_without_worktree_writes_no_file() {
+    let none: [&str; 0] = [];
+    for line in [
+        "git restore --staged .env",
+        "git restore -S .env",
+        "git restore --staged migrations/001.sql src/a.ts",
+        "git restore -qS .env",
+        "git restore --staged --source HEAD~1 .env",
+        "git restore -s HEAD -S .env",
+        "git restore --staged --no-worktree .env",
+        "git restore --worktree --staged --no-worktree .env",
+        "git -C db restore --staged migrations/001.sql",
+        "git restore --staged -- .env",
+    ] {
+        assert_eq!(targets(line), none, "{line}");
+    }
+    // The files are written with `--worktree` too, with neither, or when
+    // `--staged` is taken back.
+    for line in [
+        "git restore .env",
+        "git restore -SW .env",
+        "git restore -WS .env",
+        "git restore --staged --worktree .env",
+        "git restore -S -W .env",
+        "git restore --staged --work .env",
+        "git restore --staged --no-staged .env",
+        "git restore --staged --no-sta .env",
+        "git restore -W .env",
+        "git restore --source HEAD .env",
+        // A value is not an option: `-sS` restores from a tree named `S`.
+        "git restore -sS .env",
+        "git restore -s -S .env",
+        "git restore --source -S .env",
+        "git restore --sou -S .env",
+        // An abbreviation of `--staged` is not taken for it.
+        "git restore --stag .env",
+    ] {
+        assert_eq!(targets(line), [".env"], "{line}");
+    }
+    // `git rm --cached` is unchanged here.
+    assert_eq!(targets("git rm -r --cached db/migrations"), ["db/migrations"]);
+}

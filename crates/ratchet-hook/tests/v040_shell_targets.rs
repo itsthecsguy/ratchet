@@ -194,3 +194,19 @@ fn find_that_removes_from_a_directory_the_line_moved_to_is_denied() {
         assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
     }
 }
+
+#[test]
+fn unstaging_a_protected_file_is_not_a_write_to_it() {
+    let dir = repo("restore");
+    for command in ["git restore --staged migrations/001.sql", "git restore -S .env"] {
+        assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
+    }
+    for (command, rule) in [
+        ("git restore -SW migrations/001.sql", "no-migration-edits"),
+        ("git restore --staged --worktree .env", "no-env-writes"),
+        ("git restore migrations/001.sql", "no-migration-edits"),
+    ] {
+        let reason = deny_reason(&bash(&dir, command), command);
+        assert!(reason.contains(rule), "{command}: {reason}");
+    }
+}
