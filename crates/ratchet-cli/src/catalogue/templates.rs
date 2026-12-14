@@ -2228,11 +2228,17 @@ impl<'a> Builder<'a> {
         static RUN_SUBJECT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^\W*(?:(?:the|all|any|our|each|every|these|those|this|that|its|their|your)\s+)?([\w`./-]+(?:\s+[\w`./-]+){0,3}?)\s+(?:must|should|shall|needs?\s+to|ha(?:ve|s)\s+to|(?:are|is)\s+to)\b")
         });
+        // The last word of a subject that names the agent, its harness or
+        // a person it may act for: the ban stays whole ("Claude Code must
+        // never run ...", "Subagents must ...", "Users must ...").
         const AGENT_SUBJECTS: &[&str] = &[
-            "you", "we", "i", "one", "agent", "agents", "assistant", "assistants", "ai", "claude", "codex", "gemini", "copilot",
-            "cursor", "llm", "llms", "model", "models", "bot", "bots", "contributor", "contributors", "developer", "developers",
-            "dev", "devs", "engineer", "engineers", "maintainer", "maintainers", "people", "everyone", "everybody", "everything",
-            "anyone", "anybody", "nobody",
+            "you", "we", "i", "one", "agent", "agents", "subagent", "subagents", "sub-agent", "sub-agents", "assistant",
+            "assistants", "ai", "claude", "code", "codex", "gemini", "cli", "copilot", "cursor", "windsurf", "opencode", "amp",
+            "antigravity", "agy", "kiro", "aider", "cline", "roo", "goose", "devin", "junie", "harness", "harnesses", "tool",
+            "tools", "llm", "llms", "model", "models", "bot", "bots", "contributor", "contributors", "developer", "developers",
+            "dev", "devs", "engineer", "engineers", "maintainer", "maintainers", "user", "users", "human", "humans", "person",
+            "member", "members", "teammate", "teammates", "team", "staff", "operator", "operators", "people", "everyone",
+            "everybody", "everything", "anyone", "anybody", "nobody",
         ];
         // 「テストが通るまで `git commit` は実行しない」「リリース前に」
         // 「CI 以外で」「本番の場合は」.

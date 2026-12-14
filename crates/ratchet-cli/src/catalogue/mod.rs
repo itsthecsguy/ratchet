@@ -2526,6 +2526,7 @@ mod tests {
             ("Never run `git clean -fdx` to reset files in the main worktree.", "no-git-clean-fdx"),
             ("To test a clean tree, never run `git stash` in the main repository.", "no-git-stash"),
             ("Release scripts must build first, never `make deploy`.", "no-make-deploy"),
+            ("CI must never run `make deploy`.", "no-make-deploy"),
         ];
         for (line, id) in capped {
             let sentences = ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n"));
@@ -2546,6 +2547,17 @@ mod tests {
             ("Contributors must use the release workflow, never `make deploy`.", "no-make-deploy"),
             ("We must keep history linear; never run `git merge --no-ff`.", "no-git-merge-no-ff"),
             ("Never run `make deploy`; deploys go together with the release.", "no-make-deploy"),
+            ("Subagents must never run `make deploy`.", "no-make-deploy"),
+            ("Sub-agents must never run `make deploy`.", "no-make-deploy"),
+            ("Claude Code must never run `make deploy`.", "no-make-deploy"),
+            ("Codex CLI must never run `make deploy`.", "no-make-deploy"),
+            ("Windsurf must never run `make deploy`.", "no-make-deploy"),
+            ("OpenCode must never run `make deploy`.", "no-make-deploy"),
+            ("Agentic tools must never run `make deploy`.", "no-make-deploy"),
+            ("AI agents must never run `make deploy`.", "no-make-deploy"),
+            ("All agents must never run `make deploy`.", "no-make-deploy"),
+            ("Users must never run `make deploy`.", "no-make-deploy"),
+            ("Team members must never run `make deploy`.", "no-make-deploy"),
         ] {
             let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n")), &tc);
             let rule = p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{line}: {:?} / {:?}", p.proposals, p.left_as_prose));
