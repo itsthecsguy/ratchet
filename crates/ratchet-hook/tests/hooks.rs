@@ -1349,7 +1349,8 @@ fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
     assert_eq!(fail_bytes(&state), 0);
 }
 
-#[cfg(unix)]
+// Linux only: the link targets are longer than macOS lets a path be.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_path_through_more_links_than_a_call_resolves_is_denied() {
     use std::os::unix::fs::symlink;

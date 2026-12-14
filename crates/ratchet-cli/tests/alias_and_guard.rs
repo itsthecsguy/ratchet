@@ -628,6 +628,8 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }
 
+// Linux only: the link targets are longer than macOS lets a path be.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_path_through_more_links_than_a_hook_call_resolves_is_denied_by_the_hook_and_try() {
     let repo = Repo::new("link-budget", READ_AND_WRITE);

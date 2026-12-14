@@ -906,7 +906,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(unix)]
+    // Linux only: elsewhere an entry that exists is also canonicalized, for
+    // its case on disk, at a cost of one unit per component.
+    #[cfg(target_os = "linux")]
     #[test]
     fn paths_under_a_directory_already_walked_cost_one_call_each() {
         let dir = crate::testutil::temp_dir("paths-memo");
