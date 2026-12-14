@@ -11,7 +11,7 @@ use crate::pattern::{self, Pattern};
 use crate::render;
 use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
-    READ_TOOLS, WRITE_TOOLS,
+    READ_TOOLS, SEARCH_TOOLS, WRITE_TOOLS,
 };
 
 /// A tool gets one handler per pattern up to this many, then a single
@@ -60,7 +60,7 @@ pub const WRAPPER_PROGRAMS: &[&str] = &[
 const VALUE_OPTIONS: &[(&str, &[&str])] = &[
     ("cargo", &["--color", "--config", "-C", "-Z"]),
     ("docker", &["--config", "--context", "--host", "--log-level", "-H", "-c", "-l"]),
-    ("git", &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
+    ("git", &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
     ("kubectl", &["--cluster", "--context", "--kubeconfig", "--namespace", "--user", "-n", "-s"]),
     ("npm", &["--prefix", "--registry", "--userconfig", "--workspace", "-w"]),
     ("pnpm", &["--dir", "--filter", "-C", "-F"]),
@@ -139,6 +139,7 @@ const GIT_GLOBAL_BOOL_FLAGS: &[&str] = &[
 const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-C",
     "-c",
+    "--attr-source",
     "--git-dir",
     "--work-tree",
     "--namespace",
@@ -237,6 +238,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "mFCct",
             attached: "uS",
             long: &[
+                "--attr-source",
                 "--author",
                 "--cleanup",
                 "--config-env",
@@ -261,6 +263,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "Cco",
             attached: "",
             long: &[
+                "--attr-source",
                 "--config-env",
                 "--exec",
                 "--exec-path",
@@ -277,7 +280,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
         ("git", _) => ValueOptions {
             required: "Cc",
             attached: "",
-            long: &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
         },
         _ => NO_VALUE_OPTIONS,
     }
@@ -333,21 +336,108 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
 /// - for `rm`, combined short flags (e.g. `-rf`) also match split short flags
 ///   (`-r -f`) and GNU long equivalents (`--recursive`, `--force`);
+/// - for a subcommand in `SWITCHES` (`git clean`, `git rm`), a flag made of
+///   its switches (`-fd`) also matches each of them in any order, apart and
+///   in other clusters (`-df`, `-f -d`, `-fdx`), and by its long name
+///   (`--force -d`);
 /// - the word after an option that takes a value is that value, not a flag
 ///   (`git commit -m -n`, `git commit --message -n`);
 /// - anything else must be equal.
 ///
-/// Which options take a value is known for `git commit` and `git push`;
-/// other commands are read as plain clusters.
+/// Which options take a value is known for `git commit` and `git push`
+/// (and, for the switches, `git clean` and `git rm`); other commands are
+/// read as plain clusters.
 fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
     if cmd.program == "rm" {
         return rm_flag_present(flag, cmd);
     }
-    flag_present_raw(flag, cmd)
+    flag_present_raw(flag, cmd) || switches_present(flag, cmd)
+}
+
+/// A subcommand whose short options are switches that may be written
+/// together or apart: `git clean -fdx` is `git clean -f -d -x`. Taken from
+/// the subcommand's own `-h`.
+struct Switches {
+    program: &'static str,
+    subcommand: &'static str,
+    /// The letters that are switches. A letter of an option that takes a
+    /// value is not here.
+    letters: &'static str,
+    /// The long name of a switch.
+    long: &'static [(char, &'static str)],
+    /// The options that take a value, so that a value is not read as
+    /// switches (`git clean -fed` excludes `d`).
+    values: ValueOptions,
+}
+
+/// Subcommands that read `-fd` as `-f -d`. A rule flag is split into its
+/// letters only for these, so `go test -race` stays one flag.
+const SWITCHES: &[Switches] = &[
+    Switches {
+        program: "git",
+        subcommand: "clean",
+        letters: "dfinqxX",
+        long: &[('f', "--force"), ('i', "--interactive"), ('n', "--dry-run"), ('q', "--quiet")],
+        values: ValueOptions {
+            required: "Cce",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exclude", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+        },
+    },
+    Switches {
+        program: "git",
+        subcommand: "rm",
+        letters: "fnqr",
+        long: &[('f', "--force"), ('n', "--dry-run"), ('q', "--quiet")],
+        values: ValueOptions {
+            required: "Cc",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--pathspec-from-file", "--super-prefix", "--work-tree"],
+        },
+    },
+];
+
+/// True when `flag` names switches of the command's subcommand (`-fd`,
+/// `-f`, `--force` for `git clean`) and each one is present in some
+/// spelling. False for any other flag or subcommand.
+fn switches_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    if !SWITCHES.iter().any(|s| s.program == cmd.program) {
+        return false;
+    }
+    let Some(sub) = subcommand(cmd) else { return false };
+    let Some(switches) = SWITCHES.iter().find(|s| s.program == cmd.program && s.subcommand == sub) else {
+        return false;
+    };
+    if flag.starts_with("--") {
+        return switches
+            .long
+            .iter()
+            .find(|(_, name)| *name == flag)
+            .is_some_and(|(letter, _)| switch_present(*letter, cmd, switches));
+    }
+    let Some(letters) = flag.strip_prefix('-') else { return false };
+    !letters.is_empty()
+        && letters.chars().all(|c| switches.letters.contains(c))
+        && letters.chars().all(|c| switch_present(c, cmd, switches))
+}
+
+/// One switch, as `-x`, inside a cluster or by its long name.
+fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> bool {
+    if !letter.is_ascii() {
+        return false;
+    }
+    let buf = [b'-', letter as u8];
+    let short = std::str::from_utf8(&buf).unwrap_or("");
+    flag_in(short, cmd, &switches.values)
+        || switches.long.iter().any(|(c, name)| *c == letter && flag_in(name, cmd, &switches.values))
 }
 
 fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
-    let opts = value_options(&cmd.program, subcommand(cmd));
+    flag_in(flag, cmd, &value_options(&cmd.program, subcommand(cmd)))
+}
+
+/// `flag_present_raw`, with `opts` saying which options take a value.
+fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
     let short = match flag.as_bytes() {
         [b'-', c] if *c != b'-' => Some(*c as char),
         _ => None,
@@ -1653,6 +1743,36 @@ fn script_in(word: &str) -> Option<&str> {
     text.contains(char::is_whitespace).then_some(text)
 }
 
+/// How many readings of one word `scripts_in` gives.
+const READINGS: usize = 4;
+
+/// The parts of `word` that may be scripts of their own. The first is the
+/// reading `script_in` gives; the others are read beside it, never in its
+/// place:
+///
+/// - the value of a name that is not an option, when it has a blank in it
+///   (`alias.p=!npm i`, as `git -c` and `git config` take an alias;
+///   `X='npm i'`);
+/// - text that starts with `!`, without the `!`, blank or not: git runs an
+///   alias written so (`alias.p='!npm i'`, `alias.n='!npm'`) through the
+///   shell.
+fn scripts_in(word: &str) -> [Option<&str>; READINGS] {
+    fn bang(text: &str) -> Option<&str> {
+        text.strip_prefix('!').filter(|rest| !rest.trim().is_empty())
+    }
+    let (own, named) = match word.split_once('=') {
+        Some((option, value)) if option.starts_with('-') => (value, None),
+        Some((name, value)) if !name.is_empty() => (word, Some(value)),
+        _ => (word, None),
+    };
+    [
+        script_in(word),
+        named.filter(|value| value.contains(char::is_whitespace)),
+        bang(own),
+        named.and_then(bang),
+    ]
+}
+
 /// What a rule with `on_opaque: ask` or `deny` may be missing behind a
 /// program Ratchet does not read through: `mytool run npm install`, for a
 /// rule that denies `npm *`.
@@ -1683,8 +1803,9 @@ pub fn evaluate_behind_unknown(
 ///
 /// - its words, from one of them on, are a command the rule matches, or
 /// - one of its words is text with a blank in it (for an option written
-///   with `=`, its value), and a command of that text read as a script
-///   (`commands_of`, the lexer) is one the rule matches. The words of such
+///   with `=`, its value; see `scripts_in` for the other readings: the
+///   value of `name=value`, a git `!` alias), and a command of that text
+///   read as a script (`commands_of`, the lexer) is one the rule matches. The words of such
 ///   a command are not read a second time: a sentence that names the
 ///   program (`--note 'we moved from npm to pnpm'`) is not a command.
 ///   Where the lexer could not read the text in full (`ScriptRead::complete`
@@ -1699,7 +1820,8 @@ pub fn evaluate_behind_unknown(
 /// plan: one strict rule does not make every other rule's program name a
 /// reason to stop. A rule with no program (a bare `pattern:`) is matched
 /// against the whole text of a command already. At most `BEHIND_WORDS`
-/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command.
+/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command, and
+/// as much again for each reading `scripts_in` adds.
 ///
 /// One finding per rule and command, at `ask` or `enforce` by the rule's
 /// `on_opaque`. A plan with no such rule costs one pass over its rules.
@@ -1729,10 +1851,14 @@ pub fn evaluate_behind_unknown_scripts(
         if only_takes_words(cmd) || reads_through(&cmd.program) {
             continue;
         }
-        // The scripts among the words of this command, lexed once for
-        // every rule and only when a rule gets that far.
-        let mut scripts: Vec<Option<ScriptRead>> = Vec::new();
-        let mut budget = BEHIND_SCRIPT_BYTES;
+        // The scripts among the words of this command (`scripts_in`), lexed
+        // once for every rule and only when a rule gets that far. Each
+        // reading has a budget of its own: the first has the one it had in
+        // 0.3.0, and no reading takes another's place. The readings of one
+        // kind are parts of different words, so a line the lexer reads in
+        // full never uses one up.
+        let mut scripts: Vec<[Option<ScriptRead>; READINGS]> = Vec::new();
+        let mut budgets = [BEHIND_SCRIPT_BYTES; READINGS];
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
@@ -1740,25 +1866,27 @@ pub fn evaluate_behind_unknown_scripts(
             }
             let mut found = command_in_words(cmd, spec, matcher, program_of);
             if found.is_none() {
-                for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
-                    let Some(script) = script_in(word) else { continue };
-                    if scripts.len() <= i {
-                        scripts.resize(i + 1, None);
-                    }
-                    if scripts[i].is_none() {
-                        if script.len() > budget {
-                            continue;
+                'words: for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+                    for (k, script) in scripts_in(word).into_iter().enumerate() {
+                        let Some(script) = script else { continue };
+                        if scripts.len() <= i {
+                            scripts.resize(i + 1, Default::default());
                         }
-                        budget -= script.len();
-                        scripts[i] = Some(commands_of(script));
-                    }
-                    let Some(read) = &scripts[i] else { continue };
-                    found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
-                    if found.is_none() && !read.complete {
-                        found = command_in_script_words(script, spec, matcher, program_of);
-                    }
-                    if found.is_some() {
-                        break;
+                        if scripts[i][k].is_none() {
+                            if script.len() > budgets[k] {
+                                continue;
+                            }
+                            budgets[k] -= script.len();
+                            scripts[i][k] = Some(commands_of(script));
+                        }
+                        let Some(read) = &scripts[i][k] else { continue };
+                        found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
+                        if found.is_none() && !read.complete {
+                            found = command_in_script_words(script, spec, matcher, program_of);
+                        }
+                        if found.is_some() {
+                            break 'words;
+                        }
                     }
                 }
             }
@@ -2460,10 +2588,11 @@ pub fn evaluate_command_reads(
 }
 
 /// Evaluates every supported action path-read rule (`when: read`) against one
-/// read-tool call (`tool` in `READ_TOOLS`, `rel_path` repo-relative).
+/// read-tool call (`tool` in `READ_TOOLS` or `SEARCH_TOOLS`, `rel_path`
+/// repo-relative).
 pub fn evaluate_read(plan: &Plan, tool: &str, rel_path: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if !READ_TOOLS.contains(&tool) {
+    if !READ_TOOLS.contains(&tool) && !SEARCH_TOOLS.contains(&tool) {
         return findings;
     }
     let rel_path = normalize_path(rel_path);
@@ -2629,8 +2758,12 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
                 continue;
             }
             // Unfiltered for the same reason: a read through a symlink
-            // names the link, not the protected file.
+            // names the link, not the protected file. A search names the
+            // file it reads in its `path`.
             add(Some("Read"), None, shadow);
+            for tool in SEARCH_TOOLS {
+                add(Some(tool), None, shadow);
+            }
             // `cat .env` is a read too: the shell hook has to run at every
             // level, so that a shadow rule records it.
             add(Some("Bash"), None, shadow);
@@ -2769,6 +2902,8 @@ mod tests {
         assert_eq!(subcommand(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])), Some("commit"));
         assert_eq!(subcommand(&cmd("git", &["-C", "sub", "--no-pager", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--git-dir=.git", "status"])), Some("status"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source", "HEAD", "push", "--force"])), Some("push"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source=HEAD", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--version"])), None);
         assert_eq!(subcommand(&cmd("git", &["-c"])), None);
         assert_eq!(subcommand(&cmd("cargo", &["+nightly", "build"])), Some("build"));
@@ -2889,7 +3024,9 @@ mod tests {
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--namespace", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--exec-path", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--super-prefix", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--attr-source", "-f", "push", "origin", "main"])]));
         assert!(rule_matches_commands(&r, &[cmd("git", &["-C", "repo", "push", "-f", "origin", "main"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
         let nv = no_verify();
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--git-dir", "-n", "commit", "-m", "x"])]));
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--work-tree", "-n", "commit", "-m", "x"])]));
@@ -3990,6 +4127,8 @@ mod tests {
             &["--literal-pathspecs", "push", "origin", "main"],
             &["-pC", "repo", "push", "origin", "main"],
             &["-C", "repo", "--no-pager", "--git-dir=.git", "--work-tree=.", "--bare", "push", "origin", "main"],
+            &["--attr-source", "HEAD", "push", "origin", "main"],
+            &["--attr-source=HEAD", "push", "origin", "main"],
         ] {
             assert!(rule_matches_commands(&deny_push, &[cmd("git", args)]), "subcommand should match: {args:?}");
         }
@@ -3999,6 +4138,7 @@ mod tests {
             &["--git-dir", "push", "status"],
             &["--work-tree", "push", "log"],
             &["-pC", "push", "status"],
+            &["--attr-source", "push", "status"],
         ] {
             assert!(!rule_matches_commands(&deny_push, &[cmd("git", args)]), "should not match: {args:?}");
         }
@@ -4015,6 +4155,8 @@ mod tests {
             &pat_push,
             &[cmd("git", &["--no-pager", "--git-dir=/tmp/g", "--work-tree=/tmp/w", "push", "origin", "main"])]
         ));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source=HEAD", "push", "--force"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "commit", "-m", "never git push"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "status"])]));
 
@@ -4091,6 +4233,154 @@ mod tests {
         );
         assert!(rule_matches_commands(&find_exec, &[cmd("find", &[".", "-exec", "ls", ";"])]));
         assert!(!rule_matches_commands(&find_exec, &[cmd("find", &[".", "-e", "-x", "-c"])]));
+    }
+
+    /// Audit finding (accuracy-1): a rule on `git clean -fd` matched only
+    /// that spelling, so `-df`, `-fdx` and `-f -d` ran.
+    #[test]
+    fn a_cluster_of_switches_matches_them_in_any_spelling() {
+        let flags = |sub: &str, f: &[&str]| {
+            let m = ActionMatch { program: strs(&["git"]), subcommand: strs(&[sub]), flags: strs(f), ..ActionMatch::default() };
+            rule("no-clean", Level::Enforce, m)
+        };
+        let clean_fd = flags("clean", &["-fd"]);
+        for args in [
+            &["clean", "-fd"][..],
+            &["clean", "-df"],
+            &["clean", "-fdx"],
+            &["clean", "-xdf"],
+            &["clean", "-dxf"],
+            &["clean", "-f", "-d"],
+            &["clean", "-d", "-f"],
+            &["clean", "-d", "-x", "-f", "build"],
+            &["clean", "--force", "-d"],
+            &["clean", "-d", "--forc"],
+            &["clean", "-d", "-e", "keep", "-f"],
+            &["clean", "-d", "--exclude=-f", "-f"],
+            // Another switch beside them does not make it a different command.
+            &["clean", "-fdn"],
+        ] {
+            assert!(rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should match git clean -fd: {args:?}");
+        }
+        assert!(rule_matches_commands(&clean_fd, &[cmd("git", &["-C", "repo", "clean", "-d", "-f"])]));
+        for args in [
+            &["clean", "-f"][..],
+            &["clean", "-d"],
+            &["clean", "-dn"],
+            &["clean", "-x", "-f"],
+            &["clean", "--force"],
+            // After `--` come paths.
+            &["clean", "-f", "--", "-d"],
+            // The value of `-e` is a pattern, not switches.
+            &["clean", "-fed"],
+            &["clean", "-f", "-e", "-d"],
+            &["clean", "-f", "--exclude", "-d"],
+        ] {
+            assert!(!rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should NOT match git clean -fd: {args:?}");
+        }
+        // Each letter counts, and the case of a letter is its own switch.
+        let clean_fdx = flags("clean", &["-fdx"]);
+        assert!(rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-x", "-df"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fdX"])]));
+        // One switch and its long name are one flag.
+        let clean_f = flags("clean", &["-f"]);
+        assert!(rule_matches_commands(&clean_f, &[cmd("git", &["clean", "--force"])]));
+        let clean_force = flags("clean", &["--force"]);
+        assert!(rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-d"])]));
+        // A cluster with an option that takes a value is matched as written.
+        let clean_fe = flags("clean", &["-fe"]);
+        assert!(rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-fe"])]));
+        assert!(!rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-f", "-e", "x"])]));
+
+        let rm_rf = flags("rm", &["-rf"]);
+        for args in [&["rm", "-fr", "dir"][..], &["rm", "-r", "-f", "dir"], &["rm", "--force", "-r", "dir"], &["rm", "-rfq", "dir"]] {
+            assert!(rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should match git rm -rf: {args:?}");
+        }
+        for args in [&["rm", "-r", "dir"][..], &["rm", "--cached", "-r", "dir"], &["rm", "-f", "--pathspec-from-file", "-r"]] {
+            assert!(!rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should NOT match git rm -rf: {args:?}");
+        }
+
+        // A subcommand not known to take switches only is matched as written.
+        let branch_df = flags("branch", &["-df"]);
+        assert!(rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-df", "x"])]));
+        assert!(!rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-d", "-f", "x"])]));
+        // Single-dash long options of other programs are not split.
+        let race = ActionMatch { program: strs(&["go"]), flags: strs(&["-race"]), ..ActionMatch::default() };
+        let race = rule("race", Level::Enforce, race);
+        assert!(rule_matches_commands(&race, &[cmd("go", &["test", "-race", "./..."])]));
+        assert!(!rule_matches_commands(&race, &[cmd("go", &["test", "-run", "X", "-tags", "y", "-cover"])]));
+    }
+
+    /// Audit finding (unwrap-12): a git shell alias behind `git -c` or
+    /// `git config` was lexed as the program `alias.p=!npm`.
+    #[test]
+    fn a_strict_rule_reads_the_value_of_a_name_and_a_bang_alias() {
+        assert_eq!(scripts_in("alias.p=!npm i"), [Some("alias.p=!npm i"), Some("!npm i"), None, Some("npm i")]);
+        assert_eq!(scripts_in("!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("!npm"), [None, None, Some("npm"), None]);
+        assert_eq!(scripts_in("--run=!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("X=npm i"), [Some("X=npm i"), Some("npm i"), None, None]);
+        assert_eq!(scripts_in("--registry=npm"), [None; READINGS]);
+        assert_eq!(scripts_in("core.editor=vim"), [None; READINGS]);
+        assert_eq!(scripts_in("!"), [None; READINGS]);
+        assert_eq!(scripts_in("=npm i"), [Some("=npm i"), None, None, None]);
+
+        // A stand-in for the lexer: `;` ends a command, blanks part words.
+        let lex = |script: &str| ScriptRead {
+            commands: script
+                .split(';')
+                .filter_map(|part| {
+                    let mut words = part.split_whitespace();
+                    let program = words.next()?.to_owned();
+                    Some(SimpleCommand { program, args: words.map(str::to_owned).collect(), ..SimpleCommand::default() })
+                })
+                .collect(),
+            complete: true,
+        };
+        let mut strict = rule("no-npm", Level::Enforce, programs(&["npm"]));
+        strict.on_opaque = crate::types::OpaquePolicy::Deny;
+        let p = plan(vec![strict]);
+        let behind = |c: SimpleCommand| evaluate_behind_unknown_scripts(&p, &[c], &|_| false, &|w| w.to_owned(), &lex);
+        assert_eq!(behind(cmd("git", &["-c", "alias.p=!npm i", "p"])).len(), 1);
+        assert_eq!(behind(cmd("git", &["config", "alias.n", "!npm"])).len(), 1);
+        assert!(behind(cmd("git", &["-c", "alias.p=!pnpm i", "p"])).is_empty());
+        // The readings added here have a budget of their own: the script
+        // that 0.3.0 read after a long `name=value` word is still read.
+        let long = format!("k={}", "a ".repeat(15_000));
+        let script = format!("{}; npm i", "b ".repeat(15_000));
+        assert!(long.len() + script.len() <= BEHIND_SCRIPT_BYTES && 2 * long.len() + script.len() > BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("mytool", &[&long, &script])).len(), 1);
+        // Each added reading has a budget of its own: long `name=!value`
+        // words ahead of an alias do not use up what reads the alias.
+        let padded = format!("k=!{}", "a ".repeat(16_383));
+        assert!(padded.len() + "alias.p=!npm i".len() < BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("git", &["-c", &padded, "-c", "alias.p=!npm i", "p"])).len(), 1);
+    }
+
+    /// Audit finding (paths-7): the `Grep` tool is judged as a read of its
+    /// `path`, and a read rule registers a `Grep` handler.
+    #[test]
+    fn a_read_rule_judges_the_grep_tool_and_registers_its_handler() {
+        let r = rule("no-env", Level::Enforce, ActionMatch { read: strs(&[".env", "secrets/**"]), ..ActionMatch::default() });
+        let p = plan(vec![r]);
+        let fs = evaluate_read(&p, "Grep", ".env");
+        assert_eq!(fs.len(), 1);
+        assert_eq!((fs[0].path.as_deref(), fs[0].observed.as_deref()), (Some(".env"), Some("Grep .env")));
+        assert!(render::render_deny_all(&[&fs[0]]).starts_with("ratchet: blocked read of `.env`"));
+        assert!(evaluate_read(&p, "Grep", "src").is_empty());
+        assert!(evaluate_read(&p, "Glob", ".env").is_empty());
+        let hs = pre_tool_use_handlers(&p);
+        for tool in ["Read", "Grep", "Bash"] {
+            assert!(
+                hs.iter().any(|h| h.matcher.as_deref() == Some(tool) && h.if_filter.is_none() && !h.is_async),
+                "{tool}: {hs:?}"
+            );
+        }
+        // A plan with no read rule starts no hook for a search.
+        let bash_only = plan(vec![rule("no-npm", Level::Enforce, programs(&["npm"]))]);
+        assert!(!pre_tool_use_handlers(&bash_only).iter().any(|h| h.matcher.as_deref() == Some("Grep")));
     }
 
     #[test]

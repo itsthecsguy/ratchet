@@ -54,6 +54,33 @@ mod tests {
 
     use super::*;
 
+    /// Audit finding (paths-7): Claude Code's `Grep` tool read a file that
+    /// a read rule kept from `Read` and from `grep` in the shell.
+    #[test]
+    fn the_grep_tool_with_a_path_is_a_read_of_that_path() {
+        let grep = HookToolInput { path: Some("/repo/.env".into()), ..HookToolInput::default() };
+        assert_eq!(
+            ToolCall::from_hook_input("Grep", &grep),
+            ToolCall::Read { tool: "Grep".into(), file_path: "/repo/.env".into() }
+        );
+        assert_eq!(
+            ToolCall::from_payload("Grep", &serde_json::json!({ "pattern": ".", "path": ".env", "output_mode": "content" })),
+            ToolCall::Read { tool: "Grep".into(), file_path: ".env".into() }
+        );
+        // Without a path it searches the working directory: a recursive
+        // search, and still a tool call for a `when: tool` rule.
+        assert_eq!(ToolCall::from_hook_input("Grep", &HookToolInput::default()), ToolCall::Tool { tool: "Grep".into() });
+        assert_eq!(
+            ToolCall::from_payload("Grep", &serde_json::json!({ "pattern": "x", "glob": "*.rs" })),
+            ToolCall::Tool { tool: "Grep".into() }
+        );
+        // `Glob` lists names and reads no file.
+        let glob = HookToolInput { path: Some("/repo".into()), ..HookToolInput::default() };
+        assert_eq!(ToolCall::from_hook_input("Glob", &glob), ToolCall::Tool { tool: "Glob".into() });
+        // The search tool is not one of the read tools other harnesses map to.
+        assert!(!READ_TOOLS.contains(&"Grep"));
+    }
+
     #[test]
     fn level_order_and_names() {
         assert!(Level::Shadow < Level::Warn && Level::Warn < Level::Ask && Level::Ask < Level::Enforce);

@@ -962,7 +962,9 @@ checks:
                 // Not filtered by glob: a read through a symlink names the
                 // link, so the hook has to see every read.
                 HarnessId::Claude => {
-                    assert!(text.contains("\"matcher\": \"Read\"") && !text.contains("Read(**/.env*)") && !text.contains("\"if\""), "{text}")
+                    assert!(text.contains("\"matcher\": \"Read\"") && !text.contains("Read(**/.env*)") && !text.contains("\"if\""), "{text}");
+                    // Claude Code's `Grep` tool reads the file its `path` names.
+                    assert!(text.contains("\"matcher\": \"Grep\""), "{text}");
                 }
                 HarnessId::Antigravity => assert!(text.contains("read_file|view_file"), "{text}"),
                 HarnessId::Codex => assert!(text.contains("Read|read_file|view_file"), "{text}"),
