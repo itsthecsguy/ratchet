@@ -229,3 +229,30 @@ fn a_path_through_a_link_made_earlier_on_the_line_is_denied_under_on_opaque_deny
     let dir = repo("new-link-default");
     assert_eq!(bash(&dir, "ln -s .env alias && echo x > alias"), HookOutput::silent());
 }
+
+/// Past the 64th target of a command a path is judged as typed; what 0.3.0
+/// resolved through a link is still resolved.
+#[cfg(unix)]
+#[test]
+fn a_link_that_0_3_0_resolved_is_still_resolved_on_a_command_with_many_targets() {
+    let strict = CHECKS.replacen("    level: enforce\n", "    level: enforce\n    on_opaque: deny\n", 1);
+    for (dir, strict) in [(repo("many-links"), false), (repo_with("many-links-strict", &strict), true)] {
+        std::os::unix::fs::symlink(".env", dir.join("alias")).unwrap();
+        let many = files(64);
+        let redirects: String = (0..64).map(|i| format!(" > build/o{i}")).collect();
+        let mut commands = vec![
+            format!("rm -f alias {many}"),
+            format!("{{ rm -f {many}; }} > alias"),
+            format!("{{ echo x; }}{redirects} > alias"),
+        ];
+        if strict {
+            // A path named through a variable past the 64th makes the line
+            // opaque, as in 0.3.0.
+            commands.push(format!("F=alias; rm -f {} \"$F\"", files(63)));
+        }
+        for command in commands {
+            let reason = deny_reason(&bash(&dir, &command), &command);
+            assert!(reason.contains("no-env-writes") || reason.contains("CarryLimit"), "{command}: {reason}");
+        }
+    }
+}
