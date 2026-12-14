@@ -1461,6 +1461,32 @@ fn a_write_through_a_link_named_after_sixty_four_other_targets_is_denied() {
     assert!(!out.stdout.contains("\"deny\""), "{out:?}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_read_through_a_link_named_after_two_hundred_and_fifty_six_other_files_is_denied() {
+    use std::os::unix::fs::symlink;
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-read-secrets
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { read: ["**/.env*", ".env*"] }
+    message: "Do not read {{file}}."
+    tests: { match: [".env"], no_match: ["src/a.ts"] }
+"#;
+    let dir = custom_repo("read-past-256", yaml);
+    write(&dir, ".env", "A=1\n");
+    symlink(".env", dir.join("notes.txt")).unwrap();
+    let files = (0..300).map(|i| format!("src/f{i}")).collect::<Vec<_>>().join(" ");
+    for line in [format!("cat {files} notes.txt"), format!("grep -h KEY {files} notes.txt"), format!("cat {files}; head notes.txt")] {
+        let reason = deny_reason(&bash(&dir, "past-256", &line));
+        assert!(reason.contains("no-read-secrets"), "{line}: {reason}");
+    }
+    let out = bash(&dir, "past-256", &format!("cat {files} src/a.ts"));
+    assert!(!out.stdout.contains("\"deny\""), "{out:?}");
+}
+
 #[test]
 fn a_call_that_reaches_its_share_of_the_deadline_while_resolving_paths_is_denied_in_time() {
     // The call starts on its paths late: past the share of the deadline

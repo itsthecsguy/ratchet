@@ -327,10 +327,6 @@ const UNITS_PER_CLOCK_CHECK: u32 = 256;
 /// follow 40 links before it says so.
 const LOOP_COST: u32 = 40;
 
-/// How many of a shell line's read arguments have their symlinks resolved.
-/// Every argument past it is still judged as typed, which costs nothing.
-pub const MAX_LINK_CHECKS: u32 = 256;
-
 /// Prefixes deeper than this are not remembered: it keeps the memo small
 /// whatever a line names.
 const MAX_MEMO_DEPTH: usize = 32;
@@ -365,7 +361,6 @@ pub struct Resolver {
     memo: std::cell::RefCell<std::collections::BTreeMap<PathBuf, Memo>>,
     budget: u32,
     left: std::cell::Cell<u32>,
-    reads_left: std::cell::Cell<u32>,
     gave_up: std::cell::Cell<bool>,
     /// Past this instant the resolver gives up, as when its units run out.
     until: Option<std::time::Instant>,
@@ -401,7 +396,6 @@ impl Resolver {
             memo: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             budget,
             left: std::cell::Cell::new(budget),
-            reads_left: std::cell::Cell::new(MAX_LINK_CHECKS),
             gave_up: std::cell::Cell::new(false),
             until: None,
             next_clock_check: std::cell::Cell::new(UNITS_PER_CLOCK_CHECK),
@@ -660,19 +654,6 @@ impl Resolver {
             }
         }
         out
-    }
-
-    /// `targets` for the first `MAX_LINK_CHECKS` paths asked about this
-    /// way, and the path as typed (`repo_relative`) for the rest: how a
-    /// shell line's reads are judged.
-    pub fn read_targets(&self, cwd: &Path, path: &str) -> Vec<String> {
-        match self.reads_left.get().checked_sub(1) {
-            Some(rest) => {
-                self.reads_left.set(rest);
-                self.targets(cwd, path)
-            }
-            None => repo_relative(&self.root, cwd, path).into_iter().collect(),
-        }
     }
 
     /// `resolve` for the repo-relative path `rel`.
@@ -956,22 +937,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn link_checks_resolve_a_bounded_number_of_paths() {
+    fn a_link_is_followed_however_many_paths_were_asked_about_before_it() {
         let dir = crate::testutil::temp_dir("paths-link-checks");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join(".env"), "x").unwrap();
         std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
         let checks = Resolver::new(&dir);
-        for _ in 0..MAX_LINK_CHECKS {
-            assert_eq!(checks.read_targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        // 0.4.0-rc.1 followed the links of a line's first 256 reads only.
+        for i in 0..1000 {
+            assert_eq!(checks.targets(&dir, &format!("src/f{i}")), [format!("src/f{i}")]);
         }
-        // Past the bound a path is judged as typed only: a link is not
-        // followed, a plain path is still named.
-        assert_eq!(checks.read_targets(&dir, "src/alias.txt"), ["src/alias.txt"]);
-        assert_eq!(checks.read_targets(&dir, "./.env"), [".env"]);
-        assert!(checks.read_targets(&dir, "/etc/passwd").is_empty());
-        // Writes have no such bound.
         assert_eq!(checks.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        assert_eq!(checks.targets(&dir, "./.env"), [".env"]);
+        assert!(checks.targets(&dir, "/etc/passwd").is_empty());
         assert!(!checks.gave_up());
         std::fs::remove_dir_all(&dir).unwrap();
     }

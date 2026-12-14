@@ -97,7 +97,7 @@ pub(crate) fn shell_line_findings(
     findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| collect(resolver.targets(cwd, raw))));
     if plan.has_read_rules() {
         findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {
-            collect(resolver.read_targets(cwd, raw))
+            collect(resolver.targets(cwd, raw))
         }));
     }
     if resolver.gave_up() {

@@ -335,7 +335,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
             // has one.
             if ctx.plan.has_read_rules() {
                 let read_findings = action::evaluate_command_reads(ctx.plan, &commands, |raw| {
-                    let targets = resolver.read_targets(cwd, raw);
+                    let targets = resolver.targets(cwd, raw);
                     record_aliases(&targets);
                     targets
                 });
