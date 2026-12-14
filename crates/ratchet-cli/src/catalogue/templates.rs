@@ -1775,18 +1775,45 @@ impl<'a> Builder<'a> {
         static ALT_CMD: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:use|run|prefer)\s+`([^`]+)`")
         });
+        // Right after the quoted command: a condition under which the ban
+        // holds. Group 1 is the rest of the clause.
+        static RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_,]*(?:inside|within|outside(?:\s+of)?|when|whenever|while|during|unless|except|if|until|till|before|after|without|once)\b([^.;]*)")
+        });
+        // "without asking", "unless explicitly told to": the rule's block is
+        // the point.
+        static ASKING: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:ask\w*|the\s+user|a\s+human|explicit\w*|approv\w*|permission|confirm\w*|instruct\w*|told|request\w*|sign-?off|consent|authori[sz]\w*)\b")
+        });
+        static RUN_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])")
+        });
+        static RUN_NO_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|across)\s+(?:(?:this|the|our|any|all|new)\s+)?(?:repo(?:sitory)?|codebase|project|code|source|files?|places?|cases?|circumstances?|reason|situations?)\b|^[\s)*_]*(?:for|under)\s+any\b|^\W*$")
+        });
+        static RUN_LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
+        });
+        // 「テストが通るまで `git commit` は実行しない」「リリース前に」
+        // 「CI 以外で」「本番の場合は」.
+        static JA_RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?:まで|前に|前は|以外|の場合|のとき|の時|の際|の中|内)(?:で|では|には|は|に|も)?(?:、|,)?\s*$")
+        });
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
             let text = self.sentences[i].text.clone();
             let bytes = text.as_bytes();
+            let match_start;
             let (verb, first_cmd, mut cursor, english) = if let Some(caps) = TEMPLATE.captures(bytes) {
                 let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
+                match_start = caps.get(0).unwrap().start();
                 (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let start = caps.get(0).unwrap().start();
                 let end = caps.get(0).unwrap().end();
+                match_start = start;
                 if ja::is_non_instruction(&text)
                     || ja::has_preceding_conditional(&text[..start])
                     || !ja::forbids_before(&text[end..], text[..end].ends_with('ず'), false)
@@ -1824,9 +1851,30 @@ impl<'a> Builder<'a> {
                 .map(|s| s.trim().to_string())
                 .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
 
+            // Where the ban holds, as far as the sentence says. "before
+            // `pnpm test` passes", "without `-d`", "except when ...",
+            // 「テストが通るまで」: the command is allowed otherwise, so a rule
+            // that blocks it is not what the sentence says. "Without asking"
+            // and "unless told to" are what a blocking rule does. "in watch
+            // mode", "in this package": the rule would block more than the
+            // sentence, so it stays below enforce.
+            let (only_sometimes, narrower) = if english {
+                let after = &bytes[cursor..];
+                let before = &bytes[..match_start];
+                let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
+                let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
+                    || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
+                (conditional, scoped)
+            } else {
+                (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
+            };
             let mut any_proposed = false;
             let mut last_defer: Option<&'static str> = None;
             for code in commands {
+                if only_sometimes {
+                    last_defer = Some("the ban holds only sometimes (\"before ...\", \"without `-x`\", \"except when ...\", 「〜まで」): a rule would block the command when the sentence allows it");
+                    continue;
+                }
                 if code.contains("...") {
                     last_defer = Some("quoted command contains a placeholder ellipsis");
                     continue;
@@ -1973,7 +2021,7 @@ impl<'a> Builder<'a> {
                     matching.push(with(format!("-{all}{extra}")));
                     no_match.push(with(format!("-{}", &all[..all.len() - 1])));
                 }
-                any_proposed = true;
+                no_match.extend(inline_alt.clone());
                 let fix = if let Some(alt) = &inline_alt {
                     format!("Use `{alt}` instead.")
                 } else if cluster.is_some() {
@@ -2005,6 +2053,29 @@ impl<'a> Builder<'a> {
                     RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
                     Fixtures::Action { matching, no_match },
                 );
+                // "Never run `vitest` in watch mode; use `vitest run`": a rule
+                // on `vitest` blocks the alternative the sentence gives.
+                if let Some(alt) = &inline_alt {
+                    let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
+                    let blocks_alt = rule.is_some_and(|rule| {
+                        let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
+                        !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
+                    });
+                    if blocks_alt {
+                        if let Some(p) = self.out.pop() {
+                            self.ids.remove(&p.rule.id);
+                        }
+                        last_defer = Some("a rule on the command would also block the alternative the sentence gives");
+                        continue;
+                    }
+                }
+                if narrower {
+                    if let Some(last) = self.out.last_mut() {
+                        last.hedged = true;
+                        last.rule.max_level = Some(Level::Warn);
+                    }
+                }
+                any_proposed = true;
             }
             if any_proposed {
                 self.cover(&[i]);

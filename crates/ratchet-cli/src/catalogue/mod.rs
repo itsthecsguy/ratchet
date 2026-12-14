@@ -2180,4 +2180,56 @@ mod tests {
             }
         }
     }
+
+    /// A ban the sentence limits ("before", "without `-d`", "except when",
+    /// 「まで」) or narrows ("in watch mode", "in this package") is not an
+    /// enforce rule on the whole command, and no rule blocks the alternative
+    /// the sentence itself gives.
+    #[test]
+    fn a_limited_ban_on_a_command_is_not_enforced_on_every_use_of_it() {
+        let tc = Toolchain { package_manager: None, lockfile: None, ..pnpm() };
+        let doc = "- Never run `vitest` in watch mode; use `vitest run`.\n\
+                   - Do not run `pnpm test` in watch mode, use `pnpm test --run` instead.\n\
+                   - Never run `docker compose up` without `-d`.\n\
+                   - Do not run `git commit` before `pnpm test` passes.\n\
+                   - Do not run `npm install` except when package.json changed.\n\
+                   - テストが通るまで `git commit` は実行しない。\n\
+                   - Never run `npm run build` in this package; run `npm run build:web`.\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("packages/web/AGENTS.md", doc), &tc);
+        // 「テストが通るまで」 is also a tests-fresh rule, which is right.
+        let prose: Vec<&Proposal> = p.proposals.iter().filter(|prop| prop.pack == "prose").collect();
+        for prop in &prose {
+            assert_eq!(prop.rule.max_level, Some(Level::Warn), "{} is enforceable: {:?}", prop.rule.id, prop.rule.from.quote);
+            for alternative in ["vitest run", "pnpm test --run", "docker compose up -d", "npm run build:web"] {
+                assert!(!denies(&prop.rule, alternative), "{} blocks `{alternative}`", prop.rule.id);
+            }
+        }
+        let ids: Vec<&str> = prose.iter().map(|prop| prop.rule.id.as_str()).collect();
+        assert_eq!(ids, ["no-npm-run-build"], "{:?}", p.left_as_prose);
+        // What is left as prose says why (sentences that name no package
+        // manager, whose template would give its own reason first).
+        for (text, reason) in [
+            ("Never run `vitest` in watch mode; use `vitest run`.", "block the alternative"),
+            ("Never run `docker compose up` without `-d`.", "only sometimes"),
+            ("Do not run `git commit` before `make test` passes.", "only sometimes"),
+            ("Do not run `cargo update` except when Cargo.toml changed.", "only sometimes"),
+            ("リリース前に `git tag` は実行しない。", "only sometimes"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &tc);
+            assert!(!p.proposals.iter().any(|prop| prop.pack == "prose"), "{text}: {:?}", p.proposals);
+            assert!(p.left_as_prose.iter().any(|l| l.reason.contains(reason)), "{text}: {:?}", p.left_as_prose);
+        }
+
+        // Asking first is what a blocking rule makes the agent do.
+        for text in [
+            "Never run `git push` without asking.",
+            "**Never `git push` without an explicit instruction to push.**",
+            "Do not run `npm publish` unless the user asks.",
+            "Never run `terraform apply` in any circumstances.",
+            "Never run `make deploy`.",
+        ] {
+            let rule = only_rule(text);
+            assert_eq!(rule.max_level, None, "{text}");
+        }
+    }
 }
