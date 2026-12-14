@@ -1258,9 +1258,11 @@ pub(crate) fn dispatch_parsed<'a>(
     result
 }
 
-/// Evaluates a multi-file `PreToolUse` batch (Codex `apply_patch`) against a
-/// single loaded plan, denying on the first matching enforce/ask rule or
-/// collecting deduplicated warn lines across all target files.
+/// Evaluates a multi-file `PreToolUse` batch (Codex `apply_patch`, or the
+/// readings of one shell call) against a single loaded plan, denying on the
+/// first matching enforce/ask rule or collecting deduplicated warn lines
+/// across all items. When every item passes in silence, an item's rewrite
+/// (`capture_exit`) is the answer.
 fn dispatch_parsed_batch(
     batch: &[TranslatedEvent],
     options: &Options,
@@ -1287,6 +1289,7 @@ fn dispatch_parsed_batch(
     };
 
     let mut warnings: Vec<String> = Vec::new();
+    let mut rewritten: Option<HookOutput> = None;
     for item in batch {
         let HookEvent::PreToolUse(input) = &item.event else {
             continue;
@@ -1331,7 +1334,11 @@ fn dispatch_parsed_batch(
                     warnings.push(msg);
                 }
             }
-            PreToolDecision::Allow => {}
+            PreToolDecision::Allow => {
+                if rewritten.is_none() && carries_updated_input(&out) {
+                    rewritten = Some(out);
+                }
+            }
         }
     }
     record_slow_hook_if_needed(
@@ -1341,7 +1348,17 @@ fn dispatch_parsed_batch(
         started,
         Duration::ZERO,
     );
-    Ok(HookOutput::system_message(&warnings))
+    match rewritten {
+        Some(out) if warnings.is_empty() => Ok(out),
+        _ => Ok(HookOutput::system_message(&warnings)),
+    }
+}
+
+/// An allow that rewrites the call's input (`capture_exit`).
+fn carries_updated_input(out: &HookOutput) -> bool {
+    !out.stdout.is_empty()
+        && serde_json::from_str::<serde_json::Value>(&out.stdout)
+            .is_ok_and(|v| v.pointer("/hookSpecificOutput/updatedInput").is_some())
 }
 
 fn dispatch(

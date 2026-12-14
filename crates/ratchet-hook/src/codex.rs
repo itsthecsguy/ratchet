@@ -119,6 +119,16 @@ fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
     Some((line, legacy))
 }
 
+/// The working directory a shell call names for itself (`workdir`, or
+/// `working_directory` as a `local_shell` action names it), unless it is
+/// the event's `cwd`. Codex 0.177 sends the call's directory as the event's
+/// `cwd` and no `workdir`; an older or other client may send it here.
+fn call_workdir(tool_input: &Value, cwd: &str) -> Option<String> {
+    let dir = non_empty_str(tool_input, "workdir").or_else(|| non_empty_str(tool_input, "working_directory"))?;
+    let same = !cwd.is_empty() && (dir == cwd || dir.trim_end_matches('/') == cwd.trim_end_matches('/'));
+    (!same && dir != ".").then_some(dir)
+}
+
 /// `NAME=value` with a name the shell takes for one and a value of bytes it
 /// takes literally. After the program it is an ordinary word, so it is
 /// left bare: in quotes it would read as a program after `env`
@@ -421,17 +431,29 @@ impl HookTranslator for CodexTranslator {
                 if SHELL_TOOLS.contains(&tool_name.as_str()) {
                     let (line, legacy) = shell_command_forms(&tool_input)?;
                     let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
+                    // A call that names its own working directory runs from
+                    // there: it is read again as if `cd <workdir> &&` came
+                    // first, so a relative path is judged where it lands.
+                    let in_workdir = call_workdir(&tool_input, &meta.cwd).map(|dir| format!("cd {} && ", quote_word(&dir)));
+                    let readings: Vec<String> = in_workdir
+                        .iter()
+                        .flat_map(|cd| std::iter::once(&line).chain(legacy.as_ref()).map(move |l| format!("{cd}{l}")))
+                        .collect();
                     let mut first = meta.clone().pre_tool(NormalizedTool::bash(line, bg));
                     // Only a `Bash` call with a command string can be
                     // rewritten (`capture_exit`); its input is kept for that.
                     if tool_name == "Bash" && legacy.is_none() && tool_input.get("command").is_some_and(Value::is_string) {
                         first.extra_tool_input = Some(tool_input);
                     }
-                    // Both readings of an argv array are checked; a deny of
-                    // either stands.
-                    return Some(match legacy {
-                        Some(joined) => Translation::Batch(vec![first, meta.pre_tool(NormalizedTool::bash(joined, bg))]),
-                        None => Translation::single(first),
+                    // Every reading (an argv array as 0.3.0 joined it, and
+                    // each from the working directory) is checked; a deny of
+                    // any stands.
+                    let mut batch = vec![first];
+                    batch.extend(legacy.into_iter().chain(readings).map(|l| meta.clone().pre_tool(NormalizedTool::bash(l, bg))));
+                    return Some(if batch.len() == 1 {
+                        Translation::single(batch.swap_remove(0))
+                    } else {
+                        Translation::Batch(batch)
                     });
                 }
                 Some(Translation::single(meta.pre_tool(normalize_codex_single(&tool_name, tool_input)?)))
@@ -819,6 +841,46 @@ checks:
         let fine = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch\n";
         let out = codex_pre(&dir, "Bash", json!({ "command": format!("apply_patch <<'EOF'\n{fine}EOF\n") }));
         assert_eq!(out, HookOutput::silent());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shell call that names its own `workdir` is judged from there: a
+    /// relative path in it lands under that directory. What the call was
+    /// denied for from the event's `cwd` is still denied.
+    #[test]
+    fn a_shell_call_is_judged_from_the_workdir_it_names() {
+        let dir = temp_repo_with("workdir", PUBLISH_AND_MIGRATIONS);
+        let migrations = dir.join("db/migrations").display().to_string();
+        let db = dir.join("db").display().to_string();
+        let patch = "*** Begin Patch\n*** Update File: migrations/001.sql\n@@\n-create table t(id int);\n+drop table t;\n*** End Patch\n";
+        let heredoc = format!("apply_patch <<'EOF'\n{patch}EOF\n");
+        let calls = [
+            ("shell", json!({ "command": ["rm", "001.sql"], "workdir": migrations })),
+            ("shell", json!({ "command": ["bash", "-lc", "rm 001.sql"], "workdir": migrations })),
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": migrations })),
+            ("shell_command", json!({ "command": "rm 001.sql", "workdir": migrations })),
+            ("Bash", json!({ "command": "rm 001.sql", "workdir": migrations })),
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "db/migrations" })),
+            ("shell", json!({ "command": ["rm", "001.sql"], "working_directory": migrations })),
+            ("shell", json!({ "command": ["apply_patch", patch], "workdir": db })),
+            ("exec_command", json!({ "cmd": heredoc, "workdir": db })),
+            // The call's own reading still counts, wherever it runs.
+            ("exec_command", json!({ "cmd": "cargo publish -p x", "workdir": "/elsewhere" })),
+            ("exec_command", json!({ "cmd": "rm db/migrations/001.sql", "workdir": "/elsewhere" })),
+        ];
+        for (tool, input) in calls {
+            let out = codex_pre(&dir, tool, input.clone());
+            assert!(is_denied(&out), "{tool} {input}: {out:?}");
+        }
+        let src = dir.join("src").display().to_string();
+        for (tool, input) in [
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": src })),
+            ("exec_command", json!({ "cmd": "rm 001.sql" })),
+            ("shell", json!({ "command": ["rm", "001.sql"], "workdir": dir.display().to_string() })),
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "" })),
+        ] {
+            assert_eq!(codex_pre(&dir, tool, input.clone()), HookOutput::silent(), "{tool} {input}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
