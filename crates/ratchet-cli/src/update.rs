@@ -134,6 +134,25 @@ fn run_gh(gh: &std::ffi::OsStr, args: &[&std::ffi::OsStr], seconds: u64) -> io::
     }
 }
 
+/// `RATCHET_REQUIRE_ATTESTATION` set to anything but blanks, as both
+/// installers read it.
+fn attestation_required() -> bool {
+    std::env::var_os("RATCHET_REQUIRE_ATTESTATION").is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+/// With `RATCHET_REQUIRE_ATTESTATION` set, an archive whose provenance was
+/// not checked, for whatever reason (`--skip-attestation` too), is not
+/// installed: the installers' rule.
+fn refuse_unchecked(provenance: &Provenance, archive_name: &str, required: bool) -> Result<()> {
+    match provenance {
+        Provenance::NotChecked(why) if required => bail!(
+            "the build provenance of {archive_name} was not checked: {why}.\n\
+             Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set, so an archive is installed only once `gh` has verified it."
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Has `gh` verify the attestation of a downloaded archive: built by the
 /// release workflow of this repository, from the tag asked for.
 fn check_provenance(archive: &Path, archive_name: &str, tag: &str, base_url: &str, skip: bool) -> Result<Provenance> {
@@ -722,6 +741,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
 
     // Before anything of the archive is unpacked or run.
     let provenance = check_provenance(&archive_path, &archive_name, &target_tag, &base_url, opts.skip_attestation)?;
+    refuse_unchecked(&provenance, &archive_name, attestation_required())?;
     if !opts.json {
         match &provenance {
             Provenance::Verified => outln!("Verified: SHA-256, and the build provenance attestation (release workflow of {ATTESTED_REPO} at {target_tag})."),
@@ -821,6 +841,17 @@ mod tests {
         }
         let err = provenance_from(GhAnswer::Exit(1, "\nError: HTTP 404: Not Found\n\n".into()), name).unwrap_err().to_string();
         assert!(err.contains("exited 1\n  Error: HTTP 404: Not Found\nNothing"), "{err}");
+    }
+
+    #[test]
+    fn an_unchecked_archive_is_refused_only_when_the_check_is_required() {
+        let name = "ratchet-v9.9.9-x.tar.gz";
+        assert!(refuse_unchecked(&Provenance::Verified, name, true).is_ok());
+        assert!(refuse_unchecked(&Provenance::NotChecked("`gh` is not installed".into()), name, false).is_ok());
+        for why in ["`gh` is not installed", "--skip-attestation", "releases before v0.2.1 have no attestation"] {
+            let err = refuse_unchecked(&Provenance::NotChecked(why.into()), name, true).unwrap_err().to_string();
+            assert!(err.contains(&format!("was not checked: {why}.")) && err.contains("Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set"), "{err}");
+        }
     }
 
     #[test]
