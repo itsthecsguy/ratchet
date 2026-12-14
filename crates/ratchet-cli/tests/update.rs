@@ -360,3 +360,31 @@ fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
     assert_eq!(code, 0);
     assert!(stdout.contains("not a release of the official repository"), "{stdout}");
 }
+
+/// `/releases/latest` never names a prerelease. If it ever does (a
+/// prerelease published as a release), plain `update` does not move to it;
+/// asked for by `--version`, it is installed like any other release.
+#[test]
+fn update_moves_to_a_prerelease_only_when_asked_for_by_version() {
+    let m = Mirror::new("prerelease");
+    m.publish_release("v9.9.9-rc.1", "#!/bin/sh\necho 'ratchet 9.9.9-rc.1'\n", false);
+
+    for args in [&["update", "--check"][..], &["update", "--check", "--json"], &["update"], &["update", "--json"]] {
+        let (code, stdout, stderr) = m.run(args);
+        assert_ne!(code, 0, "{args:?} stdout={stdout}");
+        assert!(
+            stderr.contains("v9.9.9-rc.1, a prerelease") && stderr.contains("--version v9.9.9-rc.1"),
+            "{args:?} stderr={stderr}"
+        );
+        assert!(m.installed_text().contains("0.0.1"), "{args:?} must not replace the binary");
+    }
+    assert!(m.no_temp_files_in_install_dir());
+
+    let (code, stdout, stderr) = m.run(&["update", "--json", "--version", "v9.9.9-rc.1"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!((v["updated"].clone(), v["target_version"].clone()), (true.into(), "v9.9.9-rc.1".into()));
+    if !cfg!(windows) {
+        assert!(m.installed_text().contains("9.9.9-rc.1"), "--version must install the prerelease");
+    }
+}

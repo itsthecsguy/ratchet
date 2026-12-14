@@ -70,6 +70,14 @@ else
             exit 1
             ;;
     esac
+    # /releases/latest never names a prerelease; one there was published as
+    # a release by mistake, and is installed only when asked for by name.
+    case "${VERSION%%+*}" in
+        *-*)
+            echo "ratchet install: the latest release resolves to ${VERSION}, a prerelease; a prerelease is installed only when asked for: RATCHET_VERSION=${VERSION}" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 ARCHIVE="ratchet-${VERSION}-${TARGET}.tar.gz"

@@ -1,0 +1,412 @@
+//! The way from a tag to an installed `ratchet`: `.github/workflows/release.yml`,
+//! the Homebrew formula renderer and `scripts/install.sh`.
+//!
+//! The shell parts run against a fake GitHub: a `curl` that serves files
+//! from a directory and a `gh` that verifies an attestation only when it has
+//! a token, as a real one on a GitHub-hosted runner does.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+fn release_yml() -> String {
+    fs::read_to_string(workspace_root().join(".github/workflows/release.yml")).unwrap()
+}
+
+/// One job of a workflow, from `  <name>:` to the next job.
+fn job<'a>(yml: &'a str, name: &str) -> &'a str {
+    let start = yml.find(&format!("\n  {name}:\n")).unwrap_or_else(|| panic!("no job `{name}`")) + 1;
+    let rest = &yml[start..];
+    let mut end = rest.len();
+    let mut offset = 0;
+    for (n, line) in rest.split_inclusive('\n').enumerate() {
+        if n > 0 && line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(':') {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    &rest[..end]
+}
+
+/// The step `- name: <name>` of a job (steps at six spaces, their keys at eight).
+fn step<'a>(job: &'a str, name: &str) -> &'a str {
+    let start = job.find(&format!("      - name: {name}\n")).unwrap_or_else(|| panic!("no step `{name}`"));
+    let rest = &job[start..];
+    let mut end = rest.len();
+    let mut offset = 0;
+    for (n, line) in rest.split_inclusive('\n').enumerate() {
+        let indent = line.len() - line.trim_start().len();
+        let blank = line.trim().is_empty();
+        if n > 0 && !blank && (indent < 8 || line.starts_with("      - ")) {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    &rest[..end]
+}
+
+/// The `env:` of a step, with GitHub's `${{ github.token }}` filled in.
+fn step_env(step: &str) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    let mut inside = false;
+    for line in step.lines() {
+        if line == "        env:" {
+            inside = true;
+            continue;
+        }
+        if inside {
+            let Some(entry) = line.strip_prefix("          ").filter(|e| !e.starts_with(' ')) else { break };
+            let (key, value) = entry.split_once(": ").unwrap();
+            let value = value.trim_matches('"').replace("${{ github.token }}", "fixture-token");
+            env.push((key.to_owned(), value));
+        }
+    }
+    env
+}
+
+/// The `run: |` script of a step, without its indentation.
+#[cfg(unix)]
+fn step_run(step: &str) -> String {
+    let mut script = String::new();
+    let mut inside = false;
+    for line in step.lines() {
+        if line == "        run: |" {
+            inside = true;
+            continue;
+        }
+        if inside {
+            if line.trim().is_empty() {
+                script.push('\n');
+                continue;
+            }
+            let Some(body) = line.strip_prefix("          ") else { break };
+            script.push_str(body);
+            script.push('\n');
+        }
+    }
+    assert!(!script.trim().is_empty(), "no run block in:\n{step}");
+    script
+}
+
+fn scratch(name: &str) -> PathBuf {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "ratchet-pipeline-{name}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn output(cmd: &mut Command) -> Out {
+    let out = cmd.output().unwrap();
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `releases/latest` answers with the tag in `serve/latest`; the raw
+/// installer and release assets come from `serve/raw/...` and
+/// `serve/releases/download/...`; anything else fails as curl would.
+#[cfg(unix)]
+const FAKE_CURL: &str = r#"#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$url" >> "$FAKE_ROOT/curl.log"
+case "$url" in
+  https://github.com/itsthecsguy/ratchet/releases/latest)
+    [ -f "$FAKE_ROOT/serve/latest" ] || exit 22
+    printf 'https://github.com/itsthecsguy/ratchet/releases/tag/%s' "$(cat "$FAKE_ROOT/serve/latest")"
+    exit 0 ;;
+  https://raw.githubusercontent.com/itsthecsguy/ratchet/*)
+    src="$FAKE_ROOT/serve/raw/${url#https://raw.githubusercontent.com/itsthecsguy/ratchet/}" ;;
+  https://github.com/itsthecsguy/ratchet/releases/download/*)
+    src="$FAKE_ROOT/serve/${url#https://github.com/itsthecsguy/ratchet/}" ;;
+  *) echo "curl: (6) not served by the fixture: $url" >&2; exit 6 ;;
+esac
+[ -f "$src" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
+"#;
+
+/// Without a token `gh` exits 4 before it asks anything, as a signed-out
+/// `gh` on a runner does; with one it accepts the attestation.
+/// FAKE_GH_OLD=1 is a `gh` with no `attestation verify`.
+#[cfg(unix)]
+const FAKE_GH: &str = r#"#!/bin/sh
+case "$*" in *--help*) [ -z "${FAKE_GH_OLD:-}" ] || exit 1; exit 0 ;; esac
+printf '%s\n' "$*" >> "$FAKE_ROOT/gh.log"
+if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
+  echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
+  exit 4
+fi
+exit 0
+"#;
+
+#[cfg(unix)]
+struct FakeGitHub {
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+impl FakeGitHub {
+    fn new(name: &str) -> Self {
+        let root = scratch(name);
+        write_executable(&root.join("fakebin/curl"), FAKE_CURL);
+        write_executable(&root.join("fakebin/gh"), FAKE_GH);
+        fs::create_dir_all(root.join("home")).unwrap();
+        fs::create_dir_all(root.join("runner-temp")).unwrap();
+        Self { root }
+    }
+
+    fn target() -> &'static str {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
+            ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
+            ("macos", "aarch64") => "aarch64-apple-darwin",
+            ("macos", "x86_64") => "x86_64-apple-darwin",
+            (os, arch) => panic!("unsupported test platform {os}/{arch}"),
+        }
+    }
+
+    /// A release `tag` whose `ratchet` prints `ratchet <version> (fixture)`.
+    fn publish(&self, tag: &str) {
+        use sha2::{Digest, Sha256};
+        let pkg = format!("ratchet-{tag}-{}", Self::target());
+        let staging = self.root.join("staging");
+        write_executable(
+            &staging.join(&pkg).join("ratchet"),
+            &format!("#!/bin/sh\necho 'ratchet {} (fixture)'\n", tag.trim_start_matches('v')),
+        );
+        let dir = self.root.join(format!("serve/releases/download/{tag}"));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join(format!("{pkg}.tar.gz"));
+        let tar = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&staging).arg(&pkg).status().unwrap();
+        assert!(tar.success());
+        let digest = Sha256::digest(fs::read(&archive).unwrap());
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(dir.join("SHA256SUMS.txt"), format!("{hex}  {pkg}.tar.gz\n")).unwrap();
+    }
+
+    fn set_latest(&self, tag: &str) {
+        fs::write(self.root.join("serve/latest"), tag).unwrap();
+    }
+
+    fn runner_temp(&self) -> PathBuf {
+        self.root.join("runner-temp")
+    }
+
+    fn github_path(&self) -> PathBuf {
+        self.root.join("GITHUB_PATH")
+    }
+
+    fn log(&self, name: &str) -> String {
+        fs::read_to_string(self.root.join(name)).unwrap_or_default()
+    }
+
+    /// PATH with `first` (a planted `ratchet`, say) and the fakes ahead of
+    /// the system's tools.
+    fn path(&self, first: Option<&Path>) -> String {
+        let mut dirs: Vec<String> = first.iter().map(|p| p.display().to_string()).collect();
+        dirs.push(self.root.join("fakebin").display().to_string());
+        dirs.push(std::env::var("PATH").unwrap_or_default());
+        dirs.join(":")
+    }
+
+    /// `program args` with nothing of this process's environment but PATH,
+    /// so a token of the machine running the tests is not `gh`'s.
+    fn run(&self, path: &str, program: &str, args: &[&str], env: &[(String, String)]) -> Out {
+        output(
+            Command::new(program)
+                .args(args)
+                .current_dir(&self.root)
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", self.root.join("home"))
+                .env("FAKE_ROOT", &self.root)
+                .env("RUNNER_TEMP", self.runner_temp())
+                .env("GITHUB_PATH", self.github_path())
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+        )
+    }
+
+    fn install_sh(&self, env: &[(&str, &str)]) -> Out {
+        let env: Vec<(String, String)> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let script = workspace_root().join("scripts/install.sh");
+        self.run(&self.path(None), "sh", &[script.to_str().unwrap()], &env)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeGitHub {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// scripts/install.sh
+
+/// `releases/latest` never names a prerelease; if it did, the installer
+/// would not take it unless RATCHET_VERSION names it.
+#[cfg(unix)]
+#[test]
+fn install_sh_takes_a_prerelease_only_when_asked_for_by_version() {
+    let gh = FakeGitHub::new("install-prerelease");
+    let dir = gh.root.join("bin");
+    let dir_s = dir.to_str().unwrap();
+    gh.publish("v9.9.9");
+    gh.publish("v9.9.10-rc.1");
+
+    gh.set_latest("v9.9.10-rc.1");
+    let out = gh.install_sh(&[("RATCHET_INSTALL_DIR", dir_s), ("GH_TOKEN", "t")]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    assert!(out.stderr.contains("v9.9.10-rc.1, a prerelease") && out.stderr.contains("RATCHET_VERSION=v9.9.10-rc.1"), "{}", out.stderr);
+    assert!(!gh.log("curl.log").contains("/download/"), "{}", gh.log("curl.log"));
+    assert!(!dir.join("ratchet").exists());
+
+    let out = gh.install_sh(&[("RATCHET_INSTALL_DIR", dir_s), ("GH_TOKEN", "t"), ("RATCHET_VERSION", "v9.9.10-rc.1")]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Installed ratchet v9.9.10-rc.1"), "{}", out.stdout);
+
+    gh.set_latest("v9.9.9");
+    let out = gh.install_sh(&[("RATCHET_INSTALL_DIR", dir_s), ("GH_TOKEN", "t")]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Installed ratchet v9.9.9 "), "{}", out.stdout);
+}
+
+// ---------------------------------------------------------------------------
+// The release workflow and the Homebrew formula.
+
+/// A prerelease tag is published as a GitHub prerelease, never Latest; a
+/// release tag as before. The publish step stops if preflight said neither.
+#[cfg(unix)]
+#[test]
+fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
+    let yml = release_yml();
+    let preflight = job(&yml, "preflight");
+    assert!(preflight.contains("    outputs:\n      prerelease: ${{ steps.kind.outputs.prerelease }}\n"), "{preflight}");
+    let kind = step(preflight, "Tell a prerelease tag from a release tag");
+    assert!(kind.contains("        id: kind\n"), "{kind}");
+    let publish = job(&yml, "publish");
+    assert!(publish.contains("    needs: [preflight, build]\n"), "{publish}");
+    let create = step(publish, "Create GitHub Release");
+    assert!(step_env(create).contains(&("PRERELEASE".to_owned(), "${{ needs.preflight.outputs.prerelease }}".to_owned())), "{create}");
+
+    let dir = scratch("release-steps");
+    write_executable(&dir.join("bin/gh"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\n");
+    fs::write(dir.join("kind.sh"), step_run(kind)).unwrap();
+    fs::write(dir.join("create.sh"), step_run(create)).unwrap();
+    let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    let bash = |script: &str, env: &[(&str, &str)]| {
+        let _ = fs::remove_file(dir.join("out"));
+        let _ = fs::remove_file(dir.join("gh.log"));
+        let out = output(
+            Command::new("bash")
+                .args(["-e", script])
+                .current_dir(&dir)
+                .env_clear()
+                .env("PATH", &path)
+                .env("GITHUB_OUTPUT", dir.join("out"))
+                .env("GH_LOG", dir.join("gh.log"))
+                .envs(env.iter().copied()),
+        );
+        (out, fs::read_to_string(dir.join("out")).unwrap_or_default(), fs::read_to_string(dir.join("gh.log")).unwrap_or_default())
+    };
+
+    for (tag, expected) in [("v0.4.0-rc.1", "true"), ("v0.4.0", "false"), ("v0.4.0+build.1", "false"), ("v1.0.0-beta+exp", "true")] {
+        let (out, written, _) = bash("kind.sh", &[("RELEASE_TAG", tag)]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(written, format!("prerelease={expected}\n"), "{tag}");
+    }
+
+    let (out, _, asked) = bash("create.sh", &[("PRERELEASE", "true"), ("GITHUB_REF_NAME", "v0.4.0-rc.1")]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(asked.starts_with("release create v0.4.0-rc.1 ") && asked.trim_end().ends_with("--generate-notes --prerelease --latest=false"), "{asked}");
+
+    let (out, _, asked) = bash("create.sh", &[("PRERELEASE", "false"), ("GITHUB_REF_NAME", "v0.4.0")]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(asked.trim_end().ends_with("--generate-notes") && !asked.contains("--prerelease") && !asked.contains("--latest"), "{asked}");
+
+    let (out, _, asked) = bash("create.sh", &[("PRERELEASE", ""), ("GITHUB_REF_NAME", "v0.4.0")]);
+    assert_ne!(out.code, 0);
+    assert!(asked.is_empty(), "{asked}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The Homebrew tap and crates.io are left alone on a prerelease tag; a
+/// run by hand with `crates_tag` can still publish one to crates.io.
+#[test]
+fn a_prerelease_tag_leaves_the_homebrew_tap_and_crates_io_alone() {
+    let yml = release_yml();
+    let homebrew = job(&yml, "homebrew");
+    assert!(homebrew.contains("    needs: [preflight, publish]\n"), "{homebrew}");
+    assert!(
+        homebrew.contains("    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false'\n"),
+        "{homebrew}"
+    );
+    let crates = job(&yml, "crates");
+    assert!(crates.contains("    needs: [preflight, publish]\n"), "{crates}");
+    assert!(
+        crates.contains("    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))\n"),
+        "{crates}"
+    );
+    // Every action of the workflow is pinned to a commit.
+    for line in yml.lines().filter(|l| l.contains("uses: ")) {
+        let reference = line.split('@').nth(1).unwrap_or("");
+        assert!(reference.len() > 40 && reference[..40].bytes().all(|b| b.is_ascii_hexdigit()), "{line}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_homebrew_formula_is_rendered_for_releases_only() {
+    let dir = scratch("homebrew");
+    let sums: String = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
+        .iter()
+        .flat_map(|t| ["v0.4.0", "v0.4.0-rc.1"].map(|tag| format!("{}  ratchet-{tag}-{t}.tar.gz\n", "0".repeat(64))))
+        .collect();
+    fs::write(dir.join("SHA256SUMS.txt"), sums).unwrap();
+    let script = workspace_root().join("scripts/render-homebrew-formula.sh");
+    let render = |tag: &str| output(Command::new("bash").arg(&script).arg(tag).arg(dir.join("SHA256SUMS.txt")));
+
+    let out = render("v0.4.0");
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("version \"0.4.0\""), "{}", out.stdout);
+
+    let out = render("v0.4.0-rc.1");
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    assert!(out.stdout.is_empty() && out.stderr.contains("v0.4.0-rc.1 is a prerelease"), "{}", out.stderr);
+    let _ = fs::remove_dir_all(&dir);
+}

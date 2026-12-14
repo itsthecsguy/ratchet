@@ -52,6 +52,11 @@ if ($env:RATCHET_VERSION -and $env:RATCHET_VERSION.Trim()) {
     if (-not $Version.StartsWith("v")) {
         throw "ratchet install: could not parse latest release tag from $finalUri (set `$env:RATCHET_VERSION = 'v0.1.4')"
     }
+    # /releases/latest never names a prerelease; one there was published as
+    # a release by mistake, and is installed only when asked for by name.
+    if ((($Version -split '\+', 2)[0]).Contains('-')) {
+        throw "ratchet install: the latest release resolves to $Version, a prerelease; a prerelease is installed only when asked for: `$env:RATCHET_VERSION = '$Version'"
+    }
 }
 
 $PackageName = "ratchet-$Version-$Target"
