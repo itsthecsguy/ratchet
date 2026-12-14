@@ -527,19 +527,29 @@ fn record_direct_file(
 /// is seen once something else rebuilds the plan.
 pub(crate) const MAX_LISTINGS: usize = 128;
 
-/// An entry of a directory as it counts for a `Listing` digest: one the
-/// nested walk acts on, a directory it may go into (or read rules and
-/// skills from) or a guidance file. A new source file is not one.
-fn listed_entry(name: &str, kind: &std::fs::FileType) -> Option<String> {
+/// An entry of a directory `depth` levels below the root as it counts for
+/// a `Listing` digest: one the nested walk acts on (`scan_nested_dir`), a
+/// directory it goes into or reads rules and skills from, or a guidance
+/// file. A source file is not one, and neither is a root directory such as
+/// `.claude` whose skills are watched on their own.
+fn listed_entry(name: &str, kind: &std::fs::FileType, depth: usize) -> Option<String> {
     if kind.is_symlink() {
-        None
-    } else if kind.is_dir() && !SKIP_DIRS.contains(&name) {
-        Some(format!("d/{name}"))
-    } else if kind.is_file() && NESTED_GUIDANCE_FILES.contains(&name) {
-        Some(format!("f/{name}"))
-    } else {
-        None
+        return None;
     }
+    if kind.is_file() {
+        return (depth > 0 && NESTED_GUIDANCE_FILES.contains(&name)).then(|| format!("f/{name}"));
+    }
+    if !kind.is_dir() || SKIP_DIRS.contains(&name) {
+        return None;
+    }
+    let acted_on = if depth == 0 && name.starts_with('.') {
+        !ALL_SKILL_DIRS.contains(&format!("{name}/skills").as_str())
+    } else if name.starts_with('.') {
+        matches!(name, ".claude" | ".agents" | ".agent" | ".gemini")
+    } else {
+        depth < MAX_NESTED_DEPTH
+    };
+    acted_on.then(|| format!("d/{name}"))
 }
 
 /// FNV-1a over the sorted entries: the same set gives the same digest,
@@ -556,16 +566,17 @@ fn digest_of(mut entries: Vec<String>) -> u64 {
     hash
 }
 
-/// The `Listing` digest of the directory `dir` as it is now: one directory
-/// read. `None` when it cannot be read.
-pub(crate) fn listing_digest(dir: &Path) -> Option<u64> {
-    let entries = std::fs::read_dir(dir).ok()?;
+/// The `Listing` digest of `<root>/<rel>` (`.` for the root) as it is now:
+/// one directory read. `None` when it cannot be read.
+pub(crate) fn listing_digest(root: &Path, rel: &str) -> Option<u64> {
+    let depth = if rel == "." { 0 } else { Path::new(rel).components().count() };
+    let entries = std::fs::read_dir(root.join(rel)).ok()?;
     let mut listed = Vec::new();
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else { continue };
-        listed.extend(listed_entry(name, &kind));
+        listed.extend(listed_entry(name, &kind, depth));
     }
     Some(digest_of(listed))
 }
@@ -636,7 +647,7 @@ fn scan_nested_dir(
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else { continue };
         if let Some(listed) = listed.as_mut() {
-            listed.extend(listed_entry(name, &kind));
+            listed.extend(listed_entry(name, &kind, depth));
         }
         if kind.is_symlink() {
             continue;

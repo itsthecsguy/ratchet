@@ -1374,7 +1374,7 @@ fn repo_input_now(root: &Path, rel: &str, recorded: &InputStamp) -> Fresh {
             let now = mtime_ns(&meta);
             if now == *then {
                 Fresh::Same
-            } else if skills::listing_digest(&dir) == Some(*digest) {
+            } else if skills::listing_digest(root, rel) == Some(*digest) {
                 Fresh::Restamped(InputStamp::Listing { mtime_ns: now, digest: *digest })
             } else {
                 Fresh::Changed
@@ -2311,6 +2311,12 @@ bad: yarn add ms
         write(&root, "notes.md", "x");
         write(&root, "packages/api/README.md", "x");
         write(&root, "packages/api/src/other.ts", "x");
+        // So do directories the walk does not go into: a harness directory
+        // at the root (its skills are watched on their own), a dot directory
+        // below it, and a skipped one.
+        for dir in [".claude", ".cursor", "packages/api/.cache", "packages/api/node_modules"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
         let restamped = read_cache(&root, &state_dir).expect("a new source file keeps the plan");
         assert_eq!(read_cache(&root, &state_dir).as_ref(), Some(&restamped), "written back once");
         past_the_timestamp_granularity();
