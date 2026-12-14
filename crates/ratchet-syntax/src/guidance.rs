@@ -185,13 +185,20 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
 /// fenced code blocks and headings; list markers are removed; a sentence
 /// ends at `.`, `!`, `?` followed by space or end of line, or at the end of
 /// a line (sentences do not span lines, so quotes stay verbatim).
-/// Deterministic.
+/// A sentence that `<!-- ratchet: advice -->` covers is neither normative
+/// nor hedged, as lint reads it: the marker covers the whole file before
+/// the first heading, and elsewhere up to the next heading of its own
+/// section's level or higher. Deterministic.
 pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
     let (_, body, first_line) = split_frontmatter(text);
     let mut out = Vec::new();
     let mut heading: Option<String> = None;
     let mut fence: Option<&str> = None;
     let mut in_comment = false;
+    // The level of the current section's heading (0 before the first), and
+    // the level whose next heading ends the advice marker's cover.
+    let mut level = 0usize;
+    let mut advice: Option<usize> = None;
     for (n, raw) in body.lines().enumerate() {
         let number = first_line + n as u32;
         let line = raw.trim_end();
@@ -214,6 +221,10 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             in_comment = !trimmed.contains("-->");
             continue;
         }
+        if trimmed == ratchet_core::skill::ADVICE_MARKER {
+            advice = Some(advice.map_or(level, |l| l.min(level)));
+            continue;
+        }
         if trimmed.starts_with("<!--") {
             in_comment = !trimmed.contains("-->");
             continue;
@@ -222,6 +233,10 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             continue;
         }
         if trimmed.starts_with('#') {
+            level = trimmed.len() - trimmed.trim_start_matches('#').len();
+            if advice.is_some_and(|l| l > 0 && level <= l) {
+                advice = None;
+            }
             let title = trimmed.trim_start_matches('#').trim().trim_end_matches('#').trim();
             if !title.is_empty() {
                 heading = Some(title.to_owned());
@@ -237,7 +252,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             if sentence.chars().filter(|c| c.is_alphabetic()).count() < 3 {
                 continue;
             }
-            let (normative, hedged) = classify(sentence);
+            let (normative, hedged) = if advice.is_some() { (false, false) } else { classify(sentence) };
             out.push(Sentence {
                 source: source.to_owned(),
                 line: number,
@@ -333,6 +348,21 @@ mod tests {
         for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish."] {
             assert_eq!(classify(text), (false, false), "{text}");
         }
+    }
+
+    /// Prose that `<!-- ratchet: advice -->` covers is not a claim for
+    /// init either: the marker covers its section and the sections under it,
+    /// or the whole file before the first heading.
+    #[test]
+    fn the_advice_marker_makes_the_prose_it_covers_not_a_claim() {
+        let text = "# Project\n\nNever run `make a`.\n\n## Release\n\n<!-- ratchet: advice -->\nNever run `make b`.\n\n### Steps\n\nNever run `make c`.\n\n## Deploy\n\nNever run `make d`.\n";
+        let normative: Vec<(u32, bool)> = split_sentences("CLAUDE.md", text).iter().map(|s| (s.line, s.normative || s.hedged)).collect();
+        assert_eq!(normative, [(3, true), (8, false), (12, false), (16, true)]);
+        let whole = "<!-- ratchet: advice -->\n# A\n\nNever run `make a`.\n\n## B\n\nYou should never run `make b`.\n";
+        assert!(split_sentences("CLAUDE.md", whole).iter().all(|s| !s.normative && !s.hedged));
+        // In a fence or a comment it is text, not a marker.
+        let fenced = "# A\n\n```md\n<!-- ratchet: advice -->\n```\n\nNever run `make a`.\n";
+        assert!(split_sentences("CLAUDE.md", fenced).iter().all(|s| s.normative));
     }
 
     #[test]

@@ -2425,6 +2425,28 @@ mod tests {
         assert_eq!(super::templates::ascii_apostrophes("Don\u{2019}t run `echo \u{2019}x\u{2019}`."), "Don't run `echo \u{2019}x\u{2019}`.");
     }
 
+    /// Text that is not a claim for lint is not a rule for init: prose under
+    /// `<!-- ratchet: advice -->`, a question, a ban quoted as an example and
+    /// reported speech. A rule cited in the present tense still counts.
+    #[test]
+    fn advice_questions_quoted_examples_and_reported_speech_give_no_rule() {
+        let doc = "# Project\n\n## Guidelines\n\nNever run `make deploy-a`.\n\n## Release\n\n<!-- ratchet: advice -->\nNever run `make deploy-b`.\n\n## FAQ\n\nWhy do we never run `docker compose down -v`?\n\nFor example, a guidance file might say \"Never run `make deploy-c`\".\n\nThe old README said to never run `make deploy-d`, but that no longer applies.\n\nThe style guide says to never run `make deploy-e`.\n\nNever run `make deploy-f` (why would you?).\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc), &Toolchain { package_manager: None, lockfile: None, ..pnpm() });
+        let lines: Vec<u32> = p.proposals.iter().map(|p| p.rule.from.line.unwrap()).collect();
+        assert_eq!(lines, [5, 20, 22], "{:?}", p.proposals.iter().map(|p| &p.rule.id).collect::<Vec<_>>());
+        for (line, reason) in [(14, "a question"), (16, "an example in quotes"), (18, "reported speech")] {
+            assert!(
+                p.left_as_prose.iter().any(|l| l.line == line && l.reason.starts_with(reason)),
+                "{line}: {:?}",
+                p.left_as_prose
+            );
+        }
+        assert!(!p.left_as_prose.iter().any(|l| l.line == 10), "{:?}", p.left_as_prose);
+        // A double-quoted name is not an example: `Never edit ".env".`
+        let env = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", "Never edit \".env\" files.\n"), &pnpm());
+        assert_eq!(env.proposals.len(), 1, "{:?}", env.left_as_prose);
+    }
+
     #[test]
     fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
         let rust = Toolchain { language: Language::Rust, ..pnpm() };

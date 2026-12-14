@@ -158,6 +158,69 @@ pub(super) fn ascii_apostrophes(text: &str) -> String {
         .collect()
 }
 
+/// Why a sentence that reads as a rule is not an instruction: a question
+/// (「Why do we never run `docker compose down -v`?」) or reported speech
+/// (「The old README said to never run `make deploy`」). The present
+/// 「the style guide says to never ...」 cites a rule in force and counts.
+fn not_an_instruction(text: &str) -> Option<&'static str> {
+    static REPORTED: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"(?i)\b(?:said|used\s+to\s+say|would\s+say|told\s+(?:us|me|them|you|people|everyone|agents?))\s+(?:to|that|not\s+to)\b",
+        )
+    });
+    let end = text.trim_end_matches(['*', '_', '"', '\'', '\u{201D}', '\u{2019}', ' ']);
+    if end.ends_with('?') || end.ends_with('？') {
+        return Some("a question, not an instruction");
+    }
+    REPORTED.is_match(text.as_bytes()).then_some("reported speech, not an instruction")
+}
+
+/// `text` with each double-quoted instruction that an example introduces
+/// (「For example, a file might say "Never run `make deploy`".」) blanked to
+/// spaces of the same length, or `None` when there is none. Quotes in code
+/// spans are part of a command.
+fn blank_quoted_examples(text: &str) -> Option<String> {
+    static LEAD: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)\b(?:for\s+example|for\s+instance|e\.g\.|such\s+as|like|an?\s+example|(?:might|may|could|would)\s+(?:say|read|write))\b")
+    });
+    static NORMATIVE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:never|always|don't|do\s+not|must|mustn't|avoid)\b"));
+    if !text.contains(['"', '\u{201C}']) {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut in_code = false;
+    let mut open: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '`' => in_code = !in_code,
+            '"' if !in_code => match open {
+                Some(start) => {
+                    spans.push((start, i + 1));
+                    open = None;
+                }
+                None => open = Some(i),
+            },
+            '\u{201C}' if !in_code => open = Some(i),
+            '\u{201D}' if !in_code => {
+                if let Some(start) = open.take() {
+                    spans.push((start, i + c.len_utf8()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = text.to_string();
+    let mut any = false;
+    for (start, end) in spans {
+        if NORMATIVE.is_match(&text.as_bytes()[start..end]) && LEAD.is_match(&text.as_bytes()[..start]) {
+            out.replace_range(start..end, &" ".repeat(end - start));
+            any = true;
+        }
+    }
+    any.then_some(out)
+}
+
 /// The words of a test command without the wrappers that run the same tool:
 /// `uv run pytest -x` is `pytest -x`, `npm run test` is `npm test`,
 /// `./vendor/bin/phpunit` is `phpunit`.
@@ -546,13 +609,46 @@ pub(super) struct Builder<'a> {
     /// Sentence index -> reason a matching template could not be filled.
     reasons: BTreeMap<usize, String>,
     ids: BTreeSet<String>,
+    /// Sentences that read as rules but are not instructions: a question
+    /// or reported speech. No template reads them.
+    not_claims: BTreeSet<usize>,
     pub(super) out: Vec<Proposal>,
 }
 
 impl<'a> Builder<'a> {
     pub(super) fn new(sentences: &'a [Sentence], tc: &'a Toolchain) -> Self {
-        let read = if sentences.iter().any(|s| s.text.contains(APOSTROPHES)) {
-            Cow::Owned(sentences.iter().map(|s| Sentence { text: ascii_apostrophes(&s.text), ..s.clone() }).collect())
+        let mut reasons = BTreeMap::new();
+        let mut not_claims = BTreeSet::new();
+        let mut changed = false;
+        let read: Vec<Option<String>> = sentences
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if let Some(reason) = not_an_instruction(&s.text) {
+                    not_claims.insert(i);
+                    reasons.insert(i, reason.to_string());
+                }
+                let ascii = s.text.contains(APOSTROPHES).then(|| ascii_apostrophes(&s.text));
+                let text = ascii.as_deref().unwrap_or(&s.text);
+                let read = match blank_quoted_examples(text) {
+                    Some(blanked) => {
+                        reasons.insert(i, "an example in quotes, not an instruction".to_string());
+                        Some(blanked)
+                    }
+                    None => ascii,
+                };
+                changed |= read.is_some();
+                read
+            })
+            .collect();
+        let read = if changed {
+            Cow::Owned(
+                sentences
+                    .iter()
+                    .zip(read)
+                    .map(|(s, text)| Sentence { text: text.unwrap_or_else(|| s.text.clone()), ..s.clone() })
+                    .collect(),
+            )
         } else {
             Cow::Borrowed(sentences)
         };
@@ -561,8 +657,9 @@ impl<'a> Builder<'a> {
             written: sentences,
             tc,
             covered: BTreeSet::new(),
-            reasons: BTreeMap::new(),
+            reasons,
             ids: BTreeSet::new(),
+            not_claims,
             out: Vec::new(),
         }
     }
@@ -581,7 +678,7 @@ impl<'a> Builder<'a> {
 
     fn eligible(&self, i: usize) -> bool {
         let s = &self.sentences[i];
-        s.normative || s.hedged
+        (s.normative || s.hedged) && !self.not_claims.contains(&i)
     }
 
     /// Indices of eligible sentences matching `keyword`, in file order.
