@@ -2639,6 +2639,15 @@ impl Frame {
                 }
                 add_bound_paths(&mut write_targets, redirected, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
             }
+            if is_apply_patch(&program) {
+                // Codex's patch tool, run from the shell: the patch is its
+                // argument or arrives as a here-document. Every file it
+                // names is recorded, as for any other command.
+                let body = args.first().filter(|a| a.contains("*** ")).map(String::as_str).or(cur.stdin_script.as_deref());
+                for path in body.map(apply_patch_paths).unwrap_or_default() {
+                    push_write_target(&mut write_targets, path);
+                }
+            }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
             out.push(SimpleCommand {
                 program: program.clone(),
@@ -2888,6 +2897,30 @@ fn is_ignored_write_target(target: &str) -> bool {
 
 fn is_ignored_input_file(source: &str) -> bool {
     source.is_empty() || source == "-" || source.starts_with('&') || matches!(source, "/dev/null" | "/dev/stdin" | "/dev/tty")
+}
+
+/// `apply_patch` and its old name: Codex's patch tool, which models also
+/// run as a shell command.
+fn is_apply_patch(program: &str) -> bool {
+    matches!(program, "apply_patch" | "applypatch")
+}
+
+/// The files a patch in Codex's `apply_patch` format names, in patch
+/// order and without repeats: the paths of its `*** Update File:`,
+/// `*** Add File:`, `*** Delete File:` and `*** Move to:` lines.
+pub fn apply_patch_paths(patch: &str) -> Vec<String> {
+    const PREFIXES: [&str; 4] = ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"];
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = PREFIXES.iter().find_map(|prefix| trimmed.strip_prefix(prefix)) else { continue };
+        let path = rest.trim().trim_matches('"').trim_matches('\'');
+        if !path.is_empty() && seen.insert(path) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
 }
 
 fn push_write_target(out: &mut Vec<String>, target: String) {

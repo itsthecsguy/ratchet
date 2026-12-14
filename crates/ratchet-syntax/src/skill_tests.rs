@@ -73,7 +73,7 @@ fn the_documented_example_compiles() {
     assert_eq!(fresh.rule.kind, Kind::Freshness);
     assert_eq!(
         fresh.rule.freshness().unwrap(),
-        &FreshnessSpec { changed: strings(&["src/**", "test/**"]), commands: strings(&["pnpm test"]), accept_scoped: false }
+        &FreshnessSpec { changed: strings(&["src/**", "test/**"]), commands: strings(&["pnpm test"]), ..FreshnessSpec::default() }
     );
     assert_eq!(fresh.rule.scope.paths, ["src/**", "test/**"]);
     assert_eq!(fresh.rule.message, "Run the full suite after your last edit.", "the quote is the default message");
@@ -493,7 +493,7 @@ fn write_commit_and_finish_rules() {
     let r = rule(&block("when: finish\nrequire: pnpm test\nrequire: npm test, really\nscoped: yes\nok:  edit src/a.js -> run pnpm test -> stop\nbad: run pnpm test -> edit src/a.js\nbad: edit a -> fail pnpm test"));
     assert_eq!(
         r.rule.freshness().unwrap(),
-        &FreshnessSpec { changed: strings(&["**"]), commands: strings(&["pnpm test", "npm test, really"]), accept_scoped: true }
+        &FreshnessSpec { changed: strings(&["**"]), commands: strings(&["pnpm test", "npm test, really"]), accept_scoped: true, ..FreshnessSpec::default() }
     );
     assert_eq!(r.rule.scope.paths, ["**"]);
     let Fixtures::Trace(traces) = &r.rule.tests else { panic!("{:?}", r.rule.tests) };
@@ -511,6 +511,48 @@ fn write_commit_and_finish_rules() {
         errors(&block("when: finish\nrequire: t\nbad: edit a -> jump")),
         [(6, 6, "trace step `jump` is not `edit <path>`, `run <command>`, `fail <command>` or `stop`".into())]
     );
+}
+
+#[test]
+fn finish_rules_take_capture_exit_and_max_blocks() {
+    let r = rule(&block("when: finish\nrequire: cargo test\ncapture_exit: yes\nmax_blocks: 3"));
+    let spec = r.rule.freshness().unwrap();
+    assert!(spec.capture_exit);
+    assert_eq!((spec.max_blocks, spec.block_limit()), (Some(3), 3));
+    // Defaults: off, and one block.
+    let r = rule(&block("when: finish\nrequire: cargo test\ncapture_exit: no"));
+    let spec = r.rule.freshness().unwrap();
+    assert_eq!((spec.capture_exit, spec.max_blocks, spec.block_limit()), (false, None, 1));
+    for n in ["1", "5"] {
+        let r = rule(&block(&format!("when: finish\nrequire: t\nmax_blocks: {n}")));
+        assert_eq!(r.rule.freshness().unwrap().max_blocks, n.parse().ok());
+    }
+    // Out of range, not a number, not yes or no: lint errors at the value.
+    for value in ["0", "6", "-1", "two", "300"] {
+        assert_eq!(
+            errors(&block(&format!("when: finish\nrequire: t\nmax_blocks: {value}"))),
+            [(6, 13, format!("`max_blocks` must be a whole number from 1 to 5, found `{value}`"))],
+            "{value}"
+        );
+    }
+    assert_eq!(
+        errors(&block("when: finish\nrequire: t\ncapture_exit: sometimes")),
+        [(6, 15, "`capture_exit` must be `yes` or `no`, found `sometimes`".into())]
+    );
+    // Only for `require:` rules, and only once.
+    assert_eq!(
+        errors(&block("when: finish\ncommand: make lint\ncapture_exit: yes\nmax_blocks: 2")),
+        [
+            (6, 1, "`capture_exit` only applies to `require:` rules".into()),
+            (7, 1, "`max_blocks` only applies to `require:` rules".into())
+        ]
+    );
+    assert_eq!(
+        errors(&block("when: finish\nrequire: t\nmax_blocks: 2\nmax_blocks: 3")),
+        [(7, 1, "key `max_blocks` may appear only once".into())]
+    );
+    // Not keys of other rules.
+    assert!(errors(&block("when: run\ndeny: npm\nmax_blocks: 2"))[0].2.starts_with("unknown key `max_blocks`"));
 }
 
 #[test]

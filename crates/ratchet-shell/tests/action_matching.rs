@@ -254,7 +254,7 @@ fn pipe_propagates_through_script_wrappers() {
         spec: RuleSpec::Freshness(FreshnessSpec {
             changed: vec!["src/**".into()],
             commands: vec!["cargo test".into()],
-            accept_scoped: false,
+            ..FreshnessSpec::default()
         }),
         tests: Fixtures::None,
         demote_reason: None,

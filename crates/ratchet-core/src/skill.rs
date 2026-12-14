@@ -62,7 +62,7 @@ pub const RULE_WRITE_KEYS: [&str; 4] = ["deny", "in", "except", "pattern"];
 pub const RULE_READ_KEYS: [&str; 3] = ["deny", "in", "except"];
 pub const RULE_TOOL_KEYS: [&str; 2] = ["deny", "pattern"];
 pub const RULE_COMMIT_KEYS: [&str; 5] = ["pattern", "command", "timeout", "in", "except"];
-pub const RULE_FINISH_KEYS: [&str; 5] = ["require", "command", "timeout", "after", "scoped"];
+pub const RULE_FINISH_KEYS: [&str; 7] = ["require", "command", "timeout", "after", "scoped", "capture_exit", "max_blocks"];
 /// Keys whose value is split at top-level commas (commas inside `{}` do
 /// not split). Every other value is taken verbatim.
 pub const COMMA_LIST_KEYS: [&str; 5] = ["deny", "after", "in", "except", "rule"];

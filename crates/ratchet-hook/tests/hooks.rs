@@ -595,15 +595,104 @@ fn work_older_than_the_session_is_not_blamed_on_the_agent() {
 #[test]
 fn a_rebased_session_is_re_baselined() {
     let dir = repo("rebase", &ENFORCE);
+    // A local commit is the session's base.
+    write(&dir, "README.md", "local\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "local"]);
     start(&dir, "s1");
-    // The base commit disappears from HEAD's history.
-    git(&dir, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    // Upstream moved on (a commit already on a remote-tracking ref, made
+    // during the session), and the branch is rebased onto it: the session
+    // base is no longer in the history, and upstream's work is not the
+    // session's.
+    git(&dir, &["checkout", "-q", "-b", "upstream", "HEAD~1"]);
+    write(&dir, "src/b.ts", "export const b = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "upstream work"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", "upstream"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    git(&dir, &["rebase", "-q", "origin/main"]);
     let out = stop(&dir, "s1");
     let line = system_message(&out);
-    assert!(line.contains("deferred to pre-push and CI"), "{line}");
+    assert_eq!(
+        line,
+        "ratchet: commits before the branch moved skipped at finish (the session base is no longer in the history). CI will check artifact rules."
+    );
     assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "said once");
     write(&dir, "src/a.ts", "export const a = 5;\n");
     block_message(&stop(&dir, "s1"));
+}
+
+/// Audit finding: `git commit --amend` of the commit the session started
+/// on made Stop re-baseline to the amended commit, so the session's own
+/// edits (and a private key in them) were never checked.
+#[test]
+fn a_session_that_rewrites_its_base_commit_is_still_checked() {
+    let dir = repo("amend", &ENFORCE);
+    start(&dir, "s1");
+    // A new message only: nothing changed.
+    git(&dir, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["commit", "-qa", "--amend", "--no-edit"]);
+    let out = stop(&dir, "s1");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+    assert_eq!(ran(&dir, "s1", "pnpm test", true), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+
+    // `git reset --soft` and a new commit.
+    let dir = repo("reset-soft", &ENFORCE);
+    write(&dir, "src/b.ts", "export const b = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "second"]);
+    start(&dir, "s2");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["reset", "-q", "--soft", "HEAD~1"]);
+    git(&dir, &["commit", "-qam", "squashed"]);
+    assert!(block_message(&stop(&dir, "s2")).contains("[tests-fresh]"));
+}
+
+fn backdate(path: &Path) {
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
+/// Audit finding: over 200 changed files, untracked ones from before the
+/// session included, Stop skipped every finish rule and promised a
+/// pre-push check that does not exist.
+#[test]
+fn many_changed_files_skip_only_the_artifact_rules() {
+    // 201 untracked files from before the session (build output) do not
+    // count toward the cap at all.
+    let dir = repo("many-old", &ENFORCE);
+    for i in 0..201 {
+        let rel = format!("build_out/f{i}.txt");
+        write(&dir, &rel, "x\n");
+        backdate(&dir.join(rel));
+    }
+    start(&dir, "p1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
+    let message = block_message(&stop(&dir, "p1")).to_owned();
+    assert!(message.contains("[tests-fresh]") && message.contains("[no-module-mocking]"), "{message}");
+
+    // 201 files made in the session: freshness is still decided, the
+    // artifact rules are skipped, and the line says so once it is shown.
+    let dir = repo("many-new", &ENFORCE);
+    start(&dir, "s1");
+    for i in 0..201 {
+        write(&dir, &format!("fixtures/f{i}.txt"), "x\n");
+    }
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
+    let message = block_message(&stop(&dir, "s1")).to_owned();
+    assert!(message.contains("[tests-fresh]") && !message.contains("no-module-mocking"), "{message}");
+    assert_eq!(ran(&dir, "s1", "pnpm test", true), HookOutput::silent());
+    let line = system_message(&stop(&dir, "s1"));
+    assert_eq!(
+        line,
+        "ratchet: artifact rules skipped at finish (more than 200 changed files). CI will check artifact rules."
+    );
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "said once");
 }
 
 // ---------------------------------------------------------------------------
@@ -4634,4 +4723,118 @@ fn the_agent_cannot_pick_the_release_or_skip_its_attestation() {
     ] {
         assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
     }
+}
+
+/// Audit finding: a stash round trip, a `cd` into a subdirectory and a
+/// function named after the test program each recorded a full pass.
+#[test]
+fn test_runs_that_do_not_test_the_changes_leave_the_finish_rule_open() {
+    let dir = repo("not-the-changes", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let open = |what: &str| {
+        let out = stop(&dir, "s1");
+        assert!(out.exit_code == 2 || !out.stdout.is_empty(), "{what}: {out:?}");
+    };
+
+    assert_eq!(ran(&dir, "s1", "git stash -q && pnpm test && git stash pop -q", true), HookOutput::silent());
+    let first = stop(&dir, "s1");
+    assert!(block_message(&first).contains("[tests-fresh]"), "{first:?}");
+    assert_eq!(ran(&dir, "s1", "pnpm() { :; }; pnpm test", true), HookOutput::silent());
+    open("function named after the program");
+    assert_eq!(ran(&dir, "s1", "cd src && pnpm test", true), HookOutput::silent());
+    let session = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(session.evidence.len(), 1, "the stash round trip and the function are no evidence");
+    assert!(session.evidence[0].scoped, "a run in a subdirectory is narrowed");
+    open("run in a subdirectory");
+
+    // A `cd` back to the repository root, by its absolute path, is a full run.
+    let line = format!("cd {} && pnpm test", dir.display());
+    assert_eq!(ran(&dir, "s1", &line, true), HookOutput::silent());
+    assert!(!state::load_session(&state_of(&dir), "s1").unwrap().evidence.last().unwrap().scoped);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}
+
+/// `max_blocks: 3` on a finish rule: it blocks three times for the same
+/// content, also in a turn that a block continued, then lets the turn end
+/// with a line saying it is still open. A question still ends the turn.
+#[test]
+fn a_finish_rule_with_max_blocks_blocks_again_for_the_same_content() {
+    let dir = repo("max-blocks", &ENFORCE);
+    let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, max_blocks: 3 }");
+    write(&dir, ".ratchet/checks.yaml", &yaml);
+    git(&dir, &["commit", "-qam", "max_blocks"]);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+
+    let asked = stop_with(&dir, "s1", false, "Should I also update the docs?");
+    assert!(system_message(&asked).contains("the agent asked a question"), "{asked:?}");
+    assert!(block_message(&stop(&dir, "s1")).contains("[tests-fresh]"));
+    assert!(block_message(&stop_with(&dir, "s1", true, "Done.")).contains("[tests-fresh]"));
+    assert!(block_message(&stop_with(&dir, "s1", true, "Done.")).contains("[tests-fresh]"));
+    let last = stop_with(&dir, "s1", true, "Done.");
+    assert_eq!(system_message(&last), "ratchet: 1 issue still open (tests-fresh). Not blocking again.");
+    let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
+    assert_eq!(stops.iter().filter(|s| s.blocked).count(), 3);
+}
+
+/// `capture_exit: yes` under Codex: the test call is rewritten, the wrapped
+/// command is run as Codex runs it, and its exit status (not the summary
+/// it prints) decides. Rules and records see the original command.
+#[cfg(unix)]
+#[test]
+fn codex_capture_exit_records_the_exit_status_of_a_wrapped_test_run() {
+    let dir = repo("codex-capture", &ENFORCE);
+    let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, capture_exit: true }");
+    write(&dir, ".ratchet/checks.yaml", &yaml);
+    git(&dir, &["commit", "-qam", "capture_exit"]);
+    let codex_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() };
+    let start = serde_json::to_vec(&json!({ "session_id": "cx-cap", "cwd": dir })).unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start, &codex_opts), HookOutput::silent());
+    std::thread::sleep(Duration::from_millis(60));
+
+    // A fake `pnpm` that prints a passing summary and exits with `$PNPM_EXIT`.
+    let bin = scratch("codex-capture-bin");
+    write(&bin, "pnpm", "#!/bin/sh\nprintf 'ℹ tests 9\\nℹ pass 9\\nℹ fail 0\\n'\nexit \"$PNPM_EXIT\"\n");
+    Command::new("chmod").args(["+x", bin.join("pnpm").to_str().unwrap()]).status().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+
+    let run = |id: &str, exit: &str| {
+        let pre = serde_json::to_vec(&json!({
+            "session_id": "cx-cap", "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+            "tool_input": { "command": "pnpm test" }
+        }))
+        .unwrap();
+        let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &pre, &codex_opts);
+        let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("expected a rewrite, got {out:?}"));
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow", "{v}");
+        let wrapped = v["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().to_owned();
+        let ran = Command::new("sh").args(["-c", &wrapped]).current_dir(&dir).env("PATH", &path).env("PNPM_EXIT", exit).output().unwrap();
+        assert_eq!(ran.status.code().map(|c| c.to_string()).as_deref(), Some(exit), "the call keeps its exit status");
+        let post = serde_json::to_vec(&json!({
+            "session_id": "cx-cap", "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+            "tool_input": { "command": wrapped },
+            "tool_response": String::from_utf8(ran.stdout).unwrap()
+        }))
+        .unwrap();
+        assert_eq!(ratchet_hook::handle_with(HookEventName::PostToolUse, &post, &codex_opts), HookOutput::silent());
+        let session = state::load_session(&state_of(&dir), "cx-cap").unwrap();
+        let last = session.evidence.last().unwrap().clone();
+        assert_eq!(last.command, "pnpm test");
+        last.success
+    };
+    let stop = || {
+        let payload = serde_json::to_vec(&json!({ "session_id": "cx-cap", "cwd": dir })).unwrap();
+        ratchet_hook::handle_with(HookEventName::Stop, &payload, &codex_opts)
+    };
+
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    assert!(!run("call-1", "1"), "exit 1 is a failed run, whatever the output says");
+    let out = stop();
+    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("expected a block, got {out:?}"));
+    assert_eq!(v["decision"], "block", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("the last `pnpm test` run failed"), "{v}");
+
+    assert!(run("call-2", "0"));
+    assert_eq!(stop(), HookOutput::silent());
 }

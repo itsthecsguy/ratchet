@@ -35,7 +35,8 @@ pub const MAX_FINDINGS_PER_MESSAGE: usize = 5;
 pub const BREAKER_THRESHOLD: u32 = 3;
 /// Consecutive tripped sessions that write the `disabled` marker.
 pub const BREAKER_DISABLE_SESSIONS: u32 = 3;
-/// Stop is skipped (deferred to CI) above this many changed files.
+/// Above this many changed files of the session's own, Stop skips the
+/// artifact rules (freshness rules are still decided).
 pub const MAX_CHANGED_FILES_AT_STOP: usize = 200;
 /// One state append is at most this many bytes (single O_APPEND write).
 pub const MAX_APPEND_BYTES: usize = 4096;

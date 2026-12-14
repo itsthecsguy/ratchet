@@ -296,6 +296,36 @@ pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<St
     Ok(id)
 }
 
+/// True when `head` left `base` only through commits made at or after
+/// `since` (Unix seconds, committer time) that no remote-tracking ref
+/// holds: the session rewrote its own commits (`git commit --amend`,
+/// `git reset --soft` and a new commit, a squash), and its changes are
+/// still measured from `base`. False when `head` has no commit `base`
+/// lacks, when one of them is older or is already on a remote (a pull, a
+/// rebase onto upstream, a switch to another branch), when there are more
+/// than 64 of them, and when git cannot tell. Two `git` children.
+pub fn rewritten_since(root: &Path, base: &str, head: &str, since: u64, deadline: Instant) -> Result<bool> {
+    const MAX_COMMITS: usize = 64;
+    check_rev(base)?;
+    check_rev(head)?;
+    let limit = (MAX_COMMITS + 1).to_string();
+    let log = run(
+        root,
+        &["log", "--no-show-signature", "--no-color", "--format=%ct", "-n", &limit, head, "--not", base],
+        deadline,
+    )?;
+    if !log.ok() {
+        return Ok(false);
+    }
+    let times: Option<Vec<u64>> = log.text().lines().map(|l| l.trim().parse::<u64>().ok()).collect();
+    let Some(times) = times else { return Ok(false) };
+    if times.is_empty() || times.len() > MAX_COMMITS || times.iter().any(|&t| t < since) {
+        return Ok(false);
+    }
+    let local = run(root, &["rev-list", "--count", head, "--not", base, "--remotes"], deadline)?;
+    Ok(local.ok() && local.text().trim().parse::<usize>().ok() == Some(times.len()))
+}
+
 const DIFF_ARGS: [&str; 8] = [
     "diff",
     "-U0",

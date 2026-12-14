@@ -197,9 +197,24 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// records violations / warns / shadow hits in `events.jsonl`, and returns the
 /// deny, the ask prompt, the warn `systemMessage` (once per session per rule,
 /// plus the pending label), or silence. Unknown tools and shapes are allowed.
-/// No children, no writes on a pass.
+/// No children, no writes on a pass. Under Codex, a test call of a
+/// `capture_exit` rule that passes with nothing to say is rewritten
+/// (`codex::capture_exit`).
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     ratchet_io::test_delay("RATCHET_TEST_PRE_TOOL_DELAY_MS");
+    let mut flagged = false;
+    let output = evaluate_pre_tool_use(ctx, input, &mut flagged)?;
+    // A call a rule had something to say about (a warning shown earlier in
+    // the session included) is never rewritten.
+    if flagged {
+        return Ok(output);
+    }
+    Ok(crate::codex::capture_exit(ctx, input, output))
+}
+
+/// `flagged` is set when a rule above `shadow` matched the call, whether or
+/// not anything is shown for it.
+fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut bool) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // Only Claude Code's `Grep` is read for its `path` (`SEARCH_TOOLS`): a
@@ -471,6 +486,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         }
         ToolCall::Other { .. } => unreachable!(),
     };
+    *flagged = findings.iter().any(|f| f.level != Level::Shadow);
     if findings.is_empty() {
         if !ctx.quiet {
             let _ = state::record_self_correction_if_pending(ctx.state_dir, session_id, tool_kind);

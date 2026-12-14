@@ -1242,6 +1242,7 @@ pub(crate) fn dispatch_parsed<'a>(
                 &ctx,
                 HookEventName::PostToolUse,
                 &input.session_id,
+                &input.cwd,
                 &input.tool_name,
                 &input.tool_input,
                 post_response,

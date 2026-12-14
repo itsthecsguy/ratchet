@@ -266,6 +266,25 @@ pub struct FreshnessSpec {
     /// `require.accept_scoped`: whether a narrowed run counts.
     #[serde(default)]
     pub accept_scoped: bool,
+    /// `require.capture_exit`: under Codex on Unix, a shell call that runs
+    /// one of `commands` is rewritten so that its exit status is printed on
+    /// a final marker line, which `PostToolUse` reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capture_exit: bool,
+    /// `require.max_blocks`: how many times the rule may block Stop for
+    /// unchanged scoped content in a session (1 to 5); `None` is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_blocks: Option<u8>,
+}
+
+/// Values `max_blocks` may take.
+pub const MAX_BLOCKS_RANGE: std::ops::RangeInclusive<u8> = 1..=5;
+
+impl FreshnessSpec {
+    /// `max_blocks`, defaulting to 1.
+    pub fn block_limit(&self) -> u8 {
+        self.max_blocks.unwrap_or(1)
+    }
 }
 
 /// Kind-specific part of a rule.

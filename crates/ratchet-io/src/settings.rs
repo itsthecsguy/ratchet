@@ -212,6 +212,14 @@ pub fn hook_stamp(plan: &Plan) -> String {
     if plan.has_fail_closed() {
         hasher.update(b"fail_closed:1");
     }
+    // `capture_exit` adds the Codex shell `PreToolUse` handler
+    // (`codex::entries_for`), so it must make the hooks stale.
+    if plan
+        .rules_of(Kind::Freshness)
+        .any(|r| r.level != Level::Shadow && r.freshness().is_some_and(|spec| spec.capture_exit))
+    {
+        hasher.update(b"capture_exit:1");
+    }
     let digest = hasher.finalize();
     paths::hex(&digest[..8])
 }
