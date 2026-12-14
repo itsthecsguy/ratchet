@@ -4329,6 +4329,13 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     }
 }
 
+/// `NAME=value` as `env` reads it from its argv: a word that is not an
+/// option and has a `=` after its first byte.
+fn argv_assignment(text: &str) -> Option<(String, String)> {
+    let (name, value) = text.split_once('=')?;
+    (!name.is_empty() && !name.starts_with('-')).then(|| (name.to_owned(), value.to_owned()))
+}
+
 /// Where the command of launcher `l` starts among `args`, with the
 /// assignments and the directory its options give it; or, as `Err`, what
 /// the launcher does instead (`env -S '...'`, `command -v`, nothing).
@@ -4350,7 +4357,9 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range,
             break;
         }
         if l.assigns {
-            if let Some(pair) = w.assignment() {
+            // `env` takes an operand with a `=` in it for an assignment
+            // however it was quoted (`env 'FOO=1' npm i`): it reads argv.
+            if let Some(pair) = w.assignment().or_else(|| argv_assignment(t)) {
                 env.push(pair);
                 i += 1;
                 continue;

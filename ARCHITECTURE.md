@@ -40,7 +40,7 @@ Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTr
 
 `ratchet-core/src/stop.rs`
 ```rust
-pub struct StopContext<'a> { stop_hook_active, digest, rule_digests, blocked_keys, warned, last_assistant_message, max_blocks }
+pub struct StopContext<'a> { stop_hook_active, digest, rule_digests, blocked_keys, warned, last_assistant_message, max_blocks, chain_blocks }
 pub fn ends_with_question(last_assistant_message: Option<&str>) -> bool;
 pub fn block_keys(enforce_findings: &[Finding], rule_digests: &BTreeMap<String, String>, fallback: &str) -> Vec<String>; // one "<rule>@<digest of the rule's in-scope changes>" per rule
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision;
@@ -80,6 +80,7 @@ pub fn scope_digest(changes: &ChangeSet, include: &[String], exclude: &[String])
 pub fn evidence_for(plan: &Plan, commands: &[SimpleCommand], success: bool, changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
 pub fn evidence_with_output(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
 pub fn evidence_with_unknown_exit(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>; // the harness reported no exit status: every run is masked, the output decides
+pub fn evidence_with_captured_exit(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>; // `capture_exit` read the status: a failure summary outweighs a 0
 pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding>;
 pub fn trace_fails(rule: &Rule, fixture: &TraceFixture, lex: &dyn Fn(&str) -> Vec<SimpleCommand>) -> bool;
 pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec>;
@@ -94,7 +95,7 @@ pub fn tail(text: &str) -> &str;
 pub fn strip_ansi(text: &str) -> String;
 pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict;
 ```
-The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
+The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`, a `trap` that sets an action anywhere on the line; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
 
 `ratchet-core/src/render.rs`
 ```rust
@@ -146,6 +147,7 @@ pub fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Option<String>;
 pub fn head(root: &Path, deadline: Instant) -> Result<Option<String>>;
 pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str, deadline: Instant) -> Result<bool>;
 pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<String>;
+pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool>; // HEAD's reflog: commit, amend, reset only
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
 pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<ChangeSet>;
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;
@@ -230,7 +232,7 @@ plan.cache.json              the compiled plan with a stamp (mtime, size) per in
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
-                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys"}
+                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
 sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)

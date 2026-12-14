@@ -544,6 +544,38 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// The hook's human-only guard finds the subcommand past the value of a
+    /// global option (`ratchet --color never off`) with a list of its own,
+    /// since `ratchet-hook` cannot see this definition. The list must name
+    /// every option, long or short, alias or not, that can stand before
+    /// the subcommand and takes a value; and clap must not take a prefix
+    /// of an option or a subcommand for the whole (`--col`, `of`), which
+    /// the guard does not read.
+    #[test]
+    fn the_guard_knows_every_option_before_the_subcommand_that_takes_a_value() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let mut found = std::collections::BTreeSet::new();
+        for arg in cmd.get_arguments().filter(|a| a.get_action().takes_values() && !a.is_positional()) {
+            for long in arg.get_long_and_visible_aliases().unwrap_or_default().into_iter().chain(arg.get_all_aliases().unwrap_or_default()) {
+                found.insert(format!("--{long}"));
+            }
+            for short in arg.get_short_and_visible_aliases().unwrap_or_default().into_iter().chain(arg.get_all_short_aliases().unwrap_or_default()) {
+                found.insert(format!("-{short}"));
+            }
+        }
+        let listed: std::collections::BTreeSet<String> =
+            ratchet_hook::GLOBAL_OPTIONS_WITH_VALUE.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(found, listed);
+        for option in &found {
+            assert!(parse(&[option, "never", "status"]).is_ok(), "{option}");
+            assert!(parse(&[&option[..option.len() - 1], "never", "status"]).is_err(), "a prefix of {option}");
+        }
+        assert!(parse(&["of"]).is_err() && parse(&["appr"]).is_err(), "a prefix of a subcommand");
+        // A global option also stands after the subcommand.
+        assert!(parse(&["git-hook", "--color", "never", "status"]).is_ok());
+    }
+
     #[test]
     fn help_hides_hook_and_shows_workflow() {
         use clap::CommandFactory;

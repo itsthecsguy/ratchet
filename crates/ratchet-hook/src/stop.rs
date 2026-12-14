@@ -22,6 +22,20 @@ use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output
 /// `record_evidence` then lets the output decide instead of assuming a pass.
 pub(crate) const EXIT_STATUS_UNKNOWN: &str = "ratchet_exit_status_unknown";
 
+/// Keys the Codex adapter sets on the translated `tool_response` when the
+/// last line of a shell call's output is the `capture_exit` marker of that
+/// session, call and command: the status on it, and the marker's digest.
+/// `record_evidence` takes the status only while the plan has a
+/// `capture_exit` rule and only for a call this session's `PreToolUse`
+/// rewrote (`capture_key`); otherwise the call is decided as without it.
+pub(crate) const CAPTURED_EXIT_STATUS: &str = "ratchet_captured_exit_status";
+pub(crate) const CAPTURED_EXIT_MARKER: &str = "ratchet_captured_exit_marker";
+
+/// The `warned` key `capture_exit` records for a call it rewrote.
+pub(crate) fn capture_key(marker_digest: &str) -> String {
+    format!("capture-exit:{marker_digest}")
+}
+
 /// Source of a `PostToolUse` response payload.
 pub(crate) enum PostResponse<'a> {
     /// Claude path: unparsed `RawValue` JSON slice (deserialized lazily).
@@ -151,9 +165,19 @@ pub(crate) fn record_evidence(
     let exit_unknown = !failure
         && matches!(&response, PostResponse::Value(Some(val))
             if val.get(EXIT_STATUS_UNKNOWN).and_then(Value::as_bool) == Some(true));
+    // A status the `capture_exit` wrapper printed, and its marker's digest:
+    // a candidate until the session shows the call was rewritten.
+    let candidate = match &response {
+        PostResponse::Value(Some(val)) if !failure => val
+            .get(CAPTURED_EXIT_STATUS)
+            .and_then(Value::as_i64)
+            .zip(val.get(CAPTURED_EXIT_MARKER).and_then(Value::as_str).map(str::to_owned)),
+        _ => None,
+    };
 
     let needs_streams = !failure
         && (exit_unknown
+            || candidate.is_some()
             || primary_run.masked
             || ctx.plan.rules_of(Kind::Freshness).any(|r| {
                 r.freshness()
@@ -204,10 +228,26 @@ pub(crate) fn record_evidence(
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
-    let evidence = if exit_unknown {
-        freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
-    } else {
-        freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    let captured = candidate
+        .filter(|(_, digest)| {
+            ctx.plan
+                .rules_of(Kind::Freshness)
+                .filter(|rule| rule.level != Level::Shadow)
+                .filter_map(|rule| rule.freshness())
+                .any(|spec| spec.capture_exit)
+                && session.warned.contains(&capture_key(digest))
+        })
+        .map(|(status, _)| status);
+    let evidence = match captured {
+        Some(status) => {
+            // The marker line is the wrapper's, not the run's.
+            let streams = [crate::codex::split_last_line(&stdout).0, stderr.as_str()];
+            freshness::evidence_with_captured_exit(ctx.plan, &commands, success && status == 0, &streams, &changes, state::now_secs())
+        }
+        None if exit_unknown => {
+            freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+        }
+        None => freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs()),
     };
     if let Some(evidence) = evidence {
         state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
@@ -321,18 +361,17 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     // Re-baseline when the session base is no longer in HEAD's history
     // because the branch moved to other commits (rebase onto upstream,
     // pull, branch switch): the agent is not blamed for that range. When
-    // the session rewrote its own commits instead (`git commit --amend`,
-    // `git reset --soft` and a new commit), its changes are still measured
-    // from the base, so the rewrite hides nothing.
-    // TODO(slice): also re-baseline when the range contains a commit that
-    // is already on a remote-tracking ref (a pull).
+    // HEAD's reflog shows the session rewrote its own commits instead
+    // (`git commit --amend`, `git reset --soft` and a new commit), its
+    // changes are still measured from the base, so the rewrite hides
+    // nothing. When the reflog cannot tell, the base moves, as in 0.3.0.
     let mut base = record.base.clone();
     if !base.is_empty() && !just_read_head {
         let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
         if !head.is_empty()
             && base != head
             && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)?
-            && !git::rewritten_since(ctx.root, &base, &head, record.started_at, ctx.deadline)?
+            && !git::rewritten_from(ctx.root, &base, &head, ctx.deadline)?
         {
             state::append_session(
                 ctx.state_dir,
@@ -469,6 +508,25 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // The blocks of each `max_blocks` rule in the chain of continued Stops
+    // this one belongs to: the records back to the last Stop that was not
+    // continued by a block, that one included. Read only for a rule with
+    // the key, from the session already loaded (O(Stops in the session)).
+    let mut chain_blocks: BTreeMap<String, usize> = BTreeMap::new();
+    if input.stop_hook_active && !max_blocks.is_empty() {
+        for s in session.stops.iter().rev() {
+            if s.blocked {
+                for key in &s.block_keys {
+                    let id = key.rsplit_once('@').map_or(key.as_str(), |(id, _)| id);
+                    *chain_blocks.entry(id.to_owned()).or_insert(0) += 1;
+                }
+            }
+            if !s.continued {
+                break;
+            }
+        }
+    }
+
     let mut decision = decide_stop_with_retries(
         &findings,
         &StopContext {
@@ -480,6 +538,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             warned: &session.warned,
             last_assistant_message: input.last_assistant_message.as_deref(),
             max_blocks: &max_blocks,
+            chain_blocks: &chain_blocks,
         },
         &block_counts,
         &retry_keys,
@@ -506,6 +565,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             blocked,
             block_key: decision.block_key.clone(),
             block_keys: decision.block_keys.clone(),
+            continued: input.stop_hook_active,
         }),
     )?;
     if blocked {

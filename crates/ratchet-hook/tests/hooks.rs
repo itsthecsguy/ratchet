@@ -651,6 +651,69 @@ fn a_session_that_rewrites_its_base_commit_is_still_checked() {
     assert!(block_message(&stop(&dir, "s2")).contains("[tests-fresh]"));
 }
 
+/// Review findings: Stop took a switch to a branch someone else had just
+/// committed to for the session's own rewrite and blamed the agent, and a
+/// backdated committer date or a local `refs/remotes` ref undid the amend
+/// check. HEAD's reflog decides, not dates or remote-tracking refs.
+#[test]
+fn a_rewrite_is_read_from_the_reflog_not_from_dates_or_remote_refs() {
+    let skipped = "ratchet: commits before the branch moved skipped at finish (the session base is no longer in the history). CI will check artifact rules.";
+
+    // A backdated amend of the session's own edit is still checked.
+    let dir = repo("amend-backdated", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(["commit", "-qa", "--amend", "--no-edit"])
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:01Z")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = stop(&dir, "s1");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+
+    // So is an amend that a local remote-tracking ref points at.
+    let dir = repo("amend-remote-ref", &ENFORCE);
+    start(&dir, "s2");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["commit", "-qa", "--amend", "--no-edit"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/wip", "HEAD"]);
+    let out = stop(&dir, "s2");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+
+    // Someone else commits to a new branch in another worktree during the
+    // session. A switch to that branch, or a reset onto it and a commit,
+    // moves the base: their work is not the session's.
+    for (name, session, reset) in [("switch", "s3", false), ("reset-onto", "s4", true)] {
+        let dir = repo(name, &ENFORCE);
+        write(&dir, "README.md", "local\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "local"]);
+        start(&dir, session);
+        let other = scratch(&format!("{name}-other"));
+        std::fs::remove_dir(&other).unwrap();
+        let other_path = other.to_str().unwrap();
+        git(&dir, &["worktree", "add", "-q", "-b", "other", other_path, "HEAD~1"]);
+        write(&other, "src/a.ts", "export const a = 3;\n");
+        git(&other, &["commit", "-qam", "their work"]);
+        git(&dir, &["worktree", "remove", other_path]);
+        if reset {
+            git(&dir, &["reset", "-q", "--hard", "other"]);
+            write(&dir, "README.md", "mine\n");
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", "mine"]);
+        } else {
+            git(&dir, &["checkout", "-q", "other"]);
+        }
+        assert_eq!(system_message(&stop(&dir, session)), skipped, "{name}");
+    }
+}
+
 fn backdate(path: &Path) {
     let old = std::time::SystemTime::now() - Duration::from_secs(3600);
     std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
@@ -4725,6 +4788,152 @@ fn the_agent_cannot_pick_the_release_or_skip_its_attestation() {
     }
 }
 
+/// Review finding: a global option that takes a value (`--color never`)
+/// before the subcommand hid it from the guard, so every human-only
+/// subcommand ran: `ratchet --color never hook PostToolUse` recorded a
+/// test run that never happened.
+#[test]
+fn a_global_option_with_a_value_does_not_hide_the_subcommand() {
+    let dir = npm_repo("color-guard", "");
+    let lower = "Only the human can disable";
+    let approve = "Only the human can approve";
+    let entry = "Only the harness runs `ratchet hook`";
+    let binary = "Only the human can change which program the hooks call";
+    for (line, why) in [
+        ("ratchet --color never off", lower),
+        ("ratchet --color=never off", lower),
+        ("ratchet --color always off", lower),
+        ("ratchet --color never wrong pnpm-only", lower),
+        ("ratchet --color never demote pnpm-only --reason x", lower),
+        ("ratchet --color never uninstall", lower),
+        ("ratchet --color never git-hook uninstall", lower),
+        ("ratchet git-hook --color never uninstall", lower),
+        ("ratchet --color never approve", approve),
+        ("ratchet --color auto approve npm install", approve),
+        ("ratchet --color never hook Stop", entry),
+        ("echo '{}' | ratchet --color never hook PostToolUse", entry),
+        ("ratchet --color always hook Stop < p.json", entry),
+        ("ratchet --color never update --version v0.1.0", binary),
+        ("ratchet --color always update --skip-attestation", binary),
+        ("ratchet --color never sync --bin /bin/true", binary),
+        ("ratchet --color never init --bin /bin/true", binary),
+        ("npx ratchet --color never off", lower),
+        ("npx ratchet --color never update --version v0.1.0", binary),
+        ("pnpm exec ratchet --color never hook Stop", entry),
+        ("strace ratchet --color never off", lower),
+        ("R=ratchet; $R --color never update --version v0.1.0", binary),
+        // clap takes `off` for a bad color here and runs nothing; the
+        // reading without the skip still denies, as before.
+        ("ratchet --color off", lower),
+        ("ratchet --color approve x", approve),
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains(why), "`{line}`: {reason}");
+    }
+    // Behind xargs, or with the program behind an expansion.
+    for line in [
+        "echo Stop | xargs ratchet --color never hook",
+        "echo x | xargs ratchet --color never off",
+        "echo v0.1.0 | xargs ratchet --color never update --version",
+        "echo off | xargs ratchet --color never",
+        "$(which ratchet) --color never update --skip-attestation",
+        "$(which ratchet) --color=never hook Stop",
+        "r=$(command -v ratchet); \"$r\" --color never hook Stop",
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains("ratchet: blocked"), "`{line}`: {reason}");
+    }
+    for line in [
+        "ratchet --color never status",
+        "ratchet --color never update",
+        "ratchet --color never update --check",
+        "ratchet --color never off --help",
+        "ratchet --color always lint",
+        "npx ratchet --color never lint",
+        "echo x | xargs ratchet --color never lint",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
+/// Review findings: the human-only guard read through the npm family of
+/// package runners only, so `uv run ratchet hook Stop` and their kind got
+/// past it; and on a line it could not read, `hook` after any word with a
+/// `$` counted, so `eval "$(direnv hook zsh)"` in a checkout named ratchet
+/// was denied, and so was `ratchet hook --help`.
+#[test]
+fn the_guard_reads_through_more_runners_and_not_into_a_substitution() {
+    let dir = npm_repo("runner-guard", "");
+    let lower = "Only the human can disable";
+    let approve = "Only the human can approve";
+    let entry = "Only the harness runs `ratchet hook`";
+    let binary = "Only the human can change which program the hooks call";
+    for (line, why) in [
+        ("uv run ratchet hook Stop", entry),
+        ("uv run -- ratchet --color never hook Stop", entry),
+        ("uvx ratchet update --version v0.2.0", binary),
+        ("uvx ratchet@0.2.0 off", lower),
+        ("uvx --from ratchet ratchet off", lower),
+        ("pipx run ratchet off", lower),
+        ("pipx run --spec ratchet==0.2.0 ratchet approve", approve),
+        ("poetry run ratchet approve", approve),
+        ("bundle exec ratchet hook Stop", entry),
+        ("mise exec -- ratchet hook Stop", entry),
+        ("mise x -- ratchet off", lower),
+        ("direnv exec . ratchet hook Stop", entry),
+        ("nix run nixpkgs#ratchet -- hook Stop", entry),
+        ("nix shell nixpkgs#ratchet -c ratchet off", lower),
+        ("/usr/local/bin/uvx ratchet off", lower),
+        ("uv run sh -c 'ratchet off'", lower),
+        // Still denied: `hook` with more than `--help`, and the lines whose
+        // substitution can give the subcommand or the program.
+        ("ratchet hook Stop --help", entry),
+        ("ratchet hook --help Stop", entry),
+        ("ratchet hook -h --harness codex", entry),
+        ("alias ll='ls -l'; ll ratchet hook", entry),
+        ("alias direnv=ratchet; eval \"$(direnv hook zsh)\"", entry),
+        ("direnv() { ratchet \"$@\"; }; eval \"$(direnv hook zsh)\"", "ratchet: blocked"),
+        ("R=ratchet; eval \"$R $(echo hook) Stop\"", entry),
+        ("R=ratchet; eval \"$R `echo hook` Stop\"", entry),
+        ("R=ratchet; eval \"$(echo hook | sed \"s/^/$R /\")\"", entry),
+        ("R=ratchet; eval \"$R\"$'\\x20'\"$(echo hook)\" Stop", entry),
+        ("R=ratchet; eval \"$R\"' '\"$(echo hook)\"' Stop'", entry),
+        ("R=ratchet; X=\"$(echo hook)\"; $R $X Stop", "ratchet: blocked"),
+        ("R=ratchet; $R --color never $(echo hook) Stop", entry),
+        ("R=ratchet; $R -- $(echo hook) Stop", entry),
+        ("eval \"$(echo ratchet) $(echo hook) Stop\"", entry),
+        ("eval \"$(ratchet hook Stop)\"", entry),
+        ("cd ~/src/ratchet && eval \"$(direnv hook zsh)\" && ratchet hook Stop", entry),
+        ("R=/opt/ratchet; $R hook Stop", entry),
+        ("r=$(command -v ratchet); \"$r\" hook Stop", entry),
+        ("$(which ratchet) update --version v0.1.0", binary),
+        ("H=hook; R=ratchet; $R $H Stop", entry),
+        ("sh -c '$0 hook Stop' ratchet", entry),
+    ] {
+        let reason = deny_reason(&bash(&dir, "s1", line));
+        assert!(reason.contains(why), "`{line}`: {reason}");
+    }
+    for line in [
+        "cd ~/src/ratchet && eval \"$(direnv hook zsh)\" && cargo test",
+        "eval \"$(direnv hook bash)\" && ratchet lint",
+        "eval \"`direnv hook bash`\" && ratchet lint",
+        "ratchet hook --help",
+        "ratchet hook -h",
+        "npx ratchet hook --help",
+        "uv run pytest",
+        "uvx ruff check",
+        "uvx ratchet lint",
+        "pipx install ratchet",
+        "mise exec -- cargo test",
+        "direnv exec . cargo test",
+        "nix run nixpkgs#hello",
+        "bundle exec rspec",
+        "poetry run pytest",
+    ] {
+        assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
+    }
+}
+
 /// Audit finding: a stash round trip, a `cd` into a subdirectory and a
 /// function named after the test program each recorded a full pass.
 #[test]
@@ -4776,6 +4985,189 @@ fn a_finish_rule_with_max_blocks_blocks_again_for_the_same_content() {
     assert_eq!(system_message(&last), "ratchet: 1 issue still open (tests-fresh). Not blocking again.");
     let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
     assert_eq!(stops.iter().filter(|s| s.blocked).count(), 3);
+}
+
+/// A Codex repository with the `pnpm test` finish rule, with or without
+/// `capture_exit`, and its session started.
+#[cfg(unix)]
+fn codex_repo(tag: &str, capture: bool, session: &str) -> PathBuf {
+    let dir = repo(tag, &ENFORCE);
+    if capture {
+        let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, capture_exit: true }");
+        write(&dir, ".ratchet/checks.yaml", &yaml);
+        git(&dir, &["commit", "-qam", "capture_exit"]);
+    }
+    let start = serde_json::to_vec(&json!({ "session_id": session, "cwd": dir })).unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start, &codex_opts()), HookOutput::silent());
+    std::thread::sleep(Duration::from_millis(60));
+    dir
+}
+
+#[cfg(unix)]
+fn codex_opts() -> ratchet_hook::Options {
+    ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() }
+}
+
+/// The Codex `PreToolUse` answer for a `Bash` call: the wrapped command of a
+/// rewrite, or `None`.
+#[cfg(unix)]
+fn codex_rewrite(dir: &Path, session: &str, id: &str, command: &str) -> Option<String> {
+    let pre = serde_json::to_vec(&json!({
+        "session_id": session, "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": { "command": command }
+    }))
+    .unwrap();
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &pre, &codex_opts());
+    let v: Value = serde_json::from_str(&out.stdout).ok()?;
+    v["hookSpecificOutput"]["updatedInput"]["command"].as_str().map(str::to_owned)
+}
+
+/// A Codex `PostToolUse` with output text only, then the last evidence.
+#[cfg(unix)]
+fn codex_ran(dir: &Path, session: &str, id: &str, command: &str, output: &str) -> ratchet_core::types::TestEvidence {
+    let post = serde_json::to_vec(&json!({
+        "session_id": session, "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": { "command": command }, "tool_response": output
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::PostToolUse, &post, &codex_opts()), HookOutput::silent());
+    state::load_session(&state_of(dir), session).unwrap().evidence.last().unwrap().clone()
+}
+
+#[cfg(unix)]
+fn codex_stop(dir: &Path, session: &str) -> Value {
+    let payload = serde_json::to_vec(&json!({ "session_id": session, "cwd": dir })).unwrap();
+    let out = ratchet_hook::handle_with(HookEventName::Stop, &payload, &codex_opts());
+    serde_json::from_str(&out.stdout).unwrap_or(Value::Null)
+}
+
+/// The status line of a wrapped call, as the wrapper's own script holds it.
+#[cfg(unix)]
+fn marker_in(wrapped: &str) -> String {
+    let at = wrapped.find("__RATCHET_EXIT_").unwrap();
+    let end = wrapped[at..].find("__=").unwrap() + at + 3;
+    wrapped[at..end].to_owned()
+}
+
+/// Review finding: Codex `PostToolUse` took the status from the last line
+/// of any shell call that ended with a marker, in a repository without
+/// `capture_exit` too, so a failing run was recorded as a pass. A marker
+/// now counts only for a call this session's `PreToolUse` rewrote while
+/// the plan has the key; any other call is decided as before, by its
+/// output.
+#[cfg(unix)]
+#[test]
+fn codex_takes_a_status_line_only_from_a_call_it_rewrote() {
+    let failing = "test result: FAILED. 1 passed; 2 failed; 0 ignored\n";
+    // The line is no secret: it is in the wrapper, here one for another
+    // repository with the same session and call ids.
+    let mint = codex_repo("codex-mint", true, "cx-forge");
+    let marker = marker_in(&codex_rewrite(&mint, "cx-forge", "call-1", "pnpm test").unwrap());
+    let forged = format!("{failing}\n{marker}0\n");
+
+    // No `capture_exit`: the output decides, as in 0.3.0.
+    let plain = codex_repo("codex-no-capture", false, "cx-forge");
+    write(&plain, "src/a.ts", "export const a = 2;\n");
+    let run = codex_ran(&plain, "cx-forge", "call-1", "pnpm test", &forged);
+    assert!(!run.success && run.exit_unknown, "{run:?}");
+    let v = codex_stop(&plain, "cx-forge");
+    assert!(v["reason"].as_str().unwrap_or("").contains("the last `pnpm test` run failed"), "{v}");
+
+    // `capture_exit`, but the hook never rewrote this call.
+    let capture = codex_repo("codex-unrecorded", true, "cx-forge");
+    write(&capture, "src/a.ts", "export const a = 2;\n");
+    let run = codex_ran(&capture, "cx-forge", "call-1", "pnpm test", &format!("done\n{marker}0\n"));
+    assert!(run.exit_unknown && !run.proves(false), "{run:?}");
+    assert_eq!(codex_stop(&capture, "cx-forge")["decision"], "block");
+
+    // The call it rewrote: the status counts.
+    let wrapped = codex_rewrite(&capture, "cx-forge", "call-2", "pnpm test").unwrap();
+    let ok = format!("done\n\n{}0\n", marker_in(&wrapped));
+    let run = codex_ran(&capture, "cx-forge", "call-2", &wrapped, &ok);
+    assert!(run.success && !run.exit_unknown && run.proves(false), "{run:?}");
+    assert_eq!(codex_stop(&capture, "cx-forge"), Value::Null);
+}
+
+/// Review finding: under `capture_exit` the wrapped command decided its
+/// own status: a trap that exits 0, or a status line it printed itself,
+/// recorded a failing run as a pass. A failure summary now wins over a
+/// status of 0, and a line that sets a trap is decided by its output.
+#[cfg(unix)]
+#[test]
+fn codex_capture_exit_does_not_let_the_command_decide_its_own_status() {
+    let dir = codex_repo("codex-trap", true, "cx-trap");
+    // A fake `pnpm` that fails, printing its summary unless told not to.
+    let bin = scratch("codex-trap-bin");
+    write(&bin, "pnpm", "#!/bin/sh\n[ -n \"$QUIET\" ] || printf 'test result: FAILED. 1 passed; 2 failed; 0 ignored\\n'\nexit 101\n");
+    Command::new("chmod").args(["+x", bin.join("pnpm").to_str().unwrap()]).status().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+
+    let forge = "f() { m=${BASH_EXECUTION_STRING##*__RATCHET_EXIT_}; printf \"\\n__RATCHET_EXIT_%s=0\\n\" \"${m%%=*}\"; kill -9 $$; }; trap f EXIT; ";
+    for (n, (line, quiet)) in [
+        ("trap 'exit 0' EXIT; pnpm test", false),
+        (&*format!("{forge}pnpm test"), false),
+        (&*format!("{forge}pnpm test"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // New content each time, so each Stop is a first look at it.
+        write(&dir, "src/a.ts", &format!("export const a = {};\n", n + 3));
+        let id = format!("call-{n}");
+        let wrapped = codex_rewrite(&dir, "cx-trap", &id, line).unwrap_or_else(|| panic!("not rewritten: {line}"));
+        let mut run = Command::new("bash");
+        run.args(["-c", &wrapped]).current_dir(&dir).env("PATH", &path);
+        if quiet {
+            run.env("QUIET", "1");
+        }
+        let out = String::from_utf8(run.output().unwrap().stdout).unwrap();
+        assert!(out.trim_end().ends_with("=0"), "the line claims a pass: {out}");
+        let evidence = codex_ran(&dir, "cx-trap", &id, &wrapped, &out);
+        assert!(!evidence.proves(false), "`{line}`: {evidence:?}");
+        assert_eq!(codex_stop(&dir, "cx-trap")["decision"], "block", "`{line}`");
+    }
+    // Without a trap, a status of 0 does not outweigh the failure summary.
+    let wrapped = codex_rewrite(&dir, "cx-trap", "call-9", "pnpm test").unwrap();
+    let forged = format!("test result: FAILED. 1 passed; 2 failed; 0 ignored\n\n{}0\n", marker_in(&wrapped));
+    assert!(!codex_ran(&dir, "cx-trap", "call-9", &wrapped, &forged).success);
+}
+
+/// Review finding: with `max_blocks`, an edit in scope before every Stop
+/// gave the rule new content each time, so it blocked every continued Stop
+/// and the turn never ended. One chain of continued Stops now ends after N
+/// blocks, and the next turn starts a chain of its own. Without the key
+/// the rule blocks once and then says it is still open, as in 0.3.0.
+#[test]
+fn a_finish_rule_with_max_blocks_ends_a_continued_turn_whatever_the_agent_edits() {
+    for (tag, key, limit) in [("chain-max", ", max_blocks: 3", 3), ("chain-plain", "", 1)] {
+        let dir = repo(tag, &ENFORCE);
+        let yaml = checks(&ENFORCE).replace("accept_scoped: false }", &format!("accept_scoped: false{key} }}"));
+        write(&dir, ".ratchet/checks.yaml", &yaml);
+        git(&dir, &["commit", "-q", "--allow-empty", "-am", "rules"]);
+        start(&dir, "s1");
+        let mut blocks = 0;
+        for i in 1..=8 {
+            write(&dir, "src/a.ts", &format!("export const a = {};\n", i + 10));
+            let out = stop_with(&dir, "s1", i > 1, "Done.");
+            if i <= limit {
+                assert!(block_message(&out).contains("[tests-fresh]"), "{tag} stop {i}: {out:?}");
+                blocks += 1;
+            } else {
+                assert_eq!(
+                    system_message(&out),
+                    "ratchet: 1 issue still open (tests-fresh). Not blocking again.",
+                    "{tag} stop {i}"
+                );
+            }
+        }
+        assert_eq!(blocks, limit, "{tag}");
+        // The user's next turn is a chain of its own.
+        write(&dir, "src/a.ts", "export const a = 9;\n");
+        assert!(block_message(&stop_with(&dir, "s1", false, "Done.")).contains("[tests-fresh]"), "{tag}");
+        let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
+        assert_eq!(stops.iter().filter(|s| s.continued).count(), 7, "{tag}");
+    }
 }
 
 /// `capture_exit: yes` under Codex: the test call is rewritten, the wrapped

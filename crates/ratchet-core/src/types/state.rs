@@ -100,6 +100,12 @@ pub struct StopRecord {
     /// (rule id and the digest of that rule's in-scope changes).
     #[serde(default)]
     pub block_keys: Vec<String>,
+    /// `stop_hook_active` was set: the turn went on because a Stop hook
+    /// blocked. The records back to the last one without it are one chain
+    /// of continued Stops, in which a rule with `max_blocks: N` blocks at
+    /// most N times.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continued: bool,
 }
 
 /// Normalizes a deny subject (command text or repo-relative path) into a

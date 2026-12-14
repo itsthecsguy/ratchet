@@ -453,6 +453,11 @@ fn contains_program_word(cmd: &str, prog: &str) -> bool {
 /// When several commands match, the strongest evidence wins: an unmasked
 /// full run before an unmasked scoped run before a masked one; ties go to
 /// the first in source order.
+///
+/// A line that sets a trap (`trap 'exit 0' EXIT; cargo test`) masks its
+/// runs: the trap's action runs when the shell exits, errs or gets a
+/// signal, and can set the status the line ends with, so the status does
+/// not prove a run passed and its output decides (`sets_trap`).
 pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun> {
     let mut best: Option<TestRun> = None;
     // `git stash` earlier on the line: the run tests the code without the
@@ -484,7 +489,30 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
             break;
         }
     }
+    if let Some(run) = best.as_mut() {
+        if commands.iter().any(sets_trap) {
+            run.masked = true;
+        }
+    }
     best
+}
+
+/// A `trap` that gives some signal or condition (`EXIT`, `ERR`, `DEBUG`,
+/// `CHLD`, ...) an action to run. Printing (`trap -p`, `trap -l`), resetting
+/// (`trap - EXIT`, a first operand that is a number) and ignoring
+/// (`trap '' INT`) set none.
+fn sets_trap(command: &SimpleCommand) -> bool {
+    if command.program != "trap" {
+        return false;
+    }
+    let mut operands = command.args.as_slice();
+    match operands.first().map(String::as_str) {
+        Some("--") => operands = &operands[1..],
+        Some(option) if option.len() > 1 && option.starts_with('-') => return false,
+        _ => {}
+    }
+    let [action, _signal, ..] = operands else { return false };
+    !action.is_empty() && action != "-" && action.parse::<u32>().is_err()
 }
 
 /// `Some(true)` for a `git stash` that sets the changes aside (`push`,
@@ -633,7 +661,7 @@ pub fn evidence_with_output(
     changes: &ChangeSet,
     ts: u64,
 ) -> Option<TestEvidence> {
-    evidence_inner(plan, commands, success, streams, changes, ts, false)
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Reported)
 }
 
 /// `evidence_with_output` for a call whose exit status the harness did not
@@ -651,7 +679,35 @@ pub fn evidence_with_unknown_exit(
     changes: &ChangeSet,
     ts: u64,
 ) -> Option<TestEvidence> {
-    evidence_inner(plan, commands, success, streams, changes, ts, true)
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Unknown)
+}
+
+/// `evidence_with_output` for a call whose exit status Ratchet read itself
+/// (`capture_exit`: the wrapper prints it on the last line of the output).
+/// The command could print that line too, so a status of 0 does not
+/// outweigh the output: a failure summary in it is a failed run, masked or
+/// not. A masked run (a trap on the line among them) is decided by its
+/// output, as without the status.
+pub fn evidence_with_captured_exit(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    streams: &[&str],
+    changes: &ChangeSet,
+    ts: u64,
+) -> Option<TestEvidence> {
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Captured)
+}
+
+/// How the exit status of a call was learned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitSeen {
+    /// The harness reported it.
+    Reported,
+    /// Nobody reported it.
+    Unknown,
+    /// The `capture_exit` wrapper printed it.
+    Captured,
 }
 
 fn evidence_inner(
@@ -661,8 +717,9 @@ fn evidence_inner(
     streams: &[&str],
     changes: &ChangeSet,
     ts: u64,
-    exit_unknown: bool,
+    exit: ExitSeen,
 ) -> Option<TestEvidence> {
+    let exit_unknown = exit == ExitSeen::Unknown;
     let mut evidence: Option<TestEvidence> = None;
     // Every masked run was inferred as a pass / some masked run was not.
     let mut inferred = false;
@@ -684,6 +741,12 @@ fn evidence_inner(
                 OutputVerdict::Fail => failed = true,
                 OutputVerdict::Unknown => unproven = true,
             }
+        } else if exit == ExitSeen::Captured
+            && success
+            && !streams.is_empty()
+            && recognise(streams, run.capture) == OutputVerdict::Fail
+        {
+            failed = true;
         }
         match &mut evidence {
             Some(e) => {
@@ -786,7 +849,7 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
                     )
                 } else if masked {
                     format!(
-                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
+                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&`, a `trap` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
                     )
                 } else {
                     format!("the last run was `{ran}`, which ran only part of the suite. Run `{full}`.")
@@ -1252,6 +1315,65 @@ mod tests {
     }
 
     const NODE_PASS: &str = "ℹ tests 9\nℹ suites 0\nℹ pass 9\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71\n";
+
+    /// Review finding: a trap on the line can set the status the line ends
+    /// with (`trap 'exit 0' EXIT; cargo test`), so its runs are masked and
+    /// their output decides. Printing, resetting or ignoring a signal sets
+    /// no action and masks nothing.
+    #[test]
+    fn a_trap_on_the_line_masks_its_test_runs() {
+        for line in [
+            "trap cleanup EXIT ; pnpm test",
+            "trap -- f ERR ; pnpm test",
+            "trap f 0 ; pnpm test",
+            "trap f CHLD ; pnpm test",
+            "pnpm test && trap f DEBUG",
+        ] {
+            let run = classify(line, &["pnpm test"]).unwrap();
+            assert!(run.masked && !run.may_not_run && !run.piped, "{line}");
+        }
+        for line in ["trap -p ; pnpm test", "trap -l ; pnpm test", "trap - EXIT ; pnpm test", "trap 0 EXIT ; pnpm test", "trap EXIT ; pnpm test"] {
+            assert!(!classify(line, &["pnpm test"]).unwrap().masked, "{line}");
+        }
+        let mut ignored = lex("trap x INT ; pnpm test");
+        ignored[0].args[0].clear();
+        assert!(!classify_test_run(&ignored, &families(&["pnpm test"])).unwrap().masked);
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let trapped = evidence_for(&p, &lex("trap f EXIT ; pnpm test"), true, &current, 1).unwrap();
+        assert!(trapped.masked && !trapped.proves(false));
+        let found = evaluate_freshness(&p, &current, &[trapped]);
+        assert!(found[0].message.contains("a `trap`"), "{}", found[0].message);
+    }
+
+    /// Review finding: under `capture_exit` the command can print the
+    /// status line itself, or set the status with a trap, and a failing run
+    /// was recorded as a pass. A captured 0 does not outweigh a failure
+    /// summary, and a masked run is decided by its output as without it.
+    #[test]
+    fn a_captured_status_of_zero_does_not_outweigh_a_failure_summary() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let failing = "ℹ pass 8\nℹ fail 1\n";
+        let captured = |line: &str, ok: bool, out: &str| {
+            evidence_with_captured_exit(&p, &lex(line), ok, &[out, ""], &current, 1).unwrap()
+        };
+        let run = captured("pnpm test", true, failing);
+        assert!(!run.success && !run.masked && !run.exit_unknown, "{run:?}");
+        // The status decides when the output shows no failure.
+        for out in [NODE_PASS, "done\n", ""] {
+            let run = captured("pnpm test", true, out);
+            assert!(run.success && run.proves(false) && !run.inferred_from_output, "{out:?}");
+        }
+        assert!(!captured("pnpm test", false, NODE_PASS).success);
+        // A trap masks the run: only a passing summary proves it.
+        assert!(!captured("trap f EXIT ; pnpm test", true, "done\n").proves(false));
+        assert!(!captured("trap f EXIT ; pnpm test", true, failing).success);
+        let inferred = captured("trap f EXIT ; pnpm test", true, NODE_PASS);
+        assert!(inferred.proves(false) && inferred.inferred_from_output);
+        // A status the harness reported is taken as before.
+        assert!(evidence_with_output(&p, &lex("pnpm test"), true, &[failing], &current, 1).unwrap().success);
+    }
 
     /// A harness that reports no exit status (Codex, output text only) used
     /// to count every finished test command as a pass, failing ones included.

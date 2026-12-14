@@ -39,7 +39,7 @@ pub use runtime::{
     deadline_for, handle, handle_event, handle_with, main_entry, slow_threshold_for, Ctx,
 };
 pub use stop::{post_tool_use, post_tool_use_failure, session_start, stop};
-pub use tamper::HumanOnlyDenial;
+pub use tamper::{HumanOnlyDenial, GLOBAL_OPTIONS_WITH_VALUE};
 
 /// What the `PreToolUse` hook's human-only guard answers for a shell line:
 /// the `ratchet` command an agent may not run (`off`, `approve`, `hook`,
