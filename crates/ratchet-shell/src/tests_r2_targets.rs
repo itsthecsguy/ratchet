@@ -258,7 +258,7 @@ fn apply_patch_reads_a_fixed_patch_piped_into_it() {
         format!("printf '%s' '{PATCH}' | apply_patch"),
         format!("printf '{PATCH}' | apply_patch"),
         format!("echo '{PATCH}' | applypatch"),
-        format!("printf '%s\\n' '*** Begin Patch' '*** Update File: db/migrations/001.sql' | apply_patch"),
+        "printf '%s\\n' '*** Begin Patch' '*** Update File: db/migrations/001.sql' | apply_patch".to_owned(),
         format!("echo -e '{}' | apply_patch", PATCH.replace('\n', "\\n")),
         format!("cat <<< '{PATCH}' | apply_patch"),
     ] {

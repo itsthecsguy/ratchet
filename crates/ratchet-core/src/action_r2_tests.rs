@@ -166,8 +166,8 @@ fn git_clean_told_not_to_require_force_has_its_force() {
         ),
         with_env(cmd("git", &["--config-env", "clean.requireForce=NO", "clean", "-d"]), &[("NO", "false")]),
     ] {
-        assert!(rule_matches_commands(&fd, &[c.clone()]), "{}", c.text);
-        assert!(rule_matches_commands(&init, &[c.clone()]), "{}", c.text);
+        assert!(rule_matches_commands(&fd, std::slice::from_ref(&c)), "{}", c.text);
+        assert!(rule_matches_commands(&init, std::slice::from_ref(&c)), "{}", c.text);
     }
     for c in [
         cmd("git", &["clean", "-d"]),
@@ -178,7 +178,7 @@ fn git_clean_told_not_to_require_force_has_its_force() {
         // Without `GIT_CONFIG_COUNT`, git reads no key of that kind.
         with_env(cmd("git", &["clean", "-d"]), &[("GIT_CONFIG_KEY_0", "clean.requireForce"), ("GIT_CONFIG_VALUE_0", "false")]),
     ] {
-        assert!(!rule_matches_commands(&fd, &[c.clone()]), "{}", c.text);
+        assert!(!rule_matches_commands(&fd, std::slice::from_ref(&c)), "{}", c.text);
     }
     assert!(!rule_matches_commands(&switch_rule(&["-rf"]), &[cmd("git", &["-c", "clean.requireForce=false", "rm", "-r", "x"])]));
 }
