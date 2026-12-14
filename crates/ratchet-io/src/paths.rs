@@ -472,8 +472,69 @@ pub fn same_write_target(root: &Path, a: &str, b: &str) -> bool {
     }
 }
 
+/// Where the test runs of a command line settle, for freshness evidence:
+/// clears `dirs` of each command whose every directory is the repository
+/// root or `cwd` (where the line starts), so that
+/// `freshness::classify_test_run` takes a run behind a `cd` as narrowed
+/// only when the `cd` went somewhere else (`cd crates/x && cargo test`).
+/// Paths are compared as written, then through symlinks; the filesystem
+/// is read only for a command that has `dirs`.
+pub fn settle_run_dirs(root: &Path, cwd: &Path, commands: &mut [ratchet_core::types::SimpleCommand]) {
+    if commands.iter().all(|c| c.dirs.is_empty()) {
+        return;
+    }
+    let homes: Vec<PathBuf> = [root, cwd].iter().filter_map(|p| normalize(p)).collect();
+    let canon_homes: std::cell::OnceCell<Vec<PathBuf>> = std::cell::OnceCell::new();
+    let at_home = |dir: &str| -> bool {
+        if dir.is_empty() {
+            return true;
+        }
+        let p = Path::new(dir);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+        if normalize(&abs).is_some_and(|n| homes.contains(&n)) {
+            return true;
+        }
+        let canon = canon_homes.get_or_init(|| [root, cwd].iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect());
+        std::fs::canonicalize(&abs).is_ok_and(|c| canon.contains(&c))
+    };
+    for command in commands.iter_mut() {
+        if !command.dirs.is_empty() && command.dirs.iter().all(|d| at_home(d)) {
+            command.dirs.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_behind_cd_settles_only_at_the_root_or_where_the_line_starts() {
+        let root = std::env::temp_dir().join(format!("ratchet-settle-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("crates/x")).unwrap();
+        let cmd = |dirs: &[&str]| ratchet_core::types::SimpleCommand {
+            program: "cargo".into(),
+            dirs: dirs.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        };
+        let root_str = root.to_str().unwrap().to_owned();
+        let mut commands = vec![
+            cmd(&[]),
+            cmd(&["."]),
+            cmd(&[&root_str]),
+            cmd(&["crates/x/../.."]),
+            cmd(&["crates/x"]),
+            cmd(&["crates/x", ""]),
+            cmd(&["/elsewhere"]),
+        ];
+        settle_run_dirs(&root, &root, &mut commands);
+        let left: Vec<bool> = commands.iter().map(|c| c.dirs.is_empty()).collect();
+        assert_eq!(left, [true, true, true, true, false, false, false]);
+        // Started in `crates/x`: `cd ../..` is the root, staying is fine too.
+        let mut from_sub = vec![cmd(&["../.."]), cmd(&["."]), cmd(&["src"])];
+        settle_run_dirs(&root, &root.join("crates/x"), &mut from_sub);
+        assert_eq!(from_sub.iter().map(|c| c.dirs.is_empty()).collect::<Vec<_>>(), [true, true, false]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     use super::*;
 
     #[test]

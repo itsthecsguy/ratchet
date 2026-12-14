@@ -98,10 +98,12 @@ struct BashInterruptedOnly {
 /// freshness rule. `tool_response` is inspected lazily ONLY when
 /// `classify_test_run` matches (and `stdout`/`stderr` are read ONLY when
 /// `run.masked` is true).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_evidence(
     ctx: &Ctx<'_>,
     event: HookEventName,
     session_id: &str,
+    cwd: &str,
     tool_name: &str,
     tool_input: &HookToolInput,
     response: PostResponse<'_>,
@@ -128,7 +130,15 @@ pub(crate) fn record_evidence(
     if families.is_empty() {
         return Ok(HookOutput::silent());
     }
-    let commands = ratchet_shell::parse(&command);
+    // `cargo() { :; }; cargo test` runs a function, not the tests.
+    if freshness::redefines_family_program(&command, &families) {
+        return Ok(HookOutput::silent());
+    }
+    let mut commands = ratchet_shell::parse(&command);
+    // A run behind `cd` counts in full only where the line starts or at
+    // the repository root.
+    let start = if cwd.is_empty() { ctx.root } else { std::path::Path::new(cwd) };
+    ratchet_io::paths::settle_run_dirs(ctx.root, start, &mut commands);
     let Some(primary_run) = freshness::classify_test_run(&commands, &families) else {
         return Ok(HookOutput::silent());
     };
@@ -214,6 +224,7 @@ pub fn post_tool_use(ctx: &Ctx<'_>, input: &PostToolUseInput) -> anyhow::Result<
         ctx,
         HookEventName::PostToolUse,
         &input.session_id,
+        &input.cwd,
         &input.tool_name,
         &input.tool_input,
         PostResponse::Raw(input.tool_response.as_deref()),
@@ -231,6 +242,7 @@ pub fn post_tool_use_failure(
         ctx,
         HookEventName::PostToolUseFailure,
         &input.session_id,
+        &input.cwd,
         &input.tool_name,
         &input.tool_input,
         PostResponse::Raw(None),

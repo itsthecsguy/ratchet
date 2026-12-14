@@ -210,6 +210,8 @@ fn classify_flag(program: &str, name: &str) -> FlagClass {
         }
         // cargo: `-F` is `--features`.
         "-F" if program == "cargo" => FlagClass::NeutralValue,
+        // libtest: `cargo test -- --ignored` runs only the ignored tests.
+        "--ignored" if program == "cargo" => FlagClass::ScopeBare,
         _ if SCOPE_VALUE_FLAGS.contains(&name) => FlagClass::ScopeValue,
         _ if SCOPE_BARE_FLAGS.contains(&name) => FlagClass::ScopeBare,
         _ if NEUTRAL_VALUE_FLAGS.contains(&name) => FlagClass::NeutralValue,
@@ -280,8 +282,19 @@ fn take_required(required: &mut [RequiredFlag<'_>], args: &[String], i: usize) -
     0
 }
 
+/// A flag after which the runner builds or lists the tests and runs none:
+/// `cargo test --no-run`, `cargo test -- --list`, `pytest --collect-only`,
+/// `jest --listTests`, `go test -list`. Read before and after `--`, since
+/// a package manager hands the words after it to the runner.
+fn runs_no_tests(program: &str, arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    matches!(name, "--no-run" | "--list" | "--collect-only" | "--co" | "--listTests")
+        || (program == "go" && name == "-list")
+}
+
 /// Whether `command` belongs to `family`; `Some(scoped)` when it does.
-/// A command that only asks for help or the version is not a run.
+/// A command that only asks for help or the version is not a run, and
+/// neither is one that only builds or lists the tests (`runs_no_tests`).
 fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
     let mut words = family.split_whitespace();
     let program = program_of(words.next()?);
@@ -289,6 +302,9 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
         return None;
     }
     if command.args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
+        return None;
+    }
+    if command.args.iter().any(|a| runs_no_tests(program, a)) {
         return None;
     }
     let mut all_words: Vec<&str> = words.collect();
@@ -350,6 +366,19 @@ fn consume_flag(program: &str, args: &[String], i: usize, scoped: &mut bool) -> 
         Some((name, _)) => (name, true),
         None => (arg, false),
     };
+    // `cargo test --manifest-path other/Cargo.toml` tests another package
+    // (or another project): the whole suite only when it names the
+    // manifest where the run starts.
+    if program == "cargo" && name == "--manifest-path" {
+        let (value, taken) = match arg.split_once('=') {
+            Some((_, value)) => (Some(value), 1),
+            None => (args.get(i + 1).map(String::as_str), 2),
+        };
+        if !matches!(value, Some("Cargo.toml" | "./Cargo.toml")) {
+            *scoped = true;
+        }
+        return taken.min(args.len() - i);
+    }
     let class = classify_flag(program, name);
     if matches!(class, FlagClass::ScopeValue | FlagClass::ScopeBare) {
         *scoped = true;
@@ -426,13 +455,23 @@ fn contains_program_word(cmd: &str, prog: &str) -> bool {
 /// the first in source order.
 pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun> {
     let mut best: Option<TestRun> = None;
+    // `git stash` earlier on the line: the run tests the code without the
+    // changes, until `git stash pop` (or `apply`) brings them back.
+    let mut stashed = false;
     for (index, command) in commands.iter().enumerate() {
+        match stash_effect(command) {
+            Some(on) => stashed = on,
+            None if stashed => continue,
+            None => {}
+        }
         for family in families {
             let Some(scoped) = match_family(command, family) else { continue };
             let run = TestRun {
                 family: family.split_whitespace().collect::<Vec<_>>().join(" "),
                 command: command.text.clone(),
-                scoped,
+                // A `cd` earlier on the line moved the run elsewhere (the
+                // caller clears `dirs` when that is the repository root).
+                scoped: scoped || !command.dirs.is_empty(),
                 masked: command.status_masked || command.conditional,
                 piped: command.piped && command.status_masked,
                 may_not_run: command.conditional,
@@ -446,6 +485,75 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
         }
     }
     best
+}
+
+/// `Some(true)` for a `git stash` that sets the changes aside (`push`,
+/// `save`, or no subcommand), `Some(false)` for one that brings them back
+/// (`pop`, `apply`), `None` for any other command.
+fn stash_effect(command: &SimpleCommand) -> Option<bool> {
+    if command.program != "git" {
+        return None;
+    }
+    let mut args = command.args.iter().map(String::as_str);
+    // Global options before the subcommand; these take a value.
+    let sub = loop {
+        let arg = args.next()?;
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                args.next();
+            }
+            _ if arg.starts_with('-') => {}
+            _ => break arg,
+        }
+    };
+    if sub != "stash" {
+        return None;
+    }
+    match args.next() {
+        None | Some("push" | "save") => Some(true),
+        // `git stash -u`, `git stash -m msg`: `push` with options.
+        Some(option) if option.starts_with('-') => Some(true),
+        Some("pop" | "apply") => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// True when `line` defines a function or an alias named after the program
+/// of one of `families` (`cargo() { :; }; cargo test`): the run on that
+/// line may not be the program at all, so it is no evidence.
+pub fn redefines_family_program(line: &str, families: &[String]) -> bool {
+    families.iter().any(|family| {
+        let Some(first) = family.split_whitespace().next() else { return false };
+        let prog = program_of(first);
+        !prog.is_empty() && contains_program_word(line, prog) && redefines(line, prog)
+    })
+}
+
+fn redefines(line: &str, prog: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(prog) {
+        let idx = start + rel;
+        let end = idx + prog.len();
+        let before_ok = idx == 0 || !is_program_word_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_program_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            let after = line[end..].trim_start();
+            let before = line[..idx].trim_end();
+            let function = after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'))
+                || (before.ends_with("function")
+                    && before.len().checked_sub("function".len() + 1).is_none_or(|i| !is_program_word_byte(before.as_bytes()[i])));
+            let alias = line[end..].starts_with('=') && contains_program_word(before, "alias");
+            if function || alias {
+                return true;
+            }
+        }
+        start = idx + 1;
+        while start < bytes.len() && !line.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
 }
 
 fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
@@ -962,6 +1070,72 @@ mod tests {
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
             assert!(run.scoped, "{line}");
+        }
+    }
+
+    /// Audit finding: these each recorded a full passing run of the
+    /// current changes, and none of them tested those changes.
+    #[test]
+    fn runs_that_test_nothing_or_other_code_are_not_full_runs() {
+        let cargo = ["cargo test"];
+        // Build or list only: not a run at all.
+        for line in [
+            "cargo test --no-run",
+            "cargo test --no-run && echo ok",
+            "cargo test -- --list",
+            "cargo test --workspace -- --list --format terse",
+        ] {
+            assert_eq!(classify(line, &cargo), None, "{line}");
+        }
+        assert_eq!(classify("pytest --collect-only -q", &["pytest"]), None);
+        assert_eq!(classify("pnpm test -- --listTests", &["pnpm test"]), None);
+        assert_eq!(classify("go test -list . ./...", &["go test"]), None);
+        // A later full run on the line still counts.
+        assert!(classify("cargo test --no-run && cargo test", &cargo).is_some_and(|r| !r.scoped));
+
+        // Narrowed: the ignored tests only, another manifest.
+        for line in [
+            "cargo test -- --ignored",
+            "cargo test --manifest-path other/Cargo.toml",
+            "cargo test --manifest-path=/tmp/other/Cargo.toml",
+        ] {
+            assert!(classify(line, &cargo).is_some_and(|r| r.scoped), "{line}");
+        }
+        for line in ["cargo test --manifest-path Cargo.toml", "cargo test --manifest-path=./Cargo.toml -- --include-ignored"] {
+            assert!(classify(line, &cargo).is_some_and(|r| !r.scoped), "{line}");
+        }
+
+        // A stash before the run tests the code without the changes, up to
+        // the `pop` that brings them back.
+        for line in [
+            "git stash -q && cargo test && git stash pop -q",
+            "git stash push -m wip && cargo test",
+            "git -C . stash -u && cargo test",
+        ] {
+            assert_eq!(classify(line, &cargo), None, "{line}");
+        }
+        assert!(classify("git stash pop && cargo test", &cargo).is_some_and(|r| !r.scoped));
+        assert!(classify("git stash list && cargo test", &cargo).is_some_and(|r| !r.scoped));
+        let run = classify("git stash && cargo test -p a && git stash pop && cargo test", &cargo).unwrap();
+        assert!(!run.scoped && run.command == "cargo test");
+
+        // A `cd` that the caller did not settle at the root narrows the run.
+        let mut moved = lex("cargo test");
+        moved[0].dirs = vec!["crates/x".into()];
+        assert!(classify_test_run(&moved, &families(&cargo)).unwrap().scoped);
+
+        // A function or alias named after the program: no evidence.
+        let fam = families(&cargo);
+        for line in [
+            "cargo() { :; }; cargo test",
+            "cargo () { true; }\ncargo test",
+            "function cargo { :; }; cargo test",
+            "alias cargo=true\ncargo test",
+        ] {
+            assert!(redefines_family_program(line, &fam), "{line}");
+        }
+        for line in ["cargo test", "mycargo() { :; }; cargo test", "echo function; cargo test", "cargo test -- --exact 'parse()'"] {
+            assert!(!redefines_family_program(line, &fam), "{line}");
         }
     }
 

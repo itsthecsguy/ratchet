@@ -174,9 +174,16 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
         let (findings, lexed, path_aliases) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &cmd_str);
 
         let mut fresh = Vec::new();
+        // As the hook records evidence: a run behind `cd` elsewhere is
+        // narrowed, and a line that redefines the program is no run.
+        let mut run_commands = lexed.commands.clone();
+        ratchet_io::paths::settle_run_dirs(&root, &cwd, &mut run_commands);
         for rule in loaded.plan.rules_of(Kind::Freshness) {
             let Some(spec) = rule.freshness() else { continue };
-            if let Some(run) = freshness::classify_test_run(&lexed.commands, &spec.commands) {
+            if freshness::redefines_family_program(&cmd_str, &spec.commands) {
+                continue;
+            }
+            if let Some(run) = freshness::classify_test_run(&run_commands, &spec.commands) {
                 let classification = if run.may_not_run {
                     "conditional test run (may not run)"
                 } else if run.piped {

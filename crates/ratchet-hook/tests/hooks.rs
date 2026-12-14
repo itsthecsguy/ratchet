@@ -4304,3 +4304,33 @@ fn a_human_only_command_behind_a_launcher_or_a_package_runner_is_blocked() {
         assert_eq!(bash(&dir, "s1", line), HookOutput::silent(), "`{line}`");
     }
 }
+
+/// Audit finding: a stash round trip, a `cd` into a subdirectory and a
+/// function named after the test program each recorded a full pass.
+#[test]
+fn test_runs_that_do_not_test_the_changes_leave_the_finish_rule_open() {
+    let dir = repo("not-the-changes", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let open = |what: &str| {
+        let out = stop(&dir, "s1");
+        assert!(out.exit_code == 2 || !out.stdout.is_empty(), "{what}: {out:?}");
+    };
+
+    assert_eq!(ran(&dir, "s1", "git stash -q && pnpm test && git stash pop -q", true), HookOutput::silent());
+    let first = stop(&dir, "s1");
+    assert!(block_message(&first).contains("[tests-fresh]"), "{first:?}");
+    assert_eq!(ran(&dir, "s1", "pnpm() { :; }; pnpm test", true), HookOutput::silent());
+    open("function named after the program");
+    assert_eq!(ran(&dir, "s1", "cd src && pnpm test", true), HookOutput::silent());
+    let session = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(session.evidence.len(), 1, "the stash round trip and the function are no evidence");
+    assert!(session.evidence[0].scoped, "a run in a subdirectory is narrowed");
+    open("run in a subdirectory");
+
+    // A `cd` back to the repository root, by its absolute path, is a full run.
+    let line = format!("cd {} && pnpm test", dir.display());
+    assert_eq!(ran(&dir, "s1", &line, true), HookOutput::silent());
+    assert!(!state::load_session(&state_of(&dir), "s1").unwrap().evidence.last().unwrap().scoped);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}

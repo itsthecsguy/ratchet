@@ -202,7 +202,7 @@ Not followed by a write rule: a wildcard or braces the shell would expand (`rm m
 
 ### `when: finish` test-run freshness
 
-Where exit status is visible, it decides. When a test run is piped (`pnpm test 2>&1 | tail -15`) or masked (`|| true`, `; true`, `&`), Ratchet inspects the last 64 KiB of output for explicit pass summaries (`node:test`, `jest`, `vitest`, `mocha`, `pytest`, `cargo test`, `go test`) with zero failure markers. Scoped test runs (`-t`, `--test-name-pattern`, path filter) do not count unless `scoped: yes`.
+Where exit status is visible, it decides. When a test run is piped (`pnpm test 2>&1 | tail -15`) or masked (`|| true`, `; true`, `&`), Ratchet inspects the last 64 KiB of output for explicit pass summaries (`node:test`, `jest`, `vitest`, `mocha`, `pytest`, `cargo test`, `go test`) with zero failure markers. Scoped test runs (`-t`, `--test-name-pattern`, path filter, `cargo test -- --ignored`, `cargo test --manifest-path` with another manifest, and a run after a `cd` to a directory other than the repository root or where the command line started) do not count unless `scoped: yes`. A run that only builds or lists the tests (`cargo test --no-run`, `cargo test -- --list`, `pytest --collect-only`, `jest --listTests`, `go test -list`) is no run, and neither is one after `git stash` on the same line (until `git stash pop`) or on a line that defines a function or alias named after the test program.
 
 A flag in the required command is part of the family: `require: go test -race` is met by `go test -race ./...` and by `go test ./... -race`, and not by `go test ./...`. The flag may stand anywhere after the subcommand and before `--`; a value the family gives it must follow it (`--fail-on warning` or `--fail-on=warning`).
 
