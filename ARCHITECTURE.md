@@ -107,7 +107,7 @@ pub fn render_stop_block(findings: &[Finding]) -> String;   // <= 1500 bytes, <=
 pub fn render_warn_line(finding: &Finding) -> String;
 pub fn render_question_line(rule_id: &str) -> String;
 pub fn render_still_open_line(findings: &[Finding]) -> String;
-pub fn render_deferral_line(what: &str, reason: &str) -> String;
+pub fn render_deferral_line(what: &str, reason: &str, ci: bool) -> String;
 pub fn render_label(not_evaluated: usize) -> String;
 ```
 

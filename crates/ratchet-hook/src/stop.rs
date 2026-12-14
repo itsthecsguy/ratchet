@@ -250,7 +250,26 @@ pub fn post_tool_use_failure(
     )
 }
 
+/// User lines of one Stop, with the `warned` keys that mark them shown.
+/// The keys are written only when the lines are (not with a block, whose
+/// reason goes to the model), so a line held back by a block comes back.
+#[derive(Default)]
+struct Notices {
+    lines: Vec<String>,
+    keys: Vec<String>,
+}
+
+impl Notices {
+    fn show(self, ctx: &Ctx<'_>, session_id: &str) -> HookOutput {
+        for key in self.keys {
+            let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key });
+        }
+        user_output(ctx, session_id, self.lines)
+    }
+}
+
 /// One deferral line per session and reason; the event is recorded with it.
+#[allow(clippy::too_many_arguments)]
 fn defer_once(
     ctx: &Ctx<'_>,
     session_id: &str,
@@ -258,28 +277,25 @@ fn defer_once(
     reason_key: &str,
     what: &str,
     reason: &str,
-    lines: &mut Vec<String>,
+    ci: bool,
+    notices: &mut Notices,
 ) {
     let key = format!("deferral:{reason_key}");
     if session.warned.contains(&key) {
         return;
     }
-    if ctx.quiet {
-        // The line cannot be shown from here; a later sync handler shows
-        // (and records) it. The event is logged once all the same.
-        let logged = format!("deferral-logged:{reason_key}");
-        if !session.warned.contains(&logged)
-            && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
-        {
-            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
-        }
-        return;
-    }
-    if !session.warned.contains(&format!("deferral-logged:{reason_key}")) {
+    // The event is logged once, whether or not the line can be shown now.
+    let logged = format!("deferral-logged:{reason_key}");
+    if !session.warned.contains(&logged)
+        && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
+    {
         log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
     }
-    if state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key }).is_ok() {
-        lines.push(render::render_deferral_line(what, reason));
+    // An async handler cannot show the line; a later sync handler shows
+    // (and records) it.
+    if !ctx.quiet {
+        notices.lines.push(render::render_deferral_line(what, reason, ci));
+        notices.keys.push(key);
     }
 }
 
@@ -289,23 +305,35 @@ fn defer_once(
 /// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
 /// (plus `Warned` entries), and returns the block (exit 2, stderr), the
 /// user lines (`systemMessage`), or silence. More than
-/// `MAX_CHANGED_FILES_AT_STOP` changed files: deferred with one line.
+/// `MAX_CHANGED_FILES_AT_STOP` changed files of the session's own: artifact
+/// rules are skipped with one line; freshness rules are still decided.
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::Stop, ctx.harness, ctx.started());
     let session_id = &input.session_id;
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
-    let mut lines: Vec<String> = Vec::new();
+    let mut notices = Notices::default();
+
+    // Artifact rules are what `ratchet check --ci` evaluates later; a
+    // deferral line names CI only when the plan has some.
+    let ci_checks = ctx.plan.rules_of(Kind::Artifact).any(|r| r.level != Level::Shadow);
 
     // Re-baseline when the session base is no longer in HEAD's history
-    // (rebase, reset, branch switch): the agent is not blamed for that
-    // range, which pre-push and CI still check.
+    // because the branch moved to other commits (rebase onto upstream,
+    // pull, branch switch): the agent is not blamed for that range. When
+    // the session rewrote its own commits instead (`git commit --amend`,
+    // `git reset --soft` and a new commit), its changes are still measured
+    // from the base, so the rewrite hides nothing.
     // TODO(slice): also re-baseline when the range contains a commit that
     // is already on a remote-tracking ref (a pull).
     let mut base = record.base.clone();
     if !base.is_empty() && !just_read_head {
         let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
-        if !head.is_empty() && base != head && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)? {
+        if !head.is_empty()
+            && base != head
+            && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)?
+            && !git::rewritten_since(ctx.root, &base, &head, record.started_at, ctx.deadline)?
+        {
             state::append_session(
                 ctx.state_dir,
                 session_id,
@@ -319,23 +347,41 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
                 "rebase",
                 "commits before the branch moved",
                 "the session base is no longer in the history",
-                &mut lines,
+                ci_checks,
+                &mut notices,
             );
         }
     }
 
     let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
-    if changes.files.len() > ratchet_core::types::MAX_CHANGED_FILES_AT_STOP {
+    // Freshness rules need only paths and change hashes, so they are
+    // decided over any number of files. Artifact rules read lines and run
+    // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
+    // session's own files (work older than the session only ever warns),
+    // and past the cap on those too they are skipped with one line.
+    let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    let session_files;
+    let artifact_changes = if changes.files.len() <= cap {
+        Some(&changes)
+    } else {
+        session_files = ratchet_core::types::ChangeSet {
+            base: changes.base.clone(),
+            head: changes.head.clone(),
+            files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+        };
+        (session_files.files.len() <= cap).then_some(&session_files)
+    };
+    if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
             ctx,
             session_id,
             &session,
             "too-many-files",
-            "the finish check",
-            &format!("more than {} changed files", ratchet_core::types::MAX_CHANGED_FILES_AT_STOP),
-            &mut lines,
+            "artifact rules",
+            &format!("more than {cap} changed files"),
+            ci_checks,
+            &mut notices,
         );
-        return Ok(user_output(ctx, session_id, lines));
     }
 
     let digest = freshness::scope_digest(&changes, &[], &[]);
@@ -348,12 +394,15 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
                 || last.rule_ids.iter().any(|id| ctx.plan.rule(id).is_some_and(|r| r.level != Level::Shadow))
         });
         if !open {
-            return Ok(user_output(ctx, session_id, lines));
+            return Ok(notices.show(ctx, session_id));
         }
     }
 
-    let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
-    findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
+    let mut findings = Vec::new();
+    if let Some(artifact_changes) = artifact_changes {
+        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
+        findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
+    }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
     ratchet_core::types::sort_findings(&mut findings);
 
@@ -466,8 +515,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             for id in &decision.newly_warned {
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.clone() });
             }
-            lines.extend(decision.user_lines);
-            Ok(user_output(ctx, session_id, lines))
+            notices.lines.extend(decision.user_lines);
+            Ok(notices.show(ctx, session_id))
         }
     }
 }

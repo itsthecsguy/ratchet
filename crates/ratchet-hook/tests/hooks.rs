@@ -595,15 +595,104 @@ fn work_older_than_the_session_is_not_blamed_on_the_agent() {
 #[test]
 fn a_rebased_session_is_re_baselined() {
     let dir = repo("rebase", &ENFORCE);
+    // A local commit is the session's base.
+    write(&dir, "README.md", "local\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "local"]);
     start(&dir, "s1");
-    // The base commit disappears from HEAD's history.
-    git(&dir, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    // Upstream moved on (a commit already on a remote-tracking ref, made
+    // during the session), and the branch is rebased onto it: the session
+    // base is no longer in the history, and upstream's work is not the
+    // session's.
+    git(&dir, &["checkout", "-q", "-b", "upstream", "HEAD~1"]);
+    write(&dir, "src/b.ts", "export const b = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "upstream work"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/main", "upstream"]);
+    git(&dir, &["checkout", "-q", "main"]);
+    git(&dir, &["rebase", "-q", "origin/main"]);
     let out = stop(&dir, "s1");
     let line = system_message(&out);
-    assert!(line.contains("deferred to pre-push and CI"), "{line}");
+    assert_eq!(
+        line,
+        "ratchet: commits before the branch moved skipped at finish (the session base is no longer in the history). CI will check artifact rules."
+    );
     assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "said once");
     write(&dir, "src/a.ts", "export const a = 5;\n");
     block_message(&stop(&dir, "s1"));
+}
+
+/// Audit finding: `git commit --amend` of the commit the session started
+/// on made Stop re-baseline to the amended commit, so the session's own
+/// edits (and a private key in them) were never checked.
+#[test]
+fn a_session_that_rewrites_its_base_commit_is_still_checked() {
+    let dir = repo("amend", &ENFORCE);
+    start(&dir, "s1");
+    // A new message only: nothing changed.
+    git(&dir, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["commit", "-qa", "--amend", "--no-edit"]);
+    let out = stop(&dir, "s1");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+    assert_eq!(ran(&dir, "s1", "pnpm test", true), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+
+    // `git reset --soft` and a new commit.
+    let dir = repo("reset-soft", &ENFORCE);
+    write(&dir, "src/b.ts", "export const b = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "second"]);
+    start(&dir, "s2");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["reset", "-q", "--soft", "HEAD~1"]);
+    git(&dir, &["commit", "-qam", "squashed"]);
+    assert!(block_message(&stop(&dir, "s2")).contains("[tests-fresh]"));
+}
+
+fn backdate(path: &Path) {
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();
+}
+
+/// Audit finding: over 200 changed files, untracked ones from before the
+/// session included, Stop skipped every finish rule and promised a
+/// pre-push check that does not exist.
+#[test]
+fn many_changed_files_skip_only_the_artifact_rules() {
+    // 201 untracked files from before the session (build output) do not
+    // count toward the cap at all.
+    let dir = repo("many-old", &ENFORCE);
+    for i in 0..201 {
+        let rel = format!("build_out/f{i}.txt");
+        write(&dir, &rel, "x\n");
+        backdate(&dir.join(rel));
+    }
+    start(&dir, "p1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
+    let message = block_message(&stop(&dir, "p1")).to_owned();
+    assert!(message.contains("[tests-fresh]") && message.contains("[no-module-mocking]"), "{message}");
+
+    // 201 files made in the session: freshness is still decided, the
+    // artifact rules are skipped, and the line says so once it is shown.
+    let dir = repo("many-new", &ENFORCE);
+    start(&dir, "s1");
+    for i in 0..201 {
+        write(&dir, &format!("fixtures/f{i}.txt"), "x\n");
+    }
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
+    let message = block_message(&stop(&dir, "s1")).to_owned();
+    assert!(message.contains("[tests-fresh]") && !message.contains("no-module-mocking"), "{message}");
+    assert_eq!(ran(&dir, "s1", "pnpm test", true), HookOutput::silent());
+    let line = system_message(&stop(&dir, "s1"));
+    assert_eq!(
+        line,
+        "ratchet: artifact rules skipped at finish (more than 200 changed files). CI will check artifact rules."
+    );
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "said once");
 }
 
 // ---------------------------------------------------------------------------
