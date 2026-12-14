@@ -2371,6 +2371,50 @@ mod tests {
         }
     }
 
+    /// A lockfile named in a sentence that does not forbid editing it (what
+    /// a release zip ships, which files a manager uses) is no lockfile
+    /// rule: the negation has to govern an edit of the lockfile, in the
+    /// same clause. The bans keep their rule, active, passive or as a noun.
+    #[test]
+    fn a_lockfile_rule_needs_a_negated_edit_of_the_lockfile() {
+        let npm = Toolchain { package_manager: Some("npm".into()), lockfile: Some("package-lock.json".into()), ..pnpm() };
+        let lockfile_rule = |doc: &str| {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", doc), &npm);
+            p.proposals.iter().find(|prop| prop.rule.id == "no-lockfile-edits").map(|prop| prop.rule.from.quote.clone())
+        };
+        for doc in [
+            "The free zip ships only runtime files: no `admin-src`, `package.json`, `package-lock.json` or `.nvmrc`.\n\nNever run `npm publish`.\n",
+            // As written in the corpus (msrbuilds/elementor-mcp AGENTS.md:298).
+            "- **Admin UI source (from 3.19 builds, user decision 2026-10-01).** The free zip ships only runtime files: no `admin-src`, `admin-build`, `package.json`, `package-lock.json`, `webpack.config.js` or `.nvmrc`. It is downloaded from GitHub next to the public repo.\n",
+            "The release archive has no `node_modules` and no `package-lock.json`.\n",
+            "Do not use `package-lock.json` or `yarn.lock`.\n",
+            "Never run `npm ci` without `package-lock.json`.\n",
+            "Do not forget to commit `yarn.lock`.\n",
+        ] {
+            assert_eq!(lockfile_rule(doc), None, "{doc}");
+        }
+        for text in [
+            "Do not modify `pnpm-lock.yaml` by hand.",
+            "Never edit package-lock.json or yarn.lock directly.",
+            "Do not hand-edit `Cargo.lock` or `go.sum`.",
+            "Don't hand-edit lockfiles.",
+            "Never hand-edit the lockfile.",
+            "Never manually edit `package-lock.json`.",
+            "Avoid editing the lockfile.",
+            "Do not touch the lockfile.",
+            "Never overwrite the lockfile.",
+            "Never edit the lock files your package manager writes.",
+            "Lockfiles must not be edited by hand.",
+            "`package-lock.json` is generated, so never edit it.",
+            "`yarn.lock` should never be modified manually.",
+            "No manual lockfile edits.",
+            "No changes to `package-lock.json` by hand.",
+            "Never commit lockfile changes you did not make with npm.",
+        ] {
+            assert_eq!(lockfile_rule(&format!("{text}\n")).as_deref(), Some(text), "{text}");
+        }
+    }
+
     /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
     /// when the sentence bans them, and are allowed when the guidance says
     /// to use them instead.

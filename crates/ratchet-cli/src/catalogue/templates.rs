@@ -530,6 +530,83 @@ fn neg_verb_then_target(
     false
 }
 
+/// Is an edit of `target` what the negation in `clause` forbids? One of:
+/// the negation, an edit verb, and then `target` within a few words ("never
+/// hand-edit `yarn.lock`", "avoid touching the lockfile"); `target`, then
+/// the negation and the verb ("lockfiles must not be edited", "`yarn.lock`
+/// is generated, so never edit it"); or the negation and an edit as a noun
+/// next to `target` ("no manual lockfile edits", "no changes to
+/// `package-lock.json`"). A negation of something else ("the zip ships no
+/// `package-lock.json`", "do not use `yarn.lock`") is not one.
+fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bool {
+    static EDIT_VERB: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"(?i)\b(?:hand[\s-]?)?(?:edit(?:s|ed|ing)?|modif(?:y|ies|ied|ying)|chang(?:e|es|ed|ing)|touch(?:es|ed|ing)?|(?:re|over)?writ(?:e|es|ing|ten)|(?:re|over)?wrote|updat(?:e|es|ed|ing)|alter(?:s|ed|ing)?|tamper(?:s|ed|ing)?|mess(?:es|ed|ing)?|regenerat(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|patch(?:es|ed|ing)?|manipulat(?:e|es|ed|ing))\b",
+        )
+    });
+    static EDIT_NOUN: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:edits?|changes?|modifications?|updates?|tampering)\b"));
+    let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '`' | '.')).filter(|w| !w.is_empty()).count();
+    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| OBJECT_ENDS.iter().any(|e| w.eq_ignore_ascii_case(e)));
+    let bytes = clause.as_bytes();
+    // A break: `;`, `(`, `)`, a `.` that ends a sentence (not the one in
+    // `yarn.lock`), and `:` unless `colon` is false.
+    let is_break = |i: usize, colon: bool| match bytes[i] {
+        b';' | b'(' | b')' => true,
+        b':' => colon,
+        b'.' => bytes.get(i + 1).is_none_or(|b| b.is_ascii_whitespace()),
+        _ => false,
+    };
+    // The part of `clause` around `at` that no break cuts.
+    let part = |at: usize, colon: bool| -> (usize, usize) {
+        let start = (0..at).rev().find(|&i| is_break(i, colon)).map_or(0, |i| i + 1);
+        let end = (at..bytes.len()).find(|&i| is_break(i, colon)).unwrap_or(bytes.len());
+        (start, end)
+    };
+    for verb in EDIT_VERB.find_iter(bytes) {
+        let (start, end) = part(verb.start(), true);
+        // Negation, verb, target.
+        if neg_re.is_match(&bytes[start..verb.start()]) {
+            if let Some(t) = target.find(&bytes[verb.end()..end]) {
+                let between = &clause[verb.end()..verb.end() + t.start()];
+                if words(between) <= 6 && !object_ends(between) {
+                    return true;
+                }
+            }
+        }
+        // Target, negation, verb ("Lockfiles: never edit them" too).
+        let (start, _) = part(verb.start(), false);
+        if let Some(t) = target.find_iter(&bytes[start..verb.start()]).last() {
+            let after_target = &clause[start + t.end()..verb.start()];
+            if let Some(n) = neg_re.find_iter(after_target.as_bytes()).last() {
+                if words(&after_target[..n.start()]) <= 6 && words(&after_target[n.end()..]) <= 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Negation and an edit as a noun next to the target.
+    for noun in EDIT_NOUN.find_iter(bytes) {
+        let (start, end) = part(noun.start(), true);
+        let before = &clause[start..noun.start()];
+        if !neg_re.is_match(before.as_bytes()) {
+            continue;
+        }
+        let after = &clause[noun.end()..end];
+        // "lockfile edits", "`yarn.lock` changes".
+        let target_before = target.find_iter(before.as_bytes()).last().is_some_and(|t| words(&before[t.end()..]) == 0);
+        // "changes to the lockfile", "edits of `yarn.lock`".
+        let target_after = target.find(after.as_bytes()).is_some_and(|t| {
+            let between = &after[..t.start()];
+            words(between) <= 3 && between.split_whitespace().next().is_some_and(|w| ["to", "of", "in"].contains(&w))
+        });
+        if target_before || target_after {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
 fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -936,8 +1013,10 @@ impl<'a> Builder<'a> {
         static PKG_LOCK_CTX: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i:\b(?:pnpm|npm|yarn|bun|cargo|poetry|uv|pipenv|composer|bundler|package\s+(?:manager|json|lock)|manifest|dependenc\w*)\b)|パッケージ|依存")
         });
-        // Require the negation and `lockfile` to appear in the same `;`-delimited clause,
-        // avoiding FPs like "Install using the existing lockfile; do not upgrade Wrangler."
+        // Require the negation to govern an edit of the lockfile, in the same
+        // `;`-delimited clause: "Install using the existing lockfile; do not
+        // upgrade Wrangler" and "the zip ships no `package-lock.json`" are
+        // not lockfile bans.
         let hits: Vec<usize> = self
             .matching(&KEYWORD)
             .into_iter()
@@ -955,7 +1034,7 @@ impl<'a> Builder<'a> {
                     if OS_LOCK_CTX.is_match(cb) && !PKG_LOCK_CTX.is_match(cb) {
                         return false;
                     }
-                    NEGATIVE.is_match(cb)
+                    (NEGATIVE.is_match(cb) && negated_edit_of(clause, &NEGATIVE, &KEYWORD))
                         // Japanese: an edit verb, not any negation (「ロックファイルのコンフリクトは
                         // 片側を取らない」「ほかのロックファイルは足さない」).
                         || ja_keyword_forbidden(clause, &KEYWORD, Some(&JA_EDIT))
