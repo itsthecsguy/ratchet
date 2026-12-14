@@ -3345,11 +3345,12 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
     match sub {
         "rm" | "clean" => {
             // `git rm --cached` takes the paths out of the index and leaves
-            // the files. Only the option in full counts; the last of
-            // `--cached` and `--no-cached` wins.
+            // the files. Only the option in full turns that on; the last of
+            // `--cached` and `--no-cached` wins, and git takes the negation
+            // by any start (`--no-cach`), which turns it off.
             let cached = rest.iter().take_while(|a| *a != "--").fold(false, |cached, a| match a.as_str() {
                 "--cached" => true,
-                "--no-cached" => false,
+                a if a.len() >= 5 && "--no-cached".starts_with(a) => false,
                 _ => cached,
             });
             if sub == "rm" && cached {
@@ -3420,9 +3421,21 @@ fn url_file_name(url: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// True when a word of wget may turn `--spider` off: any start of
+/// `--no-spider` (getopt_long takes one that is unique, and one that is
+/// not makes wget stop), or `--spider` (or a start of it) given a value.
+/// Only `--spider` in full turns it on.
+fn wget_spider_off(arg: &str) -> bool {
+    match arg.split_once('=') {
+        Some((option, _)) => option.len() >= 5 && ("--spider".starts_with(option) || "--no-spider".starts_with(option)),
+        None => arg.len() >= 5 && "--no-spider".starts_with(arg),
+    }
+}
+
 /// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`. `wget
 /// --spider` checks that a page is there and saves nothing, unless it
-/// recurses (`-r`, `-m`): then it saves the pages it follows links in.
+/// recurses (`-r`, `-m`) or fetches what a page needs (`-p`): then it
+/// saves the pages it follows links in.
 fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String>) {
     let curl = program == "curl";
     // Options that take a value, so that the value is not read as a URL.
@@ -3441,6 +3454,8 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 "--output" | "--output-document" => named.push(value),
                 "--output-dir" | "--directory-prefix" => dir = Some(value),
                 _ if !curl && option.len() >= 4 && "--execute".starts_with(option) => recursive = true,
+                _ if !curl && option.len() >= 4 && "--page-requisites".starts_with(option) => recursive = true,
+                _ if !curl && wget_spider_off(arg) => spider = false,
                 _ => {}
             }
             i += 1;
@@ -3450,10 +3465,13 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 "--output-dir" | "--directory-prefix" => dir = next,
                 "--remote-name" | "--remote-name-all" => remote_names = true,
                 "--spider" if !curl => spider = true,
-                "--no-spider" if !curl => spider = false,
+                _ if !curl && wget_spider_off(arg) => spider = false,
                 // Also abbreviated; `--execute` runs a wgetrc command, which
                 // may turn recursion on.
-                _ if !curl && arg.len() >= 4 && ["--recursive", "--mirror", "--execute"].iter().any(|o| o.starts_with(arg)) => {
+                _ if !curl
+                    && arg.len() >= 4
+                    && ["--recursive", "--mirror", "--execute", "--page-requisites"].iter().any(|o| o.starts_with(arg)) =>
+                {
                     recursive = true
                 }
                 _ => {}
@@ -3490,7 +3508,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 } else if !curl && c == 'n' {
                     // `-nc`, `-nd`, `-nv`: one option of two letters.
                     break;
-                } else if !curl && matches!(c, 'r' | 'm') {
+                } else if !curl && matches!(c, 'r' | 'm' | 'p') {
                     recursive = true;
                 } else if val_short.contains(c) {
                     recursive |= !curl && c == 'e';
@@ -5169,3 +5187,5 @@ mod tests;
 mod tests_v040_lexing;
 #[cfg(test)]
 mod tests_v040_targets;
+#[cfg(test)]
+mod tests_r2_targets;
