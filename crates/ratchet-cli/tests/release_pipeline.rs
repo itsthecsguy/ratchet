@@ -56,7 +56,6 @@ fn step<'a>(job: &'a str, name: &str) -> &'a str {
 }
 
 /// The value of a key of a step (`if`, `shell`, ...).
-#[cfg(unix)]
 fn step_key<'a>(step: &'a str, key: &str) -> Option<&'a str> {
     step.lines().find_map(|line| line.strip_prefix(&format!("        {key}: ")))
 }
@@ -170,7 +169,8 @@ if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi
 "#;
 
 /// Without a token `gh` exits 4 before it asks anything, as a signed-out
-/// `gh` on a runner does; with one it accepts the attestation.
+/// `gh` on a runner does; with one it accepts the attestation, unless the
+/// file `gh-outage` says the attestation service is down.
 /// FAKE_GH_OLD=1 is a `gh` with no `attestation verify`.
 #[cfg(unix)]
 const FAKE_GH: &str = r#"#!/bin/sh
@@ -179,6 +179,10 @@ printf '%s\n' "$*" >> "$FAKE_ROOT/gh.log"
 if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}" ]; then
   echo 'To get started with GitHub CLI, please run:  gh auth login' >&2
   exit 4
+fi
+if [ -f "$FAKE_ROOT/gh-outage" ]; then
+  echo 'error creating Sigstore verifier: no valid Sigstore verifiers could be initialized' >&2
+  exit 1
 fi
 exit 0
 "#;
@@ -393,6 +397,46 @@ fn ci_init_install_step_fails_when_provenance_or_the_installer_cannot_be_had() {
     assert!(!next.contains("(fixture)"), "{next}");
 }
 
+/// The way on with the checksum alone when the attestation cannot be
+/// checked (an outage, a runner without `gh`) is to replace
+/// RATCHET_REQUIRE_ATTESTATION with RATCHET_SKIP_ATTESTATION: with the
+/// token still there `gh` is signed in, and an outage fails the step
+/// whether RATCHET_REQUIRE_ATTESTATION is set or not. GUIDE.md says so.
+#[cfg(unix)]
+#[test]
+fn ci_init_install_step_goes_on_with_the_checksum_only_when_skip_replaces_require() {
+    let template = ci_template();
+    let require = "RATCHET_REQUIRE_ATTESTATION: \"1\"";
+    assert_eq!(template.matches(require).count(), 1, "{template}");
+    let gh = FakeGitHub::new("ci-install-outage");
+    let tag = pinned_tag();
+    gh.serve_installer(&tag);
+    gh.publish(&tag);
+    fs::write(gh.root.join("gh-outage"), "").unwrap();
+    let installed = gh.runner_temp().join("ratchet-bin/ratchet");
+
+    // As written, and with the line removed: the outage fails the step.
+    for (what, written) in [("as written", template.clone()), ("without the line", template.replace(&format!("          {require}\n"), ""))] {
+        let (out, _) = run_install_step(&gh, &written, None, &[]);
+        assert_ne!(out.code, 0, "{what}: stdout={}\nstderr={}", out.stdout, out.stderr);
+        assert!(out.stderr.contains("could not be verified") && out.stderr.contains("Sigstore"), "{what}: {}", out.stderr);
+        assert!(!installed.exists(), "{what}: installed");
+    }
+
+    // Replaced by RATCHET_SKIP_ATTESTATION: installed on the checksum, and said.
+    let skip = template.replace(require, "RATCHET_SKIP_ATTESTATION: \"1\"");
+    let (out, next) = run_install_step(&gh, &skip, None, &[]);
+    assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("Build provenance not checked: RATCHET_SKIP_ATTESTATION is set"), "{}", out.stdout);
+    assert!(next.contains("(fixture)"), "{next}");
+
+    let guide = fs::read_to_string(workspace_root().join("docs/GUIDE.md")).unwrap();
+    assert!(
+        guide.contains("replace the `RATCHET_REQUIRE_ATTESTATION` line with `RATCHET_SKIP_ATTESTATION: \"1\"`"),
+        "GUIDE.md does not give the way on with the checksum alone"
+    );
+}
+
 /// The template's permissions are the two that reading and verifying need,
 /// and the token is the Install step's alone: the later steps read files of
 /// the pull request.
@@ -407,6 +451,72 @@ fn ci_init_gives_the_token_to_the_install_step_only() {
     assert!(env.iter().any(|(k, v)| k == "RATCHET_REQUIRE_ATTESTATION" && v == "1"), "{install}");
     assert_eq!(template.matches("GH_TOKEN").count(), 1, "{template}");
     assert!(!template.contains("command -v ratchet"), "{template}");
+}
+
+/// `git` with no configuration of the machine running the tests.
+#[cfg(unix)]
+fn git(dir: &Path, args: &[&str]) {
+    let out = output(
+        Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0"),
+    );
+    assert_eq!(out.code, 0, "git {args:?}: {}", out.stderr);
+}
+
+/// The checkout leaves the job's token out of the workspace's git config,
+/// where the later steps, which read the files of the pull request, could
+/// find it. `check --ci` needs the full history and nothing else: it
+/// compares against the base branch the checkout fetched, and never asks
+/// the remote again.
+#[cfg(unix)]
+#[test]
+fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
+    let template = ci_template();
+    let steps = template.split("    steps:\n").nth(1).unwrap();
+    let checkout = steps.split("\n\n").next().unwrap();
+    assert!(checkout.starts_with("      - uses: actions/checkout@"), "{checkout}");
+    assert!(checkout.ends_with("        with:\n          fetch-depth: 0\n          persist-credentials: false"), "{checkout}");
+
+    // What a full-history checkout of a pull request leaves: the base
+    // branch as `origin/main`. The remote is then out of reach.
+    let dir = scratch("ci-no-fetch");
+    let upstream = dir.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git(&upstream, &["init", "-q"]);
+    let rule = "# Agents\n\n## no-local-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: cargo publish *\nok: cargo build\nbad: cargo publish -p x\n```\n";
+    fs::write(upstream.join("AGENTS.md"), rule).unwrap();
+    git(&upstream, &["add", "AGENTS.md"]);
+    git(&upstream, &["commit", "-q", "-m", "base"]);
+    git(&upstream, &["checkout", "-q", "-b", "feature"]);
+    fs::write(upstream.join("notes.txt"), "a change\n").unwrap();
+    git(&upstream, &["add", "notes.txt"]);
+    git(&upstream, &["commit", "-q", "-m", "change"]);
+    let work = dir.join("work");
+    git(&dir, &["clone", "-q", "--branch", "feature", upstream.to_str().unwrap(), work.to_str().unwrap()]);
+    git(&work, &["remote", "set-url", "origin", dir.join("gone.git").to_str().unwrap()]);
+    fs::remove_dir_all(&upstream).unwrap();
+
+    let out = output(
+        Command::new(BIN)
+            .args(["check", "--ci"])
+            .current_dir(&work)
+            .env("HOME", dir.join("home"))
+            .env("RATCHET_STATE_DIR", dir.join("state"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GITHUB_BASE_REF", "main")
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_BEFORE"),
+    );
+    assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("origin/main"), "{}", out.stdout);
+    let _ = fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -450,6 +560,35 @@ fn install_sh_with_require_attestation_installs_only_what_gh_verified() {
     assert_eq!(out.code, 0, "{}", out.stderr);
     assert!(out.stdout.contains("and the build provenance attestation"), "{}", out.stdout);
     assert!(installed.is_file());
+}
+
+/// scripts/install.ps1 reads `gh`'s answer from `$LASTEXITCODE`, which
+/// keeps the exit code of the last native command that ran: the
+/// `--help` probe's 0. It is reset to a code that neither verifies (0)
+/// nor counts as signed out (4) right before `gh attestation verify`, so
+/// a `gh` that did not run is not taken for one that verified, as
+/// install.sh starts GH_CODE at 0 and sets it from the call it makes.
+/// (No PowerShell runs here: ci.yml runs the script on Windows.)
+#[test]
+fn install_ps1_reads_the_exit_code_of_the_verify_call_and_no_other() {
+    let ps1 = fs::read_to_string(workspace_root().join("scripts/install.ps1")).unwrap();
+    let verify = ps1.find("& gh attestation verify $ArchivePath").expect("the verify call");
+    let probe = ps1.find("& gh attestation verify --help").expect("the --help probe");
+    let reset = ps1[..verify].rfind("$global:LASTEXITCODE = ").expect("an exit code reset before the verify call");
+    assert!(probe < reset, "the reset comes after the --help probe");
+    let between = &ps1[reset..verify];
+    assert_eq!(between.matches('&').count(), 0, "no other command between the reset and the call:\n{between}");
+    let value: i32 = between["$global:LASTEXITCODE = ".len()..].split_whitespace().next().unwrap().parse().unwrap();
+    assert!(value != 0 && value != 4, "{value} lets an install go on");
+    let after = &ps1[verify..];
+    let line_end = after.find('\n').unwrap();
+    assert!(after[line_end + 1..].trim_start().starts_with("$GhCode = $LASTEXITCODE"), "{}", &after[..200.min(after.len())]);
+    // The script never assigns the variable in its own scope, which would
+    // hide the one PowerShell sets.
+    for line in ps1.lines() {
+        let t = line.trim_start();
+        assert!(!t.starts_with("$LASTEXITCODE =") && !t.starts_with("$script:LASTEXITCODE"), "{line}");
+    }
 }
 
 /// `releases/latest` never names a prerelease; if it did, the installer
@@ -537,6 +676,24 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     assert_ne!(out.code, 0);
     assert!(asked.is_empty(), "{asked}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A release whose archives could not be attested is not published: the
+/// workflow `ratchet ci init` writes refuses an archive without an
+/// attestation, and one cannot be added to a published tag. A failed
+/// attestation fails the publish job before the release is created, and
+/// the Homebrew tap and crates.io wait on that job.
+#[test]
+fn a_failed_attestation_fails_the_publish_job_before_the_release_is_created() {
+    let yml = release_yml();
+    let publish = job(&yml, "publish");
+    let attest = step(publish, "Attest build provenance");
+    assert_eq!(step_key(attest, "continue-on-error"), None, "{attest}");
+    assert!(!attest.contains("continue-on-error"), "{attest}");
+    let attest_at = publish.find("      - name: Attest build provenance\n").unwrap();
+    let create_at = publish.find("      - name: Create GitHub Release\n").unwrap();
+    assert!(attest_at < create_at, "{publish}");
+    assert!(!publish.contains("continue-on-error"), "{publish}");
 }
 
 /// The Homebrew tap and crates.io are left alone on a prerelease tag; a

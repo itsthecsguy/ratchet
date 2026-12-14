@@ -255,10 +255,23 @@ pub(super) fn is_other_runner_reason(reason: &str) -> bool {
     reason.starts_with("the sentence names `") && reason.contains(OTHER_RUNNER)
 }
 
+/// `words` without a package manager in front of a package's binary:
+/// `pnpm vitest`, `pnpm exec vitest`, `yarn jest`, `npm exec jest`,
+/// `bun x vitest` are `vitest` or `jest`. (`npx` and `bunx` are gone
+/// already, see [`runner_words`].)
+fn without_package_runner<'w>(words: &'w [&'w str]) -> &'w [&'w str] {
+    match words {
+        ["pnpm" | "yarn" | "npm" | "bun", "exec" | "dlx" | "x", rest @ ..] if !rest.is_empty() => rest,
+        ["pnpm" | "yarn", rest @ ..] if !rest.is_empty() => rest,
+        _ => words,
+    }
+}
+
 /// A test runner in backticks that is not `cmd` (compared on its first two
 /// words, so `go test ./internal/...` is `go test ./...`), when the sentence
-/// does not also name `cmd`.
-fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
+/// does not also name `cmd`. `runner` is what `cmd` runs, from the `test`
+/// script (`jest`): a span that names it, however wrapped, names `cmd`.
+fn other_test_runner(text: &str, cmd: &str, runner: Option<&str>) -> Option<String> {
     static CODE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\n]+)`"));
     static RUNNER: LazyLock<BytesRegex> = LazyLock::new(|| {
         compile_re(
@@ -270,12 +283,16 @@ fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
     }
     let want = runner_words(cmd);
     let n = want.len().min(2);
+    let script_runner: Vec<&str> = runner.map(|r| r.split_whitespace().collect()).unwrap_or_default();
     let mut named = None;
     for caps in CODE.captures_iter(text.as_bytes()) {
         let Ok(span) = std::str::from_utf8(&caps[1]) else { continue };
         let span = span.trim();
         let words = runner_words(span);
         if n > 0 && words.len() >= n && words[..n] == want[..n] {
+            return None;
+        }
+        if !script_runner.is_empty() && without_package_runner(&words).starts_with(&script_runner) {
             return None;
         }
         if named.is_none() && RUNNER.is_match(span.as_bytes()) {
@@ -508,6 +525,83 @@ fn neg_verb_then_target(
             if count > max_words || purpose || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
                 break;
             }
+        }
+    }
+    false
+}
+
+/// Is an edit of `target` what the negation in `clause` forbids? One of:
+/// the negation, an edit verb, and then `target` within a few words ("never
+/// hand-edit `yarn.lock`", "avoid touching the lockfile"); `target`, then
+/// the negation and the verb ("lockfiles must not be edited", "`yarn.lock`
+/// is generated, so never edit it"); or the negation and an edit as a noun
+/// next to `target` ("no manual lockfile edits", "no changes to
+/// `package-lock.json`"). A negation of something else ("the zip ships no
+/// `package-lock.json`", "do not use `yarn.lock`") is not one.
+fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bool {
+    static EDIT_VERB: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"(?i)\b(?:hand[\s-]?)?(?:edit(?:s|ed|ing)?|modif(?:y|ies|ied|ying)|chang(?:e|es|ed|ing)|touch(?:es|ed|ing)?|(?:re|over)?writ(?:e|es|ing|ten)|(?:re|over)?wrote|updat(?:e|es|ed|ing)|alter(?:s|ed|ing)?|tamper(?:s|ed|ing)?|mess(?:es|ed|ing)?|regenerat(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|patch(?:es|ed|ing)?|manipulat(?:e|es|ed|ing))\b",
+        )
+    });
+    static EDIT_NOUN: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:edits?|changes?|modifications?|updates?|tampering)\b"));
+    let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '`' | '.')).filter(|w| !w.is_empty()).count();
+    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| OBJECT_ENDS.iter().any(|e| w.eq_ignore_ascii_case(e)));
+    let bytes = clause.as_bytes();
+    // A break: `;`, `(`, `)`, a `.` that ends a sentence (not the one in
+    // `yarn.lock`), and `:` unless `colon` is false.
+    let is_break = |i: usize, colon: bool| match bytes[i] {
+        b';' | b'(' | b')' => true,
+        b':' => colon,
+        b'.' => bytes.get(i + 1).is_none_or(|b| b.is_ascii_whitespace()),
+        _ => false,
+    };
+    // The part of `clause` around `at` that no break cuts.
+    let part = |at: usize, colon: bool| -> (usize, usize) {
+        let start = (0..at).rev().find(|&i| is_break(i, colon)).map_or(0, |i| i + 1);
+        let end = (at..bytes.len()).find(|&i| is_break(i, colon)).unwrap_or(bytes.len());
+        (start, end)
+    };
+    for verb in EDIT_VERB.find_iter(bytes) {
+        let (start, end) = part(verb.start(), true);
+        // Negation, verb, target.
+        if neg_re.is_match(&bytes[start..verb.start()]) {
+            if let Some(t) = target.find(&bytes[verb.end()..end]) {
+                let between = &clause[verb.end()..verb.end() + t.start()];
+                if words(between) <= 6 && !object_ends(between) {
+                    return true;
+                }
+            }
+        }
+        // Target, negation, verb ("Lockfiles: never edit them" too).
+        let (start, _) = part(verb.start(), false);
+        if let Some(t) = target.find_iter(&bytes[start..verb.start()]).last() {
+            let after_target = &clause[start + t.end()..verb.start()];
+            if let Some(n) = neg_re.find_iter(after_target.as_bytes()).last() {
+                if words(&after_target[..n.start()]) <= 6 && words(&after_target[n.end()..]) <= 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Negation and an edit as a noun next to the target.
+    for noun in EDIT_NOUN.find_iter(bytes) {
+        let (start, end) = part(noun.start(), true);
+        let before = &clause[start..noun.start()];
+        if !neg_re.is_match(before.as_bytes()) {
+            continue;
+        }
+        let after = &clause[noun.end()..end];
+        // "lockfile edits", "`yarn.lock` changes".
+        let target_before = target.find_iter(before.as_bytes()).last().is_some_and(|t| words(&before[t.end()..]) == 0);
+        // "changes to the lockfile", "edits of `yarn.lock`".
+        let target_after = target.find(after.as_bytes()).is_some_and(|t| {
+            let between = &after[..t.start()];
+            words(between) <= 3 && between.split_whitespace().next().is_some_and(|w| ["to", "of", "in"].contains(&w))
+        });
+        if target_before || target_after {
+            return true;
         }
     }
     false
@@ -919,8 +1013,10 @@ impl<'a> Builder<'a> {
         static PKG_LOCK_CTX: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i:\b(?:pnpm|npm|yarn|bun|cargo|poetry|uv|pipenv|composer|bundler|package\s+(?:manager|json|lock)|manifest|dependenc\w*)\b)|パッケージ|依存")
         });
-        // Require the negation and `lockfile` to appear in the same `;`-delimited clause,
-        // avoiding FPs like "Install using the existing lockfile; do not upgrade Wrangler."
+        // Require the negation to govern an edit of the lockfile, in the same
+        // `;`-delimited clause: "Install using the existing lockfile; do not
+        // upgrade Wrangler" and "the zip ships no `package-lock.json`" are
+        // not lockfile bans.
         let hits: Vec<usize> = self
             .matching(&KEYWORD)
             .into_iter()
@@ -938,7 +1034,7 @@ impl<'a> Builder<'a> {
                     if OS_LOCK_CTX.is_match(cb) && !PKG_LOCK_CTX.is_match(cb) {
                         return false;
                     }
-                    NEGATIVE.is_match(cb)
+                    (NEGATIVE.is_match(cb) && negated_edit_of(clause, &NEGATIVE, &KEYWORD))
                         // Japanese: an edit verb, not any negation (「ロックファイルのコンフリクトは
                         // 片側を取らない」「ほかのロックファイルは足さない」).
                         || ja_keyword_forbidden(clause, &KEYWORD, Some(&JA_EDIT))
@@ -1462,7 +1558,7 @@ impl<'a> Builder<'a> {
         // requiring `cmd` would block an agent that did what it says.
         let mut kept = Vec::with_capacity(hits.len());
         for i in hits {
-            match other_test_runner(&self.sentences[i].text, &cmd) {
+            match other_test_runner(&self.sentences[i].text, &cmd, self.tc.test_runner.as_deref()) {
                 Some(named) => self.defer(&[i], &other_runner_reason(&named, &cmd)),
                 None => kept.push(i),
             }
@@ -2116,6 +2212,34 @@ impl<'a> Builder<'a> {
         static RUN_LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
         });
+        // Right after the command list (`a` / `b`): the ban is on the
+        // commands run together, not on each alone.
+        static RUN_PAIRED: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^(?:\s*(?:/|,|\+|&&|and|then|or)\s*`[^`]+`)*[\s)*_,]*(?:as\s+a\s+pair|in\s+pairs?|together|in\s+combination|in\s+tandem|back[\s-]to[\s-]back|one\s+after\s+the\s+other)\b")
+        });
+        // Anywhere in the clause: the ban holds in the main checkout, and a
+        // rule would hold in every worktree too.
+        static RUN_MAIN_TREE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\bin\s+the\s+main\s+(?:repo(?:sitory)?|work(?:ing)?[\s-]?tree|checkout|clone)\b")
+        });
+        // The clause starts with what its subject must do: "smoke scripts
+        // must filter ..., never `tail -1`" is about the scripts. Group 1
+        // is the subject; the agent as the subject is no limit.
+        static RUN_SUBJECT: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\W*(?:(?:the|all|any|our|each|every|these|those|this|that|its|their|your)\s+)?([\w`./-]+(?:\s+[\w`./-]+){0,3}?)\s+(?:must|should|shall|needs?\s+to|ha(?:ve|s)\s+to|(?:are|is)\s+to)\b")
+        });
+        // The last word of a subject that names the agent, its harness or
+        // a person it may act for: the ban stays whole ("Claude Code must
+        // never run ...", "Subagents must ...", "Users must ...").
+        const AGENT_SUBJECTS: &[&str] = &[
+            "you", "we", "i", "one", "agent", "agents", "subagent", "subagents", "sub-agent", "sub-agents", "assistant",
+            "assistants", "ai", "claude", "code", "codex", "gemini", "cli", "copilot", "cursor", "windsurf", "opencode", "amp",
+            "antigravity", "agy", "kiro", "aider", "cline", "roo", "goose", "devin", "junie", "harness", "harnesses", "tool",
+            "tools", "llm", "llms", "model", "models", "bot", "bots", "contributor", "contributors", "developer", "developers",
+            "dev", "devs", "engineer", "engineers", "maintainer", "maintainers", "user", "users", "human", "humans", "person",
+            "member", "members", "teammate", "teammates", "team", "staff", "operator", "operators", "people", "everyone",
+            "everybody", "everything", "anyone", "anybody", "nobody",
+        ];
         // 「テストが通るまで `git commit` は実行しない」「リリース前に」
         // 「CI 以外で」「本番の場合は」.
         static JA_RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
@@ -2197,7 +2321,23 @@ impl<'a> Builder<'a> {
                     let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
                     let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
                         || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
-                    (conditional, scoped)
+                    // The clause of the ban: from the last `;`, `:` or
+                    // sentence end before it to the first one after.
+                    let is_break = |s: &[u8], i: usize| match s[i] {
+                        b';' | b':' => true,
+                        b'.' => s.get(i + 1).is_none_or(|b| b.is_ascii_whitespace()),
+                        _ => false,
+                    };
+                    let clause_before = &before[(0..before.len()).rev().find(|&i| is_break(before, i)).map_or(0, |i| i + 1)..];
+                    let clause_after = &after[..(0..after.len()).find(|&i| is_break(after, i)).unwrap_or(after.len())];
+                    let paired = RUN_PAIRED.is_match(after);
+                    let main_tree = RUN_MAIN_TREE.is_match(clause_after) || RUN_MAIN_TREE.is_match(clause_before);
+                    let subject = RUN_SUBJECT.captures(clause_before).and_then(|c| c.get(1)).is_some_and(|m| {
+                        let head = m.as_bytes().rsplit(|b| b.is_ascii_whitespace()).next().unwrap_or_default();
+                        let head = String::from_utf8_lossy(head).trim_matches('`').to_ascii_lowercase();
+                        !AGENT_SUBJECTS.contains(&head.as_str())
+                    });
+                    (conditional, scoped || paired || main_tree || subject)
                 } else {
                     (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
                 };
@@ -2210,7 +2350,19 @@ impl<'a> Builder<'a> {
                         last_defer = Some("quoted command contains a placeholder ellipsis");
                         continue;
                     }
-                    let words: Vec<&str> = code.split_whitespace().collect();
+                    // `--` ends the options: it is no flag, a command may pass
+                    // it or not, and what follows it is an argument however
+                    // it looks (`npm run build -- --prod`).
+                    let mut words: Vec<&str> = code.split_whitespace().collect();
+                    let dashes = words.iter().position(|w| *w == "--");
+                    if let Some(at) = dashes {
+                        words.remove(at);
+                    }
+                    let options_end = dashes.unwrap_or(words.len());
+                    if options_end == 0 {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
                     if words.is_empty() {
                         last_defer = Some("the quoted text is not a plain command");
                         continue;
@@ -2260,7 +2412,8 @@ impl<'a> Builder<'a> {
                         continue;
                     }
                     let program = words[0].to_string();
-                    let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
+                    let mut flags: Vec<String> =
+                        words[1..options_end].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
                     // A rule matches when any one of its flags is passed, so
                     // "do not call `claude -p --resume`" would also block
                     // `claude -p`, which the sentence does not forbid.
@@ -2268,7 +2421,12 @@ impl<'a> Builder<'a> {
                         last_defer = Some("quotes several flags together; a rule would block each of them alone");
                         continue;
                     }
-                    let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
+                    let positional: Vec<&str> = words[1..options_end]
+                        .iter()
+                        .copied()
+                        .filter(|w| !w.starts_with('-'))
+                        .chain(words[options_end..].iter().copied())
+                        .collect();
                     // The other spelling of a quoted flag means the same thing:
                     // "never use `git add -A`" also covers `git add --all`.
                     let mut alias_fixture = None;
@@ -2341,6 +2499,9 @@ impl<'a> Builder<'a> {
                         no_match.push(format!("{program} --help"));
                     }
                     let mut matching = vec![code.clone(), format!("cd sub && {code}")];
+                    if dashes.is_some() {
+                        matching.push(words.join(" "));
+                    }
                     matching.extend(alias_fixture);
                     let mut split_flags = String::new();
                     if let Some(letters) = &cluster {

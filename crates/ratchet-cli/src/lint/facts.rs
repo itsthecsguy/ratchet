@@ -1118,6 +1118,7 @@ impl<'a> Cached<'a> {
                 package_manager: None,
                 lockfile: None,
                 test_command: None,
+                test_runner: None,
                 language: Language::Unknown,
                 migration_dirs: Vec::new(),
             };

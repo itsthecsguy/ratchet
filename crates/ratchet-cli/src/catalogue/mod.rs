@@ -195,6 +195,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec!["services/api/migrations".into()],
         }
@@ -279,7 +280,7 @@ mod tests {
 
     #[test]
     fn missing_toolchain_leaves_sentences_as_prose_with_a_reason() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, language: Language::Unknown, migration_dirs: vec![] };
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
         let p = propose(&[sentence(1, "Never run npm."), sentence(2, "Tests must pass before you finish.")], &tc);
         assert!(p.proposals.is_empty());
         assert!(p.left_as_prose[0].reason.contains("lockfile"));
@@ -288,7 +289,7 @@ mod tests {
 
     #[test]
     fn package_manager_can_come_from_the_sentence() {
-        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, language: Language::Node, migration_dirs: vec![] };
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Node, migration_dirs: vec![] };
         let p = propose(&[sentence(1, "Always use yarn, never npm.")], &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
         assert_eq!(ids, ["yarn-only"]);
@@ -374,6 +375,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Unknown,
             migration_dirs: vec![],
         };
@@ -738,6 +740,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -837,6 +840,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -844,6 +848,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -945,6 +950,7 @@ mod tests {
             package_manager: Some("bun".into()),
             lockfile: Some("bun.lock".into()),
             test_command: Some("bun test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -1009,6 +1015,7 @@ mod tests {
                     package_manager: Some("uv".into()),
                     lockfile: Some("uv.lock".into()),
                     test_command: Some("uv run pytest".into()),
+                    test_runner: None,
                     language: Language::Python,
                     migration_dirs: vec![],
                 },
@@ -1019,6 +1026,7 @@ mod tests {
                     package_manager: Some("poetry".into()),
                     lockfile: Some("poetry.lock".into()),
                     test_command: Some("poetry run pytest".into()),
+                    test_runner: None,
                     language: Language::Python,
                     migration_dirs: vec![],
                 },
@@ -1029,6 +1037,7 @@ mod tests {
                     package_manager: Some("cargo".into()),
                     lockfile: Some("Cargo.lock".into()),
                     test_command: Some("cargo test".into()),
+                    test_runner: None,
                     language: Language::Rust,
                     migration_dirs: vec![],
                 },
@@ -1039,6 +1048,7 @@ mod tests {
                     package_manager: None,
                     lockfile: None,
                     test_command: Some("go test ./...".into()),
+                    test_runner: None,
                     language: Language::Go,
                     migration_dirs: vec![],
                 },
@@ -1049,6 +1059,7 @@ mod tests {
                     package_manager: None,
                     lockfile: None,
                     test_command: Some("mvn test".into()),
+                    test_runner: None,
                     language: Language::Java,
                     migration_dirs: vec![],
                 },
@@ -1076,6 +1087,7 @@ mod tests {
                 package_manager: Some(pm.into()),
                 lockfile: Some(lock.into()),
                 test_command: None,
+                test_runner: None,
                 language: if matches!(pm, "uv" | "poetry") { Language::Python } else { Language::Node },
                 migration_dirs: vec![],
             };
@@ -1109,6 +1121,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1167,6 +1180,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1226,6 +1240,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -1254,6 +1269,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("go test ./...".into()),
+            test_runner: None,
             language: Language::Go,
             migration_dirs: vec![],
         };
@@ -1270,6 +1286,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("mvn test".into()),
+            test_runner: None,
             language: Language::Java,
             migration_dirs: vec![],
         };
@@ -1289,6 +1306,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -1296,6 +1314,7 @@ mod tests {
             package_manager: Some("uv".into()),
             lockfile: Some("uv.lock".into()),
             test_command: Some("uv run pytest".into()),
+            test_runner: None,
             language: Language::Python,
             migration_dirs: vec![],
         };
@@ -1303,6 +1322,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1585,7 +1605,7 @@ mod tests {
             propose(&[sentence(1, text)], tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
         }
         let none: Vec<String> = Vec::new();
-        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, language, migration_dirs: vec![] };
+        let bare = |language| Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language, migration_dirs: vec![] };
         let yarn = Toolchain { package_manager: Some("yarn".into()), lockfile: Some("yarn.lock".into()), ..bare(Language::Node) };
 
         // What is removed is the assertions, not the tests.
@@ -1644,6 +1664,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: Some("Cargo.lock".into()),
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         };
@@ -1976,6 +1997,7 @@ mod tests {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -2281,6 +2303,7 @@ mod tests {
             package_manager: None,
             lockfile: Some("bun.lockb".into()),
             test_command: Some("npm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -2348,6 +2371,50 @@ mod tests {
         }
     }
 
+    /// A lockfile named in a sentence that does not forbid editing it (what
+    /// a release zip ships, which files a manager uses) is no lockfile
+    /// rule: the negation has to govern an edit of the lockfile, in the
+    /// same clause. The bans keep their rule, active, passive or as a noun.
+    #[test]
+    fn a_lockfile_rule_needs_a_negated_edit_of_the_lockfile() {
+        let npm = Toolchain { package_manager: Some("npm".into()), lockfile: Some("package-lock.json".into()), ..pnpm() };
+        let lockfile_rule = |doc: &str| {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", doc), &npm);
+            p.proposals.iter().find(|prop| prop.rule.id == "no-lockfile-edits").map(|prop| prop.rule.from.quote.clone())
+        };
+        for doc in [
+            "The free zip ships only runtime files: no `admin-src`, `package.json`, `package-lock.json` or `.nvmrc`.\n\nNever run `npm publish`.\n",
+            // As written in the corpus (msrbuilds/elementor-mcp AGENTS.md:298).
+            "- **Admin UI source (from 3.19 builds, user decision 2026-10-01).** The free zip ships only runtime files: no `admin-src`, `admin-build`, `package.json`, `package-lock.json`, `webpack.config.js` or `.nvmrc`. It is downloaded from GitHub next to the public repo.\n",
+            "The release archive has no `node_modules` and no `package-lock.json`.\n",
+            "Do not use `package-lock.json` or `yarn.lock`.\n",
+            "Never run `npm ci` without `package-lock.json`.\n",
+            "Do not forget to commit `yarn.lock`.\n",
+        ] {
+            assert_eq!(lockfile_rule(doc), None, "{doc}");
+        }
+        for text in [
+            "Do not modify `pnpm-lock.yaml` by hand.",
+            "Never edit package-lock.json or yarn.lock directly.",
+            "Do not hand-edit `Cargo.lock` or `go.sum`.",
+            "Don't hand-edit lockfiles.",
+            "Never hand-edit the lockfile.",
+            "Never manually edit `package-lock.json`.",
+            "Avoid editing the lockfile.",
+            "Do not touch the lockfile.",
+            "Never overwrite the lockfile.",
+            "Never edit the lock files your package manager writes.",
+            "Lockfiles must not be edited by hand.",
+            "`package-lock.json` is generated, so never edit it.",
+            "`yarn.lock` should never be modified manually.",
+            "No manual lockfile edits.",
+            "No changes to `package-lock.json` by hand.",
+            "Never commit lockfile changes you did not make with npm.",
+        ] {
+            assert_eq!(lockfile_rule(&format!("{text}\n")).as_deref(), Some(text), "{text}");
+        }
+    }
+
     /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
     /// when the sentence bans them, and are allowed when the guidance says
     /// to use them instead.
@@ -2387,6 +2454,139 @@ mod tests {
         ] {
             let p = propose_for(text, tc);
             assert!(p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?} {:?}", p.proposals, p.left_as_prose);
+        }
+    }
+
+    /// A sentence that names the runner the detected test command runs
+    /// names that command: with `"test": "jest"`, `npx jest` is `npm test`,
+    /// and with `"test": "vitest"`, `pnpm vitest` is `pnpm test`. A runner
+    /// the script does not run is still another runner.
+    #[test]
+    fn a_test_sentence_that_names_the_runner_of_the_test_script_requires_the_detected_command() {
+        let npm = Toolchain {
+            package_manager: Some("npm".into()),
+            lockfile: Some("package-lock.json".into()),
+            test_command: Some("npm test".into()),
+            test_runner: Some("jest".into()),
+            ..pnpm()
+        };
+        let vitest = Toolchain { test_runner: Some("vitest".into()), ..pnpm() };
+        let node = Toolchain { test_runner: Some("node --test".into()), ..npm.clone() };
+        let guide = |text: &str| format!("# A\n\n{text}\n\nNever run `make deploy`.\n");
+        for (text, tc, cmd) in [
+            ("Always run the tests (`npx jest`) before you finish.", &npm, "npm test"),
+            ("Always run the tests (`jest`) before you finish.", &npm, "npm test"),
+            ("Always run the tests (`jest --coverage`) before you finish.", &npm, "npm test"),
+            ("Run the test suite with `yarn jest` before you finish.", &npm, "npm test"),
+            ("Run the test suite with `pnpm vitest` before you finish.", &vitest, "pnpm test"),
+            ("Run the test suite with `pnpm exec vitest run` before you finish.", &vitest, "pnpm test"),
+            ("Run the tests with `npx vitest` before you finish.", &vitest, "pnpm test"),
+            ("Run the tests with `node --test` before you finish.", &node, "npm test"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &guide(text)), tc);
+            let rule = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "tests-fresh")
+                .unwrap_or_else(|| panic!("{text}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            let RuleSpec::Freshness(spec) = &rule.rule.spec else { panic!("not a freshness rule") };
+            assert_eq!(spec.commands, [cmd], "{text}");
+            assert_eq!(rule.rule.from.quote, text);
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "no-make-deploy"), "{text}: {:?}", p.proposals);
+        }
+        // Another runner than the script's, or no script runner known.
+        for (text, tc) in [
+            ("Run the test suite with `pnpm vitest` before you finish.", &npm),
+            ("Always run the tests (`npx mocha`) before you finish.", &npm),
+            ("Always run the tests (`npx jest`) before you finish.", &Toolchain { test_runner: None, ..npm.clone() }),
+            ("Run the tests with `pytest` before you finish.", &npm),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &guide(text)), tc);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?}", p.proposals);
+        }
+    }
+
+    /// A ban that holds for two commands run as a pair, in the main
+    /// checkout, or for what the subject of the sentence does ("smoke
+    /// scripts must ..., never `tail -1`") is narrower than a rule on the
+    /// command: the rule is proposed and goes no higher than warn, from
+    /// `init` and from `lint --fix --rules` alike. The first two are from
+    /// msrbuilds/elementor-mcp AGENTS.md:76 and :455, as written.
+    #[test]
+    fn a_ban_limited_to_a_pair_the_main_checkout_or_a_subject_is_capped_at_warn() {
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        let capped = [
+            ("**Templates library store.** Tests that seed the `CACHE_KEY` transient exercise only the legacy branch. Never run `git stash` / `git stash pop` as a pair in the main repo to test a clean tree: with only `pro/` dirty nothing is stashed and the pop applies an old unrelated stash (`backup-before-canonical-3.15.1-sync`). Tests: `pro/tests/unit/library/TemplatesStoreTest.php`.", "no-git-stash"),
+            ("- **WP-CLI output carries other plugins' PHP notices on stdout** (Elementor's deprecations here); smoke scripts must filter captured values to their expected shape, never `tail -1`.", "no-tail-1"),
+            ("Never run `git stash` / `git stash pop` as a pair in the main repo to test a clean tree.", "no-git-stash"),
+            ("Smoke scripts must filter captured values to the last JSON line, never `tail -1`.", "no-tail-1"),
+            ("Smoke scripts must never call `tail -1`.", "no-tail-1"),
+            ("Never run `git stash` and `git stash pop` together.", "no-git-stash"),
+            ("Never run `cargo update` together with other changes.", "no-cargo-update"),
+            ("Never run `git clean -fdx` to reset files in the main worktree.", "no-git-clean-fdx"),
+            ("To test a clean tree, never run `git stash` in the main repository.", "no-git-stash"),
+            ("Release scripts must build first, never `make deploy`.", "no-make-deploy"),
+            ("CI must never run `make deploy`.", "no-make-deploy"),
+        ];
+        for (line, id) in capped {
+            let sentences = ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n"));
+            let p = propose(&sentences, &tc);
+            let rule = p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{line}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.max_level, Some(Level::Warn), "{line}");
+            assert!(rule.hedged, "{line}");
+            let sentence = sentences.iter().find(|s| s.text.contains(&format!("`{}", rule.rule.action().unwrap().matcher.program[0]))).unwrap();
+            let hint = match_enforceable_sentence("AGENTS.md", 1, &sentence.text, &tc).unwrap_or_else(|| panic!("{line}: no W102 proposal"));
+            assert_eq!((hint.rule.id.as_str(), hint.rule.max_level), (id, Some(Level::Warn)), "{line}");
+        }
+        // The whole repository, the agent as the subject, or no qualifier: no cap.
+        for (line, id) in [
+            ("Never run `git stash`.", "no-git-stash"),
+            ("Never run `git stash`; commit to a branch instead.", "no-git-stash"),
+            ("You must ask first, never `make deploy`.", "no-make-deploy"),
+            ("Agents must open a pull request, never `make deploy`.", "no-make-deploy"),
+            ("Contributors must use the release workflow, never `make deploy`.", "no-make-deploy"),
+            ("We must keep history linear; never run `git merge --no-ff`.", "no-git-merge-no-ff"),
+            ("Never run `make deploy`; deploys go together with the release.", "no-make-deploy"),
+            ("Subagents must never run `make deploy`.", "no-make-deploy"),
+            ("Sub-agents must never run `make deploy`.", "no-make-deploy"),
+            ("Claude Code must never run `make deploy`.", "no-make-deploy"),
+            ("Codex CLI must never run `make deploy`.", "no-make-deploy"),
+            ("Windsurf must never run `make deploy`.", "no-make-deploy"),
+            ("OpenCode must never run `make deploy`.", "no-make-deploy"),
+            ("Agentic tools must never run `make deploy`.", "no-make-deploy"),
+            ("AI agents must never run `make deploy`.", "no-make-deploy"),
+            ("All agents must never run `make deploy`.", "no-make-deploy"),
+            ("Users must never run `make deploy`.", "no-make-deploy"),
+            ("Team members must never run `make deploy`.", "no-make-deploy"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{line}\n")), &tc);
+            let rule = p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{line}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.max_level, None, "{line}");
+        }
+    }
+
+    /// `--` in a quoted command ends the options; it is no flag. The rule
+    /// is built from the other words, catches the command with and without
+    /// `--`, and its own examples hold, so `lint --fix --rules` writes it.
+    #[test]
+    fn a_bare_double_dash_in_a_quoted_command_is_not_a_flag() {
+        use crate::commands::{run_fixtures, FixtureOutcome};
+        let tc = Toolchain { package_manager: None, lockfile: None, test_command: None, test_runner: None, language: Language::Unknown, migration_dirs: vec![] };
+        for (text, id, without) in [
+            ("Never run `git add -- .`.", "no-git-add", "git add ."),
+            ("Never run `git checkout -- .`.", "no-git-checkout", "git checkout ."),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("{text}\n")), &tc);
+            let rule = &p.proposals.iter().find(|prop| prop.rule.id == id).unwrap_or_else(|| panic!("{text}: {:?} / {:?}", p.proposals, p.left_as_prose)).rule;
+            let spec = rule.action().unwrap();
+            assert!(!spec.matcher.flags.iter().any(|f| f == "--"), "{text}: {:?}", spec.matcher);
+            let Fixtures::Action { matching, .. } = &rule.tests else { panic!("not action fixtures") };
+            assert!(matching.iter().any(|m| m == without) && matching.iter().any(|m| m.ends_with("-- .")), "{text}: {matching:?}");
+            match run_fixtures(rule) {
+                FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
+                other => panic!("{text}: {other:?}"),
+            }
+            assert_eq!(match_enforceable_sentence("CLAUDE.md", 1, text, &tc).map(|p| p.rule.id), Some(id.to_string()));
         }
     }
 

@@ -159,6 +159,7 @@ impl Mirror {
             .env("RATCHET_UPDATE_URL", format!("file://{}", self.root.display()))
             .env("RATCHET_UPDATE_TARGET", &self.target_bin)
             .env_remove("RATCHET_UPDATE_GH")
+            .env_remove("RATCHET_REQUIRE_ATTESTATION")
             .envs(env.iter().copied())
             .output()
             .unwrap();
@@ -229,13 +230,17 @@ fn update_check_install_up_to_date_and_force() {
     assert!(m.no_temp_files_in_install_dir());
 
     // 3. When latest equals current pkg version, `ratchet update` is a no-op unless `--force`.
+    // `/releases/latest` never names a prerelease, so a prerelease build
+    // (`0.4.0-rc.1`) is asked for by name.
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     m.publish_release(&current_tag, "#!/bin/sh\necho 'ratchet current'\n", false);
     if cfg!(windows) {
         // Place a sentinel so we can prove no-op leaves target untouched and `--force` replaces it.
         fs::write(&m.target_bin, b"sentinel-installed-v9.9.9").unwrap();
     }
-    let (code, stdout, stderr) = m.run(&["update", "--json"]);
+    let by_name: &[&str] = if current_tag.contains('-') { &["--version", &current_tag] } else { &[] };
+    let with = |args: &[&'static str]| -> Vec<&str> { args.iter().copied().chain(by_name.iter().copied()).collect() };
+    let (code, stdout, stderr) = m.run(&with(&["update", "--json"]));
     assert_eq!(code, 0, "stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["version"], 1);
@@ -250,7 +255,7 @@ fn update_check_install_up_to_date_and_force() {
         assert!(m.installed_text().contains("9.9.9"), "no-op must keep existing binary");
     }
 
-    let (code, stdout, stderr) = m.run(&["update", "--force", "--json"]);
+    let (code, stdout, stderr) = m.run(&with(&["update", "--force", "--json"]));
     assert_eq!(code, 0, "stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["version"], 1);
@@ -359,6 +364,46 @@ fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
     let (code, stdout, _) = m.run(&["update", "--force", "--version", "v9.9.9"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("not a release of the official repository"), "{stdout}");
+}
+
+/// RATCHET_REQUIRE_ATTESTATION=1 makes `ratchet update` install only what
+/// `gh` verified, as it does for both installers: signed out, no `gh`, or
+/// `--skip-attestation` install nothing and say why.
+#[cfg(unix)]
+#[test]
+fn update_with_require_attestation_installs_only_what_gh_verified() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = Mirror::new("require-attestation");
+    m.publish_release("v9.9.9", "#!/bin/sh\necho 'ratchet 9.9.9'\n", false);
+    let gh = m.root.join("fake-gh");
+    fs::write(&gh, "#!/bin/sh\ncase \"$*\" in *--help*) exit 0 ;; esac\nexit \"$FAKE_GH_EXIT\"\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = gh.to_str().unwrap();
+
+    for (args, env, why) in [
+        (&["update"][..], &[("RATCHET_UPDATE_GH", gh), ("FAKE_GH_EXIT", "4")][..], "`gh` is not signed in"),
+        (&["update", "--json"][..], &[("RATCHET_UPDATE_GH", gh), ("FAKE_GH_EXIT", "4")][..], "`gh` is not signed in"),
+        (&["update"][..], &[("RATCHET_UPDATE_GH", "")][..], "`gh` is not installed"),
+        (&["update", "--skip-attestation"][..], &[("RATCHET_UPDATE_GH", gh), ("FAKE_GH_EXIT", "0")][..], "--skip-attestation"),
+        (&["update"][..], &[][..], "not a release of the official repository"),
+    ] {
+        let env: Vec<(&str, &str)> = env.iter().copied().chain([("RATCHET_REQUIRE_ATTESTATION", "1")]).collect();
+        let (code, stdout, stderr) = m.run_env(args, &env);
+        assert_ne!(code, 0, "{args:?} {env:?}: stdout={stdout}");
+        assert!(
+            stderr.contains(&format!("was not checked: {why}")) && stderr.contains("Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set"),
+            "{args:?} {env:?}: {stderr}"
+        );
+        assert!(!stdout.contains("Verified: SHA-256") && !stdout.contains("\"updated\""), "{args:?}: {stdout}");
+        assert!(m.installed_text().contains("0.0.1"), "{args:?} {env:?} installed");
+        assert!(m.no_temp_files_in_install_dir());
+    }
+
+    // Verified: installed, as without the variable.
+    let (code, stdout, stderr) = m.run_env(&["update"], &[("RATCHET_UPDATE_GH", gh), ("FAKE_GH_EXIT", "0"), ("RATCHET_REQUIRE_ATTESTATION", "1")]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains("Verified: SHA-256, and the build provenance attestation"), "{stdout}");
+    assert!(m.installed_text().contains("9.9.9"));
 }
 
 /// `/releases/latest` never names a prerelease. If it ever does (a

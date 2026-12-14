@@ -462,7 +462,8 @@ enum Command {
         #[arg(long)]
         force: bool,
         /// Install on the checksum alone: do not have `gh` verify the
-        /// build provenance attestation of the archive.
+        /// build provenance attestation of the archive. With
+        /// RATCHET_REQUIRE_ATTESTATION set, nothing is installed then.
         #[arg(long)]
         skip_attestation: bool,
         /// Print update status/result as JSON.

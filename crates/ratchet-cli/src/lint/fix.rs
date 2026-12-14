@@ -412,7 +412,9 @@ fn unique_id(wanted: &str, taken: &BTreeSet<String>) -> String {
 pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
     let mut by_file: BTreeMap<PathBuf, (String, Vec<&Diagnostic>)> = BTreeMap::new();
     for d in &report.diagnostics {
-        if !report.is_enforceable_w102(d) {
+        // A claim whose rule fails its own examples is tried too: the re-lint
+        // below skips its block and names it.
+        if !report.is_enforceable_w102(d) && !report.failing_rule_w102.contains(&(d.file.clone(), d.line, d.col)) {
             continue;
         }
         if let Some(resolved) = resolve_fix_path(&d.file) {
@@ -451,6 +453,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
                 package_manager: None,
                 lockfile: None,
                 test_command: None,
+                test_runner: None,
                 language: Language::Unknown,
                 migration_dirs: Vec::new(),
             },

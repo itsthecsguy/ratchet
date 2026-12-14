@@ -24,8 +24,11 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// the files of the pull request. The installer is downloaded to a file and
 /// then run, so a failed download fails the step (`bash -e` has no
 /// pipefail). `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests. The checkout action is pinned to a commit for the
-/// same reason the installer is pinned to a tag.
+/// runs for pull requests; it reads the history the checkout fetched
+/// (`fetch-depth: 0`) and never fetches, so the checkout keeps the job's
+/// token out of the workspace's git config (`persist-credentials: false`).
+/// The checkout action is pinned to a commit for the same reason the
+/// installer is pinned to a tag.
 const CI_WORKFLOW_YAML: &str = concat!(
     "\
 name: Ratchet
@@ -46,6 +49,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # A fresh install into this job's temporary directory, whatever
       # `ratchet` the runner has. `gh` verifies the build provenance of the
