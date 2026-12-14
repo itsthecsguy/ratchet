@@ -735,6 +735,43 @@ pub fn has_preceding_conditional(before: &str) -> bool {
     PRECEDING_CONDITIONALS.iter().any(|c| sent_before.contains(c))
 }
 
+/// Clause endings after which a clause that names its own topic (は/を/が)
+/// starts over: the contrastive 「が」「けど」「けれど(も)」 and the listing 「し」
+/// after a predicate (「よいし、」「だし、」). Not 「て、」 or the verb stem
+/// 「確認し、」, which carry the condition on: 「失敗したら、ログを確認して、
+/// `X` は実行しない」 is one conditional instruction.
+const CONTRAST_ENDS: &[&str] = &["が", "けど", "けれど", "けれども", "いし", "だし", "るし", "たし"];
+
+/// Is the instruction at byte `at` of `text` governed by a condition before
+/// it in the same sentence ([`has_preceding_conditional`])? A condition in a
+/// clause that ends at a contrastive comma does not govern a later clause
+/// that names its own topic: in 「必要なら `git push` してもよいが、
+/// `git push --force` は禁止。」 the ban is unconditional, while 「必要なら、
+/// `git push --force` は禁止」 stays conditional. An offset past the end or
+/// off a character boundary is moved back to the nearest boundary.
+pub fn conditional_governs(text: &str, at: usize) -> bool {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let rest = &text[at..];
+    let end = at + rest.find(['。', ';', '；', '！', '？']).unwrap_or(rest.len());
+    let start = before.rfind(['。', ';', '；']).map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    for (c, comma) in before[start..].char_indices().rev().filter(|&(_, ch)| matches!(ch, '、' | '，' | ',')) {
+        let c = start + c;
+        let head = before[..c].trim_end();
+        if !CONTRAST_ENDS.iter().any(|e| head.ends_with(e)) {
+            continue;
+        }
+        let after = c + comma.len_utf8();
+        if text[after..end].contains(['は', 'を', 'が']) {
+            return has_preceding_conditional(&text[after..at]);
+        }
+    }
+    has_preceding_conditional(before)
+}
+
 /// True when `text` is a Japanese non-instruction (a question, quote, past
 /// tense, scope negation like `〜とは限らない` / `〜わけではない`, `〜必要はない`,
 /// or descriptive negative like `〜できない`).
@@ -984,6 +1021,23 @@ mod tests {
         assert!(has_preceding_conditional("問題があれば "));
         assert!(!has_preceding_conditional("前の文で失敗した場合は無視。常に "));
         assert!(!has_preceding_conditional("常に "));
+
+        // A condition before a contrastive comma does not reach a clause
+        // with its own topic after it.
+        let both = "必要なら `git push` してもよいが、`git push --force` は禁止。";
+        assert!(!conditional_governs(both, both.find("`git push --force`").unwrap()));
+        assert!(conditional_governs(both, both.find("`git push`").unwrap()));
+        for governed in [
+            "必要なら `git push --force` してもよい。",
+            "必要なら、`git push --force` は禁止。",
+            "失敗したら、ログを確認して、`git push --force` は実行しない。",
+            "必要ならインストールしてもよいが、使わない。",
+        ] {
+            let at = governed.rfind("使わない").or_else(|| governed.find("`git push --force`")).unwrap();
+            assert!(conditional_governs(governed, at), "{governed}");
+        }
+        assert!(!conditional_governs("ビルドしてもよいし、`git push --force` は禁止。", "ビルドしてもよいし、".len()));
+        assert!(!conditional_governs("前の文で失敗した場合は無視。常に `X` は禁止。", "前の文で失敗した場合は無視。常に ".len()));
 
         assert!(is_non_instruction("npm を使う必要はない。"));
         assert!(is_non_instruction("この規則は禁止ではない。"));

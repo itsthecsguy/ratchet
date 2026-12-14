@@ -238,15 +238,7 @@ fn ja_forbids_after(text: &str, from: usize, verbs: Option<&[String]>) -> bool {
 /// Does `text` have at least one Japanese prohibition not preceded by a conditional?
 fn ja_has_unconditional_prohibition(text: &str) -> bool {
     !ja::is_non_instruction(text)
-        && ja::prohibitions(text, true).iter().any(|&at| !ja::has_preceding_conditional(&text[..at]))
-}
-
-fn before_byte(text: &str, at: usize) -> &str {
-    let mut i = at.min(text.len());
-    while i > 0 && !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    &text[..i]
+        && ja::prohibitions(text, true).iter().any(|&at| !ja::conditional_governs(text, at))
 }
 
 /// Does `keyword` stand in `text` with a Japanese prohibition after it in
@@ -255,8 +247,12 @@ fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String
     if ja::is_non_instruction(text) {
         return false;
     }
+    // A match can span a contrastive comma (「`git push` してもよいが、
+    // `git push --force` は禁止」): a condition before it governs only when
+    // it governs the end of the match too.
     keyword.find_iter(text.as_bytes()).any(|m| {
-        !ja::has_preceding_conditional(before_byte(text, m.start())) && ja_forbids_after(text, m.end(), verbs)
+        !(ja::conditional_governs(text, m.start()) && ja::conditional_governs(text, m.end()))
+            && ja_forbids_after(text, m.end(), verbs)
     })
 }
 
@@ -1256,7 +1252,7 @@ impl<'a> Builder<'a> {
                 if !ja::is_non_instruction(t)
                     && JA_TEST
                         .find_iter(bytes)
-                        .any(|m| !ja::has_preceding_conditional(before_byte(t, m.start())) && ja_test_follows_ok(t, m.end()))
+                        .any(|m| !ja::conditional_governs(t, m.start()) && ja_test_follows_ok(t, m.end()))
                 {
                     return true;
                 }
@@ -1287,7 +1283,7 @@ impl<'a> Builder<'a> {
                     let t = &self.sentences[i].text;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
                         if ja::is_japanese(t) {
-                            if ja::is_non_instruction(t) || ja::has_preceding_conditional(&t[..at]) {
+                            if ja::is_non_instruction(t) || ja::conditional_governs(t, at) {
                                 continue;
                             }
                             let after = t[at + cmd.len()..].trim_start_matches('`');
@@ -1766,7 +1762,7 @@ impl<'a> Builder<'a> {
                     !ja::is_non_instruction(t)
                         && DOT_ENV.find_iter(bytes).any(|m| {
                             let start = m.start() + usize::from(bytes[m.start()] != b'.');
-                            !ja::has_preceding_conditional(&t[..start])
+                            !ja::conditional_governs(t, start)
                                 && !JA_DOTENV_VALUE.is_match(&bytes[m.end()..])
                                 && ja_forbids_after(t, m.end(), Some(verbs))
                         })
@@ -2014,7 +2010,7 @@ impl<'a> Builder<'a> {
                 let start = caps.get(0).unwrap().start();
                 let end = caps.get(0).unwrap().end();
                 if ja::is_non_instruction(&text)
-                    || ja::has_preceding_conditional(&text[..start])
+                    || ja::conditional_governs(&text, start)
                     || !ja::forbids_before(&text[end..], text[..end].ends_with('ず'), false)
                 {
                     continue;
@@ -2357,7 +2353,7 @@ impl<'a> Builder<'a> {
             let caps = TEMPLATE.captures(text.as_bytes()).or_else(|| {
                 JA_SYM.captures_iter(text.as_bytes()).find(|c| {
                     let m = c.get(0).unwrap();
-                    !ja::has_preceding_conditional(&text[..m.start()])
+                    !ja::conditional_governs(&text, m.start())
                         && forbidden.contains(&m.end())
                 })
             });

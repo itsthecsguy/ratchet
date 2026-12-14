@@ -1682,6 +1682,14 @@ mod tests {
             (false, "`--force` は使わず `--force-with-lease` を使う。", "Never use --force; use --force-with-lease."),
             (false, "force push するときは `--force-with-lease` を使う。", ""),
             (false, "force push しなくてよい。", ""),
+            // A condition before a contrastive comma governs its own clause only.
+            (
+                false,
+                "必要なら `git push` してもよいが、`git push --force` は禁止。",
+                "If needed you may run `git push`, but never run `git push --force`.",
+            ),
+            (false, "必要なら、`git push --force` は禁止。", ""),
+            (false, "失敗したら、ログを確認して、`git push --force` は実行しない。", ""),
             // tests-before-done
             (false, "終える前にテストを実行する。", "Run the tests before you finish."),
             (false, "変更後は `pnpm test` を通すこと。", "After a change, `pnpm test` must pass."),

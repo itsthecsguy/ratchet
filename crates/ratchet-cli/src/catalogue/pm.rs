@@ -274,7 +274,7 @@ pub(super) fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
     }
     if ja::is_japanese(text)
         && own_re.find_iter(bytes).any(|m| {
-            !ja::has_preceding_conditional(&text[..m.start()])
+            !ja::conditional_governs(text, m.start())
                 && JA_AFTER_EXCL.is_match(&bytes[..m.start()])
                 && text[m.end()..].trim_start_matches(['`', '*', '_', ' ']).trim_end_matches(['。', '．', '.', '！', '!']).is_empty()
         })
@@ -290,7 +290,7 @@ pub(super) fn is_pm_policy_sentence(text: &str, pm: &str) -> bool {
             } else {
                 after
             };
-            !ja::has_preceding_conditional(&text[..m.start()])
+            !ja::conditional_governs(text, m.start())
                 && JA_IGAI.is_match(after_span.as_bytes())
                 && prohibitions.iter().any(|&at| at >= m.end() && ja::same_clause(text, m.end(), at))
         }) {
