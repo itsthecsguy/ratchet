@@ -312,3 +312,41 @@ fn wget_spider_saves_nothing_unless_it_recurses() {
     // curl has no such option.
     assert_eq!(targets("curl --spider -O https://x/.env"), [".env"]);
 }
+
+#[test]
+fn a_path_through_a_link_made_earlier_on_the_line_makes_it_opaque() {
+    let new_link = |line: &str| lex(line).opaque.contains(&Opaque::NewLink);
+    for line in [
+        "ln -s .env alias && echo x > alias",
+        "ln -s .env alias && cat alias",
+        "ln -s .env alias; grep KEY ./alias",
+        "ln -s .env alias && sed -i s/a/b/ alias",
+        "ln -s migrations m && rm m/001.sql",
+        "ln -s migrations m && touch m/x",
+        "ln -s migrations m; cd m && rm 001.sql",
+        "ln -sf ../.env sub/alias && cat < sub/alias",
+        "ln .env hard && echo x >> hard",
+        "cp -s .env alias && cat alias",
+        "cp -l .env alias && echo x > alias",
+        "ln -s ../shared/config.json && echo x > config.json",
+        "ln -s .env a .env.b links/ && cat links/a",
+        "ln -s -t links .env && cat links/.env",
+        "cd sub && ln -s ../.env alias && cat alias",
+        "ln -s .env alias && bash -c 'cat alias'",
+    ] {
+        assert!(new_link(line), "{line}");
+    }
+    for line in [
+        "ln -s .env alias",
+        "ln -sf ../shared/config.json config.json && echo done",
+        "ln -s .env alias && ls -la alias",
+        "ln -s .env alias && cat other",
+        "cat alias && ln -s .env alias",
+        "ln -s migrations m && cd m",
+        "cp .env copy && cat copy",
+        "ln -s .env alias && cat aliased",
+        "cd sub && ln -s ../.env alias; cd .. && cat alias.txt",
+    ] {
+        assert!(!new_link(line), "{line}");
+    }
+}

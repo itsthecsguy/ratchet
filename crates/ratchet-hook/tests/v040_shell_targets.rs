@@ -79,10 +79,14 @@ const AGENTS: &str = "# Rules\n\nNever edit .env files.\nNever edit a migration.
 
 /// A committed repo with the two write rules, `migrations/` and `src/`.
 fn repo(name: &str) -> PathBuf {
+    repo_with(name, CHECKS)
+}
+
+fn repo_with(name: &str, checks: &str) -> PathBuf {
     state_root();
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
-    write(&dir, ".ratchet/checks.yaml", CHECKS);
+    write(&dir, ".ratchet/checks.yaml", checks);
     write(&dir, "AGENTS.md", AGENTS);
     write(&dir, "migrations/001.sql", "create table a (id int);\n");
     write(&dir, "src/a.ts", "export const a = 1;\n");
@@ -210,4 +214,18 @@ fn unstaging_or_untracking_a_protected_file_is_not_a_write_to_it() {
         let reason = deny_reason(&bash(&dir, command), command);
         assert!(reason.contains(rule), "{command}: {reason}");
     }
+}
+
+#[test]
+fn a_path_through_a_link_made_earlier_on_the_line_is_denied_under_on_opaque_deny() {
+    let strict = CHECKS.replacen("    level: enforce\n", "    level: enforce\n    on_opaque: deny\n", 1);
+    let dir = repo_with("new-link", &strict);
+    for command in ["ln -s .env alias && echo x > alias", "ln -s .env alias && cat alias", "ln -s migrations m; cd m && rm 001.sql"] {
+        let reason = deny_reason(&bash(&dir, command), command);
+        assert!(reason.contains("NewLink"), "{command}: {reason}");
+    }
+    assert_eq!(bash(&dir, "ln -sf ../shared/config.json config.json && echo done"), HookOutput::silent());
+    // The default lets an opaque call through.
+    let dir = repo("new-link-default");
+    assert_eq!(bash(&dir, "ln -s .env alias && echo x > alias"), HookOutput::silent());
 }

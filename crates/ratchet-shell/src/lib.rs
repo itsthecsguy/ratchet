@@ -77,6 +77,11 @@ pub enum Opaque {
     /// x > "$f"`, `for f in $(ls); do rm "$f"; done`), or a change of the
     /// value the lexer does not work out (`"${f/a/b}"`).
     DynamicTarget,
+    /// A path a command writes or reads is, or is beneath, a link that a
+    /// command before it on the line makes (`ln -s .env a && echo x > a`).
+    /// The link is not on disk yet for the hook to resolve, so the path is
+    /// judged only as typed.
+    NewLink,
 }
 
 /// Result of `lex`: the simple commands plus what could not be followed.
@@ -186,7 +191,86 @@ pub fn lex(command_line: &str) -> Lexed {
         dedup_paths(&mut cmd.write_trees);
         dedup_paths(&mut cmd.input_files);
     }
+    note_new_links(&out, &mut opaque);
     Lexed { commands: out, opaque }
+}
+
+/// Marks the line `Opaque::NewLink` when a command writes or reads (as
+/// `action::shell_read_targets` reads it) a path that is, or is beneath, a
+/// link an earlier command on the line makes: `ln`, `cp -s` and `cp -l`.
+/// Nothing is done on a line that makes no link; on one that does, each
+/// later path costs a lookup per directory in it, O(log links) each.
+fn note_new_links(commands: &[SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
+    let mut links: BTreeSet<String> = BTreeSet::new();
+    for cmd in commands {
+        if !links.is_empty() {
+            let reads = ratchet_core::action::shell_read_targets(cmd);
+            let mut hit = false;
+            for path in cmd.write_targets.iter().chain(&reads) {
+                cmd.each_place(path, |placed| hit = hit || under_link(&links, &tidy_path(placed)));
+                if hit {
+                    opaque.insert(Opaque::NewLink);
+                    return;
+                }
+            }
+        }
+        for link in made_links(cmd) {
+            cmd.each_place(&link, |placed| {
+                links.insert(tidy_path(placed));
+            });
+        }
+    }
+}
+
+/// The links `ln` (symbolic or hard), `cp -s` and `cp -l` make: the
+/// destination, and the name of each source in it when it is (or may be)
+/// a directory.
+fn made_links(cmd: &SimpleCommand) -> Vec<String> {
+    let makes = match cmd.program.as_str() {
+        "ln" => true,
+        "cp" => has_option(&cmd.args, "sl", &["--symbolic-link", "--link"]),
+        _ => false,
+    };
+    if !makes {
+        return Vec::new();
+    }
+    let (target_dir, positionals) = copy_operands(&cmd.program, &cmd.args);
+    let name_in = |dir: &str, src: &str| {
+        let name = basename(src);
+        (!name.is_empty()).then(|| join_dir_dest(dir, name))
+    };
+    let mut links = Vec::new();
+    if let Some(dir) = target_dir {
+        links.extend(positionals.iter().filter_map(|src| name_in(dir, src)));
+    } else if let Some((&dest, sources)) = positionals.split_last() {
+        if sources.is_empty() {
+            // `ln -s ../shared/config.json` makes `config.json` here.
+            links.extend(name_in(".", dest));
+        } else {
+            if sources.len() == 1 && !is_explicit_dir_dest(dest) {
+                links.push(dest.to_owned());
+            }
+            links.extend(sources.iter().filter_map(|src| name_in(dest, src)));
+        }
+    }
+    links
+}
+
+/// `path` without `.` and empty components (`./a//b/` is `a/b`). `..` is
+/// kept: a link is named the way the line names it.
+fn tidy_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+    let joined = parts.join("/");
+    if path.starts_with('/') {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// True when `path` is one of `links` or beneath one.
+fn under_link(links: &BTreeSet<String>, path: &str) -> bool {
+    links.contains(path) || path.match_indices('/').any(|(at, _)| at > 0 && links.contains(&path[..at]))
 }
 
 /// Splits one string into shell words with quotes and escapes removed and
