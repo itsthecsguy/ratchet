@@ -196,15 +196,16 @@ fn find_that_removes_from_a_directory_the_line_moved_to_is_denied() {
 }
 
 #[test]
-fn unstaging_a_protected_file_is_not_a_write_to_it() {
+fn unstaging_or_untracking_a_protected_file_is_not_a_write_to_it() {
     let dir = repo("restore");
-    for command in ["git restore --staged migrations/001.sql", "git restore -S .env"] {
+    for command in ["git restore --staged migrations/001.sql", "git restore -S .env", "git rm --cached .env", "git rm -r --cached migrations"] {
         assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
     }
     for (command, rule) in [
         ("git restore -SW migrations/001.sql", "no-migration-edits"),
         ("git restore --staged --worktree .env", "no-env-writes"),
         ("git restore migrations/001.sql", "no-migration-edits"),
+        ("git rm .env", "no-env-writes"),
     ] {
         let reason = deny_reason(&bash(&dir, command), command);
         assert!(reason.contains(rule), "{command}: {reason}");

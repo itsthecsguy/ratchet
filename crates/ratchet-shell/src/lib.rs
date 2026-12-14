@@ -3193,7 +3193,8 @@ fn restore_writes_files(args: &[String]) -> bool {
 /// followed, and neither is what a command rewrites without naming it
 /// (`git checkout <branch>`, `git reset --hard`, `git stash`, `git apply`),
 /// nor the one operand of `git checkout <name>`. `git restore --staged`
-/// changes the index only and names no file it writes.
+/// and `git rm --cached` change the index only and name no file they
+/// write.
 fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
     let Some((sub, rest, dir)) = git_subcommand(args) else { return };
     let one_path = |p: &str| !p.is_empty() && !matches!(p, "." | "./" | "..") && !p.starts_with(':') && !p.contains(['*', '?', '[']);
@@ -3226,6 +3227,17 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
     };
     match sub {
         "rm" | "clean" => {
+            // `git rm --cached` takes the paths out of the index and leaves
+            // the files. Only the option in full counts; the last of
+            // `--cached` and `--no-cached` wins.
+            let cached = rest.iter().take_while(|a| *a != "--").fold(false, |cached, a| match a.as_str() {
+                "--cached" => true,
+                "--no-cached" => false,
+                _ => cached,
+            });
+            if sub == "rm" && cached {
+                return;
+            }
             let (before, after) = split("e", &["--exclude", "--pathspec-from-file"]);
             for p in before.into_iter().chain(after).filter(|p| one_path(p)) {
                 push_write_tree(out, trees, in_git_dir(&dir, p));

@@ -257,6 +257,23 @@ fn git_restore_staged_without_worktree_writes_no_file() {
     ] {
         assert_eq!(targets(line), [".env"], "{line}");
     }
-    // `git rm --cached` is unchanged here.
-    assert_eq!(targets("git rm -r --cached db/migrations"), ["db/migrations"]);
+}
+
+#[test]
+fn git_rm_cached_writes_no_file() {
+    let none: [&str; 0] = [];
+    for line in [
+        "git rm --cached .env",
+        "git rm -r --cached db/migrations",
+        "git rm --cached -r -q db/migrations .env",
+        "git -C db rm --cached migrations/001.sql",
+        "git rm --cached -- .env",
+    ] {
+        assert_eq!(targets(line), none, "{line}");
+    }
+    // The files go too.
+    for line in ["git rm .env", "git rm -f .env", "git rm --cached --no-cached .env", "git rm --cach .env", "git rm -- --cached .env"] {
+        assert!(targets(line).iter().any(|t| t == ".env"), "{line}");
+    }
+    assert_eq!(targets("git clean -f --cached .env"), [".env"]);
 }

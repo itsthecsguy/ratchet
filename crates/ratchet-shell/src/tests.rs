@@ -1374,7 +1374,7 @@ fn write_targets_of_git_and_other_programs_that_name_their_files() {
     let trees = |line: &str| parse(line)[0].write_trees.clone();
     let none: [&str; 0] = [];
     // git: the paths a subcommand names.
-    assert_eq!(targets("git rm -r --cached db/migrations"), ["db/migrations"]);
+    assert_eq!(targets("git rm -r db/migrations"), ["db/migrations"]);
     assert_eq!(trees("git rm db/migrations"), ["db/migrations"]);
     assert_eq!(targets("git -C db rm migrations/001.sql"), ["db/migrations/001.sql"]);
     assert_eq!(targets("git -C db -C migrations rm 001.sql"), ["db/migrations/001.sql"]);
