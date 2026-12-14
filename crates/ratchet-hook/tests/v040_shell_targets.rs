@@ -149,3 +149,22 @@ fn a_protected_path_after_sixty_four_others_on_one_command_is_denied() {
     let allowed = command.trim_end_matches(" .env");
     assert_eq!(bash(&dir, allowed), HookOutput::silent());
 }
+
+#[test]
+fn ln_and_install_into_an_existing_directory_are_judged_as_the_file_they_make() {
+    let dir = repo("ln-install");
+    for command in [
+        "install /tmp/new/001.sql migrations",
+        "install -m 644 new/002.sql migrations",
+        "ln -s ../002.sql migrations",
+        "ln -sf /tmp/new/001.sql migrations",
+        "cd src && ln -s ../x.sql ../migrations",
+    ] {
+        let reason = deny_reason(&bash(&dir, command), command);
+        assert!(reason.contains("no-migration-edits"), "{command}: {reason}");
+    }
+    // `src` holds no protected file, and `ln -T` makes `migrations` itself.
+    for command in ["install new/x.ts src", "ln -s ../x.sql src", "ln -sT ../x.sql migrations"] {
+        assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
+    }
+}

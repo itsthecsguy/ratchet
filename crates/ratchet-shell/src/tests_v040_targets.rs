@@ -168,3 +168,33 @@ fn git_checkout_ours_or_theirs_writes_every_path_it_names() {
     assert_eq!(targets("git checkout -m a.txt"), none);
     assert_eq!(targets("git checkout --theirs ."), none);
 }
+
+#[test]
+fn ln_and_install_into_an_existing_directory_write_the_file_they_make_there() {
+    let expanded = |line: &str| {
+        let mut cmds = parse(line);
+        expand_copy_move_dir_targets(&mut cmds, |d| d == "migrations" || d == "web/public");
+        cmds[0].write_targets.clone()
+    };
+    assert_eq!(expanded("install new/001.sql migrations"), ["migrations", "migrations/001.sql"]);
+    assert_eq!(expanded("install -m 644 /tmp/new/002.sql migrations"), ["migrations", "migrations/002.sql"]);
+    assert_eq!(expanded("install -o root -g wheel --mode=0644 x.sql migrations"), ["migrations", "migrations/x.sql"]);
+    assert_eq!(expanded("ln -s ../002.sql migrations"), ["migrations", "migrations/002.sql"]);
+    assert_eq!(expanded("ln -sf /tmp/new/001.sql migrations"), ["migrations", "migrations/001.sql"]);
+    assert_eq!(expanded("ln /tmp/new/001.sql migrations"), ["migrations", "migrations/001.sql"]);
+    // From where the command runs.
+    let mut cmds = parse("cd web && ln -s ../logo.png public");
+    expand_copy_move_dir_targets(&mut cmds, |d| d == "web/public");
+    assert_eq!(find_cmd(&cmds, "ln").write_targets, ["public", "public/logo.png"]);
+    // Not a directory on disk, `-T`, `install -d`, and ln's one operand:
+    // as before.
+    assert_eq!(expanded("install x.sql src/x.sql"), ["src/x.sql"]);
+    assert_eq!(expanded("ln -sT ../x.sql migrations"), ["migrations"]);
+    assert_eq!(expanded("install -T x.sql migrations"), ["migrations"]);
+    assert!(copy_move_pairs(&parse("install -d out migrations")[0]).is_empty());
+    assert!(copy_move_pairs(&parse("ln -s ../shared/config.json")[0]).is_empty());
+    assert_eq!(copy_move_pairs(&parse("ln -s ../x.sql migrations")[0]), [("migrations", "../x.sql")]);
+    assert_eq!(copy_move_pairs(&parse("install -m 644 x.sql migrations")[0]), [("migrations", "x.sql")]);
+    // cp and mv are as they were.
+    assert_eq!(expanded("cp -T x.sql migrations"), ["migrations", "migrations/x.sql"]);
+}

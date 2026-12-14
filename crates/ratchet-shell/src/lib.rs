@@ -2869,8 +2869,13 @@ fn extract_positional_targets(
     }
 }
 
-fn parse_cp_mv_args(args: &[String]) -> (Option<&str>, Vec<&str>) {
-    parse_copy_args(args, "S", &["--suffix"])
+/// The `-t` directory and the plain operands of `cp`, `mv`, `ln` or
+/// `install`, each read with its own options that take a value.
+fn copy_operands<'a>(program: &str, args: &'a [String]) -> (Option<&'a str>, Vec<&'a str>) {
+    match program {
+        "install" => parse_copy_args(args, "mogS", &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"]),
+        _ => parse_copy_args(args, "S", &["--suffix"]),
+    }
 }
 
 /// The `-t` directory and the plain operands of a command that copies its
@@ -2957,16 +2962,25 @@ fn join_dir_dest(dir: &str, name: &str) -> String {
     }
 }
 
-/// Returns `(dest, src)` pairs for a `cp`/`mv` command that has a single
-/// source and an ambiguous destination (no `-t`/`--target-directory`, no
-/// trailing path separator, and not `.` or `..`). Callers with filesystem
-/// access can check whether `dest` is an existing directory and also judge
-/// `dest/basename(src)`.
+/// Returns `(dest, src)` pairs for a `cp`/`mv`/`ln`/`install` command that
+/// has a single source and an ambiguous destination (no
+/// `-t`/`--target-directory`, no trailing path separator, and not `.` or
+/// `..`). Callers with filesystem access can check whether `dest` is an
+/// existing directory and also judge `dest/basename(src)`. None for `ln -T`
+/// and `install -T`, which never put the source in a directory, nor for
+/// `install -d`, which makes directories.
 pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
-    if !matches!(cmd.program.as_str(), "cp" | "mv") {
+    let program = cmd.program.as_str();
+    if !matches!(program, "cp" | "mv" | "ln" | "install") {
         return Vec::new();
     }
-    let (target_dir, positionals) = parse_cp_mv_args(&cmd.args);
+    if matches!(program, "ln" | "install") && has_option(&cmd.args, "T", &["--no-target-directory"]) {
+        return Vec::new();
+    }
+    if program == "install" && has_option(&cmd.args, "d", &["--directory"]) {
+        return Vec::new();
+    }
+    let (target_dir, positionals) = copy_operands(program, &cmd.args);
     if target_dir.is_some() {
         return Vec::new();
     }
@@ -2978,9 +2992,10 @@ pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
     Vec::new()
 }
 
-/// Expands ambiguous single-source `cp`/`mv` destinations that resolve to an
-/// existing directory on disk (`is_dir(dest)` is true), appending
-/// `dest/basename(src)` to each matching command's `write_targets`.
+/// Expands ambiguous single-source `cp`/`mv`/`ln`/`install` destinations
+/// that resolve to an existing directory on disk (`is_dir(dest)` is true),
+/// appending `dest/basename(src)` to each matching command's
+/// `write_targets`.
 ///
 /// `is_dir` is asked about `dest` as it reads from each directory the
 /// command may run in (`SimpleCommand::each_place`). Where `dest` named a
@@ -3428,10 +3443,7 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             }
         }
         "cp" | "mv" | "ln" | "install" => {
-            let (target_dir, positionals) = match program {
-                "install" => parse_copy_args(args, "mogS", &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"]),
-                _ => parse_cp_mv_args(args),
-            };
+            let (target_dir, positionals) = copy_operands(program, args);
             let moves = program == "mv";
             // What is put at the destination is a tree when a directory
             // is moved or copied there.
