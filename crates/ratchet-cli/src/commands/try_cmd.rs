@@ -89,15 +89,12 @@ pub(crate) fn shell_line_findings(
         }
         targets
     };
-    // As the hook: one resolver for the line, with the hook's budget, for
-    // the first targets of each command; the rest are judged as typed.
+    // As the hook: one resolver for the line, with the hook's budget of
+    // filesystem calls, for every target. The hook also stops at a share of
+    // its deadline; that depends on the machine, and is not done here, so
+    // what this names (and `approve` approves) is the same on every run.
     let resolver = paths::Resolver::new(root);
-    findings.extend(action::evaluate_command_writes_with(
-        plan,
-        &lexed.commands,
-        |raw| collect(resolver.targets(cwd, raw)),
-        |raw| paths::repo_relative(root, cwd, raw).into_iter().collect(),
-    ));
+    findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| collect(resolver.targets(cwd, raw))));
     if plan.has_read_rules() {
         findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {
             collect(resolver.read_targets(cwd, raw))

@@ -278,8 +278,9 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
     // more than one in-repo target. Empty when no symlinks are involved.
     let mut path_aliases: Vec<String> = Vec::new();
     // Where the call's paths land through symbolic links, resolved once per
-    // path and within one budget for the whole call.
-    let resolver = paths::Resolver::new(ctx.root);
+    // path and within one budget for the whole call: a number of filesystem
+    // calls, and a share of the deadline (`runtime::resolve_paths_until`).
+    let resolver = paths::Resolver::new(ctx.root).until(crate::runtime::resolve_paths_until(ctx.started()));
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
@@ -318,19 +319,13 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
                     }
                 }
             };
-            // The first `RESOLVED_WRITE_TARGETS` of a command are resolved
-            // within the call's budget; past them a target is judged as
-            // typed: no file system.
-            let write_findings = action::evaluate_command_writes_with(
-                ctx.plan,
-                &commands,
-                |raw| {
-                    let targets = resolver.targets(cwd, raw);
-                    record_aliases(&targets);
-                    targets
-                },
-                |raw| paths::repo_relative(ctx.root, cwd, raw).into_iter().collect(),
-            );
+            // Every target is resolved within the call's budget; past it
+            // the rest are judged as typed, and the call as a whole below.
+            let write_findings = action::evaluate_command_writes(ctx.plan, &commands, |raw| {
+                let targets = resolver.targets(cwd, raw);
+                record_aliases(&targets);
+                targets
+            });
             if !write_findings.is_empty() {
                 findings.extend(write_findings);
                 ratchet_core::types::sort_findings(&mut findings);
@@ -349,8 +344,9 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
                     ratchet_core::types::sort_findings(&mut findings);
                 }
             }
-            // Paths past the resolver's budget were judged as typed only:
-            // one may be a link to a protected file.
+            // Paths past the resolver's budget (its filesystem calls or its
+            // time) were judged as typed only: one may be a link to a
+            // protected file.
             if resolver.gave_up() {
                 findings.extend(action::unresolved_paths_finding(ctx.plan, &command));
                 ratchet_core::types::sort_findings(&mut findings);

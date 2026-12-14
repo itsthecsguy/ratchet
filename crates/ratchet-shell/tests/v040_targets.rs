@@ -1,11 +1,11 @@
 //! The lexer's write targets judged by write rules (0.4.0 fixes): every
-//! target of a command is judged, the first ones also through symlinks.
+//! target of a command is judged, as typed and through symlinks.
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use ratchet_core::action::{evaluate_command_writes, evaluate_command_writes_with, MAX_WRITE_FINDINGS, RESOLVED_WRITE_TARGETS};
+use ratchet_core::action::{evaluate_command_writes, MAX_WRITE_FINDINGS, RESOLVED_WRITE_TARGETS};
 use ratchet_core::types::{ActionMatch, ActionSpec, Fixtures, Kind, Level, Plan, Provenance, Rule, RuleSpec, Scope};
 use ratchet_shell::parse;
 
@@ -66,37 +66,25 @@ fn a_protected_path_after_sixty_four_others_is_denied() {
 }
 
 #[test]
-fn targets_past_the_first_of_a_command_are_judged_as_typed_without_the_file_system() {
+fn every_target_of_a_command_is_resolved_and_a_link_past_the_sixty_fourth_is_judged_as_what_it_names() {
     let p = plan(vec![write_rule("no-env-writes", &[".env*"])]);
-    let line = format!("rm -f {} alias .env", many(RESOLVED_WRITE_TARGETS));
-    let resolved = RefCell::new(Vec::new());
-    let typed = RefCell::new(Vec::new());
-    let fs = evaluate_command_writes_with(
-        &p,
-        &parse(&line),
-        |raw| {
-            resolved.borrow_mut().push(raw.to_owned());
-            as_typed(raw)
-        },
-        |raw| {
-            typed.borrow_mut().push(raw.to_owned());
-            as_typed(raw)
-        },
-    );
-    assert_eq!(resolved.borrow().len(), RESOLVED_WRITE_TARGETS);
-    assert_eq!(*typed.borrow(), ["alias", ".env"]);
-    let paths: Vec<_> = fs.into_iter().filter_map(|f| f.path).collect();
-    assert_eq!(paths, [".env"]);
-    // The first ones are resolved, as in 0.3.0: a link among them is
-    // judged as what it points at.
-    let line = format!("rm -f alias {}", many(RESOLVED_WRITE_TARGETS));
-    let fs = evaluate_command_writes_with(
-        &p,
-        &parse(&line),
-        |raw| if raw == "alias" { vec!["alias".to_owned(), ".env".to_owned()] } else { as_typed(raw) },
-        as_typed,
-    );
-    assert_eq!(fs.into_iter().filter_map(|f| f.path).collect::<Vec<_>>(), [".env"]);
+    // `alias` is a link to `.env`, as the caller's resolver would say.
+    let resolve = |raw: &str| if raw == "alias" { vec!["alias".to_owned(), ".env".to_owned()] } else { as_typed(raw) };
+    for line in [
+        format!("rm -f alias {}", many(RESOLVED_WRITE_TARGETS)),
+        format!("rm -f {} alias", many(RESOLVED_WRITE_TARGETS)),
+        format!("touch {} alias", many(4 * RESOLVED_WRITE_TARGETS)),
+        format!("echo x | tee {} alias", many(RESOLVED_WRITE_TARGETS)),
+        format!("echo x {} > alias", (0..RESOLVED_WRITE_TARGETS).map(|i| format!("> o{i}")).collect::<Vec<_>>().join(" ")),
+    ] {
+        let asked = RefCell::new(Vec::new());
+        let fs = evaluate_command_writes(&p, &parse(&line), |raw| {
+            asked.borrow_mut().push(raw.to_owned());
+            resolve(raw)
+        });
+        assert!(asked.borrow().iter().any(|a| a == "alias"), "{line}: every target is asked about");
+        assert_eq!(fs.into_iter().filter_map(|f| f.path).collect::<Vec<_>>(), [".env"], "{line}");
+    }
 }
 
 #[test]

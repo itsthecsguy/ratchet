@@ -1438,6 +1438,58 @@ fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
     assert_eq!(fail_bytes(&state), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_write_through_a_link_named_after_sixty_four_other_targets_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-past-64", &ENFORCE);
+    write(&dir, ".env", "A=1\n");
+    symlink(".env", dir.join("notes.txt")).unwrap();
+    let names = |head: &str| (0..64).map(|i| format!("{head}{i}")).collect::<Vec<_>>().join(" ");
+    let redirects = (0..64).map(|i| format!("> build/r{i}")).collect::<Vec<_>>().join(" ");
+    for line in [
+        format!("echo TOKEN=x | tee {} notes.txt", names("build/o")),
+        format!("touch {} notes.txt", names("src/f")),
+        format!("rm -f {} notes.txt", names("build/f")),
+        format!("echo x > /dev/null {redirects} > notes.txt"),
+    ] {
+        let reason = deny_reason(&bash(&dir, "past-64", &line));
+        assert!(reason.contains("no-env-writes"), "{line}: {reason}");
+    }
+    // The same commands with no link to a protected file in them.
+    let out = bash(&dir, "past-64", &format!("touch {} src/notes.txt", names("src/f")));
+    assert!(!out.stdout.contains("\"deny\""), "{out:?}");
+}
+
+#[test]
+fn a_call_that_reaches_its_share_of_the_deadline_while_resolving_paths_is_denied_in_time() {
+    // The call starts on its paths late: past the share of the deadline
+    // they may take (40% of 2 s at run_entry's scale of 20). A line that
+    // needs a few hundred filesystem calls then stops at its first look at
+    // the clock and is answered as a whole, before the deadline, where it
+    // would have been let through. 0.4.0-rc.1 resolved every path and
+    // allowed it.
+    let dir = repo("resolve-late", &ENFORCE);
+    let state = scratch("resolve-late-state");
+    let pre = |id: &str, command: &str| {
+        let mut base = common(&dir, "late", "PreToolUse");
+        base["tool_use_id"] = json!(id);
+        with(base, json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    let (d, _) = decision(&run_entry(&["PreToolUse"], &pre("w0", "npm i"), &[], &state));
+    assert_eq!(d, "deny");
+    let late = [("RATCHET_TEST_PRE_TOOL_DELAY_MS", "1000")];
+    let line = many_removals("plain", 600, "true");
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &pre("t1", &line), &late, &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("than one hook call resolves"), "{reason}");
+    // A short line never looks at the clock: it is judged path by path.
+    assert_silent(&run_entry(&["PreToolUse"], &pre("t2", "rm -f plain/1 plain/2"), &late, &state), "a short line");
+    // On time, the long line is judged path by path too.
+    assert_silent(&run_entry(&["PreToolUse"], &pre("t3", &line), &[], &state), "on time");
+    assert_eq!(fail_bytes(&state), 0);
+}
+
 // Linux only: the link targets are longer than macOS lets a path be.
 #[cfg(target_os = "linux")]
 #[test]
