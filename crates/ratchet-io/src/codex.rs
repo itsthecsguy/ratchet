@@ -489,6 +489,9 @@ mod tests {
         assert_eq!(pre_matchers(&plan(&[&capture])), [SHELL_MATCHER]);
         let shadow = capture.replace("level: warn", "level: shadow");
         assert!(pre_matchers(&plan(&[&shadow])).is_empty());
+        // The new handler makes hooks written without it stale.
+        assert_ne!(hook_stamp(&plan(&[&warn])), hook_stamp(&plan(&[&capture])));
+        assert_eq!(hook_stamp(&plan(&[&FRESH.replace("level: enforce", "level: shadow")])), hook_stamp(&plan(&[&shadow])));
     }
 
     #[test]

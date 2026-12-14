@@ -195,11 +195,19 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 /// `capture_exit` rule that passes with nothing to say is rewritten
 /// (`codex::capture_exit`).
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
-    let output = evaluate_pre_tool_use(ctx, input)?;
+    let mut flagged = false;
+    let output = evaluate_pre_tool_use(ctx, input, &mut flagged)?;
+    // A call a rule had something to say about (a warning shown earlier in
+    // the session included) is never rewritten.
+    if flagged {
+        return Ok(output);
+    }
     Ok(crate::codex::capture_exit(ctx, input, output))
 }
 
-fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+/// `flagged` is set when a rule above `shadow` matched the call, whether or
+/// not anything is shown for it.
+fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut bool) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only
@@ -437,6 +445,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Resu
         }
         ToolCall::Other { .. } => unreachable!(),
     };
+    *flagged = findings.iter().any(|f| f.level != Level::Shadow);
     if findings.is_empty() {
         if !ctx.quiet {
             let _ = state::record_self_correction_if_pending(ctx.state_dir, session_id, tool_kind);

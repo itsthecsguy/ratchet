@@ -153,9 +153,10 @@ fn exit_marker(session_id: &str, tool_use_id: &str, command: &str) -> String {
         hash.update((field.len() as u64).to_le_bytes());
         hash.update(field.as_bytes());
     }
-    format!("__RATCHET_EXIT_{:x}__=", hash.finalize())
+    format!("{MARKER_PREFIX}{:x}__=", hash.finalize())
 }
 
+const MARKER_PREFIX: &str = "__RATCHET_EXIT_";
 const WRAP_HEAD: &str = "( eval '";
 const WRAP_STATUS: &str = "' )\nratchet_exit=$?\n";
 
@@ -177,16 +178,25 @@ fn unwrap_command(command: &str, session_id: &str, tool_use_id: &str) -> Option<
     (wrap_command(&original, &exit_marker(session_id, tool_use_id, &original)) == command).then_some(original)
 }
 
+/// The output of a call without its last line, and that line (a `\r\n`
+/// line end, as a terminal writes it, is taken as a line end). The line
+/// break before the last line is left out of both.
+fn split_last_line(text: &str) -> (&str, &str) {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    let (head, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    (head.strip_suffix('\r').unwrap_or(head), last)
+}
+
 /// `PostToolUse` of a shell call: the original command when `capture_exit`
 /// wrapped it, and the exit status from the last line of the output when
 /// that line is the marker of this call. The marker line is taken out of
-/// the output.
+/// the output. No digest is computed for a call that is not wrapped and
+/// does not end with a marker-like line.
 fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&mut Value>) -> (Option<String>, Option<i64>) {
     let Some(id) = meta.tool_use_id.as_deref().filter(|id| !id.is_empty() && !meta.session_id.is_empty()) else {
         return (None, None);
     };
-    let original = unwrap_command(command, &meta.session_id, id);
-    let marker = exit_marker(&meta.session_id, id, original.as_deref().unwrap_or(command));
     let text = match response {
         Some(Value::String(s)) => Some(s),
         Some(Value::Object(map)) => match map.get_mut("stdout") {
@@ -195,12 +205,19 @@ fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&mut Val
         },
         _ => None,
     };
+    let wrapped = command.starts_with(WRAP_HEAD);
+    let marked = text.as_deref().is_some_and(|t| split_last_line(t).1.starts_with(MARKER_PREFIX));
+    if !wrapped && !marked {
+        return (None, None);
+    }
+    let original = if wrapped { unwrap_command(command, &meta.session_id, id) } else { None };
+    let marker = exit_marker(&meta.session_id, id, original.as_deref().unwrap_or(command));
     let status = text.and_then(|text| {
-        let body = text.strip_suffix('\n').unwrap_or(text);
-        let (head, last) = body.rsplit_once('\n').unwrap_or(("", body));
+        let (head, last) = split_last_line(text);
         let status = i64::from(last.strip_prefix(marker.as_str())?.parse::<u8>().ok()?);
         // The line break before the marker is the wrapper's own.
-        text.truncate(head.len());
+        let keep = head.len();
+        text.truncate(keep);
         Some(status)
     });
     (original, status)
@@ -563,6 +580,8 @@ checks:
         assert!(is_denied(&denied) && rewritten(&denied).is_none(), "{denied:?}");
         let warned = codex_pre(&dir, "Bash", json!({ "command": "cargo test && yarn add x" }));
         assert!(warned.stdout.contains("systemMessage") && !warned.stdout.contains("updatedInput"), "{warned:?}");
+        // The warning is shown once a session; the call is still not rewritten.
+        assert_eq!(codex_pre(&dir, "Bash", json!({ "command": "cargo test && yarn add x" })), HookOutput::silent());
         assert_eq!(codex_pre(&dir, "Bash", json!({ "command": "cargo build" })), HookOutput::silent());
         assert_eq!(codex_pre(&dir, "Bash", json!({ "command": ["bash", "-lc", "cargo test"] })), HookOutput::silent());
         assert_eq!(codex_pre(&dir, "shell", json!({ "command": "cargo test" })), HookOutput::silent());
@@ -612,6 +631,13 @@ checks:
         assert_eq!(passed["tool_input"]["command"], command);
         assert_eq!(passed["tool_response"]["stdout"], "test result: ok\n");
         assert!(passed["tool_response"].get(key).is_none(), "{passed}");
+        // Through a terminal the lines end with `\r\n`.
+        let (event, crlf) = post(&wrapped, "c1", json!(format!("ok\r\n\r\n{marker}0\r\n")));
+        assert_eq!(event, HookEventName::PostToolUse);
+        assert_eq!(crlf["tool_response"]["stdout"], "ok\r\n");
+        assert!(crlf["tool_response"].get(key).is_none(), "{crlf}");
+        let (event, _) = post(&wrapped, "c1", json!(format!("ok\r\n{marker}1\r\n")));
+        assert_eq!(event, HookEventName::PostToolUseFailure);
         // Codex may report the input as the agent wrote it.
         let (event, original) = post(command, "c1", json!(format!("ok\n{marker}0")));
         assert_eq!(event, HookEventName::PostToolUse);
