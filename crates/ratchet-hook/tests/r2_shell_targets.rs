@@ -103,10 +103,26 @@ checks:
 
 const AGENTS: &str = "# Rules\n\nNever read .env files.\nNever edit .env files.\nNever run npm.\nNever run git clean -fd.\n";
 
+/// A scratch repository, removed when the test is done with it.
+struct Repo(PathBuf);
+
+impl std::ops::Deref for Repo {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A committed repo with the rules at `on_opaque` policy `policy`.
-fn repo(name: &str, policy: &str) -> PathBuf {
+fn repo(name: &str, policy: &str) -> Repo {
     state_root();
-    let dir = scratch(name);
+    let dir = Repo(scratch(name));
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, ".ratchet/checks.yaml", &CHECKS.replace("ON_OPAQUE", policy));
     write(&dir, "AGENTS.md", AGENTS);
