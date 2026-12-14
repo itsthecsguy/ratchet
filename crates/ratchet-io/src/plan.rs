@@ -1321,6 +1321,7 @@ fn read_cache_with(
         return None;
     }
     let mut restamped = false;
+    let mut relist_left = skills::MAX_RELISTED_ENTRIES;
     for input in &mut cache.inputs {
         if input.user {
             if user_guidance::stamp_with(&input.path, user_home) != input.stamp {
@@ -1336,7 +1337,7 @@ fn read_cache_with(
         if matches!(input.stamp, InputStamp::Listing { .. }) && root.join(&input.path).starts_with(state_dir) {
             continue;
         }
-        match repo_input_now(root, &input.path, &input.stamp) {
+        match repo_input_now(root, &input.path, &input.stamp, &mut relist_left) {
             Fresh::Same => {}
             Fresh::Restamped(now) => {
                 input.stamp = now;
@@ -1363,8 +1364,8 @@ enum Fresh {
 }
 
 /// One `stat`, and for a `Listing` whose directory's mtime moved, one read
-/// of that directory.
-fn repo_input_now(root: &Path, rel: &str, recorded: &InputStamp) -> Fresh {
+/// of that directory, its entries taken from `relist_left`.
+fn repo_input_now(root: &Path, rel: &str, recorded: &InputStamp, relist_left: &mut usize) -> Fresh {
     let InputStamp::Listing { mtime_ns: then, digest } = recorded else {
         return if stamp(root, rel) == *recorded { Fresh::Same } else { Fresh::Changed };
     };
@@ -1374,7 +1375,7 @@ fn repo_input_now(root: &Path, rel: &str, recorded: &InputStamp) -> Fresh {
             let now = mtime_ns(&meta);
             if now == *then {
                 Fresh::Same
-            } else if skills::listing_digest(root, rel) == Some(*digest) {
+            } else if skills::listing_digest(root, rel, relist_left) == Some(*digest) {
                 Fresh::Restamped(InputStamp::Listing { mtime_ns: now, digest: *digest })
             } else {
                 Fresh::Changed
@@ -2282,7 +2283,10 @@ bad: yarn add ms
         let stale: Vec<String> = cache
             .inputs
             .iter()
-            .filter(|input| !input.user && !matches!(repo_input_now(root, &input.path, &input.stamp), Fresh::Same))
+            .filter(|input| {
+                let mut unbounded = usize::MAX;
+                !input.user && !matches!(repo_input_now(root, &input.path, &input.stamp, &mut unbounded), Fresh::Same)
+            })
             .map(|input| format!("{}: recorded {:?}, now {:?}", input.path, input.stamp, stamp(root, &input.path)))
             .collect();
         if stale.is_empty() { "no stale input".to_owned() } else { stale.join("; ") }
@@ -2337,6 +2341,54 @@ bad: yarn add ms
         write(&root, "packages/web/a/b/c/AGENTS.md", &bun("deep-no-bun"));
         assert!(read_cache(&root, &state_dir).is_none(), "a directory that holds guidance is watched at any depth");
         assert!(ids(&ready(&root, &state_dir).0).contains(&"deep-no-bun"));
+    }
+
+    #[test]
+    fn a_watched_directory_grown_past_the_cap_costs_one_rebuild() {
+        let root = temp_dir("plan-listing-cap");
+        let state_dir = temp_dir("plan-listing-cap-state");
+        write(&root, "CLAUDE.md", PNPM);
+        for pkg in ["api", "a", "b", "c", "d", "e"] {
+            write(&root, &format!("packages/{pkg}/index.ts"), "x");
+        }
+        let listed = |path: &str| {
+            let cache = read_cache(&root, &state_dir).expect("warm");
+            cache.inputs.iter().any(|input| input.path == path && matches!(input.stamp, InputStamp::Listing { .. }))
+        };
+        ready(&root, &state_dir);
+        assert!(listed("packages/api"));
+        past_the_timestamp_granularity();
+
+        // More entries than a hook reads again: one rebuild, which drops
+        // the directory's listing, so the next calls read nothing.
+        for i in 0..=skills::MAX_LISTED_ENTRIES {
+            write(&root, &format!("packages/api/f{i}.ts"), "x");
+        }
+        assert!(read_cache(&root, &state_dir).is_none(), "too many entries to read again");
+        ready(&root, &state_dir);
+        assert!(!listed("packages/api"), "no listing for a directory past the cap");
+        past_the_timestamp_granularity();
+        write(&root, "packages/api/one-more.ts", "x");
+        assert!(read_cache(&root, &state_dir).is_some(), "a directory that is not watched changes nothing");
+
+        // Directories under the cap, but more entries in all than one call
+        // reads again: rebuilt as well.
+        let each = skills::MAX_LISTED_ENTRIES - 10;
+        assert!(5 * each > skills::MAX_RELISTED_ENTRIES);
+        for pkg in ["a", "b", "c", "d", "e"] {
+            for i in 0..each {
+                write(&root, &format!("packages/{pkg}/f{i}.ts"), "x");
+            }
+        }
+        ready(&root, &state_dir);
+        assert!(["a", "b", "c", "d", "e"].iter().all(|pkg| listed(&format!("packages/{pkg}"))));
+        past_the_timestamp_granularity();
+        for pkg in ["a", "b", "c", "d", "e"] {
+            write(&root, &format!("packages/{pkg}/one-more.ts"), "x");
+        }
+        assert!(read_cache(&root, &state_dir).is_none(), "more entries in all than one call reads again");
+        ready(&root, &state_dir);
+        assert!(read_cache(&root, &state_dir).is_some());
     }
 
     /// Repeated, because a cache that is stale the moment it is written shows

@@ -527,6 +527,14 @@ fn record_direct_file(
 /// is seen once something else rebuilds the plan.
 pub(crate) const MAX_LISTINGS: usize = 128;
 
+/// A directory with more entries than this gets no `Listing`: a hook that
+/// sees its mtime move would have to read all of them again.
+pub(crate) const MAX_LISTED_ENTRIES: usize = 1024;
+
+/// The entries one hook call reads again, over all the listed directories
+/// whose mtime moved; past it the plan is rebuilt instead.
+pub(crate) const MAX_RELISTED_ENTRIES: usize = 4096;
+
 /// An entry of a directory `depth` levels below the root as it counts for
 /// a `Listing` digest: one the nested walk acts on (`scan_nested_dir`), a
 /// directory it goes into or reads rules and skills from, or a guidance
@@ -567,12 +575,17 @@ fn digest_of(mut entries: Vec<String>) -> u64 {
 }
 
 /// The `Listing` digest of `<root>/<rel>` (`.` for the root) as it is now:
-/// one directory read. `None` when it cannot be read.
-pub(crate) fn listing_digest(root: &Path, rel: &str) -> Option<u64> {
+/// one directory read, of at most `MAX_LISTED_ENTRIES` entries, each taken
+/// from `entries_left`. `None` when it cannot be read within those.
+pub(crate) fn listing_digest(root: &Path, rel: &str, entries_left: &mut usize) -> Option<u64> {
     let depth = if rel == "." { 0 } else { Path::new(rel).components().count() };
     let entries = std::fs::read_dir(root.join(rel)).ok()?;
     let mut listed = Vec::new();
-    for entry in entries.flatten() {
+    for (read, entry) in entries.flatten().enumerate() {
+        if read >= MAX_LISTED_ENTRIES || *entries_left == 0 {
+            return None;
+        }
+        *entries_left -= 1;
         let Ok(kind) = entry.file_type() else { continue };
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else { continue };
@@ -637,11 +650,14 @@ fn scan_nested_dir(
     let mut extra_dot_skill_dirs: Vec<String> = Vec::new();
     let mut listed: Option<Vec<String>> = before.as_ref().map(|_| Vec::new());
 
-    for entry in rd.flatten() {
+    for (read, entry) in rd.flatten().enumerate() {
         if !budget.take() {
             // Read in part: no digest of it.
             listed = None;
             break;
+        }
+        if read == MAX_LISTED_ENTRIES {
+            listed = None;
         }
         let Ok(kind) = entry.file_type() else { continue };
         let fname = entry.file_name();
