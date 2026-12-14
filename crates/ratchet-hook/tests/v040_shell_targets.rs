@@ -1,0 +1,151 @@
+//! `PreToolUse` on shell lines against write rules, for the 0.4.0 fixes to
+//! what a command writes: driven with JSON payloads against temporary git
+//! repos, under the default `on_opaque` policy.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Once;
+
+use ratchet_core::types::{HookEventName, HookOutput};
+use serde_json::{json, Value};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+static INIT: Once = Once::new();
+
+fn scratch(name: &str) -> PathBuf {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("ratchet-v040-targets-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn state_root() {
+    let dir = std::env::temp_dir().join(format!("ratchet-v040-targets-{}-state", std::process::id()));
+    INIT.call_once(|| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RATCHET_STATE_DIR", &dir);
+        // Debug build, parallel tests: stretch the internal deadlines.
+        std::env::set_var("RATCHET_DEADLINE_SCALE", "20");
+    });
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn write(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+const CHECKS: &str = r#"ratchet: 1
+checks:
+  - id: no-env-writes
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit .env files." }
+    level: enforce
+    match: { write: ["**/.env*", ".env*"] }
+    message: "{{file}} holds secrets and is edited by hand only."
+    tests:
+      match: [".env"]
+      no_match: ["src/env.ts"]
+
+  - id: no-migration-edits
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit a migration." }
+    level: enforce
+    match: { write: ["migrations/**"] }
+    message: "{{file}} is a migration."
+    tests:
+      match: ["migrations/001.sql"]
+      no_match: ["src/a.ts"]
+"#;
+
+const AGENTS: &str = "# Rules\n\nNever edit .env files.\nNever edit a migration.\n";
+
+/// A committed repo with the two write rules, `migrations/` and `src/`.
+fn repo(name: &str) -> PathBuf {
+    state_root();
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(&dir, ".ratchet/checks.yaml", CHECKS);
+    write(&dir, "AGENTS.md", AGENTS);
+    write(&dir, "migrations/001.sql", "create table a (id int);\n");
+    write(&dir, "src/a.ts", "export const a = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+fn bash(dir: &Path, command: &str) -> HookOutput {
+    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let payload = json!({
+        "session_id": "s1",
+        "transcript_path": "/nowhere/transcript.jsonl",
+        "cwd": dir.to_str().unwrap(),
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": command },
+        "tool_use_id": id,
+    });
+    ratchet_hook::handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), None)
+}
+
+/// The reason of a deny; panics on anything else.
+fn deny_reason(out: &HookOutput, command: &str) -> String {
+    assert_eq!(out.exit_code, 0, "{command}: a deny is JSON on exit 0");
+    let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("{command}: no deny JSON: {out:?}"));
+    let h = &v["hookSpecificOutput"];
+    assert_eq!(h["permissionDecision"], "deny", "{command}");
+    h["permissionDecisionReason"].as_str().unwrap().to_owned()
+}
+
+fn files(n: usize) -> String {
+    (0..n).map(|i| format!("build/f{i}.o")).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn a_protected_path_after_sixty_four_others_on_one_command_is_denied() {
+    let dir = repo("cap");
+    let many = files(64);
+    let redirects: String = (0..64).map(|i| format!(" > build/o{i}")).collect();
+    for (command, rule) in [
+        (format!("rm -f {many} .env"), "no-env-writes"),
+        (format!("touch {many} .env"), "no-env-writes"),
+        (format!("git rm -q {many} migrations/001.sql"), "no-migration-edits"),
+        (format!("rm -rf {many} migrations"), "no-migration-edits"),
+        (format!("echo x | tee {many} .env"), "no-env-writes"),
+        (format!("echo x{redirects} > .env"), "no-env-writes"),
+    ] {
+        let reason = deny_reason(&bash(&dir, &command), &command);
+        assert!(reason.contains(rule), "{command}: {reason}");
+    }
+    // The longest line the hook reads, with the protected path last.
+    let mut command = String::from("rm -f");
+    let mut i = 0;
+    while command.len() < ratchet_shell::MAX_COMMAND_BYTES - 16 {
+        command.push_str(&format!(" f{i}"));
+        i += 1;
+    }
+    command.push_str(" .env");
+    let reason = deny_reason(&bash(&dir, &command), "a 64 KiB rm line");
+    assert!(reason.contains("no-env-writes"), "{reason}");
+    // Without it, the same line passes.
+    let allowed = command.trim_end_matches(" .env");
+    assert_eq!(bash(&dir, allowed), HookOutput::silent());
+}

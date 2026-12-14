@@ -1,0 +1,123 @@
+//! What a command writes or reads: the fixes of 0.4.0 to the paths the
+//! lexer takes from a command's words.
+
+use super::*;
+
+fn targets(line: &str) -> Vec<String> {
+    parse(line)[0].write_targets.clone()
+}
+
+fn trees(line: &str) -> Vec<String> {
+    parse(line)[0].write_trees.clone()
+}
+
+/// `n` distinct file names.
+fn names(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}{i}.o")).collect()
+}
+
+#[test]
+fn every_write_target_of_a_command_is_kept_past_the_sixty_fourth() {
+    let many = names("build/f", 64).join(" ");
+    for (line, protected) in [
+        (format!("rm -f {many} .env"), ".env"),
+        (format!("rm -rf {many} db"), "db"),
+        (format!("touch {many} .env"), ".env"),
+        (format!("git rm -q {many} AGENTS.md"), "AGENTS.md"),
+        (format!("unlink {many} .env"), ".env"),
+    ] {
+        let lexed = lex(&line);
+        assert!(!lexed.is_opaque(), "{line}");
+        let t = &lexed.commands[0].write_targets;
+        assert_eq!(t.len(), 65, "{line}");
+        assert_eq!(t.last().map(String::as_str), Some(protected), "{line}");
+    }
+    assert_eq!(trees(&format!("rm -rf {many} db")).len(), 65);
+    // `tee` and redirects.
+    let cmds = parse(&format!("echo x | tee {many} .env"));
+    assert!(find_cmd(&cmds, "tee").write_targets.iter().any(|t| t == ".env"));
+    let redirects: String = names("o", 64).iter().map(|o| format!(" > {o}")).collect();
+    let t = targets(&format!("echo x{redirects} > .env"));
+    assert_eq!((t.len(), t.last().map(String::as_str)), (65, Some(".env")));
+    // A group's redirects: past the targets that are resolved through
+    // symlinks, they go on a command of their own, where they are.
+    for line in [format!("{{ echo x; }}{redirects} > .env"), format!("{{ rm -f {many}; }} > .env")] {
+        let cmds = parse(&line);
+        let holder = cmds.iter().position(|c| c.write_targets.iter().any(|t| t == ".env")).expect(&line);
+        assert!(holder > 0, "{line}: {cmds:?}");
+        assert!(cmds[holder].write_targets.iter().position(|t| t == ".env") < Some(RESOLVED_TARGETS), "{line}");
+    }
+    let cmds = parse("{ echo x; } > a > b");
+    assert_eq!((cmds.len(), cmds[0].write_targets.clone()), (1, vec!["a".to_owned(), "b".to_owned()]));
+    // `mv` into a directory names the sources and what they become.
+    let t = targets(&format!("mv {many} db/migrations/"));
+    assert!(t.iter().any(|t| t == "db/migrations/f63.o"), "{t:?}");
+    assert!(t.iter().any(|t| t == "db/migrations/"));
+}
+
+#[test]
+fn every_input_redirect_of_a_command_is_kept_past_the_sixty_fourth() {
+    let inputs: String = names("in", 64).iter().map(|f| format!(" < {f}")).collect();
+    let cmds = parse(&format!("cat{inputs} < .env"));
+    assert_eq!(cmds[0].input_files.len(), 65);
+    assert_eq!(cmds[0].input_files.last().map(String::as_str), Some(".env"));
+}
+
+#[test]
+fn a_path_named_through_a_variable_is_kept_past_the_sixty_fourth_target() {
+    // Judged as typed, and the line is opaque: past the targets resolved
+    // through symlinks, as 0.3.0 made it when such a path did not fit.
+    let many = names("f", 64).join(" ");
+    for line in [
+        format!("F=.env; rm -f {many} \"$F\""),
+        format!("for f in .env a; do rm -f {many} \"$f\"; done"),
+        format!("F=.env; rm -f {} \"$F\"", names("f", 63).join(" ")),
+    ] {
+        let lexed = lex(&line);
+        assert!(lexed.opaque.contains(&Opaque::CarryLimit), "{line}: {:?}", lexed.opaque);
+        assert!(lexed.commands.iter().any(|c| c.write_targets.iter().any(|t| t == ".env")), "{line}");
+    }
+    // Within them, as before; and a group's redirect that does not fit
+    // goes on a command of its own.
+    let lexed = lex(&format!("F=.env; rm -f {} \"$F\"", names("f", 62).join(" ")));
+    assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
+    assert!(find_cmd(&lexed.commands, "rm").write_targets.iter().any(|t| t == ".env"));
+    let redirects: String = names("o", 63).iter().map(|o| format!(" > {o}")).collect();
+    let lexed = lex(&format!("F=.env; {{ echo; }}{redirects} > \"$F\""));
+    assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
+    assert!(lexed.commands.iter().any(|c| c.write_targets == [".env"]), "{:?}", lexed.commands);
+}
+
+#[test]
+fn a_long_list_of_targets_has_no_repeats_and_keeps_its_order() {
+    let mut words = names("a", 100);
+    words.extend(["a5.o", "a99.o", "a0.o", "z"].map(str::to_owned));
+    let t = targets(&format!("rm -rf {}", words.join(" ")));
+    let mut want = names("a", 100);
+    want.push("z".to_owned());
+    assert_eq!(t, want);
+    assert_eq!(trees(&format!("rm -rf {}", words.join(" "))), want);
+    // A short list is as before.
+    assert_eq!(targets("rm a b a c b"), ["a", "b", "c"]);
+}
+
+#[test]
+fn a_line_of_the_longest_length_keeps_its_last_target() {
+    let mut line = String::from("rm -f");
+    let mut i = 0;
+    while line.len() < MAX_COMMAND_BYTES - 16 {
+        line.push_str(&format!(" f{i}"));
+        i += 1;
+    }
+    line.push_str(" .env");
+    assert!(line.len() <= MAX_COMMAND_BYTES);
+    let lexed = lex(&line);
+    assert!(!lexed.is_opaque());
+    let t = &lexed.commands[0].write_targets;
+    assert_eq!(t.len(), i + 1);
+    assert_eq!(t.last().map(String::as_str), Some(".env"));
+}
+
+fn find_cmd<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
+    cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
+}

@@ -31,8 +31,21 @@ pub const MAX_COMMANDS: usize = 4096;
 pub const MAX_UNWRAP: usize = 16;
 /// Nested scripts are re-tokenized; the total is bounded by this many bytes.
 const NESTED_BUDGET_BYTES: usize = 4 * MAX_COMMAND_BYTES;
-/// At most this many write targets are recorded per simple command.
-const MAX_WRITE_TARGETS: usize = 64;
+/// Every path a command writes or reads is recorded: a target past any
+/// fixed number would go unjudged. What bounds the lists is the line (each
+/// path takes at least two of its bytes, and a copy or move names two paths
+/// for each operand) and `SUBSTITUTION_BUDGET` for paths named through
+/// variables. A list is kept free of repeats with a scan while it is this
+/// short, and with one sorted pass at the end of `lex` once it is longer,
+/// so that a command with many paths costs O(n log n), not O(n²).
+const SCAN_TARGETS: usize = 64;
+/// How many write targets of a command the hook resolves through symlinks
+/// (past that a target is judged as typed). 0.3.0 kept no more than this
+/// many, and what it did then still holds: a redirect after a group whose
+/// last command has this many opens a command of its own (where it is
+/// resolved), and a path named through a variable past it makes the line
+/// opaque. Input redirects keep the same count.
+const RESOLVED_TARGETS: usize = ratchet_core::action::RESOLVED_WRITE_TARGETS;
 
 /// Why (part of) a command line could not be followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -168,6 +181,11 @@ pub fn lex(command_line: &str) -> Lexed {
         }
     }
     out.truncate(MAX_COMMANDS);
+    for cmd in &mut out {
+        dedup_paths(&mut cmd.write_targets);
+        dedup_paths(&mut cmd.write_trees);
+        dedup_paths(&mut cmd.input_files);
+    }
     Lexed { commands: out, opaque }
 }
 
@@ -1397,16 +1415,16 @@ fn add_bound_paths(
         if !list[i].contains('$') {
             continue;
         }
+        // How many there are is bounded by `left`.
         let paths = bound_paths(&list[i], vars, left, opaque);
         for path in paths {
-            if ignored(&path) || list.contains(&path) {
+            if ignored(&path) {
                 continue;
             }
-            if list.len() >= MAX_WRITE_TARGETS {
+            if list.len() >= RESOLVED_TARGETS {
                 opaque.insert(Opaque::CarryLimit);
-                return;
             }
-            list.push(path);
+            push_path(list, path);
         }
     }
 }
@@ -2003,7 +2021,7 @@ impl Frame {
             if is_ignored_input_file(&source) {
                 continue;
             }
-            let room_on_last = out.last().is_some_and(|last| last.input_files.len() < MAX_WRITE_TARGETS);
+            let room_on_last = out.last().is_some_and(|last| last.input_files.len() < RESOLVED_TARGETS);
             let files = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
                 match out.last_mut() {
                     Some(last) => &mut last.input_files,
@@ -2013,15 +2031,10 @@ impl Frame {
                 self.begin(out);
                 &mut self.cur.input_files
             };
-            if files.len() >= MAX_WRITE_TARGETS {
-                if n > 0 {
-                    opaque.insert(Opaque::CarryLimit);
-                }
-                return;
+            if n > 0 && files.len() >= RESOLVED_TARGETS {
+                opaque.insert(Opaque::CarryLimit);
             }
-            if !files.contains(&source) {
-                files.push(source);
-            }
+            push_path(files, source);
         }
     }
 
@@ -2034,9 +2047,10 @@ impl Frame {
             return;
         }
         for (n, target) in self.with_bound(target, carry, opaque).into_iter().enumerate() {
-            // (When the last command has no room left for another target, the
-            // redirect opens a command of its own instead of being dropped.)
-            let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < MAX_WRITE_TARGETS);
+            // (When the last command has as many targets as are resolved
+            // through symlinks, the redirect opens a command of its own,
+            // where it is resolved too.)
+            let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < RESOLVED_TARGETS);
             let targets = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
                 match out.last_mut() {
                     Some(last) => &mut last.write_targets,
@@ -2046,9 +2060,8 @@ impl Frame {
                 self.begin(out);
                 &mut self.cur.write_targets
             };
-            if n > 0 && targets.len() >= MAX_WRITE_TARGETS {
+            if n > 0 && targets.len() >= RESOLVED_TARGETS {
                 opaque.insert(Opaque::CarryLimit);
-                return;
             }
             push_write_target(targets, target);
         }
@@ -2794,9 +2807,33 @@ fn is_ignored_input_file(source: &str) -> bool {
 }
 
 fn push_write_target(out: &mut Vec<String>, target: String) {
-    if out.len() < MAX_WRITE_TARGETS && !is_ignored_write_target(&target) && !out.iter().any(|x| x == &target) {
-        out.push(target);
+    if !is_ignored_write_target(&target) {
+        push_path(out, target);
     }
+}
+
+/// Adds `path` to a list of paths, unless a scan of a short list finds it
+/// there already; a longer list is cleared of repeats by `dedup_paths`.
+fn push_path(list: &mut Vec<String>, path: String) {
+    if list.len() >= SCAN_TARGETS || !list.contains(&path) {
+        list.push(path);
+    }
+}
+
+/// Removes the repeats of a list built with `push_path`, keeping the first
+/// of each, in O(n log n). A list of at most `SCAN_TARGETS` has none.
+fn dedup_paths(list: &mut Vec<String>) {
+    if list.len() <= SCAN_TARGETS {
+        return;
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let keep: Vec<bool> = list.iter().map(|p| seen.insert(p.as_str())).collect();
+    drop(seen);
+    let mut at = 0;
+    list.retain(|_| {
+        at += 1;
+        keep[at - 1]
+    });
 }
 
 fn extract_positional_targets(
@@ -2964,6 +3001,9 @@ pub fn expand_copy_move_dir_targets(commands: &mut [SimpleCommand], is_dir: impl
                 (!name.is_empty()).then(|| (dest.to_owned(), join_dir_dest(dest, name)))
             })
             .collect();
+        if extras.is_empty() {
+            continue;
+        }
         for (dest, target) in extras {
             if let Some(at) = cmd.write_trees.iter().position(|t| *t == dest) {
                 cmd.write_trees.remove(at);
@@ -2971,6 +3011,8 @@ pub fn expand_copy_move_dir_targets(commands: &mut [SimpleCommand], is_dir: impl
             }
             push_write_target(&mut cmd.write_targets, target);
         }
+        dedup_paths(&mut cmd.write_trees);
+        dedup_paths(&mut cmd.write_targets);
     }
 }
 
@@ -4896,3 +4938,5 @@ fn other_shell_script(shell: &OtherShell, args: &[Word]) -> Unwrap {
 mod tests;
 #[cfg(test)]
 mod tests_v040_lexing;
+#[cfg(test)]
+mod tests_v040_targets;
