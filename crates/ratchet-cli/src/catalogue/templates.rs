@@ -237,9 +237,8 @@ fn runner_words(command: &str) -> Vec<&str> {
     if let ["npm" | "pnpm" | "yarn" | "bun", "run", ..] = words.as_slice() {
         words.remove(1);
     }
-    if let Some(first) = words.first_mut() {
-        let word: &str = *first;
-        *first = word.trim_start_matches("./").trim_start_matches("vendor/bin/");
+    if let Some(first) = words.first().copied() {
+        words[0] = first.trim_start_matches("./").trim_start_matches("vendor/bin/");
     }
     words
 }
