@@ -196,6 +196,13 @@ fn extract_write_content(extra: &ToolExtra<'_>) -> Option<String> {
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let mut tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
+    // Only Claude Code's `Grep` is read for its `path` (`SEARCH_TOOLS`): a
+    // tool of that name in another harness stays a tool call.
+    if ctx.harness != crate::Harness::Claude
+        && matches!(&tool_call, ToolCall::Read { tool, .. } if SEARCH_TOOLS.contains(&tool.as_str()))
+    {
+        tool_call = ToolCall::Tool { tool: input.tool_name.clone() };
+    }
     // A wildcard `--pattern @tool` handler (Claude Code `when: tool`) only
     // evaluates `ToolCall::Tool` so Bash/Write/Read handlers never double-fire.
     if ctx.pattern == Some("@tool") {

@@ -156,4 +156,12 @@ fn the_grep_tool_is_a_read_of_the_file_it_names() {
         assert!(is_deny(&out) && out.stdout.contains("no-grep-tool"), "{input}: {}", out.stdout);
         assert!(!out.stdout.contains("no-env-reads"), "{}", out.stdout);
     }
+
+    // A plan with a tool rule only: the `@tool` handler still stops a
+    // search with a path, and another harness's `Grep` stays a tool call.
+    let tools = crate::repo("grep-tool", &rule("no-grep-tool", "Do not use the Grep tool.", "when: tool\nlevel: enforce\ndeny: Grep\nok: Read\nbad: Grep\n"));
+    tools.write(".env", "SECRET=1\n");
+    let input = json!({ "pattern": "x", "path": ".env" });
+    assert!(is_deny(&pre(&tools, &["--pattern", "@tool"], "Grep", input.clone())));
+    assert!(is_deny(&pre(&tools, &["--harness", "codex"], "Grep", input.clone())));
 }
