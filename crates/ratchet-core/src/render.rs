@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, STOP_MAX_BYTES};
+use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, SEARCH_TOOLS, STOP_MAX_BYTES};
 
 /// Longest rule id shown in a message (the parser rejects longer ids).
 const MAX_ID_BYTES: usize = 64;
@@ -264,7 +264,7 @@ fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, Str
     let is_read = obs.is_some_and(|o| {
         o.starts_with("read:")
             || (finding.path.is_some()
-                && READ_TOOLS.iter().any(|t| o.strip_prefix(t).is_some_and(|r| r.starts_with(' '))))
+                && READ_TOOLS.iter().chain(&SEARCH_TOOLS).any(|t| o.strip_prefix(t).is_some_and(|r| r.starts_with(' '))))
     });
     if is_read {
         let subject = finding

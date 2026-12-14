@@ -11,7 +11,7 @@ use crate::pattern::{self, Pattern};
 use crate::render;
 use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
-    READ_TOOLS, WRITE_TOOLS,
+    READ_TOOLS, SEARCH_TOOLS, WRITE_TOOLS,
 };
 
 /// A tool gets one handler per pattern up to this many, then a single
@@ -2587,10 +2587,11 @@ pub fn evaluate_command_reads(
 }
 
 /// Evaluates every supported action path-read rule (`when: read`) against one
-/// read-tool call (`tool` in `READ_TOOLS`, `rel_path` repo-relative).
+/// read-tool call (`tool` in `READ_TOOLS` or `SEARCH_TOOLS`, `rel_path`
+/// repo-relative).
 pub fn evaluate_read(plan: &Plan, tool: &str, rel_path: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if !READ_TOOLS.contains(&tool) {
+    if !READ_TOOLS.contains(&tool) && !SEARCH_TOOLS.contains(&tool) {
         return findings;
     }
     let rel_path = normalize_path(rel_path);
@@ -2756,8 +2757,12 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
                 continue;
             }
             // Unfiltered for the same reason: a read through a symlink
-            // names the link, not the protected file.
+            // names the link, not the protected file. A search names the
+            // file it reads in its `path`.
             add(Some("Read"), None, shadow);
+            for tool in SEARCH_TOOLS {
+                add(Some(tool), None, shadow);
+            }
             // `cat .env` is a read too: the shell hook has to run at every
             // level, so that a shadow rule records it.
             add(Some("Bash"), None, shadow);
@@ -4346,6 +4351,30 @@ mod tests {
         let script = format!("{}; npm i", "b ".repeat(15_000));
         assert!(long.len() + script.len() <= BEHIND_SCRIPT_BYTES && 2 * long.len() + script.len() > BEHIND_SCRIPT_BYTES);
         assert_eq!(behind(cmd("mytool", &[&long, &script])).len(), 1);
+    }
+
+    /// Audit finding (paths-7): the `Grep` tool is judged as a read of its
+    /// `path`, and a read rule registers a `Grep` handler.
+    #[test]
+    fn a_read_rule_judges_the_grep_tool_and_registers_its_handler() {
+        let r = rule("no-env", Level::Enforce, ActionMatch { read: strs(&[".env", "secrets/**"]), ..ActionMatch::default() });
+        let p = plan(vec![r]);
+        let fs = evaluate_read(&p, "Grep", ".env");
+        assert_eq!(fs.len(), 1);
+        assert_eq!((fs[0].path.as_deref(), fs[0].observed.as_deref()), (Some(".env"), Some("Grep .env")));
+        assert!(render::render_deny_all(&[&fs[0]]).starts_with("ratchet: blocked read of `.env`"));
+        assert!(evaluate_read(&p, "Grep", "src").is_empty());
+        assert!(evaluate_read(&p, "Glob", ".env").is_empty());
+        let hs = pre_tool_use_handlers(&p);
+        for tool in ["Read", "Grep", "Bash"] {
+            assert!(
+                hs.iter().any(|h| h.matcher.as_deref() == Some(tool) && h.if_filter.is_none() && !h.is_async),
+                "{tool}: {hs:?}"
+            );
+        }
+        // A plan with no read rule starts no hook for a search.
+        let bash_only = plan(vec![rule("no-npm", Level::Enforce, programs(&["npm"]))]);
+        assert!(!pre_tool_use_handlers(&bash_only).iter().any(|h| h.matcher.as_deref() == Some("Grep")));
     }
 
     #[test]

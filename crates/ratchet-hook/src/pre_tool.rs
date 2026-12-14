@@ -9,6 +9,7 @@ use std::path::Path;
 use ratchet_core::types::{
     Decision, EventKind, Finding, HookEventName, HookOutput, Kind, Level, OpaquePolicy,
     PreToolUseInput, SessionEntry, SessionState, SimpleCommand, ToolCall, DENY_MAX_BYTES, POWERSHELL_TOOL,
+    SEARCH_TOOLS,
 };
 use ratchet_core::{action, render};
 use ratchet_io::{paths, state};
@@ -206,8 +207,21 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             ToolCall::Bash { .. } if input.tool_name == POWERSHELL_TOOL => {
                 tool_call = ToolCall::Tool { tool: input.tool_name.clone() };
             }
+            // A `Grep` with a `path` is a read for its own handler, and a
+            // tool here, as it was before its path was read.
+            ToolCall::Read { .. } if SEARCH_TOOLS.contains(&input.tool_name.as_str()) => {
+                tool_call = ToolCall::Tool { tool: input.tool_name.clone() };
+            }
             _ => return Ok(HookOutput::silent()),
         }
+    } else if ctx.pattern.is_none()
+        && ctx.harness == crate::Harness::Claude
+        && matches!(tool_call, ToolCall::Tool { .. })
+        && SEARCH_TOOLS.contains(&input.tool_name.as_str())
+    {
+        // Claude Code's `Grep` handler is there for reads. A search with no
+        // `path` is a tool call, which the `@tool` handler answers for.
+        return Ok(HookOutput::silent());
     }
     let tool_kind = match &tool_call {
         ToolCall::Bash { .. } => "bash",

@@ -116,3 +116,44 @@ fn a_strict_rule_reads_a_git_shell_alias_and_a_named_value() {
         assert!(!is_deny(&bash(&repo, line)), "{line} was denied");
     }
 }
+
+/// Audit finding (paths-7): Claude Code's `Grep` tool printed a file that a
+/// `when: read` rule kept from `Read` and from `grep` in the shell.
+#[test]
+fn the_grep_tool_is_a_read_of_the_file_it_names() {
+    let agents = rule(
+        "no-env-reads",
+        "Never read `.env`.",
+        "when: read\nlevel: enforce\ndeny: .env\nok: src/a.rs\nbad: .env\n",
+    ) + &rule("no-grep-tool", "Do not use the Grep tool.", "when: tool\nlevel: enforce\ndeny: Grep\nok: Read\nbad: Grep\n")
+        .replace("# Rules\n\n", "");
+    let repo = repo("grep", &agents);
+    repo.write(".env", "SECRET=1\n");
+    repo.write("src/a.rs", "fn main() {}\n");
+    let env = repo.dir.join(".env").to_str().unwrap().to_owned();
+    for input in [
+        json!({ "pattern": "SECRET", "path": ".env", "output_mode": "content" }),
+        json!({ "pattern": ".", "path": env }),
+        json!({ "pattern": ".", "path": "./src/../.env", "-n": true }),
+    ] {
+        let out = pre(&repo, &[], "Grep", input.clone());
+        assert!(is_deny(&out), "{input} was allowed: {}", out.stdout);
+        assert!(out.stdout.contains("blocked read of `.env`") && out.stdout.contains("no-env-reads"), "{}", out.stdout);
+    }
+    // A search of a directory, or of the working directory, is the
+    // recursive search a read rule does not follow.
+    for input in [
+        json!({ "pattern": "SECRET", "path": "src" }),
+        json!({ "pattern": "SECRET" }),
+        json!({ "pattern": "SECRET", "path": repo.dir.join("src/a.rs") }),
+    ] {
+        assert!(!is_deny(&pre(&repo, &[], "Grep", input.clone())), "{input} was denied");
+    }
+    // The `when: tool` handler still answers for the tool as a whole, with
+    // a path or without one.
+    for input in [json!({ "pattern": "x", "path": "src/a.rs" }), json!({ "pattern": "x" })] {
+        let out = pre(&repo, &["--pattern", "@tool"], "Grep", input.clone());
+        assert!(is_deny(&out) && out.stdout.contains("no-grep-tool"), "{input}: {}", out.stdout);
+        assert!(!out.stdout.contains("no-env-reads"), "{}", out.stdout);
+    }
+}
