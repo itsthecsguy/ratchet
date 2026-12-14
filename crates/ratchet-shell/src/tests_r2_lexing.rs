@@ -344,6 +344,27 @@ fn a_group_that_is_a_later_pipeline_member_reads_the_pipe() {
     }
 }
 
+#[test]
+fn a_text_piped_into_a_group_is_read_once_by_its_first_shell() {
+    // The first shell reads the pipe to its end; the next reads nothing,
+    // and still makes the line opaque.
+    for line in ["echo 'npm i' | { sh; bash; }", "echo 'npm i' | ( { sh; } ; ( bash ) )", "echo 'npm i' | { fish; sh; }"] {
+        let lexed = lex(line);
+        assert_eq!(lexed.commands.iter().filter(|c| c.program == "npm").count(), 1, "{line}");
+        assert!(lexed.opaque.contains(&Opaque::StdinScript), "{line}");
+    }
+    // Groups inside the group share the text rather than copy it.
+    let mut took = std::time::Duration::ZERO;
+    for _ in 0..4 {
+        let line = format!("echo '{}' | {}sh; {}; npm i", "a".repeat(30_000), "{ ".repeat(8000), "} ".repeat(8000));
+        let started = std::time::Instant::now();
+        let lexed = lex(&line);
+        took += started.elapsed();
+        assert!(lexed.commands.iter().any(|c| c.program == "npm"));
+    }
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+}
+
 /// The bytes of every path the commands of `lexed` write or read.
 fn path_bytes(lexed: &Lexed) -> usize {
     lexed.commands.iter().flat_map(|c| c.write_targets.iter().chain(&c.input_files)).map(String::len).sum()

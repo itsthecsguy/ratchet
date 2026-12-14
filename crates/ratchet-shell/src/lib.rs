@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
@@ -2184,10 +2185,16 @@ struct Ctx {
     piped_text: Option<(u32, String)>,
     /// The group reads a pipe (`echo 'x' | (sh)`: it is a later member of
     /// a pipeline, or the first member of one in a group that reads a
-    /// pipe), with the fixed text written into it when that is known. A
-    /// command that starts a pipeline in the group reads that pipe.
-    stdin_pipe: Option<Option<String>>,
+    /// pipe). A command that starts a pipeline in the group reads that
+    /// pipe.
+    stdin_pipe: Option<PipeText>,
 }
+
+/// The fixed text written into a pipe that a group reads, while it is
+/// known and no shell in the group has read it. Shared by the groups
+/// inside, so it is not copied: the first shell to read the pipe takes it
+/// (and reads it to its end, so a later one reads nothing).
+type PipeText = Rc<RefCell<Option<String>>>;
 
 /// What a simple command writes to its standard output, for the few forms
 /// where that text is fixed and known exactly: `echo` with words that hold
@@ -2601,7 +2608,7 @@ impl Frame {
         let fed = top.piped_text.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
         let stdin_pipe = match member {
             1 => top.stdin_pipe.clone(),
-            _ => Some(fed),
+            _ => Some(Rc::new(RefCell::new(fed))),
         };
         // A group after `||` is not a plain `exit N`.
         top.flush_or(out);
@@ -2963,9 +2970,6 @@ impl Frame {
         // reads it too (`echo 'npm i' | (sh)`).
         let group_pipe = if member == 1 { ctx.stdin_pipe.clone() } else { None };
         let reads_pipe = later_member || group_pipe.is_some();
-        if fed.is_none() {
-            fed = group_pipe.flatten();
-        }
         let conditional = ctx.conditional || ctx.after_or || in_compound;
         // `! cd x` and `a || cd x`: what follows does not depend on the
         // `cd` having worked.
@@ -3220,7 +3224,14 @@ impl Frame {
                         opaque.insert(Opaque::StdinScript);
                         // `echo 'npm i' | sh`: the text is read as well,
                         // as commands that may run. The line stays opaque.
-                        if let Some(script) = fed.take().filter(|_| other_shell(&program).is_none()) {
+                        // A shell with a syntax of its own does not take
+                        // the text from a shell after it in the group.
+                        let text = if other_shell(&program).is_none() {
+                            fed.take().or_else(|| group_pipe.as_ref().and_then(|p| p.borrow_mut().take()))
+                        } else {
+                            None
+                        };
+                        if let Some(script) = text {
                             nested.push(Nested {
                                 script,
                                 depth: inner_depth,

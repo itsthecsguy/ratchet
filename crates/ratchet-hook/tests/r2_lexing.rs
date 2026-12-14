@@ -151,6 +151,7 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
         ("launcher readings", format!("{}npm i", "watch :;".repeat(1400))),
         ("piped readings", format!("{}npm i", "echo :|sh;".repeat(1400))),
         ("here-document readings", format!("cat <<E\n{}\nE\nnpm i", "$(:)".repeat(4100))),
+        ("a text piped into nested groups", format!("echo '{}' | {}sh; {}; npm i", "a".repeat(30_000), "{ ".repeat(8000), "} ".repeat(8000))),
     ];
     for (what, line) in &lines {
         let reason = deny_reason(&bash(&dir, line), what);
