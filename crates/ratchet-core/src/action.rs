@@ -448,7 +448,9 @@ fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> boo
     let short = std::str::from_utf8(&buf).unwrap_or("");
     flag_in(short, cmd, &switches.values)
         || switches.long.iter().any(|(c, name)| {
-            *c == letter && flag_in_abbreviated(name, cmd, &switches.values, unique_start(name, switches.long_options))
+            // Never longer than the five characters `flag_in` takes, so
+            // that a start read before is still read.
+            *c == letter && flag_in_abbreviated(name, cmd, &switches.values, unique_start(name, switches.long_options).min(5))
         })
         || (letter == 'f' && switches.subcommand == "clean" && clean_force_off(cmd))
 }
