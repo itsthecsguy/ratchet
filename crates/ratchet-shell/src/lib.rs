@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 
 pub use ratchet_core::types::{Operator, SimpleCommand};
 
@@ -55,8 +56,14 @@ pub enum Opaque {
     StdinScript,
     /// More assignments than `MAX_SHELL_ENV`, or more carried text than
     /// `CARRY_BUDGET`, in one scope: the commands after that point are
-    /// listed without the assignments made before them.
+    /// listed without the assignments made before them. Also: more paths
+    /// named through the line's variables than are followed.
     CarryLimit,
+    /// A path a command writes or reads names a variable the line sets to
+    /// what it does not spell out: a command's output (`f=$(mktemp); echo
+    /// x > "$f"`, `for f in $(ls); do rm "$f"; done`), or a change of the
+    /// value the lexer does not work out (`"${f/a/b}"`).
+    DynamicTarget,
 }
 
 /// Result of `lex`: the simple commands plus what could not be followed.
@@ -142,6 +149,7 @@ pub fn lex(command_line: &str) -> Lexed {
             }
             budget -= n.script.len();
             let same_shell = n.same_shell;
+            let loop_vars = n.loop_vars;
             frames.push(Frame::new(
                 &n.script,
                 n.depth,
@@ -155,6 +163,7 @@ pub fn lex(command_line: &str) -> Lexed {
             ));
             if let Some(frame) = frames.last_mut() {
                 frame.same_shell = same_shell;
+                frame.top().loop_vars = loop_vars;
             }
         }
     }
@@ -1032,11 +1041,13 @@ const CARRY_ENTRY_COST: usize = 48;
 /// The allowance of `CARRY_BUDGET` left for the line being lexed.
 struct Carry {
     left: usize,
+    /// What is left of `SUBSTITUTION_BUDGET`.
+    substitutions: usize,
 }
 
 impl Carry {
     fn new() -> Self {
-        Carry { left: CARRY_BUDGET }
+        Carry { left: CARRY_BUDGET, substitutions: SUBSTITUTION_BUDGET }
     }
 
     /// A copy of `env` to put on a command or hand to a nested script.
@@ -1083,6 +1094,335 @@ fn merge_env(
     base
 }
 
+// ---------------------------------------------------------------------------
+// Variables the line binds, for the paths a command names
+// ---------------------------------------------------------------------------
+
+/// A loop variable takes at most this many words of its list; past that,
+/// what it holds counts as unknown.
+const MAX_LOOP_WORDS: usize = 64;
+/// One line names at most this many paths through its variables (each is
+/// also looked up on disk by the hook). Past that the line is opaque.
+const SUBSTITUTION_BUDGET: usize = 4096;
+/// A value names another variable this deep at most (`D=a; F=$D/x`).
+const MAX_SUBSTITUTION_DEPTH: u8 = 4;
+/// `${f%pattern}` is worked out for values and patterns this long at most.
+const MAX_TRIM_VALUE: usize = 128;
+const MAX_TRIM_PATTERN: usize = 16;
+
+/// What a loop variable may hold (`for f in a b`): the words of the list
+/// as written. `unknown` when a word is a command's output (`for f in
+/// $(ls)`) or the list is longer than `MAX_LOOP_WORDS`.
+#[derive(Debug, Default)]
+struct Bound {
+    values: Vec<String>,
+    unknown: bool,
+}
+
+/// The loop variables of a scope: the latest binding of each name.
+type LoopVars = Vec<(String, Rc<Bound>)>;
+
+/// Binds `name` to `bound` in the scope and in the scopes it shares a
+/// shell with (up to a subshell), as an assignment is.
+fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
+    for ctx in ctxs.iter_mut().rev() {
+        if let Some(slot) = ctx.loop_vars.iter_mut().find(|(k, _)| k == name) {
+            slot.1 = Rc::clone(bound);
+        } else if ctx.loop_vars.len() < MAX_SHELL_ENV {
+            ctx.loop_vars.push((name.to_owned(), Rc::clone(bound)));
+        } else {
+            opaque.insert(Opaque::CarryLimit);
+        }
+        if ctx.kind == Group::Paren {
+            break;
+        }
+    }
+}
+
+/// An assignment (or `unset`) of `name` ends the loop's binding of it.
+fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
+    for ctx in ctxs.iter_mut().rev() {
+        ctx.loop_vars.retain(|(k, _)| k != name);
+        if ctx.kind == Group::Paren {
+            break;
+        }
+    }
+}
+
+/// The variables a path may name: the loop variables of the scope, then
+/// its assignments.
+struct Vars<'a> {
+    loops: &'a [(String, Rc<Bound>)],
+    env: &'a [(String, String)],
+}
+
+impl<'a> Vars<'a> {
+    fn is_empty(&self) -> bool {
+        self.loops.is_empty() && self.env.is_empty()
+    }
+
+    /// The values `name` may hold and whether there may be others, or
+    /// `None` when the line does not bind it.
+    fn get(&self, name: &str) -> Option<(Vec<&'a str>, bool)> {
+        if let Some((_, bound)) = self.loops.iter().find(|(k, _)| k == name) {
+            return Some((bound.values.iter().map(String::as_str).collect(), bound.unknown));
+        }
+        let (_, value) = self.env.iter().find(|(k, _)| k == name)?;
+        if is_temp_path(value) {
+            // Somewhere under the temporary directory, as a path the line
+            // does not name.
+            Some((Vec::new(), false))
+        } else if value.contains("$(") || value.contains('`') {
+            // A command's output is not on the line.
+            Some((Vec::new(), true))
+        } else {
+            Some((vec![value.as_str()], false))
+        }
+    }
+}
+
+/// `$(mktemp)` and `$(mktemp -d)`: a new path in the temporary directory
+/// (with no template, which could name a directory of the repository).
+fn is_temp_path(value: &str) -> bool {
+    let inner = value
+        .strip_prefix("$(")
+        .and_then(|v| v.strip_suffix(')'))
+        .or_else(|| value.strip_prefix('`').and_then(|v| v.strip_suffix('`')));
+    let mut words = inner.unwrap_or("").split_ascii_whitespace();
+    words.next() == Some("mktemp")
+        && words.all(|w| matches!(w, "-d" | "-q" | "-u" | "-dq" | "-qd" | "--directory" | "--quiet" | "--dry-run"))
+}
+
+/// A variable named in a path: `$name`, `${name}` or `${name<op>}`, at
+/// `start..end` of the text.
+struct VarRef<'s> {
+    start: usize,
+    end: usize,
+    name: &'s str,
+    op: &'s str,
+}
+
+/// The variable named at `at` (a `$`) of `s`, if one is.
+fn var_ref(s: &str, at: usize) -> Option<VarRef<'_>> {
+    let b = s.as_bytes();
+    let ident = |from: usize| {
+        let mut j = from;
+        if b.get(j).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+            while b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                j += 1;
+            }
+        }
+        j
+    };
+    if b.get(at + 1) == Some(&b'{') {
+        let close = find_byte(b, at + 2, b'}')?;
+        let name_end = ident(at + 2);
+        if name_end == at + 2 || name_end > close {
+            return None;
+        }
+        return Some(VarRef { start: at, end: close + 1, name: s.get(at + 2..name_end)?, op: s.get(name_end..close)? });
+    }
+    let name_end = ident(at + 1);
+    (name_end > at + 1).then(|| VarRef { start: at, end: name_end, name: &s[at + 1..name_end], op: "" })
+}
+
+/// `p` matches all of `s`: `*` any run of bytes, `?` one byte.
+fn glob_match(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, si));
+            pi += 1;
+        } else if let Some((sp, ss)) = star {
+            pi = sp + 1;
+            si = ss + 1;
+            star = Some((sp, ss + 1));
+        } else {
+            return false;
+        }
+    }
+    while p.get(pi) == Some(&b'*') {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// `value` as `${name<op>}` gives it: as is, or with `%`, `%%`, `#` or
+/// `##` trimming it. `None` for another operation, or one too long to work
+/// out here.
+fn apply_op(value: &str, op: &str) -> Option<String> {
+    if op.is_empty() {
+        return Some(value.to_owned());
+    }
+    let (longest, suffix, pattern) = if let Some(p) = op.strip_prefix("%%") {
+        (true, true, p)
+    } else if let Some(p) = op.strip_prefix('%') {
+        (false, true, p)
+    } else if let Some(p) = op.strip_prefix("##") {
+        (true, false, p)
+    } else {
+        (false, false, op.strip_prefix('#')?)
+    };
+    if value.len() > MAX_TRIM_VALUE
+        || pattern.len() > MAX_TRIM_PATTERN
+        || pattern.contains(['$', '`', '\'', '"', '\\', '[', '('])
+    {
+        return None;
+    }
+    let p = pattern.as_bytes();
+    let b = value.as_bytes();
+    let matches_at = |k: usize| if suffix { glob_match(p, &b[k..]) } else { glob_match(p, &b[..k]) };
+    // Cut points from the shortest match to the longest.
+    let mut cuts: Vec<usize> = (0..=b.len()).filter(|&k| value.is_char_boundary(k)).collect();
+    if suffix {
+        cuts.reverse();
+    }
+    if longest {
+        cuts.reverse();
+    }
+    Some(match cuts.into_iter().find(|&k| matches_at(k)) {
+        None => value.to_owned(),
+        Some(k) if suffix => value[..k].to_owned(),
+        Some(k) => value[k..].to_owned(),
+    })
+}
+
+/// The paths `text` names once the variables the line binds are put in
+/// (`$f` after `for f in a b`, `$F` after `F=.env`): one for each value
+/// of each such variable, also split at blanks where a value holds any.
+/// The text as typed is not among them. A variable whose values the line
+/// does not spell out makes the line opaque.
+fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    if vars.is_empty() || !text.contains('$') {
+        return found;
+    }
+    // (text, where to look on from, how many values were put in, a value
+    // had a blank in it)
+    let mut work: Vec<(String, usize, u8, bool)> = vec![(text.to_owned(), 0, 0, false)];
+    while let Some((s, mut at, depth, blank)) = work.pop() {
+        let mut hit = None;
+        while let Some(p) = find_byte(s.as_bytes(), at, b'$') {
+            match var_ref(&s, p) {
+                Some(r) => match vars.get(r.name) {
+                    Some(values) => {
+                        hit = Some((r.start, r.end, r.op.to_owned(), values));
+                        break;
+                    }
+                    None => at = r.end,
+                },
+                None => at = p + 1,
+            }
+        }
+        let Some((start, end, op, (values, unknown))) = hit else {
+            if s != text {
+                if blank {
+                    found.extend(s.split_ascii_whitespace().filter(|w| *w != s).map(str::to_owned));
+                }
+                found.push(s);
+            }
+            continue;
+        };
+        if unknown {
+            opaque.insert(Opaque::DynamicTarget);
+        }
+        if depth >= MAX_SUBSTITUTION_DEPTH {
+            opaque.insert(Opaque::TooDeep);
+            work.push((s, end, depth, blank));
+            continue;
+        }
+        let mut put = false;
+        for value in values {
+            let Some(value) = apply_op(value, &op) else {
+                opaque.insert(Opaque::DynamicTarget);
+                break;
+            };
+            if *left == 0 {
+                opaque.insert(Opaque::CarryLimit);
+                break;
+            }
+            *left = left.saturating_sub(1 + if op.is_empty() { 0 } else { value.len() });
+            let blank = blank || value.contains(|c: char| c.is_ascii_whitespace());
+            let next = format!("{}{value}{}", &s[..start], &s[end..]);
+            // Look again from the value on: it may name a variable too.
+            work.push((next, start, depth + 1, blank));
+            put = true;
+        }
+        if !put {
+            work.push((s, end, depth, blank));
+        }
+    }
+    found
+}
+
+/// Adds to `list` the paths its entries from `from` on name through the
+/// variables the line binds, unless `ignored`.
+fn add_bound_paths(
+    list: &mut Vec<String>,
+    from: usize,
+    vars: &Vars<'_>,
+    left: &mut usize,
+    opaque: &mut BTreeSet<Opaque>,
+    ignored: fn(&str) -> bool,
+) {
+    if vars.is_empty() {
+        return;
+    }
+    for i in from..list.len() {
+        if !list[i].contains('$') {
+            continue;
+        }
+        let paths = bound_paths(&list[i], vars, left, opaque);
+        for path in paths {
+            if ignored(&path) || list.contains(&path) {
+                continue;
+            }
+            if list.len() >= MAX_WRITE_TARGETS {
+                opaque.insert(Opaque::CarryLimit);
+                return;
+            }
+            list.push(path);
+        }
+    }
+}
+
+/// The words of `for NAME [in WORD ...]` (or `select`) read so far.
+struct ForHeader {
+    stage: ForStage,
+    name: Option<String>,
+    bound: Bound,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForStage {
+    /// Right after `for`.
+    Name,
+    /// After the name: `in`, or `do` with no list.
+    AfterName,
+    /// After `in`: the words the variable takes.
+    List,
+}
+
+impl ForHeader {
+    fn new() -> ForHeader {
+        ForHeader { stage: ForStage::Name, name: None, bound: Bound::default() }
+    }
+
+    /// One more word of the list. `from_command` when it holds a command
+    /// substitution.
+    fn add(&mut self, w: &Word, from_command: bool) {
+        if from_command || w.text.contains("$(") || w.text.contains('`') || self.bound.values.len() >= MAX_LOOP_WORDS {
+            self.bound.unknown = true;
+        } else {
+            self.bound.values.push(w.text.clone());
+        }
+    }
+}
+
 struct Nested {
     script: String,
     depth: u8,
@@ -1098,6 +1438,8 @@ struct Nested {
     /// The script runs in the shell that starts it (`eval`), so a `cd` in
     /// it moves that shell.
     same_shell: bool,
+    /// The loop variables in scope where the script starts.
+    loop_vars: LoopVars,
 }
 
 /// One place the shell may be: a directory relative to where the line
@@ -1327,6 +1669,8 @@ struct Ctx {
     or_mark: Option<(usize, usize)>,
     /// Where this scope may be, once a `cd` was seen.
     dirs: Option<Box<DirState>>,
+    /// The loop variables in scope (`for f in a b`).
+    loop_vars: LoopVars,
 }
 
 /// `exit`, `exit 1`, `return 2`: leaves with a failure status.
@@ -1357,6 +1701,7 @@ impl Ctx {
             after_or: false,
             or_mark: None,
             dirs: None,
+            loop_vars: Vec::new(),
         }
     }
 
@@ -1482,6 +1827,11 @@ struct Frame {
     cur: Cur,
     /// Dropping the words of `for x in ...` / `case x in` / `function f`.
     swallow: bool,
+    /// The header of the `for` or `select` loop being swallowed.
+    for_header: Option<ForHeader>,
+    /// Command substitutions in swallowed words (`for f in $(ls)`, `case
+    /// $(x) in`): they run, and are walked before the frame goes on.
+    swallowed_subs: Vec<String>,
     /// The last token closed a group or a loop (`)`, `}`, `done`, `fi`,
     /// `esac`), so a redirect right here belongs to that group.
     after_group: bool,
@@ -1531,6 +1881,8 @@ impl Frame {
             ctxs: vec![root],
             cur: Cur::default(),
             swallow: false,
+            for_header: None,
+            swallowed_subs: Vec::new(),
             after_group: false,
             start,
             force_masked,
@@ -1580,41 +1932,62 @@ impl Frame {
         }
     }
 
-    fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String) {
+    fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         if is_ignored_input_file(&source) || self.in_double_bracket_test() {
             return;
         }
-        let room_on_last = out.last().is_some_and(|last| last.input_files.len() < MAX_WRITE_TARGETS);
-        let files = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
-            match out.last_mut() {
-                Some(last) => &mut last.input_files,
-                None => return,
+        for (n, source) in self.with_bound(source, carry, opaque).into_iter().enumerate() {
+            if is_ignored_input_file(&source) {
+                continue;
             }
-        } else {
-            self.begin(out);
-            &mut self.cur.input_files
-        };
-        if files.len() < MAX_WRITE_TARGETS && !files.contains(&source) {
-            files.push(source);
+            let room_on_last = out.last().is_some_and(|last| last.input_files.len() < MAX_WRITE_TARGETS);
+            let files = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
+                match out.last_mut() {
+                    Some(last) => &mut last.input_files,
+                    None => return,
+                }
+            } else {
+                self.begin(out);
+                &mut self.cur.input_files
+            };
+            if files.len() >= MAX_WRITE_TARGETS {
+                if n > 0 {
+                    opaque.insert(Opaque::CarryLimit);
+                }
+                return;
+            }
+            if !files.contains(&source) {
+                files.push(source);
+            }
         }
     }
 
     /// Records `> file` on the command that writes it. On its own
     /// (`> file` truncates the file) it is a command.
-    fn note_write_target(&mut self, out: &mut [SimpleCommand], target: String) {
+    /// A path held in a variable the line binds (`> "$f"`) is recorded as
+    /// typed and with each value put in.
+    fn note_write_target(&mut self, out: &mut [SimpleCommand], target: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         if is_ignored_write_target(&target) || self.in_double_bracket_test() {
             return;
         }
-        // (When the last command has no room left for another target, the
-        // redirect opens a command of its own instead of being dropped.)
-        let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < MAX_WRITE_TARGETS);
-        if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
-            if let Some(last) = out.last_mut() {
-                push_write_target(&mut last.write_targets, target);
+        for (n, target) in self.with_bound(target, carry, opaque).into_iter().enumerate() {
+            // (When the last command has no room left for another target, the
+            // redirect opens a command of its own instead of being dropped.)
+            let room_on_last = out.last().is_some_and(|last| last.write_targets.len() < MAX_WRITE_TARGETS);
+            let targets = if self.redirect_belongs_to_closed_group(out) && room_on_last && self.last_runs_here(out) {
+                match out.last_mut() {
+                    Some(last) => &mut last.write_targets,
+                    None => return,
+                }
+            } else {
+                self.begin(out);
+                &mut self.cur.write_targets
+            };
+            if n > 0 && targets.len() >= MAX_WRITE_TARGETS {
+                opaque.insert(Opaque::CarryLimit);
+                return;
             }
-        } else {
-            self.begin(out);
-            push_write_target(&mut self.cur.write_targets, target);
+            push_write_target(targets, target);
         }
     }
 
@@ -1635,6 +2008,7 @@ impl Frame {
         let mut ctx = Ctx::new(kind, depth, out.len());
         ctx.pipefail = top.pipefail;
         ctx.shell_env = top.shell_env.clone();
+        ctx.loop_vars = top.loop_vars.clone();
         ctx.conditional = top.conditional || top.after_or || fn_body;
         // The group starts where the shell is, with and-or lists of its own.
         if let Some(dirs) = top.dirs.as_deref_mut() {
@@ -1733,17 +2107,17 @@ impl Frame {
             match tok {
                 Tok::Taken => {}
                 Tok::Op(op) => {
-                    self.swallow = false;
+                    self.end_swallow(opaque);
                     self.after_group = false;
                     self.top().operator(op, out);
                 }
                 Tok::LParen => {
-                    self.swallow = false;
+                    self.end_swallow(opaque);
                     self.after_group = false;
                     self.open_group(Group::Paren, out);
                 }
                 Tok::RParen => {
-                    self.swallow = false;
+                    self.end_swallow(opaque);
                     self.close_group(Group::Paren, out, opaque);
                     self.after_group = true;
                 }
@@ -1758,22 +2132,22 @@ impl Frame {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
                     }
-                    self.note_input_file(out, w.text);
+                    self.note_input_file(out, w.text, carry, opaque);
                 }
                 Tok::OutputRedirect(w) => {
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
                     }
-                    self.note_write_target(out, w.text);
+                    self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::ReadWriteRedirect(w) => {
                     if !w.subs.is_empty() {
                         self.begin(out);
                         self.cur.subs.extend(w.subs);
                     }
-                    self.note_input_file(out, w.text.clone());
-                    self.note_write_target(out, w.text);
+                    self.note_input_file(out, w.text.clone(), carry, opaque);
+                    self.note_write_target(out, w.text, carry, opaque);
                 }
                 Tok::HereString(w) => {
                     self.begin(out);
@@ -1787,17 +2161,109 @@ impl Frame {
                         self.cur.stdin_script = Some(std::mem::take(&mut doc.body));
                     }
                 }
-                Tok::Word(w) => self.word(w, out, opaque),
+                Tok::Word(w) => {
+                    self.word(w, out, opaque);
+                    if !self.swallowed_subs.is_empty() {
+                        self.walk_swallowed_subs(nested, carry, opaque);
+                        return false;
+                    }
+                }
             }
         }
+    }
+
+    /// The words being dropped are over (an operator or a parenthesis came).
+    fn end_swallow(&mut self, opaque: &mut BTreeSet<Opaque>) {
+        self.swallow = false;
+        self.end_for_header(opaque);
+    }
+
+    /// The header of a `for` or `select` loop is over: its variable takes
+    /// the words of the list (`"$@"` when there is no `in`) in the commands
+    /// that follow.
+    fn end_for_header(&mut self, opaque: &mut BTreeSet<Opaque>) {
+        let Some(header) = self.for_header.take() else { return };
+        let Some(name) = header.name else { return };
+        let mut bound = header.bound;
+        if header.stage != ForStage::List {
+            bound.values = vec!["$@".to_owned()];
+        }
+        bind_loop_var(&mut self.ctxs, &name, &Rc::new(bound), opaque);
+    }
+
+    /// The command substitutions of the words just dropped run (`for f in
+    /// $(ls)`, `case $(x) in`): their scripts are walked next, masked, and
+    /// as commands that may not run (the loop or `case` is a compound).
+    fn walk_swallowed_subs(&mut self, nested: &mut Vec<Nested>, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
+        let ctx = self.top();
+        let depth = ctx.depth.saturating_add(1);
+        let dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
+        let env = carry.copy(&ctx.shell_env, opaque);
+        let loop_vars = ctx.loop_vars.clone();
+        for script in std::mem::take(&mut self.swallowed_subs) {
+            nested.push(Nested {
+                script,
+                depth,
+                force_masked: true,
+                conditional: true,
+                pipefail: false,
+                shell_env: carry.copy(&env, opaque),
+                dirs: dirs.clone(),
+                same_shell: false,
+                loop_vars: loop_vars.clone(),
+            });
+        }
+    }
+
+    /// `path` and the paths it names through the variables the line binds.
+    fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+        let found = match self.ctxs.last() {
+            Some(ctx) if path.contains('$') => {
+                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+                bound_paths(&path, &vars, &mut carry.substitutions, opaque)
+            }
+            _ => Vec::new(),
+        };
+        let mut all = Vec::with_capacity(1 + found.len());
+        all.push(path);
+        all.extend(found);
+        all
     }
 
     fn word(&mut self, mut w: Word, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
         self.after_group = !self.swallow && !self.cur.started && w.plain() && matches!(w.text.as_str(), "fi" | "done" | "esac" | "}");
         if self.swallow {
+            // A dropped word may hold a command substitution, which runs.
+            let from_command = !w.subs.is_empty();
+            self.swallowed_subs.append(&mut w.subs);
             if w.plain() && w.text == "{" {
-                self.swallow = false;
+                self.end_swallow(opaque);
                 self.open_group(Group::Brace, out);
+                return;
+            }
+            if let Some(header) = self.for_header.as_mut() {
+                match header.stage {
+                    ForStage::Name => {
+                        let name = w.plain() && !w.text.starts_with(|c: char| c.is_ascii_digit())
+                            && !w.text.is_empty()
+                            && w.text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_');
+                        header.name = name.then(|| w.text.clone());
+                        header.stage = ForStage::AfterName;
+                        return;
+                    }
+                    ForStage::AfterName if w.plain() && w.text == "in" => {
+                        header.stage = ForStage::List;
+                        return;
+                    }
+                    // `for x do ...; done`: `do` right after the name starts
+                    // the body. After `in` it is a word of the list.
+                    ForStage::AfterName if w.plain() && w.text == "do" => {
+                        self.end_swallow(opaque);
+                        return;
+                    }
+                    ForStage::List => header.add(&w, from_command),
+                    ForStage::AfterName => {}
+                }
             }
             return;
         }
@@ -1827,6 +2293,7 @@ impl Frame {
                 "for" | "select" => {
                     self.compound = self.compound.saturating_add(1);
                     self.swallow = true;
+                    self.for_header = Some(ForHeader::new());
                     return;
                 }
                 "case" => {
@@ -1881,6 +2348,7 @@ impl Frame {
         // Where this command runs, and where a script it starts begins.
         let place = ctx.dirs.as_deref().map(DirState::places);
         let nested_dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
+        let loop_vars = ctx.loop_vars.clone();
         let first = out.len();
         // A statement that only assigns (`A=1; B=2`) runs nothing that could
         // carry the assignments before it, so it takes no copy of them.
@@ -1899,6 +2367,7 @@ impl Frame {
                 shell_env: carry.copy(&base_env, opaque),
                 dirs: nested_dirs.clone(),
                 same_shell: false,
+                loop_vars: loop_vars.clone(),
             });
         }
         let words = &cur.words;
@@ -1914,6 +2383,9 @@ impl Frame {
                 if ctx.kind == Group::Paren {
                     break;
                 }
+            }
+            for (k, _) in &cur.env {
+                unbind_loop_var(&mut self.ctxs, k);
             }
         }
         if words.is_empty() && (!cur.write_targets.is_empty() || !cur.input_files.is_empty()) {
@@ -1978,7 +2450,18 @@ impl Frame {
                 Vec::new()
             };
             let mut write_trees = Vec::new();
+            let redirected = write_targets.len();
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
+            // `rm "$f"` in `for f in a b`: the paths `$f` names too.
+            if let Some(ctx) = self.ctxs.last() {
+                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+                let trees = write_trees.len();
+                add_bound_paths(&mut write_trees, 0, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+                for tree in &write_trees[trees..] {
+                    push_write_target(&mut write_targets, tree.clone());
+                }
+                add_bound_paths(&mut write_targets, redirected, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+            }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
             out.push(SimpleCommand {
                 program: program.clone(),
@@ -2023,6 +2506,7 @@ impl Frame {
                         shell_env: carry.copy(cmd_env, opaque),
                         dirs: nested_dirs.clone(),
                         same_shell: program == "eval",
+                        loop_vars: loop_vars.clone(),
                     });
                     self.extend_last = true;
                 }
@@ -2041,6 +2525,7 @@ impl Frame {
                         shell_env: carry.copy(cmd_env, opaque),
                         dirs: nested_dirs.clone(),
                         same_shell: false,
+                        loop_vars: loop_vars.clone(),
                     });
                     self.extend_last = true;
                 }
@@ -2058,6 +2543,7 @@ impl Frame {
                             shell_env: carry.copy(cmd_env, opaque),
                             dirs: nested_dirs.clone(),
                             same_shell: false,
+                            loop_vars: loop_vars.clone(),
                         });
                         self.extend_last = true;
                     }
@@ -2077,6 +2563,9 @@ impl Frame {
                     break;
                 }
             }
+            for (k, _) in &exported {
+                unbind_loop_var(&mut self.ctxs, k);
+            }
         }
         if !unset_names.is_empty() {
             for ctx in self.ctxs.iter_mut().rev() {
@@ -2084,6 +2573,9 @@ impl Frame {
                 if ctx.kind == Group::Paren {
                     break;
                 }
+            }
+            for k in &unset_names {
+                unbind_loop_var(&mut self.ctxs, k);
             }
         }
         if let Some((dirs, unknown)) = place {

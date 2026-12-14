@@ -66,3 +66,123 @@ fn substitutions_in_an_unquoted_here_document_body_are_read() {
     assert_eq!(programs("cat <<EOF > notes.txt\nnpm install\nEOF"), ["cat"]);
     assert!(lex("cat <<EOF\n$(npm i\nEOF").opaque.contains(&Opaque::Unterminated));
 }
+
+fn targets(s: &str, program: &str) -> Vec<String> {
+    let cmds = parse(s);
+    cmds.into_iter().find(|c| c.program == program).map(|c| c.write_targets).unwrap_or_default()
+}
+
+#[test]
+fn substitutions_in_a_loop_list_or_case_subject_are_read() {
+    assert!(has("for p in $(npm ls --parseable); do echo \"$p\"; done", "npm"));
+    assert!(has("for c in `npm ls`; do echo $c; done", "npm"));
+    assert!(has("select x in $(npm i); do break; done", "npm"));
+    assert!(has("case $(npm i) in *) ;; esac", "npm"));
+    assert!(has("for f in a \"$(npm i)\" b; do :; done", "npm"));
+    // They run masked, and may not run at all.
+    let cmds = parse("for p in $(npm ls); do echo $p; done");
+    let npm = cmds.iter().find(|c| c.program == "npm").expect("npm");
+    assert!(npm.status_masked && npm.conditional && npm.depth == 1);
+    // The body is read as before.
+    assert_eq!(programs("for f in a b; do npm i $f; done"), ["npm"]);
+    assert!(!lex("for p in $(ls); do echo $p; done").is_opaque());
+}
+
+#[test]
+fn a_loop_without_in_does_not_swallow_its_body() {
+    assert_eq!(programs("for x do npm i; done"), ["npm"]);
+    assert_eq!(programs("select x do npm i; done"), ["npm"]);
+    assert_eq!(programs("for x\ndo npm i\ndone"), ["npm"]);
+    // After `in`, `do` is a word of the list.
+    assert_eq!(programs("for x in a do b; do ls; done"), ["ls"]);
+    // An arithmetic loop is read as before.
+    assert!(has("for ((i=0;i<2;i++)); do npm i; done", "npm"));
+    // A brace after the header still opens a group.
+    assert!(has("for x in a b; { npm i; }", "npm"));
+    assert!(has("for x in a { npm i; }", "npm"));
+}
+
+#[test]
+fn a_write_target_held_in_a_loop_variable_is_each_word_of_the_list() {
+    let t = targets("for f in migrations/*.sql; do sed -i \"s/x/y/\" \"$f\"; done", "sed");
+    assert!(t.contains(&"migrations/*.sql".to_owned()), "{t:?}");
+    // The target as typed is kept.
+    assert!(t.contains(&"$f".to_owned()), "{t:?}");
+    let t = targets("for f in migrations/001.sql migrations/002.sql; do echo \"-- x\" >> \"$f\"; done", "echo");
+    assert!(t.contains(&"migrations/001.sql".to_owned()) && t.contains(&"migrations/002.sql".to_owned()), "{t:?}");
+    let t = targets("for n in 001 002; do rm \"migrations/${n}.sql\"; done", "rm");
+    assert!(t.contains(&"migrations/001.sql".to_owned()) && t.contains(&"migrations/002.sql".to_owned()), "{t:?}");
+    // A typed path that already matched keeps matching.
+    assert!(targets("for f in a; do rm migrations/$f; done", "rm").contains(&"migrations/$f".to_owned()));
+    // Trees, and moves: both ends.
+    let cmds = parse("for f in *.ts; do mv \"$f\" \"${f%.ts}.js\"; done");
+    let mv = cmds.iter().find(|c| c.program == "mv").expect("mv");
+    assert!(mv.write_targets.contains(&"*.ts".to_owned()) && mv.write_targets.contains(&"*.js".to_owned()), "{mv:?}");
+    assert!(mv.write_trees.contains(&"*.ts".to_owned()), "{mv:?}");
+    let rm = parse("for d in build dist; do rm -rf \"$d\"; done");
+    assert!(rm[0].write_trees.contains(&"dist".to_owned()), "{rm:?}");
+    // Through a launcher and a nested script.
+    assert!(targets("for f in .env; do sudo rm \"$f\"; done", "rm").contains(&".env".to_owned()));
+    assert!(targets("for f in .env; do sh -c \"rm $f\"; done", "rm").contains(&".env".to_owned()));
+    // The variable keeps its words after the loop, and a group sees them.
+    assert!(targets("for f in .env; do :; done; rm \"$f\"", "rm").contains(&".env".to_owned()));
+    assert!(targets("for f in .env; do { echo x > \"$f\"; }; done", "echo").contains(&".env".to_owned()));
+    // A loop over the arguments, and an empty list, name nothing new.
+    assert_eq!(targets("for f; do rm \"$f\"; done", "rm"), ["$f", "$@"]);
+    assert_eq!(targets("for f in; do rm \"$f\"; done", "rm"), ["$f"]);
+    assert!(!lex("for f in a b; do rm \"$f\"; done").is_opaque());
+}
+
+#[test]
+fn a_write_target_held_in_a_variable_set_earlier_on_the_line_is_its_value() {
+    assert!(targets("F=.env; echo x > \"$F\"", "echo").contains(&".env".to_owned()));
+    assert!(targets("export F=.env; rm $F", "rm").contains(&".env".to_owned()));
+    assert!(targets("D=migrations; F=$D/001.sql; rm \"$F\"", "rm").contains(&"migrations/001.sql".to_owned()));
+    assert!(parse("F=.env; cat < \"$F\"")[0].input_files.contains(&".env".to_owned()));
+    // Split where the shell splits it.
+    let t = targets("FILES='a.sql .env'; rm $FILES", "rm");
+    assert!(t.contains(&".env".to_owned()) && t.contains(&"a.sql".to_owned()), "{t:?}");
+    // A prefix assignment is not seen by the words of its own command.
+    assert_eq!(targets("F=.env rm \"$F\"", "rm"), ["$F"]);
+    // The latest binding wins: an assignment ends a loop's, `unset` both.
+    assert!(!targets("for f in .env; do :; done; f=x; rm \"$f\"", "rm").contains(&".env".to_owned()));
+    assert_eq!(targets("F=.env; unset F; rm \"$F\"", "rm"), ["$F"]);
+    // Not bound on the line: as typed, and not opaque.
+    assert_eq!(targets("touch \"$D/002.sql\"", "touch"), ["$D/002.sql"]);
+    assert!(!lex("echo x > \"$HOME/out\"").is_opaque());
+    // `/dev/null` through a variable is still not a write.
+    assert_eq!(targets("OUT=/dev/null; echo x > $OUT", "echo"), ["$OUT"]);
+}
+
+#[test]
+fn a_write_target_held_in_a_variable_the_line_cannot_spell_out_is_opaque() {
+    let dynamic = |s: &str| lex(s).opaque.contains(&Opaque::DynamicTarget);
+    assert!(dynamic("for f in $(ls migrations); do rm \"$f\"; done"));
+    assert!(dynamic("f=$(mktemp x.XXXX); echo x > \"$f\""));
+    assert!(dynamic("f=$(mktemp -p . -d); echo x > \"$f/a\""));
+    // A new temporary path, with no template, is not in the repository.
+    assert!(!dynamic("f=$(mktemp); echo x > \"$f\""));
+    assert!(!dynamic("d=`mktemp -d`; cp a \"$d/\""));
+    assert!(dynamic("for f in a; do rm \"${f/a/b}\"; done"));
+    // The words that are spelled out are still put in.
+    assert!(targets("for f in .env $(ls); do rm \"$f\"; done", "rm").contains(&".env".to_owned()));
+    // Not when the variable names no path.
+    assert!(!dynamic("for f in $(ls); do echo \"$f\"; done"));
+    assert!(!dynamic("f=$(date); echo \"$f\" > out.txt"));
+    // A value that names itself stops.
+    assert!(lex("F='$F/x'; rm \"$F\"").opaque.contains(&Opaque::TooDeep));
+}
+
+#[test]
+fn trimming_a_value_works_out_shortest_and_longest_matches() {
+    assert_eq!(apply_op("a/b.tar.gz", "%.*").as_deref(), Some("a/b.tar"));
+    assert_eq!(apply_op("a/b.tar.gz", "%%.*").as_deref(), Some("a/b"));
+    assert_eq!(apply_op("a/b/c", "#*/").as_deref(), Some("b/c"));
+    assert_eq!(apply_op("a/b/c", "##*/").as_deref(), Some("c"));
+    assert_eq!(apply_op("a/b/c", "%/*").as_deref(), Some("a/b"));
+    assert_eq!(apply_op("abc", "%x").as_deref(), Some("abc"));
+    assert_eq!(apply_op("é.ts", "%?ts").as_deref(), Some("é"));
+    assert_eq!(apply_op("abc", "/a/b"), None);
+    assert_eq!(apply_op("abc", ":-x"), None);
+    assert_eq!(apply_op("abc", "%[a]"), None);
+}
