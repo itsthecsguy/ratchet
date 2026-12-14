@@ -44,7 +44,7 @@ use contradictions::{
     prose_paragraphs_from_prose, ToolchainStances,
 };
 use facts::Cached;
-use frontmatter::{check_dead_globs, parse_frontmatter};
+use frontmatter::{check_dead_globs, check_quoted_excepts, parse_frontmatter};
 use prose::{
     broken_link_asks, broken_links_asked, check_unchecked_claims_with_prose, link_targets, stale_reference_asks, stale_references_asked,
     LinkTarget,
@@ -613,6 +613,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     diagnostics.extend(file.frontmatter.errors.iter().cloned());
     diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
+    diagnostics.extend(check_quoted_excepts(file));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
     let visible = visible_prose(&file.file);
@@ -2756,6 +2757,21 @@ after: src/**
         // Dead rule block scope in populated repo.
         let dead_rule = one_file("## legacy\n\n```rule\nwhen: commit\npattern: foo\nin: legacy/**\nok: bar\nbad: foo\n```\n");
         assert_eq!(at(&dead_rule, &[Code::W108]), ["6:5 W108"]);
+    }
+
+    /// `deny`, `in` and `after` read `"**/SKILL.md"` without its quotes;
+    /// `except` keeps them, so the exception excepts nothing. It says so.
+    #[test]
+    fn w108_a_quoted_except_glob_excepts_nothing() {
+        let text = "## no-skill-edits\n\n```rule\nwhen: write\ndeny: \"**/SKILL.md\"\nexcept: src/**, \"docs/**\"\nok: README.md\nbad: skills/a/SKILL.md\n```\n";
+        for report in [one_file(text), run_lint(&input(vec![outside("CLAUDE.md", text)]))] {
+            let found: Vec<String> = report.diagnostics.iter().filter(|d| d.code == Code::W108).map(Diagnostic::headline).collect();
+            assert_eq!(
+                found,
+                ["CLAUDE.md:6:17: warning[W108]: rule `no-skill-edits` `except` glob `\"docs/**\"` matches no path: its quotes are part of the glob"]
+            );
+        }
+        assert_eq!(at(&one_file(&text.replace("\"docs/**\"", "docs/**")), &[Code::W108]), none());
     }
 
     #[test]
