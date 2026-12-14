@@ -358,7 +358,11 @@ enum Memo {
 pub struct Resolver {
     root: PathBuf,
     canon_root: std::cell::OnceCell<Option<PathBuf>>,
-    memo: std::cell::RefCell<std::collections::BTreeMap<PathBuf, Memo>>,
+    /// Keyed by the bytes of each path: every key is built by `key` or by
+    /// pushing components, so its bytes are its one spelling, and comparing
+    /// bytes costs far less than `Path`'s component-wise comparison, which a
+    /// line of thousands of paths pays some tens of times for each.
+    memo: std::cell::RefCell<std::collections::BTreeMap<std::ffi::OsString, Memo>>,
     budget: u32,
     left: std::cell::Cell<u32>,
     gave_up: std::cell::Cell<bool>,
@@ -475,8 +479,8 @@ impl Resolver {
 
     fn remember(&self, path: &Path, result: Option<PathBuf>) {
         let mut memo = self.memo.borrow_mut();
-        if !matches!(memo.get(path), Some(Memo::Busy)) {
-            memo.insert(path.to_path_buf(), Memo::Done(result));
+        if !matches!(memo.get(path.as_os_str()), Some(Memo::Busy)) {
+            memo.insert(path.as_os_str().to_os_string(), Memo::Done(result));
         }
     }
 
@@ -490,7 +494,7 @@ impl Resolver {
     }
 
     fn resolve_at(&self, abs: &Path, hops: usize) -> Option<PathBuf> {
-        match self.memo.borrow().get(abs) {
+        match self.memo.borrow().get(abs.as_os_str()) {
             Some(Memo::Busy) => return None,
             Some(Memo::Done(r)) => return r.clone(),
             None => {}
@@ -498,9 +502,9 @@ impl Resolver {
         if hops > MAX_LINK_HOPS || self.gave_up.get() {
             return None;
         }
-        self.memo.borrow_mut().insert(abs.to_path_buf(), Memo::Busy);
+        self.memo.borrow_mut().insert(abs.as_os_str().to_os_string(), Memo::Busy);
         let result = self.walk(abs, hops);
-        self.memo.borrow_mut().insert(abs.to_path_buf(), Memo::Done(result.clone()));
+        self.memo.borrow_mut().insert(abs.as_os_str().to_os_string(), Memo::Done(result.clone()));
         result
     }
 
@@ -515,7 +519,7 @@ impl Resolver {
             let deepest = comps.len().saturating_sub(1).min(MAX_MEMO_DEPTH);
             let mut prefix: PathBuf = comps[..deepest].iter().collect();
             for i in (1..=deepest).rev() {
-                match memo.get(&prefix) {
+                match memo.get(prefix.as_os_str()) {
                     Some(Memo::Busy) | Some(Memo::Done(None)) => return None,
                     Some(Memo::Done(Some(p))) => {
                         start = i;
