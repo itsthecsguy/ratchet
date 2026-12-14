@@ -254,6 +254,9 @@ pub struct LintReport {
     pub summary: Summary,
     /// Positions `(file, line, col)` of W102 diagnostics classified as enforceable.
     pub enforceable_w102: BTreeSet<(String, u32, u32)>,
+    /// Positions of W102 claims a template matches whose rule fails its own
+    /// examples: not enforceable, but `--fix --rules` names the block it skips.
+    pub failing_rule_w102: BTreeSet<(String, u32, u32)>,
     /// Baseline entries no warning matched any more.
     pub unused_baseline: Vec<baseline::Entry>,
     /// Claims the baseline holds back that lint can turn into a rule.
@@ -547,6 +550,7 @@ fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
 struct PerFileResult {
     diagnostics: Vec<Diagnostic>,
     enforceable_w102: BTreeSet<(String, u32, u32)>,
+    failing_rule_w102: BTreeSet<(String, u32, u32)>,
     rules: usize,
     examples: usize,
     always_loaded_tokens: usize,
@@ -646,8 +650,8 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         .iter()
         .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")) || p.text.contains("マイグレーション"));
     let tc = cached.toolchain(file.root.as_deref(), needs_migrations);
-    let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
-    diagnostics.extend(w102_diags);
+    let claims = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
+    diagnostics.extend(claims.diagnostics);
     // W103 and W105 need git's word on the paths that are missing. They
     // are collected here and asked about for the whole repository at once.
     let link_targets = link_targets(file, &prose_lines);
@@ -677,7 +681,8 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
 
     PerFileResult {
         diagnostics,
-        enforceable_w102,
+        enforceable_w102: claims.enforceable,
+        failing_rule_w102: claims.failing_rule,
         rules,
         examples,
         always_loaded_tokens,
@@ -693,6 +698,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
 pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintReport {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut enforceable_w102: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut failing_rule_w102: BTreeSet<(String, u32, u32)> = BTreeSet::new();
     let mut summary = Summary { files: input.files.len(), ..Summary::default() };
     let cached = Cached::new(facts);
 
@@ -736,6 +742,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         summary.examples += res.examples;
         diagnostics.extend(res.diagnostics.iter().cloned());
         enforceable_w102.extend(res.enforceable_w102.iter().cloned());
+        failing_rule_w102.extend(res.failing_rule_w102.iter().cloned());
         let ptr = file as *const LintFile as usize;
         stances_by_ptr.insert(ptr, &res.stances);
         paras_by_ptr.insert(ptr, &res.paragraphs);
@@ -781,7 +788,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
             _ => {}
         }
     }
-    let mut report = LintReport { diagnostics, summary, enforceable_w102, ..LintReport::default() };
+    let mut report = LintReport { diagnostics, summary, enforceable_w102, failing_rule_w102, ..LintReport::default() };
     let applied = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict);
     report.unused_baseline = applied.unused;
     report.baselined_enforceable = applied.enforceable;
@@ -2272,6 +2279,33 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` and see [guide](docs/GUIDE.md#intro) and 
         let e001s: Vec<&Diagnostic> = report2.diagnostics.iter().filter(|d| d.code == Code::E001).collect();
         assert_eq!(e001s.len(), 1, "{e001s:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The claim W102 does not call enforceable because its rule fails its
+    /// own examples is still tried by `--fix --rules`, which names the block
+    /// it skips and why.
+    #[test]
+    fn fix_rules_names_the_block_of_a_claim_whose_rule_fails_its_own_examples() {
+        let dir = std::env::temp_dir().join(format!("ratchet-lint-fix-failing-rule-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git").arg("-C").arg(&dir).args(["init", "-q", "-b", "main"]).status().unwrap();
+        assert!(init.success(), "git init failed");
+        let path = dir.join("CLAUDE.md");
+        let text = "# Project\n\n## Deploy\n\nNever run `./deploy.sh prod`.\n\n## Publish\n\nNever run `npm publish`.\n";
+        std::fs::write(&path, text).unwrap();
+        let lf = LintFile::new(path.to_str().unwrap(), text, Some(dir.clone()), Some("CLAUDE.md".to_owned()));
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
+        assert_eq!((report.summary.enforceable_claims, report.summary.prose_claims), (1, 1), "{report:?}");
+        let dry = apply_rule_fixes(&fix_input, &report, true).unwrap();
+        assert_eq!(dry.fixes_applied, 1, "{dry:?}");
+        assert!(
+            dry.skipped.iter().any(|s| s.line == 5 && s.id == "no---deploy-sh-prod" && s.reason.contains("E003")),
+            "{dry:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

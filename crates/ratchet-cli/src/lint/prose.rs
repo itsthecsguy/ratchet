@@ -237,12 +237,25 @@ fn absolutes_prefilter_re() -> &'static Regex {
     })
 }
 
+/// The W102 diagnostics of one file, and the positions `(file, line, col)`
+/// of the claims a catalogue template matches.
+#[derive(Default)]
+pub(super) struct UncheckedClaims {
+    pub diagnostics: Vec<Diagnostic>,
+    /// Claims whose rule passes its own examples: `--fix --rules` writes it.
+    pub enforceable: BTreeSet<(String, u32, u32)>,
+    /// Claims whose rule fails its own examples (E003/E004): not called
+    /// enforceable, but `--fix --rules` still tries the block, so that it
+    /// names the block it skips and why.
+    pub failing_rule: BTreeSet<(String, u32, u32)>,
+}
+
 pub(super) fn check_unchecked_claims_with_prose(
     lint_file: &LintFile,
     prose: &[ProseLine],
     sidecar: &[Rule],
     tc: &Toolchain,
-) -> (Vec<Diagnostic>, BTreeSet<(String, u32, u32)>) {
+) -> UncheckedClaims {
     let file = &lint_file.file;
     let mut covered_sections: BTreeSet<usize> =
         file.blocks.iter().filter(|b| b.kind == BlockKind::Rule).map(|b| b.section).collect();
@@ -275,11 +288,10 @@ pub(super) fn check_unchecked_claims_with_prose(
     }
 
     if whole_file_covered {
-        return (Vec::new(), BTreeSet::new());
+        return UncheckedClaims::default();
     }
 
-    let mut out = Vec::new();
-    let mut enforceable = BTreeSet::new();
+    let mut claims = UncheckedClaims::default();
     let abs_re = absolutes_prefilter_re();
     for line in prose {
         if covered_sections.contains(&line.section)
@@ -306,18 +318,20 @@ pub(super) fn check_unchecked_claims_with_prose(
                 Pos::new(line.line, col),
                 format!("unchecked claim: \"{}\"", clip(&sentence.text, 140)),
             );
-            // A rule whose own examples fail is a block `--fix --rules`
-            // would skip (E003/E004): the claim is not enforceable by it.
-            if let Some(prop) = catalogue::match_enforceable_sentence(&file.path, line.line, &sentence.text, tc)
-                .filter(|prop| !matches!(run_fixtures(&prop.rule), FixtureOutcome::Ran { failures, .. } if !failures.is_empty()))
-            {
-                d = d.with_hint(catalogue::format_rule_hint(&prop.rule));
-                enforceable.insert((file.path.clone(), line.line, col));
+            if let Some(prop) = catalogue::match_enforceable_sentence(&file.path, line.line, &sentence.text, tc) {
+                // A rule whose own examples fail is a block `--fix --rules`
+                // would skip (E003/E004): the claim is not enforceable by it.
+                if matches!(run_fixtures(&prop.rule), FixtureOutcome::Ran { failures, .. } if !failures.is_empty()) {
+                    claims.failing_rule.insert((file.path.clone(), line.line, col));
+                } else {
+                    d = d.with_hint(catalogue::format_rule_hint(&prop.rule));
+                    claims.enforceable.insert((file.path.clone(), line.line, col));
+                }
             }
-            out.push(d);
+            claims.diagnostics.push(d);
         }
     }
-    (out, enforceable)
+    claims
 }
 
 // ---------------------------------------------------------------------------
