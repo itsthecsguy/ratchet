@@ -1734,6 +1734,9 @@ impl<'a> Builder<'a> {
         const JS_EXPORT_KEYWORDS: &[&str] = &[
             "const", "let", "var", "default", "function", "class", "type", "interface", "async", "enum",
         ];
+        // TypeScript operators that start an expression, not a command.
+        const TS_OPERATORS: &[&str] =
+            &["as", "typeof", "keyof", "satisfies", "instanceof", "infer", "readonly", "new", "await", "yield", "void", "delete"];
         // Reject ALL-CAPS SQL verbs like `TRUNCATE TABLE` or `DROP TABLE`.
         const SQL_UPPER_WORDS: &[&str] = &[
             "SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "MERGE", "GRANT", "REVOKE",
@@ -1805,15 +1808,34 @@ impl<'a> Builder<'a> {
             }
             let text = self.sentences[i].text.clone();
             let bytes = text.as_bytes();
-            let match_start;
-            let (verb, first_cmd, mut cursor, english) = if let Some(caps) = TEMPLATE.captures(bytes) {
-                let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
-                match_start = caps.get(0).unwrap().start();
-                (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
+            // Each prohibition in the sentence, with the commands it lists:
+            // "Never run `a` or `b`, and never run `c`" is two.
+            // (verb, commands, where the prohibition starts, where its
+            // command list ends, where the next one starts).
+            type Ban = (Option<String>, Vec<String>, usize, usize, usize);
+            let mut bans: Vec<Ban> = Vec::new();
+            let english = TEMPLATE.is_match(bytes);
+            if english {
+                for caps in TEMPLATE.captures_iter(bytes).take(4) {
+                    let whole = caps.get(0).unwrap();
+                    let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
+                    let Some(first_cmd) = caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()) else { continue };
+                    let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
+                    let mut cursor = whole.end();
+                    while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
+                        if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
+                            commands.push(next_cmd.trim().to_string());
+                        }
+                        cursor += next_caps.get(0).unwrap().end();
+                    }
+                    if let Some(last) = bans.last_mut() {
+                        last.4 = whole.start();
+                    }
+                    bans.push((verb, commands, whole.start(), cursor, bytes.len()));
+                }
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let start = caps.get(0).unwrap().start();
                 let end = caps.get(0).unwrap().end();
-                match_start = start;
                 if ja::is_non_instruction(&text)
                     || ja::has_preceding_conditional(&text[..start])
                     || !ja::forbids_before(&text[end..], text[..end].ends_with('ず'), false)
@@ -1830,252 +1852,248 @@ impl<'a> Builder<'a> {
                         "run"
                     }
                 });
-                (Some(verb.to_string()), caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), end, false)
-            } else {
-                continue;
-            };
-            let Some(first_cmd) = first_cmd else { continue };
-            let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
-            if english {
-                while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
-                    if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
-                        commands.push(next_cmd.trim().to_string());
-                    }
-                    cursor += next_caps.get(0).unwrap().end();
-                }
+                let Some(first_cmd) = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()) else { continue };
+                bans.push((Some(verb.to_string()), vec![first_cmd.trim().to_string()], start, end, bytes.len()));
             }
-            let inline_alt: Option<String> = ALT_CMD
-                .captures(&bytes[cursor..])
-                .and_then(|c| c.get(1))
-                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
-
-            // Where the ban holds, as far as the sentence says. "before
-            // `pnpm test` passes", "without `-d`", "except when ...",
-            // 「テストが通るまで」: the command is allowed otherwise, so a rule
-            // that blocks it is not what the sentence says. "Without asking"
-            // and "unless told to" are what a blocking rule does. "in watch
-            // mode", "in this package": the rule would block more than the
-            // sentence, so it stays below enforce.
-            let (only_sometimes, narrower) = if english {
-                let after = &bytes[cursor..];
-                let before = &bytes[..match_start];
-                let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
-                let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
-                    || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
-                (conditional, scoped)
-            } else {
-                (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
-            };
             let mut any_proposed = false;
             let mut last_defer: Option<&'static str> = None;
-            for code in commands {
-                if only_sometimes {
-                    last_defer = Some("the ban holds only sometimes (\"before ...\", \"without `-x`\", \"except when ...\", 「〜まで」): a rule would block the command when the sentence allows it");
-                    continue;
-                }
-                if code.contains("...") {
-                    last_defer = Some("quoted command contains a placeholder ellipsis");
-                    continue;
-                }
-                let words: Vec<&str> = code.split_whitespace().collect();
-                if words.is_empty() {
-                    last_defer = Some("the quoted text is not a plain command");
-                    continue;
-                }
-                // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
-                if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
-                    last_defer = Some("bare subcommand without a program name");
-                    continue;
-                }
-                if words.first() == Some(&"export")
-                    && words.get(1).is_some_and(|w| JS_EXPORT_KEYWORDS.contains(w))
-                {
-                    last_defer = Some("quoted text looks like code, not a shell command");
-                    continue;
-                }
-                if words.first().is_some_and(|w| SQL_UPPER_WORDS.contains(w)) {
-                    last_defer = Some("quoted text looks like SQL, not a shell command");
-                    continue;
-                }
-                let prog_ok = match verb.as_deref() {
-                    // Verbless prohibition (`Never `git push``): require a multi-word lowercase POSIX
-                    // command whose program is a known one, or which passes a flag.
-                    None => {
-                        words.len() > 1
-                            && POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
-                            && (KNOWN_PROGRAMS.contains(&words[0]) || words[1..].iter().any(|w| w.starts_with('-')))
-                    }
-                    // `use`/`call`/`invoke`: require lowercase POSIX program name; single-word allowed only for dangerous commands
-                    // (prevents MCP/agent tool names like `ask_user` or `create_goal` from becoming shell rules).
-                    Some("use" | "call" | "invoke") => {
-                        POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
-                            && (words.len() > 1 || DANGEROUS_SINGLE_COMMANDS.contains(&words[0]))
-                    }
-                    Some(_) => PROGRAM_RE.is_match(words[0].as_bytes()),
+            for (verb, commands, match_start, cursor, next_ban) in bans {
+                let after = &bytes[cursor..next_ban];
+                let inline_alt: Option<String> = ALT_CMD
+                    .captures(after)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
+
+                // Where the ban holds, as far as the sentence says. "before
+                // `pnpm test` passes", "without `-d`", "except when ...",
+                // 「テストが通るまで」: the command is allowed otherwise, so a rule
+                // that blocks it is not what the sentence says. "Without asking"
+                // and "unless told to" are what a blocking rule does. "in watch
+                // mode", "in this package": the rule would block more than the
+                // sentence, so it stays below enforce.
+                let (only_sometimes, narrower) = if english {
+                    let before = &bytes[..match_start];
+                    let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
+                    let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
+                        || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
+                    (conditional, scoped)
+                } else {
+                    (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
                 };
-                let shape_ok = !words.is_empty()
-                    && words.len() <= 6
-                    && words.iter().all(|w| WORD_RE.is_match(w.as_bytes()))
-                    && prog_ok;
-                if !shape_ok {
-                    last_defer = Some("the quoted text is not a plain command");
-                    continue;
-                }
-                let program = words[0].to_string();
-                let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
-                // A rule matches when any one of its flags is passed, so
-                // "do not call `claude -p --resume`" would also block
-                // `claude -p`, which the sentence does not forbid.
-                if flags.len() > 1 {
-                    last_defer = Some("quotes several flags together; a rule would block each of them alone");
-                    continue;
-                }
-                let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
-                // The other spelling of a quoted flag means the same thing:
-                // "never use `git add -A`" also covers `git add --all`.
-                let mut alias_fixture = None;
-                if let [sub] = positional[..] {
-                    for (p, s, short, long) in FLAG_ALIASES {
-                        if *p != program || *s != sub {
-                            continue;
+                for code in commands {
+                    if only_sometimes {
+                        last_defer = Some("the ban holds only sometimes (\"before ...\", \"without `-x`\", \"except when ...\", 「〜まで」): a rule would block the command when the sentence allows it");
+                        continue;
+                    }
+                    if code.contains("...") {
+                        last_defer = Some("quoted command contains a placeholder ellipsis");
+                        continue;
+                    }
+                    let words: Vec<&str> = code.split_whitespace().collect();
+                    if words.is_empty() {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
+                    // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
+                    if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
+                        last_defer = Some("bare subcommand without a program name");
+                        continue;
+                    }
+                    if words.first() == Some(&"export")
+                        && words.get(1).is_some_and(|w| JS_EXPORT_KEYWORDS.contains(w))
+                    {
+                        last_defer = Some("quoted text looks like code, not a shell command");
+                        continue;
+                    }
+                    // `as any`, `typeof x`, `new Date()`: TypeScript, not a program.
+                    if words.len() > 1 && words.first().is_some_and(|w| TS_OPERATORS.contains(w)) {
+                        last_defer = Some("quoted text looks like code, not a shell command");
+                        continue;
+                    }
+                    if words.first().is_some_and(|w| SQL_UPPER_WORDS.contains(w)) {
+                        last_defer = Some("quoted text looks like SQL, not a shell command");
+                        continue;
+                    }
+                    let prog_ok = match verb.as_deref() {
+                        // Verbless prohibition (`Never `git push``): require a multi-word lowercase POSIX
+                        // command whose program is a known one, or which passes a flag.
+                        None => {
+                            words.len() > 1
+                                && POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
+                                && (KNOWN_PROGRAMS.contains(&words[0]) || words[1..].iter().any(|w| w.starts_with('-')))
                         }
-                        for (have, other) in [(short, long), (long, short)] {
-                            if flags.iter().any(|f| f.as_str() == *have) && !flags.iter().any(|f| f.as_str() == *other) {
-                                flags.push(other.to_string());
-                                alias_fixture = Some(format!("{program} {sub} {other}"));
+                        // `use`/`call`/`invoke`: require lowercase POSIX program name; single-word allowed only for dangerous commands
+                        // (prevents MCP/agent tool names like `ask_user` or `create_goal` from becoming shell rules).
+                        Some("use" | "call" | "invoke") => {
+                            POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
+                                && (words.len() > 1 || DANGEROUS_SINGLE_COMMANDS.contains(&words[0]))
+                        }
+                        Some(_) => PROGRAM_RE.is_match(words[0].as_bytes()),
+                    };
+                    let shape_ok = !words.is_empty()
+                        && words.len() <= 6
+                        && words.iter().all(|w| WORD_RE.is_match(w.as_bytes()))
+                        && prog_ok;
+                    if !shape_ok {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
+                    let program = words[0].to_string();
+                    let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
+                    // A rule matches when any one of its flags is passed, so
+                    // "do not call `claude -p --resume`" would also block
+                    // `claude -p`, which the sentence does not forbid.
+                    if flags.len() > 1 {
+                        last_defer = Some("quotes several flags together; a rule would block each of them alone");
+                        continue;
+                    }
+                    let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
+                    // The other spelling of a quoted flag means the same thing:
+                    // "never use `git add -A`" also covers `git add --all`.
+                    let mut alias_fixture = None;
+                    if let [sub] = positional[..] {
+                        for (p, s, short, long) in FLAG_ALIASES {
+                            if *p != program || *s != sub {
+                                continue;
+                            }
+                            for (have, other) in [(short, long), (long, short)] {
+                                if flags.iter().any(|f| f.as_str() == *have) && !flags.iter().any(|f| f.as_str() == *other) {
+                                    flags.push(other.to_string());
+                                    alias_fixture = Some(format!("{program} {sub} {other}"));
+                                }
                             }
                         }
                     }
-                }
-                // A cluster of switches (`git clean -fd`) is every letter in
-                // it, combined or split and in any order: the first letter is
-                // the rule's flag, the pattern requires the others. A rule on
-                // the literal word would pass `-df`, `-f -d` and `-fdx`.
-                let sub = (positional.len() == 1).then(|| positional[0]);
-                let cluster = flags.first().and_then(|f| short_cluster(&program, f));
-                let mut others = String::new();
-                if let Some(letters) = &cluster {
-                    if letters.len() > 3 {
-                        last_defer = Some("quotes a cluster of more than three short flags");
-                        continue;
-                    }
-                    let long = |c: char| long_alias(&program, sub, c);
-                    flags = std::iter::once(format!("-{}", letters[0])).chain(long(letters[0]).map(str::to_string)).collect();
-                    others = letters_passed(&letters[1..].iter().map(|&c| (c, long(c))).collect::<Vec<_>>());
-                }
-                let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
-                match positional.len() {
-                    0 | 1 => {
-                        matcher.subcommand = sub.map(|s| vec![s.to_string()]).unwrap_or_default();
-                        matcher.pattern = (!others.is_empty()).then(|| others.clone());
-                    }
-                    _ => {
-                        let mut parts = vec![regex::escape(&program)];
-                        parts.extend(positional.iter().map(|w| regex::escape(w)));
-                        // The last word ends at a space or the end of the line:
-                        // `npm run build` is not `npm run build:web`, and `git
-                        // add .` must still match its own `.`.
-                        let words = parts.join(r"\s+(?:\S+\s+)*?");
-                        matcher.pattern = Some(if others.is_empty() {
-                            format!(r"\b{words}(?:\s|$)")
-                        } else {
-                            format!(r"\b{words}(?:\s\S+)*?{others}")
-                        });
-                    }
-                }
-                let narrowed = words.len() > 1;
-                let slug: String = words
-                    .iter()
-                    .map(|w| {
-                        w.trim_start_matches('-')
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-                            .collect::<String>()
-                    })
-                    .filter(|w| !w.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-");
-                let mut id = format!("no-{slug}");
-                id.truncate(40);
-                let id = id.trim_end_matches('-').to_string();
-                let mut no_match = strs(&["echo ok"]);
-                if narrowed {
-                    no_match.push(format!("{program} --help"));
-                }
-                let mut matching = vec![code.clone(), format!("cd sub && {code}")];
-                matching.extend(alias_fixture);
-                let mut split_flags = String::new();
-                if let Some(letters) = &cluster {
-                    // The same cluster reversed, split, and with one more
-                    // letter; without its last letter it is another command.
-                    let with = |word: String| {
-                        words.iter().map(|w| if w.starts_with('-') { word.as_str() } else { w }).collect::<Vec<_>>().join(" ")
-                    };
-                    let all: String = letters.iter().collect();
-                    let extra = ['x', 'q', 'z'].into_iter().find(|c| !letters.contains(c)).unwrap_or('x');
-                    split_flags = letters.iter().map(|c| format!("-{c}")).collect::<Vec<_>>().join(" ");
-                    matching.push(with(format!("-{}", all.chars().rev().collect::<String>())));
-                    matching.push(with(split_flags.clone()));
-                    matching.push(with(format!("-{all}{extra}")));
-                    no_match.push(with(format!("-{}", &all[..all.len() - 1])));
-                }
-                no_match.extend(inline_alt.clone());
-                let fix = if let Some(alt) = &inline_alt {
-                    format!("Use `{alt}` instead.")
-                } else if cluster.is_some() {
-                    format!(
-                        "Re-run without {} (the same as {split_flags}, in any order or spelling) or use a non-destructive alternative (see {}).",
-                        words.iter().find(|w| w.starts_with('-')).copied().unwrap_or_default(),
-                        self.sentences[i].source
-                    )
-                } else if !matcher.flags.is_empty() {
-                    format!(
-                        "Re-run without {} or use a non-destructive alternative (see {}).",
-                        matcher.flags.join("/"),
-                        self.sentences[i].source
-                    )
-                } else {
-                    format!(
-                        "Skip running {code}; follow the approved workflow in {} or ask the user to run it.",
-                        self.sentences[i].source
-                    )
-                };
-                self.push(
-                    "prose",
-                    &id,
-                    Kind::Action,
-                    i,
-                    Scope::default(),
-                    format!("This repo's guidance says not to run `{code}`."),
-                    Some(fix),
-                    RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
-                    Fixtures::Action { matching, no_match },
-                );
-                // "Never run `vitest` in watch mode; use `vitest run`": a rule
-                // on `vitest` blocks the alternative the sentence gives.
-                if let Some(alt) = &inline_alt {
-                    let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
-                    let blocks_alt = rule.is_some_and(|rule| {
-                        let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
-                        !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
-                    });
-                    if blocks_alt {
-                        if let Some(p) = self.out.pop() {
-                            self.ids.remove(&p.rule.id);
+                    // A cluster of switches (`git clean -fd`) is every letter in
+                    // it, combined or split and in any order: the first letter is
+                    // the rule's flag, the pattern requires the others. A rule on
+                    // the literal word would pass `-df`, `-f -d` and `-fdx`.
+                    let sub = (positional.len() == 1).then(|| positional[0]);
+                    let cluster = flags.first().and_then(|f| short_cluster(&program, f));
+                    let mut others = String::new();
+                    if let Some(letters) = &cluster {
+                        if letters.len() > 3 {
+                            last_defer = Some("quotes a cluster of more than three short flags");
+                            continue;
                         }
-                        last_defer = Some("a rule on the command would also block the alternative the sentence gives");
-                        continue;
+                        let long = |c: char| long_alias(&program, sub, c);
+                        flags = std::iter::once(format!("-{}", letters[0])).chain(long(letters[0]).map(str::to_string)).collect();
+                        others = letters_passed(&letters[1..].iter().map(|&c| (c, long(c))).collect::<Vec<_>>());
                     }
-                }
-                if narrower {
-                    if let Some(last) = self.out.last_mut() {
-                        last.hedged = true;
-                        last.rule.max_level = Some(Level::Warn);
+                    let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
+                    match positional.len() {
+                        0 | 1 => {
+                            matcher.subcommand = sub.map(|s| vec![s.to_string()]).unwrap_or_default();
+                            matcher.pattern = (!others.is_empty()).then(|| others.clone());
+                        }
+                        _ => {
+                            let mut parts = vec![regex::escape(&program)];
+                            parts.extend(positional.iter().map(|w| regex::escape(w)));
+                            // The last word ends at a space or the end of the line:
+                            // `npm run build` is not `npm run build:web`, and `git
+                            // add .` must still match its own `.`.
+                            let words = parts.join(r"\s+(?:\S+\s+)*?");
+                            matcher.pattern = Some(if others.is_empty() {
+                                format!(r"\b{words}(?:\s|$)")
+                            } else {
+                                format!(r"\b{words}(?:\s\S+)*?{others}")
+                            });
+                        }
                     }
+                    let narrowed = words.len() > 1;
+                    let slug: String = words
+                        .iter()
+                        .map(|w| {
+                            w.trim_start_matches('-')
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                                .collect::<String>()
+                        })
+                        .filter(|w| !w.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    let mut id = format!("no-{slug}");
+                    id.truncate(40);
+                    let id = id.trim_end_matches('-').to_string();
+                    let mut no_match = strs(&["echo ok"]);
+                    if narrowed {
+                        no_match.push(format!("{program} --help"));
+                    }
+                    let mut matching = vec![code.clone(), format!("cd sub && {code}")];
+                    matching.extend(alias_fixture);
+                    let mut split_flags = String::new();
+                    if let Some(letters) = &cluster {
+                        // The same cluster reversed, split, and with one more
+                        // letter; without its last letter it is another command.
+                        let with = |word: String| {
+                            words.iter().map(|w| if w.starts_with('-') { word.as_str() } else { w }).collect::<Vec<_>>().join(" ")
+                        };
+                        let all: String = letters.iter().collect();
+                        let extra = ['x', 'q', 'z'].into_iter().find(|c| !letters.contains(c)).unwrap_or('x');
+                        split_flags = letters.iter().map(|c| format!("-{c}")).collect::<Vec<_>>().join(" ");
+                        matching.push(with(format!("-{}", all.chars().rev().collect::<String>())));
+                        matching.push(with(split_flags.clone()));
+                        matching.push(with(format!("-{all}{extra}")));
+                        no_match.push(with(format!("-{}", &all[..all.len() - 1])));
+                    }
+                    no_match.extend(inline_alt.clone());
+                    let fix = if let Some(alt) = &inline_alt {
+                        format!("Use `{alt}` instead.")
+                    } else if cluster.is_some() {
+                        format!(
+                            "Re-run without {} (the same as {split_flags}, in any order or spelling) or use a non-destructive alternative (see {}).",
+                            words.iter().find(|w| w.starts_with('-')).copied().unwrap_or_default(),
+                            self.sentences[i].source
+                        )
+                    } else if !matcher.flags.is_empty() {
+                        format!(
+                            "Re-run without {} or use a non-destructive alternative (see {}).",
+                            matcher.flags.join("/"),
+                            self.sentences[i].source
+                        )
+                    } else {
+                        format!(
+                            "Skip running {code}; follow the approved workflow in {} or ask the user to run it.",
+                            self.sentences[i].source
+                        )
+                    };
+                    self.push(
+                        "prose",
+                        &id,
+                        Kind::Action,
+                        i,
+                        Scope::default(),
+                        format!("This repo's guidance says not to run `{code}`."),
+                        Some(fix),
+                        RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
+                        Fixtures::Action { matching, no_match },
+                    );
+                    // "Never run `vitest` in watch mode; use `vitest run`": a rule
+                    // on `vitest` blocks the alternative the sentence gives.
+                    if let Some(alt) = &inline_alt {
+                        let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
+                        let blocks_alt = rule.is_some_and(|rule| {
+                            let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
+                            !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
+                        });
+                        if blocks_alt {
+                            if let Some(p) = self.out.pop() {
+                                self.ids.remove(&p.rule.id);
+                            }
+                            last_defer = Some("a rule on the command would also block the alternative the sentence gives");
+                            continue;
+                        }
+                    }
+                    if narrower {
+                        if let Some(last) = self.out.last_mut() {
+                            last.hedged = true;
+                            last.rule.max_level = Some(Level::Warn);
+                        }
+                    }
+                    any_proposed = true;
                 }
-                any_proposed = true;
             }
             if any_proposed {
                 self.cover(&[i]);

@@ -2232,4 +2232,24 @@ mod tests {
             assert_eq!(rule.max_level, None, "{text}");
         }
     }
+
+    /// "Never run `a` and never run `b`" bans both commands, and a
+    /// TypeScript expression (`as any`) is not a program to ban.
+    #[test]
+    fn every_prohibition_in_a_sentence_is_read_and_code_is_not_a_command() {
+        let tc = Toolchain { package_manager: None, lockfile: None, ..pnpm() };
+        let ids = |text: &str| -> Vec<String> {
+            propose(&[sentence(1, text)], &tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
+        };
+        assert_eq!(ids("Never run `npm publish` and never run `make deploy`."), ["no-npm-publish", "no-make-deploy"]);
+        assert_eq!(ids("Never run `make a` or `make b`; never run `make c`."), ["no-make-a", "no-make-b", "no-make-c"]);
+        // Each ban's alternative is its own: `make deploy` is not the fix for
+        // `npm publish`.
+        let p = propose(&[sentence(1, "Never run `npm publish` and never run `make deploy`.")], &tc);
+        assert!(!p.proposals[0].rule.fix.as_deref().unwrap_or_default().contains("make deploy"), "{:?}", p.proposals[0].rule.fix);
+        for text in ["Don't use `as any`.", "Never use `typeof window`.", "Never use `new Date()`."] {
+            let p = propose(&[sentence(1, text)], &tc);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.kind == Kind::Action), "{text}: {:?}", p.proposals);
+        }
+    }
 }
