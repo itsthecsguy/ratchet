@@ -229,13 +229,17 @@ fn update_check_install_up_to_date_and_force() {
     assert!(m.no_temp_files_in_install_dir());
 
     // 3. When latest equals current pkg version, `ratchet update` is a no-op unless `--force`.
+    // `/releases/latest` never names a prerelease, so a prerelease build
+    // (`0.4.0-rc.1`) is asked for by name.
     let current_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     m.publish_release(&current_tag, "#!/bin/sh\necho 'ratchet current'\n", false);
     if cfg!(windows) {
         // Place a sentinel so we can prove no-op leaves target untouched and `--force` replaces it.
         fs::write(&m.target_bin, b"sentinel-installed-v9.9.9").unwrap();
     }
-    let (code, stdout, stderr) = m.run(&["update", "--json"]);
+    let by_name: &[&str] = if current_tag.contains('-') { &["--version", &current_tag] } else { &[] };
+    let with = |args: &[&'static str]| -> Vec<&str> { args.iter().copied().chain(by_name.iter().copied()).collect() };
+    let (code, stdout, stderr) = m.run(&with(&["update", "--json"]));
     assert_eq!(code, 0, "stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["version"], 1);
@@ -250,7 +254,7 @@ fn update_check_install_up_to_date_and_force() {
         assert!(m.installed_text().contains("9.9.9"), "no-op must keep existing binary");
     }
 
-    let (code, stdout, stderr) = m.run(&["update", "--force", "--json"]);
+    let (code, stdout, stderr) = m.run(&with(&["update", "--force", "--json"]));
     assert_eq!(code, 0, "stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["version"], 1);
