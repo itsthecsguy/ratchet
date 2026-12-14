@@ -927,6 +927,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Unix only: a 200-level path is past Windows' MAX_PATH.
+    #[cfg(unix)]
     #[test]
     fn a_look_deep_in_the_tree_costs_more_than_one_near_the_root() {
         let dir = crate::testutil::temp_dir("paths-deep");
