@@ -4991,8 +4991,18 @@ fn cmd_script(args: &[Word]) -> Unwrap {
     Unwrap::None
 }
 
+/// The name of a PowerShell switch: after its `-` or `/`, and after a
+/// second `-` (pwsh reads `--Command` as `-Command`). `None` for a word
+/// that is not a switch.
+fn ps_switch(flag: &str) -> Option<&str> {
+    match flag.strip_prefix('-') {
+        Some(rest) => Some(rest.strip_prefix('-').unwrap_or(rest)),
+        None => flag.strip_prefix('/'),
+    }
+}
+
 fn is_ps_command_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     rest.eq_ignore_ascii_case("c")
@@ -5001,7 +5011,7 @@ fn is_ps_command_flag(flag: &str) -> bool {
 }
 
 fn is_ps_value_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     let lower = rest.to_ascii_lowercase();
@@ -5029,7 +5039,7 @@ fn is_ps_value_flag(flag: &str) -> bool {
 /// `-EncodedCommand` (`-e`, `-ec`, `-enc`, ...) and `-EncodedArguments`
 /// (`-ea`): a base64 script or arguments.
 fn is_ps_encoded_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     let lower = rest.to_ascii_lowercase();
@@ -5078,8 +5088,8 @@ fn powershell_script(args: &[Word]) -> Unwrap {
                 Unwrap::Script { script: rest.join(" "), pipefail: false }
             };
         }
-        if t.starts_with('-') || t.starts_with('/') {
-            let lower = t[1..].to_ascii_lowercase();
+        if let Some(switch) = ps_switch(t) {
+            let lower = switch.to_ascii_lowercase();
             if matches!(lower.as_str(), "file" | "f") {
                 return Unwrap::None;
             }

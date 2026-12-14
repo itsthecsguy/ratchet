@@ -101,3 +101,17 @@ fn env_and_sudo_take_a_long_option_by_a_unique_start() {
     assert_eq!(full_long_option("env", "--ch=a=b"), "--chdir=a=b");
     assert_eq!(full_long_option("nice", "--adj"), "--adj");
 }
+
+#[test]
+fn powershell_reads_a_switch_written_with_two_dashes() {
+    let syntax = |s: &str| lex(s).opaque.contains(&Opaque::Syntax);
+    for line in ["pwsh --EncodedCommand bgBwAG0AIABpAA==", "pwsh --enc bgBwAG0AIABpAA==", "powershell --e x", "pwsh --ec:x"] {
+        assert!(syntax(line), "{line}");
+    }
+    assert!(programs("pwsh --command 'npm i'").contains(&"npm".to_owned()));
+    assert!(programs("pwsh --c 'npm i'").contains(&"npm".to_owned()));
+    assert!(programs("pwsh --NoProfile --ExecutionPolicy Bypass --Command 'npm i'").contains(&"npm".to_owned()));
+    // `--` alone still ends the options, and `--File` runs a file.
+    assert!(!lex("pwsh -- x").is_opaque());
+    assert_eq!(programs("pwsh --File 'npm i'"), ["pwsh"]);
+}
