@@ -159,8 +159,9 @@ fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
         assert!(writes(line, "echo", ".env"), "{line}");
         assert!(!dynamic(line), "{line}");
     }
-    // ... and carry it to the commands after it.
-    assert!(parse("declare -x HUSKY=0; git commit")[1].env.contains(&("HUSKY".to_owned(), "0".to_owned())));
+    // The environment of the commands after it is as 0.4.0-rc.1 read it.
+    assert!(parse("declare -x HUSKY=0; git commit")[1].env.is_empty());
+    assert!(writes("F=migrations/x; declare F=src/y; rm \"$F\"", "rm", "migrations/x"));
     // A value the line does not spell out: judged as typed, and opaque.
     for line in [
         "printf -v F %s .env; echo x > \"$F\"",
@@ -182,6 +183,19 @@ fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
     ] {
         assert!(dynamic(line), "{line}: {:?}", lex(line));
     }
+    // What it held before is still judged, as 0.4.0-rc.1 judged it.
+    for line in [
+        "F=.env; read F; echo x > \"$F\"",
+        "F=.env; read -t 0 F; echo x > \"$F\"",
+        "F=.env; printf -v F %s x; echo x > \"$F\"",
+        "F=.env; declare -n F=G; echo x > \"$F\"",
+        "F=.env; mapfile F < x; echo x > \"$F\"",
+        "export F=.env; read F; echo x > \"$F\"",
+        "for F in .env; do read F; echo x > \"$F\"; done",
+    ] {
+        assert!(writes(line, "echo", ".env") && dynamic(line), "{line}: {:?}", lex(line));
+    }
+    assert!(reads("F=.env; read F; cat \"$F\"", "cat").contains(&".env".to_owned()));
     // Until it is assigned again.
     assert!(!dynamic("read F; F=.env; echo x > \"$F\""));
     assert!(writes("read F; F=.env; echo x > \"$F\"", "echo", ".env"));
@@ -277,4 +291,28 @@ fn apply_patch_reads_a_fixed_patch_piped_into_it() {
     // Text piped past another command is not the patch.
     let line = format!("printf '%s' '{PATCH}' | tee x | apply_patch");
     assert!(!writes(&line, "apply_patch", "db/migrations/001.sql") && dynamic(&line));
+}
+
+/// What the assignments and the like bind is judged apart from what
+/// 0.4.0-rc.1 bound, with a budget and a limit of its own: a path it found
+/// is still found, however many of them the line has.
+#[test]
+fn a_path_read_as_before_is_found_whatever_the_assignments_bind() {
+    let words: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();
+    let words = words.join(" ");
+    // Sixty values put in each of thirty assignments, and each used.
+    let sets: Vec<String> = (0..30).map(|i| format!("X{i}=$f")).collect();
+    let uses: Vec<String> = (0..30).map(|i| format!("\"$X{i}\"")).collect();
+    let line = format!("for f in {words}; do {}; cat {}; done; D=migrations; rm \"$D/x\"", sets.join("; "), uses.join(" "));
+    assert!(writes(&line, "rm", "migrations/x"), "{:?}", lex(&line).opaque);
+    // Sixty-five names `declare` sets, then a loop.
+    let names: Vec<String> = (0..65).map(|i| format!("X{i}=$D")).collect();
+    let line = format!("D=a; declare {}; for f in .env; do echo x > \"$f\"; done", names.join(" "));
+    assert!(writes(&line, "echo", ".env"), "{:?}", lex(&line).opaque);
+    // `+=` many times over a long loop stops at `MAX_LOOP_WORDS` values.
+    let adds = vec!["G+=$f"; 200].join("; ");
+    let line = format!("for f in {words}; do {adds}; rm \"migrations/$G\"; done");
+    let l = lex(&line);
+    let rm = l.commands.iter().find(|c| c.program == "rm").unwrap();
+    assert!(rm.write_targets.iter().any(|t| t.starts_with("migrations/")) && l.opaque.contains(&Opaque::DynamicTarget));
 }

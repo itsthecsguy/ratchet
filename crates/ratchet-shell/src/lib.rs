@@ -1172,11 +1172,15 @@ struct Carry {
     left: usize,
     /// What is left of `SUBSTITUTION_BUDGET`.
     substitutions: usize,
+    /// What is left of `SUBSTITUTION_BUDGET` for the values the
+    /// assignments and the like bind (`LoopVars::set`): spent apart, so
+    /// that the paths 0.4.0-rc.1 found within its budget are still found.
+    set_substitutions: usize,
 }
 
 impl Carry {
     fn new() -> Self {
-        Carry { left: CARRY_BUDGET, substitutions: SUBSTITUTION_BUDGET }
+        Carry { left: CARRY_BUDGET, substitutions: SUBSTITUTION_BUDGET, set_substitutions: SUBSTITUTION_BUDGET }
     }
 
     /// A copy of `env` to put on a command or hand to a nested script.
@@ -1248,17 +1252,28 @@ struct Bound {
     unknown: bool,
 }
 
-/// The loop variables of a scope: the latest binding of each name.
-type LoopVars = Vec<(String, Rc<Bound>)>;
+/// The variables a scope binds: the latest binding of each name.
+type Bindings = Vec<(String, Rc<Bound>)>;
 
-/// Binds `name` to `bound` in the scope and in the scopes it shares a
-/// shell with (up to a subshell), as an assignment is.
-fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
+/// The loop variables of a scope, as 0.4.0-rc.1 bound them, and apart
+/// from them what the assignments, `declare`, `read` and their kind bind
+/// since. Kept apart so that a path is still judged as 0.4.0-rc.1 judged
+/// it, within the budget it had, and as these say as well.
+#[derive(Clone, Debug, Default)]
+struct LoopVars {
+    loops: Bindings,
+    set: Bindings,
+}
+
+/// Binds `name` to `bound` in `pick` of the scope and of the scopes it
+/// shares a shell with (up to a subshell), as an assignment is.
+fn bind_in(ctxs: &mut [Ctx], pick: fn(&mut LoopVars) -> &mut Bindings, name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
     for ctx in ctxs.iter_mut().rev() {
-        if let Some(slot) = ctx.loop_vars.iter_mut().find(|(k, _)| k == name) {
+        let list = pick(&mut ctx.loop_vars);
+        if let Some(slot) = list.iter_mut().find(|(k, _)| k == name) {
             slot.1 = Rc::clone(bound);
-        } else if ctx.loop_vars.len() < MAX_SHELL_ENV {
-            ctx.loop_vars.push((name.to_owned(), Rc::clone(bound)));
+        } else if list.len() < MAX_SHELL_ENV {
+            list.push((name.to_owned(), Rc::clone(bound)));
         } else {
             opaque.insert(Opaque::CarryLimit);
         }
@@ -1268,32 +1283,65 @@ fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut B
     }
 }
 
-/// An assignment (or `unset`) of `name` ends the loop's binding of it.
-fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
+/// Ends the binding of `name` in `pick`, as `bind_in` made it.
+fn unbind_in(ctxs: &mut [Ctx], pick: fn(&mut LoopVars) -> &mut Bindings, name: &str) {
     for ctx in ctxs.iter_mut().rev() {
-        ctx.loop_vars.retain(|(k, _)| k != name);
+        pick(&mut ctx.loop_vars).retain(|(k, _)| k != name);
         if ctx.kind == Group::Paren {
             break;
         }
     }
 }
 
+fn loops_of(v: &mut LoopVars) -> &mut Bindings {
+    &mut v.loops
+}
+
+fn set_of(v: &mut LoopVars) -> &mut Bindings {
+    &mut v.set
+}
+
+/// A loop binds `name` to `bound`: what an assignment set it to before is
+/// over.
+fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
+    bind_in(ctxs, loops_of, name, bound, opaque);
+    unbind_in(ctxs, set_of, name);
+}
+
+/// An assignment (or `unset`) of `name` ends the loop's binding of it.
+fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
+    unbind_in(ctxs, loops_of, name);
+}
+
 /// The variables a path may name: the loop variables of the scope, then
 /// its assignments.
 struct Vars<'a> {
+    /// What the assignments and the like bind (`LoopVars::set`), looked at
+    /// first; empty to read the line as 0.4.0-rc.1 read it.
+    set: &'a [(String, Rc<Bound>)],
     loops: &'a [(String, Rc<Bound>)],
     env: &'a [(String, String)],
 }
 
 impl<'a> Vars<'a> {
+    /// The variables of `ctx` as 0.4.0-rc.1 read them.
+    fn rc(ctx: &'a Ctx) -> Self {
+        Vars { set: &[], loops: &ctx.loop_vars.loops, env: &ctx.shell_env }
+    }
+
+    /// The variables of `ctx` with what the assignments and the like bind.
+    fn all(ctx: &'a Ctx) -> Self {
+        Vars { set: &ctx.loop_vars.set, loops: &ctx.loop_vars.loops, env: &ctx.shell_env }
+    }
+
     fn is_empty(&self) -> bool {
-        self.loops.is_empty() && self.env.is_empty()
+        self.set.is_empty() && self.loops.is_empty() && self.env.is_empty()
     }
 
     /// The values `name` may hold and whether there may be others, or
     /// `None` when the line does not bind it.
     fn get(&self, name: &str) -> Option<(Vec<&'a str>, bool)> {
-        if let Some((_, bound)) = self.loops.iter().find(|(k, _)| k == name) {
+        if let Some((_, bound)) = self.set.iter().chain(self.loops).find(|(k, _)| k == name) {
             return Some((bound.values.iter().map(String::as_str).collect(), bound.unknown));
         }
         let (_, value) = self.env.iter().find(|(k, _)| k == name)?;
@@ -1488,11 +1536,11 @@ fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTree
     found
 }
 
-/// Adds to `list` the paths its entries from `from` on name through the
+/// Adds to `list` the paths its entries `from..to` name through the
 /// variables the line binds, unless `ignored`.
 fn add_bound_paths(
     list: &mut Vec<String>,
-    from: usize,
+    (from, to): (usize, usize),
     vars: &Vars<'_>,
     left: &mut usize,
     opaque: &mut BTreeSet<Opaque>,
@@ -1501,7 +1549,7 @@ fn add_bound_paths(
     if vars.is_empty() {
         return;
     }
-    for i in from..list.len() {
+    for i in from..to.min(list.len()) {
         if !list[i].contains('$') {
             continue;
         }
@@ -1887,7 +1935,7 @@ impl Ctx {
             after_or: false,
             or_mark: None,
             dirs: None,
-            loop_vars: Vec::new(),
+            loop_vars: LoopVars::default(),
             piped_text: None,
             piped_patch: None,
         }
@@ -2414,8 +2462,13 @@ impl Frame {
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
         let found = match self.ctxs.last() {
             Some(ctx) if path.contains('$') => {
-                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
-                bound_paths(&path, &vars, &mut carry.substitutions, opaque)
+                let mut found = bound_paths(&path, &Vars::rc(ctx), &mut carry.substitutions, opaque);
+                if !ctx.loop_vars.set.is_empty() {
+                    for p in bound_paths(&path, &Vars::all(ctx), &mut carry.set_substitutions, opaque) {
+                        push_path(&mut found, p);
+                    }
+                }
+                found
             }
             _ => Vec::new(),
         };
@@ -2425,20 +2478,31 @@ impl Frame {
         all
     }
 
-    /// `name=value` (or `name+=value`) in this shell, up to a subshell: it
-    /// is carried to the commands after it, and a path a later command
-    /// names through `name` is judged as `assigned_values` says.
-    fn assign(&mut self, name: &str, value: &str, appends: bool, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
+    /// `name=value` (or `name+=value`) in this shell, up to a subshell. A
+    /// bare assignment or `export` (`carried`) is carried to the commands
+    /// after it and ends a loop's binding of `name`, as in 0.4.0-rc.1,
+    /// which read `declare` and its kind not at all. For all of them, a
+    /// path a later command names through `name` is also judged as
+    /// `assigned_values` says.
+    fn assign(&mut self, name: &str, value: &str, appends: bool, carried: bool, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         let bound = self.assigned_values(name, value, appends, carry);
-        for ctx in self.ctxs.iter_mut().rev() {
-            set_env(&mut ctx.shell_env, name.to_owned(), value.to_owned(), opaque);
-            if ctx.kind == Group::Paren {
-                break;
+        if carried {
+            for ctx in self.ctxs.iter_mut().rev() {
+                set_env(&mut ctx.shell_env, name.to_owned(), value.to_owned(), opaque);
+                if ctx.kind == Group::Paren {
+                    break;
+                }
             }
+            unbind_loop_var(&mut self.ctxs, name);
         }
         match bound {
-            Some(bound) => bind_loop_var(&mut self.ctxs, name, &Rc::new(bound), opaque),
-            None => unbind_loop_var(&mut self.ctxs, name),
+            Some(bound) => bind_in(&mut self.ctxs, set_of, name, &Rc::new(bound), opaque),
+            // Not carried, the value is not in the environment: bound here.
+            None if !carried => {
+                let bound = Bound { values: vec![value.to_owned()], unknown: false };
+                bind_in(&mut self.ctxs, set_of, name, &Rc::new(bound), opaque);
+            }
+            None => unbind_in(&mut self.ctxs, set_of, name),
         }
     }
 
@@ -2452,41 +2516,51 @@ impl Frame {
     /// path opaque, when the value holds a command's output or a variable
     /// that does, when `+=` adds to a value the line does not set, or past
     /// `MAX_LOOP_WORDS` values. `None` when the value as typed is all
-    /// there is. O(length of the value) and the values it takes, within
-    /// `SUBSTITUTION_BUDGET`.
+    /// there is. O(length of the value) and the values it takes, at most
+    /// `MAX_LOOP_WORDS`, within the line's `Carry::set_substitutions`.
     fn assigned_values(&self, name: &str, value: &str, appends: bool, carry: &mut Carry) -> Option<Bound> {
         let ctx = self.ctxs.last()?;
-        let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+        let vars = Vars::all(ctx);
         // What could not be followed in the value counts where `name` is
         // used, not here.
         let mut missed = BTreeSet::new();
         let now = if value.contains('$') && !vars.is_empty() {
-            bound_paths(value, &vars, &mut carry.substitutions, &mut missed)
+            bound_paths(value, &vars, &mut carry.set_substitutions, &mut missed)
         } else {
             Vec::new()
         };
         if !appends && now.is_empty() && missed.is_empty() {
             return None;
         }
+        // The value as typed comes first, so that no cap drops it.
         let mut bound = Bound {
-            values: Vec::new(),
+            values: vec![value.to_owned()],
             unknown: !missed.is_empty() || value.contains("$(") || value.contains('`'),
         };
         let made = if now.is_empty() { vec![value.to_owned()] } else { now };
-        let add = |bound: &mut Bound, v: String| {
-            if bound.values.len() >= MAX_LOOP_WORDS {
+        // Each value made costs one of the line's substitutions: past them,
+        // or past `MAX_LOOP_WORDS` values, the rest are not made and the
+        // binding is unknown. `false` then, to stop.
+        let mut add = |bound: &mut Bound, v: String| {
+            if bound.values.len() >= MAX_LOOP_WORDS || carry.set_substitutions == 0 {
                 bound.unknown = true;
-            } else if !bound.values.contains(&v) {
+                return false;
+            }
+            carry.set_substitutions -= 1;
+            if !bound.values.contains(&v) {
                 bound.values.push(v);
             }
+            true
         };
         if appends {
             match vars.get(name) {
                 Some((before, before_unknown)) => {
                     bound.unknown |= before_unknown;
-                    for b in &before {
+                    'made: for b in &before {
                         for m in &made {
-                            add(&mut bound, format!("{b}{m}"));
+                            if !add(&mut bound, format!("{b}{m}")) {
+                                break 'made;
+                            }
                         }
                     }
                 }
@@ -2495,10 +2569,11 @@ impl Frame {
             }
         } else {
             for m in made {
-                add(&mut bound, m);
+                if !add(&mut bound, m) {
+                    break;
+                }
             }
         }
-        add(&mut bound, value.to_owned());
         Some(bound)
     }
 
@@ -2661,7 +2736,7 @@ impl Frame {
         // cannot bypass env/pattern rules.
         if words.is_empty() && !cur.env.is_empty() {
             for (n, (k, v)) in cur.env.iter().enumerate() {
-                self.assign(k, v, cur.env_appends.get(n).copied().unwrap_or(false), carry, opaque);
+                self.assign(k, v, cur.env_appends.get(n).copied().unwrap_or(false), true, carry, opaque);
             }
         }
         if words.is_empty() && (!cur.write_targets.is_empty() || !cur.input_files.is_empty()) {
@@ -2688,6 +2763,8 @@ impl Frame {
         let mut emitted = 0;
         // (name, value, `+=`) set by `export`, `declare` and their kind.
         let mut exported: Vec<(String, String, bool)> = Vec::new();
+        // They come from `export`, which is carried to the commands after.
+        let mut exports = false;
         let mut unset_names: Vec<String> = Vec::new();
         // Names set to what the line does not spell out (`read F`).
         let mut unknown_names: Vec<String> = Vec::new();
@@ -2709,6 +2786,7 @@ impl Frame {
                 opaque.insert(Opaque::DynamicProgram);
             }
             if emitted == 1 && matches!(program.as_str(), "export" | "declare" | "typeset" | "local" | "readonly") {
+                exports = program == "export";
                 declared(&program, &words[a + 1..b], &mut exported, &mut unknown_names);
             } else if emitted == 1 && matches!(program.as_str(), "read" | "mapfile" | "readarray" | "printf") {
                 read_into(&program, &words[a + 1..b], &mut unknown_names);
@@ -2734,14 +2812,22 @@ impl Frame {
             let redirected = write_targets.len();
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
+            // As 0.4.0-rc.1 read them, then with what the assignments and
+            // the like bind, each within a budget of its own.
             if let Some(ctx) = self.ctxs.last() {
-                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
-                let trees = write_trees.len();
-                add_bound_paths(&mut write_trees, 0, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+                let ignored = is_ignored_write_target;
+                let (trees, targets) = (write_trees.len(), write_targets.len());
+                add_bound_paths(&mut write_trees, (0, trees), &Vars::rc(ctx), &mut carry.substitutions, opaque, ignored);
+                if !ctx.loop_vars.set.is_empty() {
+                    add_bound_paths(&mut write_trees, (0, trees), &Vars::all(ctx), &mut carry.set_substitutions, opaque, ignored);
+                }
                 for tree in &write_trees[trees..] {
                     push_write_target(&mut write_targets, tree.clone());
                 }
-                add_bound_paths(&mut write_targets, redirected, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+                add_bound_paths(&mut write_targets, (redirected, targets), &Vars::rc(ctx), &mut carry.substitutions, opaque, ignored);
+                if !ctx.loop_vars.set.is_empty() {
+                    add_bound_paths(&mut write_targets, (redirected, targets), &Vars::all(ctx), &mut carry.set_substitutions, opaque, ignored);
+                }
             }
             if is_apply_patch(&program) {
                 // Codex's patch tool, run from the shell: the patch is its
@@ -2786,8 +2872,7 @@ impl Frame {
             // `cat "$f"` in `for f in a b`: the files `$f` names too (the
             // `< "$f"` redirects have theirs already).
             if let Some(ctx) = self.ctxs.last() {
-                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
-                cmd.bound_reads = bound_reads(&cmd, &vars, &mut carry.substitutions, opaque);
+                cmd.bound_reads = bound_reads(&cmd, &Vars::all(ctx), &mut carry.set_substitutions, opaque);
             }
             cmd.input_files = input_files;
             out.push(cmd);
@@ -2903,14 +2988,28 @@ impl Frame {
                 }
             }
         }
-        for (k, v, appends) in &exported {
-            self.assign(k, v, *appends, carry, opaque);
-        }
-        if !unknown_names.is_empty() {
-            let unknown = Rc::new(Bound { values: Vec::new(), unknown: true });
-            for k in &unknown_names {
-                bind_loop_var(&mut self.ctxs, k, &unknown, opaque);
+        // A name set to what the line does not spell out may also still
+        // hold what it held, as 0.4.0-rc.1 read it (`F=.env; read F`):
+        // those values are kept, and the binding is unknown. O(the names
+        // and their values, up to MAX_LOOP_WORDS each).
+        let unknown_bound: Vec<(String, Rc<Bound>)> = match self.ctxs.last() {
+            Some(ctx) if !unknown_names.is_empty() => {
+                let vars = Vars::all(ctx);
+                unknown_names
+                    .iter()
+                    .map(|k| {
+                        let values = vars.get(k).map(|(v, _)| v.into_iter().map(str::to_owned).collect()).unwrap_or_default();
+                        (k.clone(), Rc::new(Bound { values, unknown: true }))
+                    })
+                    .collect()
             }
+            _ => Vec::new(),
+        };
+        for (k, v, appends) in &exported {
+            self.assign(k, v, *appends, exports, carry, opaque);
+        }
+        for (k, bound) in &unknown_bound {
+            bind_in(&mut self.ctxs, set_of, k, bound, opaque);
         }
         if !unset_names.is_empty() {
             for ctx in self.ctxs.iter_mut().rev() {
@@ -2921,6 +3020,7 @@ impl Frame {
             }
             for k in &unset_names {
                 unbind_loop_var(&mut self.ctxs, k);
+                unbind_in(&mut self.ctxs, set_of, k);
             }
         }
         if let Some((dirs, unknown)) = place {
@@ -3118,7 +3218,7 @@ fn is_ignored_write_target(target: &str) -> bool {
 /// variable whose values the line does not spell out makes the line
 /// opaque. Nothing is done for a line that binds no variable, or a command
 /// with no `$` in its arguments; otherwise O(arguments) and the paths put
-/// in, within `SUBSTITUTION_BUDGET`.
+/// in, within the line's `Carry::set_substitutions`.
 fn bound_reads(cmd: &SimpleCommand, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
     let mut found = Vec::new();
     if vars.is_empty() || !cmd.args.iter().any(|a| a.contains('$')) {
