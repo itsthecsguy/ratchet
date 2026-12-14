@@ -153,6 +153,14 @@ fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String
     })
 }
 
+/// Does a Japanese sentence end by stating a rule the project adopted
+/// (「マイグレーションは追記のみとした」「〜としました」)? The past tense of
+/// 「とする」 is a decision that still holds, not a past state.
+fn ja_adopted_rule(text: &str) -> bool {
+    let end = text.trim_end_matches(['。', '．', '.', '！', '!', ' ', '\u{3000}', '*', '_']);
+    end.ends_with("とした") || end.ends_with("としました")
+}
+
 /// Words that widen a 「では」 scope to more than the branch it names:
 /// 「main ではもちろん、どのブランチでも」「全ブランチで」「他のブランチでも」
 /// 「main 以外も」「develop も同様」.
@@ -705,9 +713,12 @@ impl<'a> Builder<'a> {
                 let neg_edit = neg_verb_then_target(t, &NEGATIVE, &EDIT_VERB, 4, |w| {
                     w.eq_ignore_ascii_case("migration") || w.eq_ignore_ascii_case("migrations")
                 }) || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT));
-                let append_immut = APPEND_IMMUT.find(t.as_bytes()).is_some_and(|m| {
-                    !ja::is_japanese(t) || (!ja::is_non_instruction(t) && !ja::has_preceding_conditional(&t[..m.start()]))
-                });
+                // Not 「変更不可とは限らない」「変更不可だった」, but 「追記のみとした」
+                // states the rule the project adopted. A clause before it
+                // (「デプロイ時に」「スキーマを変更したら、」) says when the
+                // migrations are written, not when the rule holds.
+                let append_immut = APPEND_IMMUT.is_match(t.as_bytes())
+                    && (!ja::is_japanese(t) || !ja::is_non_instruction(t) || ja_adopted_rule(t));
                 (neg_edit || append_immut) && (has_dirs || DB_CTX.is_match(t.as_bytes()))
             })
             .collect();

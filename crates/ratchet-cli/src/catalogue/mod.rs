@@ -1911,8 +1911,26 @@ mod tests {
             (false, "`.env` を作成するのは禁止。", "Never edit `.env`."),
             (false, "`.env` を作っちゃダメ。", "Never edit `.env`."),
             (false, "`.env` を作成するな。", "Never edit `.env`."),
-            (false, "本番環境の場合は、マイグレーションは追記のみにする。", ""),
-            (false, "適用済みのマイグレーションは変更不可ではない。", ""),
+            // A clause before the rule says when migrations are written, not
+            // when the rule holds: 「時に」 is not a condition here, nor is
+            // 「同時に」 (at once).
+            (false, "本番環境の場合は、マイグレーションは追記のみにする。", "Keep migrations append-only."),
+            (false, "デプロイ時に適用されたマイグレーションは変更不可。", "Keep migrations append-only."),
+            (false, "同時に複数人が作業するため、マイグレーションは追記のみ。", "Keep migrations append-only."),
+            (false, "リリース時にマイグレーションは不変とする。", "Keep migrations append-only."),
+            (
+                false,
+                "スキーマを変更したら、新しいマイグレーションを追加し、既存のマイグレーションは変更不可。",
+                "Keep migrations append-only.",
+            ),
+            (false, "新しいテーブルを作るなら、既存のマイグレーションは編集せず追記のみにする。", "Keep migrations append-only."),
+            (false, "DB を変更するときは、マイグレーションは追記のみ。", "Keep migrations append-only."),
+            // A rule the project adopted, not a past state.
+            (false, "マイグレーションは追記のみ（変更不可）とした。", "Keep migrations append-only."),
+            (false, "マイグレーションは必ず追記のみとした。", "Keep migrations append-only."),
+            // Not a rule: a hedge over its scope, and the past.
+            (false, "適用済みのマイグレーションが変更不可とは限らない。", ""),
+            (false, "マイグレーションは変更不可だった。", ""),
         ];
         let ids = |text: &str, tc: &Toolchain| -> Vec<String> {
             if text.is_empty() {
