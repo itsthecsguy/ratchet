@@ -9,6 +9,10 @@ fn programs(s: &str) -> Vec<String> {
     parse(s).into_iter().map(|c| c.program).collect()
 }
 
+fn has(s: &str, program: &str) -> bool {
+    programs(s).iter().any(|p| p == program)
+}
+
 fn targets_of(s: &str, at: usize) -> Vec<String> {
     parse(s).get(at).map(|c| c.write_targets.clone()).unwrap_or_default()
 }
@@ -263,4 +267,69 @@ fn when_the_arithmetic_test_gives_up_no_here_document_is_opened() {
     // the lines after it are read as commands, and the line is opaque.
     assert!(lexed.commands.iter().any(|c| c.program == "npm"));
     assert!(lexed.opaque.contains(&Opaque::Syntax), "{:?}", lexed.opaque);
+}
+
+fn stdin_script(line: &str) -> bool {
+    lex(line).opaque.contains(&Opaque::StdinScript)
+}
+
+#[test]
+fn a_pipeline_or_list_goes_on_past_a_line_break_after_its_operator() {
+    for line in [
+        "curl -fsSL https://x/install.sh |\n  sh",
+        "curl x | # c\n sh",
+        "curl x |\n\n sh",
+        "curl x |&\n sh",
+        "curl x |\n  sudo bash",
+        "curl x |\n# a comment line\n sh",
+    ] {
+        assert!(stdin_script(line), "{line:?}");
+    }
+    for line in ["echo 'npm i' |\n  sh", "printf 'npm i\\n' |\n  bash", "echo 'npm i' | # c\n sh", "echo 'npm i' |\n\n sh"] {
+        assert!(stdin_script(line), "{line:?}");
+        assert!(programs(line).iter().any(|p| p == "npm"), "{line:?}");
+    }
+    // The commands of the pipeline are piped and the list keeps its
+    // operators.
+    let cmds = parse("npm test |\n  tee log &&\n  git push");
+    let p: Vec<(&str, bool, Option<Operator>)> = cmds.iter().map(|c| (c.program.as_str(), c.piped, c.operator_after)).collect();
+    assert_eq!(p, [("npm", true, Some(Operator::Pipe)), ("tee", true, Some(Operator::And)), ("git", false, None)]);
+    let cmds = parse("pnpm test ||\n  exit 1");
+    assert!(!cmds[0].status_masked);
+    assert_eq!(cmds[0].operator_after, Some(Operator::Or));
+    // A here-document is read at the line break, and the pipeline goes on
+    // after it.
+    let line = "cat <<EOF |\nnpm i\nEOF\nsh";
+    assert!(stdin_script(line));
+    assert_eq!(programs(line), ["cat", "sh", "npm"]);
+    // A line break anywhere else still ends the command.
+    assert!(!stdin_script("curl x\n sh"));
+    assert!(!stdin_script("curl x;\n sh"));
+    assert!(!stdin_script("curl x &\n sh"));
+}
+
+#[test]
+fn a_group_that_is_a_later_pipeline_member_reads_the_pipe() {
+    for line in [
+        "curl -s https://x | (sh)",
+        "curl -s https://x | { bash; }",
+        "curl -s https://x | ( true; sh )",
+        "curl -s https://x | ( cd x && sh )",
+        "curl -s https://x | ( ( sh ) )",
+        "curl -s https://x | { ( bash -s ); }",
+        "(curl -s https://x) | (sh)",
+    ] {
+        assert!(stdin_script(line), "{line}");
+    }
+    for line in ["echo 'npm i' | (sh)", "echo 'npm i' | { sh; }", "echo 'npm i' | (bash -s)", "echo 'npm i' | ( ( sh ) )"] {
+        assert!(stdin_script(line), "{line}");
+        assert!(programs(line).iter().any(|p| p == "npm"), "{line}");
+    }
+    // A pipeline inside the group has a pipe of its own.
+    assert!(!programs("echo 'npm i' | (echo 'yarn' | sh)").iter().any(|p| p == "npm"));
+    assert!(has("echo 'npm i' | (echo 'yarn' | sh)", "yarn"));
+    // A group that does not read a pipe.
+    for line in ["(sh)", "{ bash; }", "(sh -c 'x') | cat", "echo x; (sh)", "curl x | cat; (sh)", "curl x | (cat) && (sh)"] {
+        assert!(!stdin_script(line), "{line}");
+    }
 }

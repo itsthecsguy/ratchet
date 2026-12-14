@@ -1250,7 +1250,12 @@ impl<'a> Tokenizer<'a> {
                     if !self.pending.is_empty() {
                         self.read_heredocs();
                     }
-                    self.toks.push(Tok::Op(Operator::Seq));
+                    // After `|`, `|&`, `&&` or `||` the pipeline or list
+                    // goes on past the line break (and past blank or
+                    // comment lines): bash's `linebreak`.
+                    if !matches!(self.toks.last(), Some(Tok::Op(Operator::Pipe | Operator::And | Operator::Or))) {
+                        self.toks.push(Tok::Op(Operator::Seq));
+                    }
                 }
                 b'\\' => {
                     let in_win_drive = self.w.as_ref().is_some_and(|w| {
@@ -2016,6 +2021,11 @@ struct Ctx {
     /// The text the latest simple command writes into the pipe after it,
     /// when that text is fixed (`echo 'x' | sh`), with its member number.
     piped_text: Option<(u32, String)>,
+    /// The group reads a pipe (`echo 'x' | (sh)`: it is a later member of
+    /// a pipeline, or the first member of one in a group that reads a
+    /// pipe), with the fixed text written into it when that is known. A
+    /// command that starts a pipeline in the group reads that pipe.
+    stdin_pipe: Option<Option<String>>,
 }
 
 /// What a simple command writes to its standard output, for the few forms
@@ -2079,6 +2089,7 @@ impl Ctx {
             dirs: None,
             loop_vars: Vec::new(),
             piped_text: None,
+            stdin_pipe: None,
         }
     }
 
@@ -2377,6 +2388,13 @@ impl Frame {
         let fn_body = kind == Group::Brace && std::mem::take(&mut self.fn_pending);
         let top = self.top();
         top.begin_member(out);
+        // What the group reads on its standard input.
+        let member = top.members;
+        let fed = top.piped_text.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
+        let stdin_pipe = match member {
+            1 => top.stdin_pipe.clone(),
+            _ => Some(fed),
+        };
         // A group after `||` is not a plain `exit N`.
         top.flush_or(out);
         let depth = if kind == Group::Paren { top.depth.saturating_add(1) } else { top.depth };
@@ -2385,6 +2403,7 @@ impl Frame {
         ctx.shell_env = top.shell_env.clone();
         ctx.loop_vars = top.loop_vars.clone();
         ctx.conditional = top.conditional || top.after_or || fn_body;
+        ctx.stdin_pipe = stdin_pipe;
         // The group starts where the shell is, with and-or lists of its own.
         if let Some(dirs) = top.dirs.as_deref_mut() {
             dirs.before_or = None;
@@ -2729,6 +2748,13 @@ impl Frame {
         let depth = ctx.depth;
         let inner_depth = depth.saturating_add(1);
         let later_member = ctx.members > 1;
+        // The first member of a pipeline in a group that reads a pipe
+        // reads it too (`echo 'npm i' | (sh)`).
+        let group_pipe = if member == 1 { ctx.stdin_pipe.clone() } else { None };
+        let reads_pipe = later_member || group_pipe.is_some();
+        if fed.is_none() {
+            fed = group_pipe.flatten();
+        }
         let conditional = ctx.conditional || ctx.after_or || in_compound;
         // `! cd x` and `a || cd x`: what follows does not depend on the
         // `cd` having worked.
@@ -2966,7 +2992,7 @@ impl Frame {
                         });
                         self.extend_last = true;
                     }
-                    None if later_member => {
+                    None if reads_pipe => {
                         opaque.insert(Opaque::StdinScript);
                         // `echo 'npm i' | sh`: the text is read as well,
                         // as commands that may run. The line stays opaque.
