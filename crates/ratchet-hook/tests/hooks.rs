@@ -1401,6 +1401,37 @@ fn an_unevaluated_deny_at_the_deadline_does_not_trip_the_breaker() {
 }
 
 #[test]
+fn a_git_entry_below_the_root_does_not_switch_the_repository_rules_off() {
+    let dir = repo("nested-root", &ENFORCE);
+    // Ratchet runs here: the repository has a state directory.
+    assert!(deny_reason(&bash(&dir, "nested", "npm i")).contains("pnpm-only"));
+    // An empty `.git` file and an empty `.git` directory hold no
+    // repository; `git init` makes one without a plan; a `.git` file that
+    // points nowhere looks like a worktree.
+    std::fs::create_dir_all(dir.join("w1")).unwrap();
+    std::fs::write(dir.join("w1/.git"), "").unwrap();
+    std::fs::create_dir_all(dir.join("w2/.git")).unwrap();
+    std::fs::create_dir_all(dir.join("w3")).unwrap();
+    git(&dir.join("w3"), &["init", "-q", "-b", "main"]);
+    std::fs::create_dir_all(dir.join("w4")).unwrap();
+    std::fs::write(dir.join("w4/.git"), "gitdir: /nowhere/at/all\n").unwrap();
+    for w in ["w1", "w2", "w3", "w4"] {
+        let cwd = dir.join(w);
+        assert!(deny_reason(&bash(&cwd, "nested", "npm install")).contains("pnpm-only"), "{w}");
+        assert!(deny_reason(&bash(&cwd, "nested", "rm ../.env")).contains("no-env-writes"), "{w}");
+        assert!(deny_reason(&edit(&cwd, "nested", "../.env")).contains("no-env-writes"), "{w}");
+        let abs = dir.join(".env");
+        assert!(deny_reason(&edit(&cwd, "nested", abs.to_str().unwrap())).contains("no-env-writes"), "{w}");
+        assert!(bash(&cwd, "nested", "pnpm install").stdout.is_empty(), "{w}");
+    }
+    // A nested repository with a plan of its own is judged by it.
+    let inner = dir.join("w3");
+    write(&inner, ".ratchet/checks.yaml", &checks(&ENFORCE).replace("program: [npm]", "program: [bun]"));
+    assert!(bash(&inner, "nested", "npm install").stdout.is_empty());
+    assert!(deny_reason(&bash(&inner, "nested", "bun install")).contains("pnpm-only"));
+}
+
+#[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
     let state = scratch("speed-state");

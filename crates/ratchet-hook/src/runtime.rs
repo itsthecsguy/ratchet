@@ -337,7 +337,7 @@ fn active_repo(hint_cwd: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::env::current_dir().ok()?,
     };
-    let root = paths::repo_root(&cwd)?;
+    let root = paths::hook_repo_root(&cwd)?;
     let state_dir = paths::state_dir(&root);
     (!state::disabled(&state_dir)).then_some((root, state_dir))
 }
@@ -346,13 +346,24 @@ fn active_repo(hint_cwd: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
 /// `current_dir`); nothing is asked when there is no repo, no Ratchet
 /// config, or Ratchet is disabled. Compiles the plan on a cache miss.
 pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
-    let Some((root, state_dir)) = active_repo(hint_cwd) else { return Strictness::default() };
-    let Ok(loaded) = plan::load_effective_session(&root, &state_dir, None, || {}) else {
-        return Strictness::default();
-    };
-    match loaded.session_plan {
-        plan::SessionPlan::Ready { plan, .. } => Strictness::of(&plan),
-        _ => Strictness::default(),
+    let Some((mut root, mut state_dir)) = active_repo(hint_cwd) else { return Strictness::default() };
+    loop {
+        let Ok(loaded) = plan::load_effective_session(&root, &state_dir, None, || {}) else {
+            return Strictness::default();
+        };
+        match loaded.session_plan {
+            plan::SessionPlan::Ready { plan, .. } => return Strictness::of(&plan),
+            // No plan here: the enclosing repository's, as for the call.
+            plan::SessionPlan::Missing => {
+                let Some(outer) = paths::enclosing_hook_root(&root) else { return Strictness::default() };
+                state_dir = paths::state_dir(&outer);
+                if state::disabled(&state_dir) {
+                    return Strictness::default();
+                }
+                root = outer;
+            }
+            plan::SessionPlan::Invalid(_) => return Strictness::default(),
+        }
     }
 }
 
@@ -941,40 +952,53 @@ fn prepare_session_run(
 ) -> anyhow::Result<PrepareOutcome> {
     let cwd_str = parsed.cwd();
     let cwd = if cwd_str.is_empty() { std::env::current_dir()? } else { PathBuf::from(cwd_str) };
-    let Some(root) = paths::repo_root(&cwd) else {
+    let Some(mut root) = paths::hook_repo_root(&cwd) else {
         return Ok(PrepareOutcome::Early(HookOutput::silent()));
     };
-    let state_dir = paths::state_dir(&root);
     let session_id = parsed.session_id();
-    if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
-        return Ok(PrepareOutcome::Early(HookOutput::silent()));
-    }
     let call = match parsed {
         HookEvent::PreToolUse(i) => i.tool_use_id.clone(),
         HookEvent::PostToolUse(i) => i.tool_use_id.clone(),
         HookEvent::PostToolUseFailure(i) => i.tool_use_id.clone(),
         _ => None,
     };
-    let fail_target = FailTarget {
-        state_dir: state_dir.clone(),
-        session_id: session_id.to_owned(),
-        surface: event.as_str(),
-        call,
-    };
-    if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
-        *slot = Some(fail_target.clone());
-    }
-    *target = Some(fail_target);
-
+    let mut preloaded_cache = preloaded_cache;
     // A checks.yaml that does not validate is the user's to fix, not an
     // internal error: one event and one user line per session, no breaker
     // count. A single bad check is skipped and the others keep working.
     let mut config_line = None;
     let mut replaced_line = None;
     let mut locked_line = None;
-    let loaded = plan::load_effective_session(&root, &state_dir, preloaded_cache, || {
-        arm_watchdog_if_needed(arm_watchdog, event, options.harness, started);
-    })?;
+    let (state_dir, loaded) = loop {
+        let state_dir = paths::state_dir(&root);
+        if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
+            return Ok(PrepareOutcome::Early(HookOutput::silent()));
+        }
+        let fail_target = FailTarget {
+            state_dir: state_dir.clone(),
+            session_id: session_id.to_owned(),
+            surface: event.as_str(),
+            call: call.clone(),
+        };
+        if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
+            *slot = Some(fail_target.clone());
+        }
+        *target = Some(fail_target);
+        let loaded = plan::load_effective_session(&root, &state_dir, preloaded_cache.take(), || {
+            arm_watchdog_if_needed(arm_watchdog, event, options.harness, started);
+        })?;
+        // A repository with no plan inside one that has a plan (a nested
+        // clone or submodule, or a `.git` made to look like one) does not
+        // switch the enclosing repository's rules off: its plan judges the
+        // call, and paths are made relative to its root.
+        if matches!(loaded.session_plan, plan::SessionPlan::Missing) {
+            if let Some(outer) = paths::enclosing_hook_root(&root) {
+                root = outer;
+                continue;
+            }
+        }
+        break (state_dir, loaded);
+    };
     let has_waivers = loaded.has_waivers;
     let cached_stamp = loaded.hook_stamp;
     // Hooks this binary has not yet compared with what it writes (see
@@ -1334,7 +1358,7 @@ fn dispatch(
     let mut preloaded: Option<(PathBuf, plan::PlanCache)> = None;
     let mut parsed = if event == HookEventName::PostToolUse {
         let hint_cwd = peek_cwd(stdin).or_else(|| std::env::current_dir().ok());
-        if let Some(hint_root) = hint_cwd.as_deref().and_then(paths::repo_root) {
+        if let Some(hint_root) = hint_cwd.as_deref().and_then(paths::hook_repo_root) {
             let hint_state = paths::state_dir(&hint_root);
             if let Some(cache) = plan::read_cache(&hint_root, &hint_state) {
                 preloaded = Some((hint_root, cache));
@@ -1345,7 +1369,9 @@ fn dispatch(
                 plan::CachedPlan::Ready { plan, .. } => {
                     freshness::could_match_any_freshness_command(plan, cmd)
                 }
-                plan::CachedPlan::Missing | plan::CachedPlan::Invalid { .. } => false,
+                plan::CachedPlan::Invalid { .. } => false,
+                // The enclosing repository's plan may judge the call.
+                plan::CachedPlan::Missing => true,
             },
             // Cache miss or unknown repo: keep `tool_response` conservatively.
             None => true,
@@ -1371,7 +1397,7 @@ fn dispatch(
     let preloaded_cache = if let Some((hint_root, cache)) = preloaded {
         let cwd_str = parsed.cwd();
         let cwd = if cwd_str.is_empty() { std::env::current_dir()? } else { PathBuf::from(cwd_str) };
-        let Some(root) = paths::repo_root(&cwd) else { return Ok(HookOutput::silent()) };
+        let Some(root) = paths::hook_repo_root(&cwd) else { return Ok(HookOutput::silent()) };
         if hint_root == root {
             Some(cache)
         } else {

@@ -101,7 +101,7 @@ fn queue_warn_message(cwd: &str, session_id: &str, message: &str) {
     } else {
         PathBuf::from(cwd)
     };
-    let Some(root) = paths::repo_root(&cwd_path) else { return };
+    let Some(root) = paths::hook_repo_root(&cwd_path) else { return };
     let state_dir = paths::state_dir(&root);
     let path = warn_queue_path(&state_dir, session_id);
     let open = || OpenOptions::new().append(true).create(true).open(&path);
@@ -177,7 +177,7 @@ fn run_post_invocation(stdin: &[u8]) -> HookOutput {
             Err(_) => return empty_json(),
         }
     };
-    let Some(root) = paths::repo_root(&cwd) else { return empty_json() };
+    let Some(root) = paths::hook_repo_root(&cwd) else { return empty_json() };
     let state_dir = paths::state_dir(&root);
     let queue_path = warn_queue_path(&state_dir, &input.conversation_id);
     // Fast path: one stat when there are no queued warnings.

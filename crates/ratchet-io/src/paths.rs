@@ -28,6 +28,54 @@ pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The repository root a hook call made in `cwd` belongs to: like
+/// `repo_root`, except that a `.git` that holds no repository is passed
+/// over: a directory without `HEAD`, and a file too short to say
+/// `gitdir: <path>` (an empty one). One more `stat` than `repo_root` for a
+/// repository with a `.git` directory, and no read.
+pub fn hook_repo_root(cwd: &Path) -> Option<PathBuf> {
+    let start = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(cwd)
+    };
+    let mut dir: Option<&Path> = Some(start.as_path());
+    while let Some(d) = dir {
+        if holds_a_repository(&d.join(".git")) {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The shortest `.git` file that can name a repository: `gitdir: x`.
+const MIN_GITDIR_FILE: u64 = 9;
+
+fn holds_a_repository(dot_git: &Path) -> bool {
+    match std::fs::metadata(dot_git) {
+        Ok(meta) if meta.is_dir() => dot_git.join("HEAD").symlink_metadata().is_ok(),
+        Ok(meta) => meta.len() >= MIN_GITDIR_FILE,
+        Err(_) => false,
+    }
+}
+
+/// The repository around `root` whose rules a call in `root` falls under
+/// when `root` has no plan of its own (a nested clone or submodule, or a
+/// `.git` made to look like one): the next `hook_repo_root` above `root`
+/// that Ratchet has a state directory for. `None` when there is none. One
+/// or two `stat` calls per directory above `root`.
+pub fn enclosing_hook_root(root: &Path) -> Option<PathBuf> {
+    let mut from = root.parent()?.to_path_buf();
+    loop {
+        let outer = hook_repo_root(&from)?;
+        if state_dir(&outer).is_dir() {
+            return Some(outer);
+        }
+        from = outer.parent()?.to_path_buf();
+    }
+}
+
 /// Lowercase hex of `bytes`.
 pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1039,6 +1087,26 @@ mod tests {
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         assert_eq!(repo_root(&dir.join("a/b")).as_deref(), Some(dir.as_path()));
         assert_eq!(repo_root(&dir).as_deref(), Some(dir.as_path()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_git_entry_that_holds_no_repository_is_not_a_hook_root() {
+        let dir = crate::testutil::temp_dir("paths-hook-root");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/.git"), "").unwrap();
+        std::fs::create_dir_all(dir.join("c/.git")).unwrap();
+        assert_eq!(hook_repo_root(&dir.join("a/b")).as_deref(), Some(dir.as_path()));
+        assert_eq!(hook_repo_root(&dir.join("c")).as_deref(), Some(dir.as_path()));
+        // The commands still take any `.git` for a root.
+        assert_eq!(repo_root(&dir.join("a/b")).as_deref(), Some(dir.join("a").as_path()));
+        // A worktree's or a submodule's `.git` file is a root.
+        std::fs::write(dir.join("a/.git"), "gitdir: ../.git/worktrees/a\n").unwrap();
+        assert_eq!(hook_repo_root(&dir.join("a/b")).as_deref(), Some(dir.join("a").as_path()));
+        std::fs::write(dir.join("c/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(hook_repo_root(&dir.join("c")).as_deref(), Some(dir.join("c").as_path()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
