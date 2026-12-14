@@ -1254,6 +1254,39 @@ mod tests {
         assert_eq!(report.diagnostics[0].headline(), "CLAUDE.md:4:1: warning[W101]: rule `tests-before-done` has no examples");
     }
 
+    // ----- W103: files the reader is told to make --------------------------
+
+    #[test]
+    fn a_path_is_where_a_file_is_put_only_after_a_verb_of_its_own_clause() {
+        use super::prose::PutSense;
+        let puts = |line: &str, token: &str| {
+            let at = line.find(&format!("`{token}`")).unwrap();
+            PutSense::of(line).puts_there(at, token)
+        };
+        assert!(puts("2. Write the final report to `reports/week-42.md`.", "reports/week-42.md"));
+        assert!(puts("Save the chart as `reports/chart.png`.", "reports/chart.png"));
+        assert!(puts("Store the raw numbers in `reports/raw.json`.", "reports/raw.json"));
+        assert!(puts("Copy `templates/base.md` to `docs/week-42.md`.", "docs/week-42.md"));
+        assert!(puts("Move it into `archive/2024/`.", "archive/2024/"));
+        // The source of a copy, a directory something is written in, a
+        // verb of another sentence or cell, or one in code: still checked.
+        assert!(!puts("Copy `templates/base.md` to `docs/week-42.md`.", "templates/base.md"));
+        assert!(!puts("Write unit tests in `tests/unit/`.", "tests/unit/"));
+        assert!(!puts("We store the numbers. They go to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("| store | goes to `reports/gone.md` |", "reports/gone.md"));
+        assert!(!puts("Run `write` to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("Read the settings at `conf/app.toml`.", "conf/app.toml"));
+    }
+
+    #[test]
+    fn a_list_under_a_create_the_following_files_lead_in_is_files_to_make() {
+        use super::prose::listed_to_create;
+        let text = "# A\n\nCreate the following files:\n\n- `src/a.rs` with\n  the API\n- `src/b.rs`\n\nThen run `scripts/x.sh`.\n- `src/c.rs`\n\n**Add these new files:**\n\n1. `src/d.rs`\n\n## Next\n\n- `src/e.rs`\n\nUpdate the following files:\n\n- `src/f.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [5, 6, 7, 14], "{:?}", file.prose);
+    }
+
     // ----- W102 -----------------------------------------------------------
 
     #[test]

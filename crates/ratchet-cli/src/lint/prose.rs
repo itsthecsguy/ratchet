@@ -548,6 +548,122 @@ const MAKES_THE_PATH: &[&str] = &[
     "save", "saves", "saved", "output", "outputs", "produce", "produces", "emit", "emits", "add", "adds", "new", "named", "called",
 ];
 
+/// Verbs that put a file where a path says: "Write the final report to
+/// `reports/week-42.md`", "Copy `a` to `b`", "Store the raw numbers in
+/// `reports/raw.json`". Unlike `MAKES_THE_PATH` they count anywhere in the
+/// clause, but only for the path right after `to`, `into`, `as`, `in` or
+/// `at`: the source of a copy is still checked.
+const PUTS_A_FILE: &[&str] = &[
+    "write", "writes", "writing", "wrote", "written", "save", "saves", "saving", "saved", "store", "stores", "storing", "stored",
+    "copy", "copies", "copying", "copied", "move", "moves", "moving", "moved", "rename", "renames", "renaming", "export", "exports",
+    "exporting", "exported", "download", "downloads", "downloading", "downloaded", "generate", "generates", "generating",
+    "generated", "create", "creates", "creating", "created", "output", "outputs", "emit", "emits", "emitting", "emitted", "put",
+    "puts", "putting", "place", "places", "placing", "placed",
+];
+
+/// The words of a lead-in that says to make the files listed under it:
+/// "Create the following files:", "Add these files:".
+const LEAD_IN_VERBS: &[&str] = &["create", "add", "scaffold", "generate", "write", "make"];
+
+/// Where a line says to put a file, worked out once for the line: the
+/// verbs of `PUTS_A_FILE` and the ends of clauses, outside code spans.
+pub(super) struct PutSense {
+    /// The line with its code spans blanked, in lower case.
+    masked: String,
+    /// Byte offsets of `.`, `;`, `:`, `!`, `?` and `|`.
+    bounds: Vec<usize>,
+    /// Byte offsets of the verbs.
+    verbs: Vec<usize>,
+}
+
+impl PutSense {
+    pub(super) fn of(line: &str) -> PutSense {
+        let masked = mask_code(line).to_ascii_lowercase();
+        let bounds = masked.match_indices(['.', ';', ':', '!', '?', '|']).map(|(i, _)| i).collect();
+        let mut verbs = Vec::new();
+        let mut start = None;
+        for (i, c) in masked.char_indices().chain(std::iter::once((masked.len(), ' '))) {
+            match (start, c.is_ascii_alphanumeric() || c == '\'') {
+                (None, true) => start = Some(i),
+                (Some(s), false) => {
+                    if PUTS_A_FILE.contains(&&masked[s..i]) {
+                        verbs.push(s);
+                    }
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        PutSense { masked, bounds, verbs }
+    }
+
+    /// Is `token`, the path of the span whose backtick is at byte `at`, the
+    /// place a verb earlier in its clause puts a file: the object of `to`,
+    /// `into` or `as`, or of `in` or `at` when it names a file?
+    pub(super) fn puts_there(&self, at: usize, token: &str) -> bool {
+        let Some(before) = self.masked.get(..at) else { return false };
+        let before = before.trim_end_matches('`').trim_end();
+        let word = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+        let leaf = token.trim_end_matches('/').rsplit('/').next().unwrap_or(token);
+        let names_a_file = !token.ends_with('/') && leaf.trim_start_matches('.').contains('.');
+        if !matches!(word, "to" | "into" | "as") && !(matches!(word, "in" | "at") && names_a_file) {
+            return false;
+        }
+        let clause_start = match self.bounds.partition_point(|&b| b < at) {
+            0 => 0,
+            n => self.bounds[n - 1] + 1,
+        };
+        let first = self.verbs.partition_point(|&v| v < clause_start);
+        self.verbs.get(first).is_some_and(|&v| v < at)
+    }
+}
+
+/// The lines of a list under a lead-in that says to make the files it
+/// lists ("Create the following files:"), with their continuation lines.
+/// The list ends at a heading or at the first prose line after it that is
+/// not part of it. (Blank lines are not prose lines.)
+pub(super) fn listed_to_create(prose: &[ProseLine]) -> BTreeSet<u32> {
+    let is_item = |t: &str| {
+        t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") || {
+            let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+        }
+    };
+    let mut out = BTreeSet::new();
+    // The section of the lead-in, while the list under it goes on.
+    let mut open: Option<usize> = None;
+    let mut in_list = false;
+    for p in prose {
+        if let Some(section) = open {
+            if p.section == section && (is_item(p.text.trim()) || (in_list && p.text.starts_with([' ', '\t']))) {
+                out.insert(p.line);
+                in_list = true;
+                continue;
+            }
+            open = None;
+            in_list = false;
+        }
+        if is_create_lead_in(&p.text) {
+            open = Some(p.section);
+        }
+    }
+    out
+}
+
+/// "Create the following files:", "**Add these files:**".
+fn is_create_lead_in(text: &str) -> bool {
+    if !text.trim().trim_end_matches(['*', '_']).ends_with(':') || !text.contains(['f', 'F']) {
+        return false;
+    }
+    let masked = mask_code(text).to_ascii_lowercase();
+    let words: Vec<&str> = masked.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let Some(verb) = words.iter().position(|w| LEAD_IN_VERBS.contains(w)) else { return false };
+    // "the following files", "these new files".
+    (verb + 1..words.len()).any(|i| {
+        matches!(words[i], "following" | "these") && words[i + 1..].iter().take(2).any(|w| matches!(*w, "files" | "file"))
+    })
+}
+
 /// "in the website repo", "from our docs repository": the line is about a
 /// named repository other than this one, and its paths and scripts are
 /// that repository's.
@@ -1466,8 +1582,10 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
         return asks;
     }
     let facts = cached.inner;
+    let listed = listed_to_create(prose);
     for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
         let sense = LineSense::of(&line.text);
+        let mut put: Option<PutSense> = None;
         for (at, span) in code_spans(&line.text) {
             if sense.illustrative(at.saturating_sub(1)) {
                 continue;
@@ -1479,6 +1597,9 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
             } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
                 .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
             {
+                if listed.contains(&line.line) || put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token) {
+                    continue;
+                }
                 stale_path_asking(file, cached, token, Some(&mut asks));
             }
         }
@@ -1498,6 +1619,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
         return Vec::new();
     }
     let commands = describes_repo(rel);
+    let listed = listed_to_create(prose);
     let mut out = Vec::new();
     for line in prose {
         if !line.text.as_bytes().contains(&b'`') {
@@ -1505,6 +1627,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
         }
         let spans = code_spans(&line.text);
         let sense = LineSense::of(&line.text);
+        let mut put: Option<PutSense> = None;
         let mut columns = Columns::of(&line.text);
         let mut source_files: Vec<(std::ops::Range<usize>, &str, String)> = Vec::new();
         let mut path_span_offsets: BTreeSet<usize> = BTreeSet::new();
@@ -1540,7 +1663,10 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
                     if !placed {
                         source_files.push((at..at + span.len(), token, resolved));
                     }
-                } else if !sense.illustrative(at.saturating_sub(1)) {
+                } else if !sense.illustrative(at.saturating_sub(1))
+                    && !listed.contains(&line.line)
+                    && !put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token)
+                {
                     if let Some(mut d) = stale_path(file, cached, token) {
                         d.line = pos.line;
                         d.col = pos.col;

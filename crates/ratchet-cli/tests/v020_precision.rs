@@ -256,3 +256,48 @@ fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
         "{stdout}{stderr}"
     );
 }
+
+/// Report-writing and scaffolding skills name the files they tell the
+/// reader to make: "Write the final report to `reports/week-42.md`",
+/// "Copy `a` to `b`", a list under "Create the following files:". Only the
+/// three words before a path were read, so these were reported as stale.
+#[test]
+fn a_file_the_reader_is_told_to_write_copy_or_create_is_not_stale() {
+    let dir = Dir::repo("told-to-create");
+    dir.write(".claude/skills/weekly/templates/base.md", "# Base\n");
+    dir.write("docs/index.md", "# Docs\n");
+    dir.write("reports/.gitkeep", "");
+    dir.write("src/old.rs", "\n");
+    dir.write("tests/existing.test.ts", "\n");
+    dir.write("scripts/ok.sh", "\n");
+    dir.write(
+        ".claude/skills/weekly/SKILL.md",
+        "---\nname: weekly\ndescription: Write the weekly status report.\n---\n\n# Weekly report\n\n\
+         1. Copy `templates/base.md` to `docs/week-42.md`.\n\
+         2. Write the final report to `reports/week-42.md`.\n\
+         3. Save the chart as `reports/chart.png`.\n\
+         4. Rename `src/old.rs` to `src/new.rs`.\n\
+         5. Store the raw numbers in `reports/raw.json`.\n\
+         6. Results are saved to `reports/weekly.md`.\n\n\
+         Create the following files:\n\n\
+         - `src/billing.rs` with the public API\n\
+         - `tests/billing.test.ts` with one failing test\n\n\
+         Then check these:\n\n\
+         - Copy `templates/gone.md` to `docs/week-43.md`.\n\
+         - Run `scripts/gone.sh`.\n\
+         - We store the numbers. They go to `reports/gone.md`.\n\
+         - Write unit tests in `tests/unit/`.\n",
+    );
+    let (_, stdout, stderr) = lint(&dir.path, &["."]);
+    let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
+    assert_eq!(
+        w103,
+        [
+            ".claude/skills/weekly/SKILL.md:22:9: warning[W103]: `templates/gone.md` does not exist",
+            ".claude/skills/weekly/SKILL.md:23:8: warning[W103]: `scripts/gone.sh` does not exist",
+            ".claude/skills/weekly/SKILL.md:24:37: warning[W103]: `reports/gone.md` does not exist",
+            ".claude/skills/weekly/SKILL.md:25:24: warning[W103]: `tests/unit/` does not exist",
+        ],
+        "{stdout}{stderr}"
+    );
+}
