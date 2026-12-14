@@ -1048,17 +1048,20 @@ fn format_glob_list(patterns: &[&str]) -> String {
     }
 }
 
-/// W108 for an `except` glob of a rule block wrapped in quotes. `deny`,
-/// `in` and `after` read such a glob without them; `except` keeps them
-/// (dropping them would let through what the rule has denied so far), so
-/// it matches no path in any repository.
+/// W108 for an `except` glob of a rule block wrapped in quotes, or with a
+/// `/` at either end. `deny`, `in` and `after` read such a glob without its
+/// quotes and from the repository root (`/migrations/**` and `migrations/`
+/// are `migrations/**`); `except` keeps it as written (reading it so would
+/// let through what the rule has denied so far), so it matches no path in
+/// any repository.
 pub(super) fn check_quoted_excepts(file: &LintFile) -> Vec<Diagnostic> {
     let quoted = |g: &str| ['"', '\''].iter().any(|q| g.len() > 2 && g.starts_with(*q) && g.ends_with(*q));
+    let slashed = |g: &str| g.starts_with('/') || g.ends_with('/');
     let mut out = Vec::new();
     for rule in &file.compiled.rules {
         let line = rule_line(rule);
         let entries: Vec<_> = file.file.blocks.iter().find(|b| b.open_line == line).map(|b| b.values("except").collect()).unwrap_or_default();
-        for glob in rule.rule.scope.exclude.iter().filter(|g| quoted(g)) {
+        for glob in rule.rule.scope.exclude.iter().filter(|g| quoted(g) || slashed(g)) {
             let pos = entries
                 .iter()
                 .find_map(|e| {
@@ -1067,9 +1070,22 @@ pub(super) fn check_quoted_excepts(file: &LintFile) -> Vec<Diagnostic> {
                 })
                 .unwrap_or_else(|| block_pos(&file.file, rule));
             let id = rule.rule.id.as_str();
+            let (why, inner) = if quoted(glob) {
+                ("its quotes are part of the glob", &glob[1..glob.len() - 1])
+            } else {
+                ("paths are matched from the repository root, with no `/` at either end", glob.as_str())
+            };
+            // As `deny`, `in` and `after` read it.
+            let rest = inner.strip_prefix('/').unwrap_or(inner);
+            let dir = rest.trim_end_matches('/');
+            let fixed = match dir {
+                "" => String::from("**"),
+                _ if dir.len() < rest.len() => format!("{dir}/**"),
+                _ => dir.to_owned(),
+            };
             out.push(
-                Diagnostic::new(Code::W108, &file.file.path, pos, format!("rule `{id}` `except` glob `{glob}` matches no path: its quotes are part of the glob"))
-                    .with_hint(format!("write it as `{}` if the rule should let those paths through", &glob[1..glob.len() - 1]))
+                Diagnostic::new(Code::W108, &file.file.path, pos, format!("rule `{id}` `except` glob `{glob}` matches no path: {why}"))
+                    .with_hint(format!("write it as `{fixed}` if the rule should let those paths through"))
                     .with_rule(id),
             );
         }
