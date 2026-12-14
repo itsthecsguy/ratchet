@@ -222,3 +222,37 @@ fn a_repository_that_is_a_skill_is_linted_without_a_path() {
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(!stdout.contains("W103") && !stderr.contains("linting the"), "{stdout}{stderr}");
 }
+
+/// `src/main.rs:42`, `docs/setup.md#install` and
+/// `tests/test_x.py::test_y` name a file with a line, an anchor or a test
+/// in it. The span was skipped whole, so a stale one was never reported.
+#[test]
+fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
+    let dir = Dir::repo("suffix");
+    dir.write("src/main.rs", "fn main() {}\n");
+    dir.write("docs/a.md", "# A\n");
+    dir.write("tests/t.py", "def test_y(): pass\n");
+    dir.write(
+        "AGENTS.md",
+        "# A\n\n## Map\n\n\
+         - Entry: `src/gone.rs:42`.\n\
+         - Setup: `docs/gone.md#install`.\n\
+         - Test: `tests/test_gone.py::test_x`.\n\
+         - Plain: `src/gone.rs`.\n\
+         - Here: `src/main.rs:42`, `src/main.rs:10:5`, `src/main.rs:10-20`, `src/main.rs#L10-L20`, `docs/a.md#top`, `tests/t.py::test_y[1-2]`.\n\
+         - The `parse` function is in `src/main.rs:1`.\n\
+         - Not paths: `localhost:3000`, `std::io::Read`, `owner/repo#12`, `HEAD:src/gone.rs`.\n",
+    );
+    let (_, stdout, stderr) = lint(&dir.path, &["AGENTS.md"]);
+    let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
+    assert_eq!(
+        w103,
+        [
+            "AGENTS.md:5:11: warning[W103]: `src/gone.rs` does not exist",
+            "AGENTS.md:6:11: warning[W103]: `docs/gone.md` does not exist",
+            "AGENTS.md:7:10: warning[W103]: `tests/test_gone.py` does not exist",
+            "AGENTS.md:8:11: warning[W103]: `src/gone.rs` does not exist",
+        ],
+        "{stdout}{stderr}"
+    );
+}

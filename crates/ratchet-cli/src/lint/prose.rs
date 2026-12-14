@@ -435,6 +435,35 @@ fn path_token(span: &str) -> Option<&str> {
     Some(token)
 }
 
+/// The path of a span that names a place in a file: a line
+/// (`src/main.rs:42`, `src/main.rs:42:7`, `src/main.rs:10-20`), an anchor
+/// (`docs/setup.md#install`, `src/main.rs#L10-L20`) or a test
+/// (`tests/test_x.py::test_y[1-2]`). `None` when the span has no such
+/// suffix. What is left still has to be a `path_token`.
+fn without_place(span: &str) -> Option<&str> {
+    let token = span.trim().trim_end_matches(['.', ',', ';', ':']);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (path, place_ok) = if let Some((path, test)) = token.split_once("::") {
+        (path, !test.is_empty() && test.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '[' | ']' | '-')))
+    } else if let Some((path, anchor)) = token.rsplit_once('#') {
+        (path, !anchor.is_empty() && anchor.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')))
+    } else if let Some((path, line)) = token.split_once(':') {
+        let (lines, end) = match line.split_once('-') {
+            Some((lines, end)) => (lines, Some(end)),
+            None => (line, None),
+        };
+        let mut numbers = lines.splitn(3, ':');
+        let ok = numbers.next().is_some_and(digits)
+            && numbers.next().is_none_or(digits)
+            && numbers.next().is_none()
+            && end.is_none_or(digits);
+        (path, ok)
+    } else {
+        return None;
+    };
+    (place_ok && !path.is_empty()).then_some(path)
+}
+
 /// `.github/workflows/ci.yml`, `.claude/skills/x/SKILL.md`: a hidden
 /// directory followed by more path.
 fn is_dotfile_path(token: &str) -> bool {
@@ -1447,7 +1476,9 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
                 for (_, token) in command_script_paths(span) {
                     stale_path_asking(file, cached, token, Some(&mut asks));
                 }
-            } else if let Some(token) = path_token(span).filter(|token| resolve_existing_source_file(file, facts, token).is_none()) {
+            } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
+                .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
+            {
                 stale_path_asking(file, cached, token, Some(&mut asks));
             }
         }
@@ -1498,10 +1529,17 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
                         }
                     }
                 }
-            } else if let Some(token) = path_token(span) {
+            } else if let Some((token, placed)) = match without_place(span) {
+                Some(path) => path_token(path).map(|token| (token, true)),
+                None => path_token(span).map(|token| (token, false)),
+            } {
                 path_span_offsets.insert(at);
                 if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
-                    source_files.push((at..at + span.len(), token, resolved));
+                    // `src/a.rs:42` is a line of the file, not the file a
+                    // symbol on the line is said to be in.
+                    if !placed {
+                        source_files.push((at..at + span.len(), token, resolved));
+                    }
                 } else if !sense.illustrative(at.saturating_sub(1)) {
                     if let Some(mut d) = stale_path(file, cached, token) {
                         d.line = pos.line;
