@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::runtime::{log_event, log_finding, user_output, Ctx, ToolExtra};
 use crate::supports_native_ask;
-use crate::tamper::{looks_like_opaque_self_tamper, self_tamper_command};
+use crate::tamper;
 use crate::translate::extract_write_content_from_value;
 
 /// Builds an escalated denial reason on 2nd+ repeat attempt of the same
@@ -240,17 +240,8 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             let lexed = ratchet_shell::lex(&command);
             // Unconditionally prevent an agent from self-approving or disabling Ratchet guardrails.
             if ctx.pattern.is_none() || ctx.pattern == Some("ratchet") {
-                if let Some((cmd, kind)) = self_tamper_command(&lexed.commands) {
-                    let text = render::sanitize(&cmd.text);
-                    let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
-                    return Ok(HookOutput::deny(&render::truncate_bytes(&reason, DENY_MAX_BYTES)));
-                }
-                if lexed.is_opaque() {
-                    if let Some(kind) = looks_like_opaque_self_tamper(&command) {
-                        let text = render::sanitize(&command);
-                        let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
-                        return Ok(HookOutput::deny(&render::truncate_bytes(&reason, DENY_MAX_BYTES)));
-                    }
+                if let Some(denied) = tamper::denial(&lexed, &command) {
+                    return Ok(HookOutput::deny(&denied.reason()));
                 }
             }
             // A handler started for `Bash(<program> *)` answers for that

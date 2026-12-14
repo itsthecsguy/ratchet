@@ -1,7 +1,8 @@
 //! Self-tamper protection: prevents an agent from self-approving, disabling,
 //! demoting, or redirecting Ratchet hooks via Bash commands.
 
-use ratchet_core::types::SimpleCommand;
+use ratchet_core::render;
+use ratchet_core::types::{SimpleCommand, DENY_MAX_BYTES};
 
 /// Why a `ratchet` command is the human's to run, not the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,39 @@ impl HumanOnly {
             HumanOnly::Unreadable => "This `ratchet` command hides its subcommand or a flag behind an expansion, so it cannot be checked. Write it literally.",
         }
     }
+}
+
+/// What the human-only guard answers for a shell line it blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HumanOnlyDenial {
+    /// The command it blocks as typed, or the whole line when the line
+    /// could not be read.
+    pub command: String,
+    /// Why that command is the human's to run.
+    pub why: &'static str,
+}
+
+impl HumanOnlyDenial {
+    /// The deny reason the hook prints (at most `DENY_MAX_BYTES`).
+    pub fn reason(&self) -> String {
+        let text = render::sanitize(&self.command);
+        render::truncate_bytes(&format!("ratchet: blocked `{text}`\n  why    {}", self.why), DENY_MAX_BYTES)
+    }
+}
+
+/// The guard's answer for a shell line already lexed: a human-only
+/// command among its commands, or, on a line the lexer could not read in
+/// full, the words of one.
+pub(crate) fn denial(lexed: &ratchet_shell::Lexed, command: &str) -> Option<HumanOnlyDenial> {
+    if let Some((cmd, kind)) = self_tamper_command(&lexed.commands) {
+        return Some(HumanOnlyDenial { command: cmd.text.clone(), why: kind.why() });
+    }
+    if lexed.is_opaque() {
+        if let Some(kind) = looks_like_opaque_self_tamper(command) {
+            return Some(HumanOnlyDenial { command: command.to_owned(), why: kind.why() });
+        }
+    }
+    None
 }
 
 fn is_ratchet_program(prog: &str) -> bool {

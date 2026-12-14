@@ -39,6 +39,14 @@ pub use runtime::{
     deadline_for, handle, handle_event, handle_with, main_entry, slow_threshold_for, Ctx,
 };
 pub use stop::{post_tool_use, post_tool_use_failure, session_start, stop};
+pub use tamper::HumanOnlyDenial;
+
+/// What the `PreToolUse` hook's human-only guard answers for a shell line:
+/// the `ratchet` command an agent may not run (`off`, `approve`, `hook`,
+/// `sync --bin`, ...), or `None`. `ratchet try` shows the same answer.
+pub fn human_only_denial(command: &str) -> Option<HumanOnlyDenial> {
+    tamper::denial(&ratchet_shell::lex(command), command)
+}
 
 /// Stdin larger than this is not parsed (fail open).
 pub const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;

@@ -1226,3 +1226,42 @@ fn approve_keeps_a_commands_own_flags_and_reads_ratchets_only_after_a_quoted_com
     let said = repo.ok(&["approve", "ls", "-la"]);
     assert!(said.contains("no rule blocks") && said.contains("ls -la"), "{said}");
 }
+
+#[test]
+fn try_reports_the_human_only_denials_the_hook_gives() {
+    let repo = Repo::new("try-guard", FINISH_ONLY);
+    repo.ok(&["sync", "--harness", "claude"]);
+    for (line, why) in [
+        ("ratchet off", "Only the human can disable"),
+        ("ratchet approve", "Only the human can approve"),
+        ("npx ratchet wrong tests-fresh", "Only the human can disable"),
+        ("ratchet sync --bin /bin/true", "which program the hooks call"),
+        ("ratchet update --version v0.1.0", "which program the hooks call"),
+        ("ratchet hook Stop", "Only the harness runs `ratchet hook`"),
+        ("$(echo ratchet) off", "Only the human can disable"),
+    ] {
+        let hook = repo.bash(line);
+        assert!(hook.is_deny() && hook.text().contains(why), "hook on `{line}`: {hook:?}");
+        let out = repo.command(&["try", line]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "try `{line}`: {stdout}");
+        assert!(stdout.contains("human-only") && stdout.contains(why), "try `{line}`: {stdout}");
+        assert!(stdout.contains("deny (dry-run"), "try `{line}`: {stdout}");
+
+        let out = repo.command(&["try", "--json", line]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "try --json `{line}`");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["decision"], "deny", "{doc}");
+        assert_eq!(doc["findings"][0]["rule_id"], "human-only", "{doc}");
+        assert_eq!(doc["findings"][0]["level"], "enforce", "{doc}");
+        assert!(doc["findings"][0]["message"].as_str().unwrap().contains(why), "{doc}");
+    }
+    // What the guard lets through, `try` lets through too.
+    for line in ["ratchet status", "ratchet update --check", "echo ratchet off"] {
+        assert!(repo.bash(line).is_allow(), "hook on `{line}`");
+        let out = repo.command(&["try", line]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "try `{line}`: {stdout}");
+        assert!(stdout.contains("allow"), "try `{line}`: {stdout}");
+    }
+}
