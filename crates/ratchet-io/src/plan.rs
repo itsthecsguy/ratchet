@@ -2391,6 +2391,38 @@ bad: yarn add ms
         assert!(read_cache(&root, &state_dir).is_some());
     }
 
+    #[test]
+    fn a_package_directory_is_watched_ahead_of_the_other_directories_of_its_depth() {
+        let root = temp_dir("plan-listing-packages");
+        let state_dir = temp_dir("plan-listing-packages-state");
+        write(&root, "CLAUDE.md", PNPM);
+        // More directories two levels down than are watched, none of them a
+        // package, and all before the packages by path.
+        for i in 0..skills::MAX_LISTINGS {
+            write(&root, &format!("assets/d{i:03}/x.svg"), "x");
+        }
+        let packages = [("crates/core", "Cargo.toml"), ("packages/web", "package.json"), ("services/api", "go.mod"), ("tools/lint", "pyproject.toml")];
+        for (dir, manifest) in packages {
+            write(&root, &format!("{dir}/{manifest}"), "x");
+        }
+        write(&root, "packages/plain/index.ts", "x");
+        ready(&root, &state_dir);
+        let listed = |path: &str| {
+            let cache = read_cache(&root, &state_dir).expect("warm");
+            cache.inputs.iter().any(|input| input.path == path && matches!(input.stamp, InputStamp::Listing { .. }))
+        };
+        for (dir, _) in packages {
+            assert!(listed(dir), "{dir} holds a manifest");
+        }
+        assert!(!listed("packages/plain"), "past the cap");
+        past_the_timestamp_granularity();
+        // So a guidance file added in a package is seen by the next hook.
+        let bun = "# web-no-bun\n```rule\nid: web-no-bun\nwhen: run\nlevel: enforce\ndeny: bun *\nok: pnpm add x\nbad: bun add x\n```\n";
+        write(&root, "packages/web/AGENTS.md", bun);
+        assert!(read_cache(&root, &state_dir).is_none(), "packages/web/AGENTS.md is new");
+        assert!(ids(&ready(&root, &state_dir).0).contains(&"web-no-bun"));
+    }
+
     /// Repeated, because a cache that is stale the moment it is written shows
     /// up only some of the time (first seen on Windows, where a directory
     /// listing can report a subdirectory's times later than the subdirectory

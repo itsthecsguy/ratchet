@@ -14,7 +14,7 @@
 //!   `.github/copilot-instructions.md`
 //! - Skills: `skills/**/SKILL.md` and `.<harness>/skills/**/SKILL.md`
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -199,7 +199,14 @@ pub struct Discovery {
     /// Guidance files left out because `.ratchet/ignore` lists them or a
     /// directory above them, sorted.
     pub ignored: Vec<String>,
+    /// Directories below the root that hold a package manifest
+    /// (`PACKAGE_MANIFESTS`), where a guidance file is likely to be added:
+    /// `keep_listings` watches them ahead of the others of their depth.
+    pub(crate) packages: BTreeSet<String>,
 }
+
+/// The files that make a directory a package of a monorepo.
+const PACKAGE_MANIFESTS: [&str; 4] = ["package.json", "Cargo.toml", "go.mod", "pyproject.toml"];
 
 fn too_large(size: u64) -> String {
     format!("{size} bytes; files over {MAX_SKILL_BYTES} bytes are not scanned")
@@ -522,9 +529,11 @@ fn record_direct_file(
 
 /// How many directories of the nested walk are watched for new entries
 /// (`InputStamp::Listing`): the root, the directories one level down, those
-/// that hold a nested guidance file, then those two levels down, in that
-/// order and by path. A guidance file added in a directory deeper than that
-/// is seen once something else rebuilds the plan.
+/// that hold a nested guidance file, then those two levels down that hold a
+/// package manifest (`Discovery::packages`), then the other ones two levels
+/// down, in that order and by path. A guidance file added in a directory
+/// past that (deeper, or past the count) is seen once something else
+/// rebuilds the plan.
 pub(crate) const MAX_LISTINGS: usize = 128;
 
 /// A directory with more entries than this gets no `Listing`: a hook that
@@ -595,10 +604,9 @@ pub(crate) fn listing_digest(root: &Path, rel: &str, entries_left: &mut usize) -
 }
 
 /// Keeps the first `MAX_LISTINGS` `Listing` stamps (see there) and drops
-/// the rest.
-fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String]) {
-    let holders: std::collections::BTreeSet<&str> =
-        files.iter().filter_map(|f| f.rsplit_once('/').map(|(dir, _)| dir)).collect();
+/// the rest. `packages`: the directories that hold a package manifest.
+fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String], packages: &BTreeSet<String>) {
+    let holders: BTreeSet<&str> = files.iter().filter_map(|f| f.rsplit_once('/').map(|(dir, _)| dir)).collect();
     let mut ranked: Vec<(u8, String)> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for (path, stamp) in stamps.iter() {
@@ -609,7 +617,8 @@ fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String]) {
         let rank = match depth {
             0 | 1 => depth as u8,
             _ if holders.contains(path.as_str()) => 2,
-            2 => 3,
+            2 if packages.contains(path) => 3,
+            2 => 4,
             _ => {
                 dropped.push(path.clone());
                 continue;
@@ -671,6 +680,9 @@ fn scan_nested_dir(
         if kind.is_file() {
             if depth > 0 && NESTED_GUIDANCE_FILES.contains(&name) {
                 record_file(&entry, format!("{rel}/{name}"), out, stamps);
+            }
+            if depth > 0 && PACKAGE_MANIFESTS.contains(&name) {
+                out.packages.insert(rel.to_owned());
             }
         } else if kind.is_dir() {
             if SKIP_DIRS.contains(&name) {
@@ -920,6 +932,7 @@ fn walk_nested_within(
         out.files.extend(local_out.files);
         out.dirs.extend(local_out.dirs);
         out.skipped.extend(local_out.skipped);
+        out.packages.extend(local_out.packages);
         if let (Some(dst), Some(src)) = (stamps.as_deref_mut(), local_stamps) {
             dst.extend(src);
         }
@@ -987,7 +1000,7 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     }
     walk_nested_root(root, &mut out, &mut stamps);
     if let Some(map) = stamps {
-        keep_listings(map, &out.files);
+        keep_listings(map, &out.files, &out.packages);
     }
 
     if !ignore.is_empty() {

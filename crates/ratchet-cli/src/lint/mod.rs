@@ -2835,6 +2835,31 @@ after: src/**
         assert_eq!(at(&one_file(&text.replace("\"docs/**\"", "docs/**")), &[Code::W108]), none());
     }
 
+    /// `deny`, `in` and `after` read `/docs/**` and `docs/` from the
+    /// repository root; `except` keeps them as written, and says so.
+    #[test]
+    fn w108_an_except_glob_with_a_slash_at_either_end_excepts_nothing() {
+        let text = "## no-skill-edits\n\n```rule\nwhen: write\ndeny: /skills/\nexcept: src/**, /docs/**, notes/\nok: README.md\nbad: skills/a/SKILL.md\n```\n";
+        for report in [one_file(text), run_lint(&input(vec![outside("CLAUDE.md", text)]))] {
+            let found: Vec<(String, Option<String>)> =
+                report.diagnostics.iter().filter(|d| d.code == Code::W108).map(|d| (d.headline(), d.hint.clone())).collect();
+            assert_eq!(
+                found,
+                [
+                    (
+                        String::from("CLAUDE.md:6:17: warning[W108]: rule `no-skill-edits` `except` glob `/docs/**` matches no path: paths are matched from the repository root, with no `/` at either end"),
+                        Some(String::from("write it as `docs/**` if the rule should let those paths through"))
+                    ),
+                    (
+                        String::from("CLAUDE.md:6:27: warning[W108]: rule `no-skill-edits` `except` glob `notes/` matches no path: paths are matched from the repository root, with no `/` at either end"),
+                        Some(String::from("write it as `notes/**` if the rule should let those paths through"))
+                    ),
+                ]
+            );
+        }
+        assert_eq!(at(&one_file(&text.replace("/docs/**, notes/", "docs/**, notes/**")), &[Code::W108]), none());
+    }
+
     #[test]
     fn w103_stale_symbols_and_env_vars_unit() {
         let mut facts = repo();

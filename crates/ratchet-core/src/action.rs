@@ -2040,10 +2040,12 @@ pub fn evaluate_command(plan: &Plan, commands: &[SimpleCommand]) -> Vec<Finding>
     findings
 }
 
-/// How many of one command's write targets are resolved through symlinks;
-/// the rest are judged as typed. Resolving costs a handful of `stat` calls
-/// each, and a hook that runs past its deadline fails open; 0.3.0 kept (and
-/// resolved) this many targets of a command and dropped the rest.
+/// How many write targets of a command 0.3.0 kept (and resolved through
+/// symlinks); it dropped the rest. Every target is now kept and resolved,
+/// within the budget of the caller's resolver. `ratchet-shell` still
+/// counts to this many where 0.3.0 did: a redirect after a group whose last
+/// command has this many targets goes on a command of its own, and a path
+/// named through a variable past it makes the line opaque.
 pub const RESOLVED_WRITE_TARGETS: usize = 64;
 
 /// At most this many findings of one rule for one command. One is enough
@@ -2056,25 +2058,16 @@ pub const MAX_WRITE_FINDINGS: usize = 64;
 /// `write_targets` extracted from Bash `commands` by `ratchet-shell`.
 ///
 /// `normalize_path` turns each raw shell target into its repo-relative paths:
-/// as typed and as resolved through symlinks (`paths::repo_relative_targets`),
-/// empty if outside the repo. A rule reports one finding per target.
+/// as typed and as resolved through symlinks (`paths::Resolver::targets`),
+/// empty if outside the repo. It is asked about every target of every
+/// command; what bounds the work is the caller's resolver, which judges
+/// paths as typed once its budget is spent. A rule reports one finding per
+/// target, at most [`MAX_WRITE_FINDINGS`] for one command.
 /// Zero-alloc on commands that have no `write_targets`.
 pub fn evaluate_command_writes(
     plan: &Plan,
     commands: &[SimpleCommand],
     normalize_path: impl Fn(&str) -> Vec<String>,
-) -> Vec<Finding> {
-    evaluate_command_writes_with(plan, commands, &normalize_path, &normalize_path)
-}
-
-/// [`evaluate_command_writes`] with `normalize_path` asked about the first
-/// [`RESOLVED_WRITE_TARGETS`] targets of each command and `as_typed` (the
-/// repo-relative path, no file system) about the rest.
-pub fn evaluate_command_writes_with(
-    plan: &Plan,
-    commands: &[SimpleCommand],
-    normalize_path: impl Fn(&str) -> Vec<String>,
-    as_typed: impl Fn(&str) -> Vec<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     if commands.is_empty() || !commands.iter().any(|c| !c.write_targets.is_empty()) {
@@ -2100,18 +2093,14 @@ pub fn evaluate_command_writes_with(
         hits.fill(0);
         let mut placed: Vec<String> = Vec::new();
         let trees: BTreeSet<&str> = cmd.write_trees.iter().map(String::as_str).collect();
-        for (n, raw_target) in cmd.write_targets.iter().enumerate() {
+        for raw_target in &cmd.write_targets {
             let tree = trees.contains(raw_target.as_str());
             let mut seen_rules: Vec<usize> = Vec::new();
             // The target as it reads from each directory the command may
             // run in (`cd sub && rm x` removes `sub/x`), then as the
             // caller resolves it.
             placed.clear();
-            if n < RESOLVED_WRITE_TARGETS {
-                cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
-            } else {
-                cmd.each_place(raw_target, |p| placed.extend(as_typed(p)));
-            }
+            cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
             for rel_owned in &placed {
                 let rel = crate::action::normalize_path(rel_owned);
                 let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };

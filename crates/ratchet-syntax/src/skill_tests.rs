@@ -459,6 +459,54 @@ fn a_quoted_glob_in_deny_in_or_after_is_the_glob_without_its_quotes() {
     }
 }
 
+/// Paths are matched from the repository root, with no `/` at either end:
+/// `deny: /migrations/**` and `deny: migrations/` matched nothing, and lint
+/// said nothing about it.
+#[test]
+fn a_path_glob_with_a_leading_or_a_trailing_slash_is_read_from_the_repository_root() {
+    let r = rule(&block("when: write\ndeny: /migrations/**, migrations/, /db/, \"/.env\"\nok: src/b.ts\nbad: migrations/001.sql"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["migrations/**", "db/**", ".env"]));
+    for path in ["migrations/001.sql", "db/schema.sql", ".env"] {
+        assert!(ratchet_core::action::rule_matches_write(&r.rule, path), "{path}");
+    }
+    let r = rule(&block("when: read\ndeny: /secrets/, /\nin: /src/"));
+    assert_eq!(r.rule.action().unwrap().matcher.read, strings(&["secrets/**", "**"]));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**"]));
+    let r = rule(&block("when: finish\nrequire: pnpm test\nafter: /src/**, test//"));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**", "test/**"]));
+    let r = rule(&block("when: commit\npattern: TODO\nin: /src/**/"));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**/**"]));
+    // A glob that has neither, and one with a `/` inside, as written.
+    let r = rule(&block("when: write\ndeny: **/.env*, a/b/*.sql"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["**/.env*", "a/b/*.sql"]));
+    // `except` is not read so: an exception that has matched nothing would
+    // start letting writes through (lint reports it). A tool name is not a
+    // path.
+    let r = rule(&block("when: write\ndeny: **/SKILL.md\nexcept: /docs/**"));
+    assert_eq!(r.rule.scope.exclude, strings(&["/docs/**"]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+    let r = rule(&block("when: tool\ndeny: mcp__prod__*/"));
+    assert_eq!(r.rule.action().unwrap().matcher.tool, strings(&["mcp__prod__*/"]));
+}
+
+#[test]
+fn reading_a_glob_from_the_root_is_no_weakening_and_writing_it_so_is_none_either() {
+    let plan = |deny: &str| {
+        let c = compile(&format!("# m\n\n```rule\nid: m\nwhen: write\nlevel: enforce\ndeny: {deny}\nok: src/a.ts\nbad: migrations/001.sql\n```\n"));
+        assert!(c.diagnostics.is_empty(), "{:#?}", c.diagnostics);
+        ratchet_core::types::Plan {
+            version: 1,
+            rules: c.rules.into_iter().map(|r| r.rule).collect(),
+            source_hash: String::new(),
+            replaces_personal: false,
+        }
+    };
+    for (base, head) in [("/migrations/**", "migrations/**"), ("migrations/", "migrations/**"), ("migrations/**", "/migrations/**")] {
+        assert!(crate::weaken::weakenings(&plan(base), Some(&plan(head))).is_empty(), "{base} -> {head}");
+    }
+    assert!(!crate::weaken::weakenings(&plan("/migrations/**, /db/**"), Some(&plan("migrations/**"))).is_empty());
+}
+
 #[test]
 fn write_commit_and_finish_rules() {
     let r = rule(&block("when: write\ndeny: **/pnpm-lock.yaml, dist/**/*.{js,map}\nok: package.json\nbad: a/pnpm-lock.yaml"));

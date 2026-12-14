@@ -73,6 +73,21 @@ fn effective_deadline(event: HookEventName) -> Duration {
     deadline_for(event) * deadline_scale()
 }
 
+/// The share of the `PreToolUse` deadline that resolving a call's paths
+/// through symbolic links may run into, as a fraction (numerator,
+/// denominator) of `effective_deadline`.
+const RESOLVE_SHARE: (u32, u32) = (2, 5);
+
+/// When a `PreToolUse` call that started at `started` stops resolving its
+/// paths through symbolic links (`paths::Resolver::until`): 40 ms into the
+/// 100 ms deadline. A call that gets that far is answered as a whole at the
+/// level of its strongest write or read rule, with time left to match the
+/// rest of its paths as typed and write the answer, rather than reaching the
+/// deadline, where it would be let through. One environment lookup.
+pub(crate) fn resolve_paths_until(started: Instant) -> Instant {
+    started + effective_deadline(HookEventName::PreToolUse) * RESOLVE_SHARE.0 / RESOLVE_SHARE.1
+}
+
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
 /// `0` or `off` disables recording; a positive integer overrides the threshold
 /// in milliseconds (capped at 60 s).

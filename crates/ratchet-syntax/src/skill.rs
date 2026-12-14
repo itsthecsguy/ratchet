@@ -619,18 +619,53 @@ fn unquoted_glob(item: &str) -> Option<&str> {
     usable.then_some(inner)
 }
 
+/// A path glob read from the repository root, as a rule's paths are: one
+/// leading `/` is the root (`/migrations/**` is `migrations/**`, and `/` is
+/// `**`), and a trailing `/` names a directory with everything in it
+/// (`migrations/` is `migrations/**`). The paths a rule is matched against
+/// have neither, so a glob written either way matched none of them.
+fn rooted_glob(glob: &str) -> Option<String> {
+    let rest = glob.strip_prefix('/').unwrap_or(glob);
+    let dir = rest.trim_end_matches('/');
+    if dir.len() == glob.len() {
+        return None;
+    }
+    Some(if dir.is_empty() {
+        String::from("**")
+    } else if dir.len() < rest.len() {
+        format!("{dir}/**")
+    } else {
+        dir.to_owned()
+    })
+}
+
 /// The globs of a comma-list key. Values are verbatim, but quotes around a
 /// whole `deny`, `in` or `after` glob are dropped: each of those lists
 /// only makes a rule catch more, and a quoted glob matches no path at all.
 /// `except` keeps its quotes: dropped, an exception that has matched
 /// nothing would start letting paths through.
 fn glob_items(file: &str, block: &Block, key: &'static str, errors: &mut Vec<Diagnostic>) -> Vec<String> {
+    glob_items_as(file, block, key, false, errors)
+}
+
+/// `glob_items` for a list of path globs that only make a rule catch more
+/// (`deny` of a write or read rule, `in`, `after`), each read from the
+/// repository root (`rooted_glob`): written with a leading or a trailing
+/// `/`, it matched no path, and read so the rule only catches more. Not
+/// `except`, for the reason its quotes stay (lint reports such a glob).
+fn path_glob_items(file: &str, block: &Block, key: &'static str, errors: &mut Vec<Diagnostic>) -> Vec<String> {
+    debug_assert!(key != "except");
+    glob_items_as(file, block, key, true, errors)
+}
+
+fn glob_items_as(file: &str, block: &Block, key: &'static str, rooted: bool, errors: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (item, pos) in list_items(block, key) {
         let item = match unquoted_glob(&item) {
             Some(glob) if key != "except" => glob.to_owned(),
             _ => item,
         };
+        let item = if rooted { rooted_glob(&item).unwrap_or(item) } else { item };
         if let Some(why) = checks::glob_problem(&item) {
             errors.push(e001(file, pos, format!("`{key}`: glob `{}` is not valid: {why}", clip(&item, 60))));
         } else if !out.contains(&item) {
@@ -783,7 +818,7 @@ fn run_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<D
 
 fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
     let had = !list_items(block, "deny").is_empty();
-    let write = glob_items(file, block, "deny", errors);
+    let write = path_glob_items(file, block, "deny", errors);
     if !had {
         errors.push(e001(file, block_pos(block), "a `when: write` rule needs `deny:` with path globs").with_hint("e.g. `deny: **/pnpm-lock.yaml`"));
     }
@@ -794,7 +829,7 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
             None => content_pattern = Some(entry.value.clone()),
         }
     }
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let tests = if examples.is_empty() {
         Fixtures::None
     } else {
@@ -811,11 +846,11 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
 
 fn read_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
     let had = !list_items(block, "deny").is_empty();
-    let read = glob_items(file, block, "deny", errors);
+    let read = path_glob_items(file, block, "deny", errors);
     if !had {
         errors.push(e001(file, block_pos(block), "a `when: read` rule needs `deny:` with path globs").with_hint("e.g. `deny: .env, secrets/**`"));
     }
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let tests = if examples.is_empty() {
         Fixtures::None
     } else {
@@ -873,7 +908,7 @@ fn parse_timeout_secs(file: &str, block: &Block, errors: &mut Vec<Diagnostic>) -
 }
 
 fn commit_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let has_pattern = block.first("pattern").is_some();
     let has_command = block.first("command").is_some();
     if has_pattern && has_command {
@@ -925,7 +960,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
             }
         }
         let timeout_secs = parse_timeout_secs(file, block, errors);
-        let paths = glob_items(file, block, "after", errors);
+        let paths = path_glob_items(file, block, "after", errors);
         let check = ArtifactCheck::Command(CommandCheck { command: cmd_entry.value.clone(), timeout_secs });
         return Some(Shape {
             kind: Kind::Artifact,
@@ -940,7 +975,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     if commands.is_empty() {
         errors.push(e001(file, block_pos(block), "a `when: finish` rule needs `require:` or `command:`").with_hint("e.g. `require: pnpm test`"));
     }
-    let mut changed = glob_items(file, block, "after", errors);
+    let mut changed = path_glob_items(file, block, "after", errors);
     if changed.is_empty() {
         changed.push(String::from("**"));
     }

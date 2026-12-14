@@ -312,18 +312,20 @@ const MAX_LINK_HOPS: usize = 80;
 /// What one `Resolver` may spend: one unit per filesystem call, and one per
 /// path component for a `canonicalize`, which costs a call per component.
 /// A hook call shares one `Resolver` across every path it judges, so this
-/// bounds the time a line can spend on paths (some milliseconds), well
-/// inside the hook's deadline, whatever links and how many paths it names.
+/// bounds the filesystem work a line can cause, whatever links and how many
+/// paths it names. It does not bound the time: on a slow disk or a loaded
+/// machine that is what `Resolver::until` is for.
 pub const MAX_RESOLVE_COST: u32 = 16_384;
+
+/// How many units a `Resolver` with a time limit spends between two looks
+/// at the clock. A call that spends fewer never looks at it, so its answer
+/// does not depend on how fast the machine is.
+const UNITS_PER_CLOCK_CHECK: u32 = 256;
 
 /// The extra units a filesystem call costs when it fails with anything but
 /// "not there" or "not a directory": a symbolic link loop makes the kernel
 /// follow 40 links before it says so.
 const LOOP_COST: u32 = 40;
-
-/// How many of a shell line's read arguments have their symlinks resolved.
-/// Every argument past it is still judged as typed, which costs nothing.
-pub const MAX_LINK_CHECKS: u32 = 256;
 
 /// Prefixes deeper than this are not remembered: it keeps the memo small
 /// whatever a line names.
@@ -350,17 +352,24 @@ enum Memo {
 /// on the way as well: `loop/a/0 ... loop/a/99` resolve `loop/a` once. A
 /// link met again while it is being resolved is a loop, which resolves to
 /// nothing, as in the kernel, after one turn round it. All of it is bounded
-/// by `MAX_RESOLVE_COST`: past it `gave_up` is set and every later path is
-/// judged as typed only.
+/// by `MAX_RESOLVE_COST`, and by the instant given to `until` if any: past
+/// either `gave_up` is set and every later path is judged as typed only.
 #[derive(Debug)]
 pub struct Resolver {
     root: PathBuf,
     canon_root: std::cell::OnceCell<Option<PathBuf>>,
-    memo: std::cell::RefCell<std::collections::BTreeMap<PathBuf, Memo>>,
+    /// Keyed by the bytes of each path: every key is built by `key` or by
+    /// pushing components, so its bytes are its one spelling, and comparing
+    /// bytes costs far less than `Path`'s component-wise comparison, which a
+    /// line of thousands of paths pays some tens of times for each.
+    memo: std::cell::RefCell<std::collections::BTreeMap<std::ffi::OsString, Memo>>,
     budget: u32,
     left: std::cell::Cell<u32>,
-    reads_left: std::cell::Cell<u32>,
     gave_up: std::cell::Cell<bool>,
+    /// Past this instant the resolver gives up, as when its units run out.
+    until: Option<std::time::Instant>,
+    /// The units spent at which the clock is read next.
+    next_clock_check: std::cell::Cell<u32>,
 }
 
 /// The cost of one look at `path`: the kernel walks every component of it,
@@ -391,9 +400,21 @@ impl Resolver {
             memo: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             budget,
             left: std::cell::Cell::new(budget),
-            reads_left: std::cell::Cell::new(MAX_LINK_CHECKS),
             gave_up: std::cell::Cell::new(false),
+            until: None,
+            next_clock_check: std::cell::Cell::new(UNITS_PER_CLOCK_CHECK),
         }
+    }
+
+    /// The same resolver, giving up at `deadline` as well: the hook's
+    /// paths must not carry a call past its own deadline, where it would be
+    /// let through. The clock is read once every `UNITS_PER_CLOCK_CHECK`
+    /// units, so a call that spends fewer is never cut short, however late
+    /// it started resolving.
+    #[must_use]
+    pub fn until(mut self, deadline: std::time::Instant) -> Resolver {
+        self.until = Some(deadline);
+        self
     }
 
     /// True once the budget ran out: some path was judged as typed only,
@@ -408,9 +429,20 @@ impl Resolver {
     }
 
     fn spend(&self, cost: u32) -> bool {
+        if self.gave_up.get() {
+            return false;
+        }
         match self.left.get().checked_sub(cost) {
             Some(rest) => {
                 self.left.set(rest);
+                let spent = self.budget - rest;
+                if let Some(until) = self.until.filter(|_| spent >= self.next_clock_check.get()) {
+                    self.next_clock_check.set(spent.saturating_add(UNITS_PER_CLOCK_CHECK));
+                    if std::time::Instant::now() >= until {
+                        self.gave_up.set(true);
+                        return false;
+                    }
+                }
                 true
             }
             None => {
@@ -447,8 +479,8 @@ impl Resolver {
 
     fn remember(&self, path: &Path, result: Option<PathBuf>) {
         let mut memo = self.memo.borrow_mut();
-        if !matches!(memo.get(path), Some(Memo::Busy)) {
-            memo.insert(path.to_path_buf(), Memo::Done(result));
+        if !matches!(memo.get(path.as_os_str()), Some(Memo::Busy)) {
+            memo.insert(path.as_os_str().to_os_string(), Memo::Done(result));
         }
     }
 
@@ -462,7 +494,7 @@ impl Resolver {
     }
 
     fn resolve_at(&self, abs: &Path, hops: usize) -> Option<PathBuf> {
-        match self.memo.borrow().get(abs) {
+        match self.memo.borrow().get(abs.as_os_str()) {
             Some(Memo::Busy) => return None,
             Some(Memo::Done(r)) => return r.clone(),
             None => {}
@@ -470,9 +502,9 @@ impl Resolver {
         if hops > MAX_LINK_HOPS || self.gave_up.get() {
             return None;
         }
-        self.memo.borrow_mut().insert(abs.to_path_buf(), Memo::Busy);
+        self.memo.borrow_mut().insert(abs.as_os_str().to_os_string(), Memo::Busy);
         let result = self.walk(abs, hops);
-        self.memo.borrow_mut().insert(abs.to_path_buf(), Memo::Done(result.clone()));
+        self.memo.borrow_mut().insert(abs.as_os_str().to_os_string(), Memo::Done(result.clone()));
         result
     }
 
@@ -487,7 +519,7 @@ impl Resolver {
             let deepest = comps.len().saturating_sub(1).min(MAX_MEMO_DEPTH);
             let mut prefix: PathBuf = comps[..deepest].iter().collect();
             for i in (1..=deepest).rev() {
-                match memo.get(&prefix) {
+                match memo.get(prefix.as_os_str()) {
                     Some(Memo::Busy) | Some(Memo::Done(None)) => return None,
                     Some(Memo::Done(Some(p))) => {
                         start = i;
@@ -590,13 +622,14 @@ impl Resolver {
     /// path inside the canonical repo root, that resolved repo-relative path
     /// as well. Rules are evaluated against every entry, so a link to a
     /// protected file is judged as the file it points to. Hard links cannot
-    /// be seen this way.
+    /// be seen this way. Once the resolver has given up, the lexical path
+    /// only, with no more work.
     pub fn targets(&self, cwd: &Path, path: &str) -> Vec<String> {
         let mut out = Vec::new();
         if let Some(rel) = repo_relative(&self.root, cwd, path) {
             out.push(rel);
         }
-        if path.is_empty() {
+        if path.is_empty() || self.gave_up.get() {
             return out;
         }
         let p = Path::new(path);
@@ -625,19 +658,6 @@ impl Resolver {
             }
         }
         out
-    }
-
-    /// `targets` for the first `MAX_LINK_CHECKS` paths asked about this
-    /// way, and the path as typed (`repo_relative`) for the rest: how a
-    /// shell line's reads are judged.
-    pub fn read_targets(&self, cwd: &Path, path: &str) -> Vec<String> {
-        match self.reads_left.get().checked_sub(1) {
-            Some(rest) => {
-                self.reads_left.set(rest);
-                self.targets(cwd, path)
-            }
-            None => repo_relative(&self.root, cwd, path).into_iter().collect(),
-        }
     }
 
     /// `resolve` for the repo-relative path `rel`.
@@ -921,22 +941,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn link_checks_resolve_a_bounded_number_of_paths() {
+    fn a_link_is_followed_however_many_paths_were_asked_about_before_it() {
         let dir = crate::testutil::temp_dir("paths-link-checks");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join(".env"), "x").unwrap();
         std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
         let checks = Resolver::new(&dir);
-        for _ in 0..MAX_LINK_CHECKS {
-            assert_eq!(checks.read_targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        // 0.4.0-rc.1 followed the links of a line's first 256 reads only.
+        for i in 0..1000 {
+            assert_eq!(checks.targets(&dir, &format!("src/f{i}")), [format!("src/f{i}")]);
         }
-        // Past the bound a path is judged as typed only: a link is not
-        // followed, a plain path is still named.
-        assert_eq!(checks.read_targets(&dir, "src/alias.txt"), ["src/alias.txt"]);
-        assert_eq!(checks.read_targets(&dir, "./.env"), [".env"]);
-        assert!(checks.read_targets(&dir, "/etc/passwd").is_empty());
-        // Writes have no such bound.
         assert_eq!(checks.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        assert_eq!(checks.targets(&dir, "./.env"), [".env"]);
+        assert!(checks.targets(&dir, "/etc/passwd").is_empty());
         assert!(!checks.gave_up());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1025,6 +1042,41 @@ mod tests {
         // From here on the link is not followed: the caller is told.
         assert_eq!(resolver.targets(&dir, "src/other-alias.txt"), ["src/other-alias.txt"]);
         assert_eq!(resolver.spent(), 64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn past_its_time_a_resolver_gives_up_once_it_has_spent_enough_to_look_at_the_clock() {
+        let dir = crate::testutil::temp_dir("paths-time");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "x").unwrap();
+        std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
+        // Its time is up before it starts. A call that spends fewer units
+        // than make it look at the clock is resolved in full all the same.
+        let resolver = Resolver::new(&dir).until(std::time::Instant::now());
+        assert_eq!(resolver.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        for i in 0..32 {
+            assert_eq!(resolver.targets(&dir, &format!("n{i}")), [format!("n{i}")]);
+        }
+        assert!(!resolver.gave_up());
+        assert!(resolver.spent() < UNITS_PER_CLOCK_CHECK);
+        // Past that it gives up at the first look, and judges paths as typed.
+        let mut i = 32;
+        while !resolver.gave_up() {
+            assert_eq!(resolver.targets(&dir, &format!("n{i}")), [format!("n{i}")]);
+            i += 1;
+            assert!(i < 1000);
+        }
+        assert!(resolver.spent() >= UNITS_PER_CLOCK_CHECK && resolver.spent() < 2 * UNITS_PER_CLOCK_CHECK, "spent {}", resolver.spent());
+        assert_eq!(resolver.targets(&dir, "src/other-alias.txt"), ["src/other-alias.txt"]);
+        // With time left, the same paths are all resolved.
+        let resolver = Resolver::new(&dir).until(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        for i in 0..1000 {
+            assert_eq!(resolver.targets(&dir, &format!("n{i}")), [format!("n{i}")]);
+        }
+        assert_eq!(resolver.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        assert!(!resolver.gave_up());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
