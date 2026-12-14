@@ -147,6 +147,7 @@ pub fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Option<String>;
 pub fn head(root: &Path, deadline: Instant) -> Result<Option<String>>;
 pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str, deadline: Instant) -> Result<bool>;
 pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<String>;
+pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool>; // HEAD's reflog: commit, amend, reset only
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
 pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<ChangeSet>;
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;

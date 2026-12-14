@@ -651,6 +651,69 @@ fn a_session_that_rewrites_its_base_commit_is_still_checked() {
     assert!(block_message(&stop(&dir, "s2")).contains("[tests-fresh]"));
 }
 
+/// Review findings: Stop took a switch to a branch someone else had just
+/// committed to for the session's own rewrite and blamed the agent, and a
+/// backdated committer date or a local `refs/remotes` ref undid the amend
+/// check. HEAD's reflog decides, not dates or remote-tracking refs.
+#[test]
+fn a_rewrite_is_read_from_the_reflog_not_from_dates_or_remote_refs() {
+    let skipped = "ratchet: commits before the branch moved skipped at finish (the session base is no longer in the history). CI will check artifact rules.";
+
+    // A backdated amend of the session's own edit is still checked.
+    let dir = repo("amend-backdated", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(["commit", "-qa", "--amend", "--no-edit"])
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:01Z")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let out = stop(&dir, "s1");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+
+    // So is an amend that a local remote-tracking ref points at.
+    let dir = repo("amend-remote-ref", &ENFORCE);
+    start(&dir, "s2");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["commit", "-qa", "--amend", "--no-edit"]);
+    git(&dir, &["update-ref", "refs/remotes/origin/wip", "HEAD"]);
+    let out = stop(&dir, "s2");
+    assert!(block_message(&out).contains("[tests-fresh]"), "{out:?}");
+
+    // Someone else commits to a new branch in another worktree during the
+    // session. A switch to that branch, or a reset onto it and a commit,
+    // moves the base: their work is not the session's.
+    for (name, session, reset) in [("switch", "s3", false), ("reset-onto", "s4", true)] {
+        let dir = repo(name, &ENFORCE);
+        write(&dir, "README.md", "local\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "local"]);
+        start(&dir, session);
+        let other = scratch(&format!("{name}-other"));
+        std::fs::remove_dir(&other).unwrap();
+        let other_path = other.to_str().unwrap();
+        git(&dir, &["worktree", "add", "-q", "-b", "other", other_path, "HEAD~1"]);
+        write(&other, "src/a.ts", "export const a = 3;\n");
+        git(&other, &["commit", "-qam", "their work"]);
+        git(&dir, &["worktree", "remove", other_path]);
+        if reset {
+            git(&dir, &["reset", "-q", "--hard", "other"]);
+            write(&dir, "README.md", "mine\n");
+            git(&dir, &["add", "."]);
+            git(&dir, &["commit", "-qm", "mine"]);
+        } else {
+            git(&dir, &["checkout", "-q", "other"]);
+        }
+        assert_eq!(system_message(&stop(&dir, session)), skipped, "{name}");
+    }
+}
+
 fn backdate(path: &Path) {
     let old = std::time::SystemTime::now() - Duration::from_secs(3600);
     std::fs::File::options().write(true).open(path).unwrap().set_modified(old).unwrap();

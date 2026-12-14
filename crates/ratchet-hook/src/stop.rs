@@ -361,18 +361,17 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     // Re-baseline when the session base is no longer in HEAD's history
     // because the branch moved to other commits (rebase onto upstream,
     // pull, branch switch): the agent is not blamed for that range. When
-    // the session rewrote its own commits instead (`git commit --amend`,
-    // `git reset --soft` and a new commit), its changes are still measured
-    // from the base, so the rewrite hides nothing.
-    // TODO(slice): also re-baseline when the range contains a commit that
-    // is already on a remote-tracking ref (a pull).
+    // HEAD's reflog shows the session rewrote its own commits instead
+    // (`git commit --amend`, `git reset --soft` and a new commit), its
+    // changes are still measured from the base, so the rewrite hides
+    // nothing. When the reflog cannot tell, the base moves, as in 0.3.0.
     let mut base = record.base.clone();
     if !base.is_empty() && !just_read_head {
         let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
         if !head.is_empty()
             && base != head
             && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)?
-            && !git::rewritten_since(ctx.root, &base, &head, record.started_at, ctx.deadline)?
+            && !git::rewritten_from(ctx.root, &base, &head, ctx.deadline)?
         {
             state::append_session(
                 ctx.state_dir,
