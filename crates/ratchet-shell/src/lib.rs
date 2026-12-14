@@ -3316,23 +3316,33 @@ fn extract_in_place_targets(args: &[String], out: &mut Vec<String>) {
             break;
         }
         if arg.len() > 1 && arg.starts_with('-') && !arg.starts_with("--") {
-            let cluster = &arg[1..];
+            let cluster = &arg.as_bytes()[1..];
+            let digits = |from: usize, ok: fn(&u8) -> bool| from + cluster[from..].iter().take_while(|c| ok(c)).count();
+            let octal = |c: &u8| matches!(c, b'0'..=b'7');
             let mut skip = false;
-            for (at, c) in cluster.char_indices() {
-                let attached = &cluster[at + 1..];
+            let mut at = 0;
+            while at < cluster.len() {
+                let c = cluster[at];
+                at += 1;
                 match c {
                     // What follows `i` in the word is the backup suffix.
-                    'i' => {
+                    b'i' => {
                         in_place = true;
                         break;
                     }
-                    'e' | 'E' => {
+                    b'e' | b'E' => {
                         code = true;
-                        skip = attached.is_empty();
+                        skip = at == cluster.len();
                         break;
                     }
+                    // `-l[octal]` (ruby's `-l` takes nothing), and
+                    // `-0[octal]` or `-0x[hex]`: digits, then more options
+                    // (`-lpi`, `-0777pi`, `-00pe`).
+                    b'l' => at = digits(at, octal),
+                    b'0' if matches!(cluster.get(at), Some(b'x' | b'X')) => at = digits(at + 1, u8::is_ascii_hexdigit),
+                    b'0' => at = digits(at, octal),
                     // Options with a value: the rest of the word, or the next.
-                    'I' | 'M' | 'm' | 'r' | 'C' | 'F' | 'x' | '0' | 'l' | 'D' | 'd' | 'V' => break,
+                    b'I' | b'M' | b'm' | b'r' | b'C' | b'F' | b'x' | b'D' | b'd' | b'V' => break,
                     _ => {}
                 }
             }

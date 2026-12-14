@@ -121,3 +121,32 @@ fn a_line_of_the_longest_length_keeps_its_last_target() {
 fn find_cmd<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
     cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
 }
+
+#[test]
+fn perl_and_ruby_in_place_edits_are_followed_through_l_and_0_in_a_cluster() {
+    let none: [&str; 0] = [];
+    for line in [
+        "perl -i -lpe 's/a/b/' .env",
+        "perl -pi -le 's/a/b/' .env",
+        "perl -lpi -e 's/a/b/' .env",
+        "perl -pli -e 's/a/b/' .env",
+        "perl -0pi -e 's/a/b/' .env",
+        "perl -00pi -e 's/a/b/' .env",
+        "perl -0777 -pi -e 's/a/b/' .env",
+        "perl -0777pi -e 's/a/b/' .env",
+        "perl -l012pi -e 's/a/b/' .env",
+        "perl -0x1Fpi -e 's/a/b/' .env",
+        "perl -i -nle 'print s/a/b/r' .env",
+        "perl -i.orig -0777 -pe 's/a/b/' .env",
+        "ruby -i -lpe '$_.sub!(\"a\", \"b\")' .env",
+        "ruby -0pi -e 'x' .env",
+    ] {
+        assert_eq!(targets(line), [".env"], "{line}");
+    }
+    // No `-i`: the file is read, not written.
+    for line in ["perl -le 'print 1' .env", "perl -0e 'x' f", "perl -lne 'print' .env", "perl -0777 -ne 'print' .env"] {
+        assert_eq!(targets(line), none, "{line}");
+    }
+    // A value of `-l` or `-0` is digits only: `-l` then `-i` with no code is no edit.
+    assert_eq!(targets("perl -l -i script.pl .env"), none);
+}
