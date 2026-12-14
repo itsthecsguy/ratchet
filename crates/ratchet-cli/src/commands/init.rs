@@ -419,7 +419,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
     // Zero-friction fallback on fresh repos with no matching prose rules.
     let mut from_starter_packs = false;
     if !repo_configured && kept.is_empty() {
-        kept = starter_pack_fallback(&tc);
+        kept = starter_pack_fallback(&tc, &left);
         from_starter_packs = !kept.is_empty();
     }
 

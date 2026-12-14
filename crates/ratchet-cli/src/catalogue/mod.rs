@@ -103,6 +103,13 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
     b.into_proposals()
 }
 
+/// Did the guidance say to run a test runner other than the detected test
+/// command? tests-fresh then left that sentence as prose, and the starter
+/// packs leave out their tests-fresh for the same reason.
+pub fn names_another_test_runner(left: &[LeftAsProse]) -> bool {
+    left.iter().any(|l| templates::is_other_runner_reason(&l.reason))
+}
+
 /// Classifies one prose sentence against the catalogue. Returns the first
 /// proposed check when the sentence is enforceable by a built-in template,
 /// short-circuiting as soon as a pack matches (without constructing
@@ -2442,6 +2449,10 @@ mod tests {
             );
         }
         assert!(!p.left_as_prose.iter().any(|l| l.line == 10), "{:?}", p.left_as_prose);
+        // tests-fresh does not read a quoted example either.
+        let quoted = "Keep test names short.\n\nFor example, a guide might say \"`pnpm test` must pass before you finish\".\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", quoted), &pnpm());
+        assert!(p.proposals.is_empty(), "{:?}", p.proposals);
         // A double-quoted name is not an example: `Never edit ".env".`
         let env = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", "Never edit \".env\" files.\n"), &pnpm());
         assert_eq!(env.proposals.len(), 1, "{:?}", env.left_as_prose);

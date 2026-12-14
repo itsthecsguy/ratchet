@@ -412,7 +412,10 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
 }
 
 /// Auto-proposes toolchain-relevant starter packs when no prose sentences matched.
-pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain) -> Vec<Proposal> {
+/// `left` is the prose the guidance left: a sentence that says to run another
+/// test runner than `tc.test_command` keeps the `tests-before-done` pack out,
+/// as it kept its own rule out.
+pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain, left: &[LeftAsProse]) -> Vec<Proposal> {
     let mut pack_names: Vec<&'static str> = vec!["git-hygiene"];
     if tc
         .package_manager
@@ -421,7 +424,7 @@ pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain) -> Vec<Proposal> {
     {
         pack_names.push("package-manager");
     }
-    if tc.test_command.is_some() {
+    if tc.test_command.is_some() && !catalogue::names_another_test_runner(left) {
         pack_names.push("tests-before-done");
     }
     match tc.language {
@@ -625,7 +628,7 @@ mod tests {
             language: Language::Node,
             migration_dirs: vec![],
         };
-        let props = starter_pack_fallback(&tc);
+        let props = starter_pack_fallback(&tc, &[]);
         assert!(props.iter().any(|p| p.rule.id == "no-verify"), "{props:?}");
         assert!(props.iter().any(|p| p.rule.id == "pnpm-only"), "{props:?}");
         assert!(props.iter().any(|p| p.rule.id == "tests-fresh"), "{props:?}");
@@ -645,11 +648,36 @@ mod tests {
         let tc = detect_toolchain_fast(&root, false);
         assert_eq!(tc, crate::detect::detect_toolchain_fast(&root));
         assert_eq!(tc.package_manager, None);
-        let ids: Vec<String> = starter_pack_fallback(&tc).into_iter().map(|p| p.rule.id).collect();
+        let ids: Vec<String> = starter_pack_fallback(&tc, &[]).into_iter().map(|p| p.rule.id).collect();
         assert!(!ids.iter().any(|id| id.ends_with("-only")), "{ids:?}");
         let pack: Vec<String> = catalogue::build_starter_pack("package-manager", &tc).unwrap().into_iter().map(|r| r.id).collect();
         assert_eq!(pack, ["no-lockfile-edits"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A guide that says to run `phpunit` gets no tests-fresh for the
+    /// detected `npm test`, neither from its sentence nor from the starter
+    /// packs init falls back to.
+    #[test]
+    fn a_guide_that_names_another_test_runner_gets_no_tests_fresh_from_the_starter_packs() {
+        let tc = Toolchain {
+            package_manager: Some("npm".into()),
+            lockfile: Some("package-lock.json".into()),
+            test_command: Some("npm test".into()),
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let fallback = |guide: &str| {
+            let proposed = catalogue::propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", guide), &tc);
+            assert!(proposed.proposals.is_empty(), "{guide}: {:?}", proposed.proposals);
+            starter_pack_fallback(&tc, &proposed.left_as_prose).into_iter().map(|p| p.rule.id).collect::<Vec<_>>()
+        };
+        let ids = fallback("# Plugin\n\n## Testing\n\nRun tests from the plugin root: `phpunit`.\n");
+        assert!(!ids.iter().any(|id| id == "tests-fresh"), "{ids:?}");
+        assert!(ids.iter().any(|id| id == "no-verify"), "{ids:?}");
+        // A guide that names no runner keeps the pack's rule.
+        let ids = fallback("# Plugin\n\nKeep functions small.\n");
+        assert!(ids.iter().any(|id| id == "tests-fresh"), "{ids:?}");
     }
 
     #[test]

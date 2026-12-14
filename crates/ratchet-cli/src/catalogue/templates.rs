@@ -243,6 +243,18 @@ fn runner_words(command: &str) -> Vec<&str> {
     words
 }
 
+/// Why tests-fresh left a sentence that names another runner as prose.
+fn other_runner_reason(named: &str, cmd: &str) -> String {
+    format!("the sentence names `{named}`; {OTHER_RUNNER}`{cmd}`")
+}
+
+const OTHER_RUNNER: &str = "the detected test command is ";
+
+/// Is `reason` the one [`other_runner_reason`] gives?
+pub(super) fn is_other_runner_reason(reason: &str) -> bool {
+    reason.starts_with("the sentence names `") && reason.contains(OTHER_RUNNER)
+}
+
 /// A test runner in backticks that is not `cmd` (compared on its first two
 /// words, so `go test ./internal/...` is `go test ./...`), when the sentence
 /// does not also name `cmd`.
@@ -1370,15 +1382,20 @@ impl<'a> Builder<'a> {
             }
             false
         }
-        // Read as written: `NEG_BEFORE` would see the `don't` of 「Don’t
-        // finish before `pnpm test` passes.」 only once it is ASCII, and
-        // drop the rule this sentence has always given.
+        // Read as written, apart from quoted examples: `NEG_BEFORE` would see
+        // the `don't` of 「Don’t finish before `pnpm test` passes.」 only once
+        // it is ASCII, and drop the rule this sentence has always given.
+        let texts: Vec<Cow<'_, str>> = self
+            .written
+            .iter()
+            .map(|s| blank_quoted_examples(&s.text).map_or(Cow::Borrowed(s.text.as_str()), Cow::Owned))
+            .collect();
         let mut hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
                 if !self.eligible(i) {
                     return false;
                 }
-                let t = &self.written[i].text;
+                let t = &*texts[i];
                 let bytes = t.as_bytes();
                 if !ja::is_non_instruction(t)
                     && JA_TEST
@@ -1411,7 +1428,7 @@ impl<'a> Builder<'a> {
             };
             for i in 0..self.sentences.len() {
                 if self.eligible(i) && !hits.contains(&i) {
-                    let t = &self.written[i].text;
+                    let t = &*texts[i];
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
                         if ja::is_japanese(t) {
                             if ja::is_non_instruction(t) || ja::conditional_governs(t, at) {
@@ -1446,9 +1463,7 @@ impl<'a> Builder<'a> {
         let mut kept = Vec::with_capacity(hits.len());
         for i in hits {
             match other_test_runner(&self.sentences[i].text, &cmd) {
-                Some(named) => {
-                    self.defer(&[i], &format!("the sentence names `{named}`; the detected test command is `{cmd}`"))
-                }
+                Some(named) => self.defer(&[i], &other_runner_reason(&named, &cmd)),
                 None => kept.push(i),
             }
         }
