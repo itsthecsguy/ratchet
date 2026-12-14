@@ -2252,4 +2252,26 @@ mod tests {
             assert!(!p.proposals.iter().any(|prop| prop.rule.kind == Kind::Action), "{text}: {:?}", p.proposals);
         }
     }
+
+    /// With two lockfiles that disagree, a guide that uses one manager does
+    /// not get a rule for the other: the sentence is left as prose and says
+    /// why, unless the guidance itself names the manager to use.
+    #[test]
+    fn two_disagreeing_lockfiles_give_no_package_manager_rule_unless_the_guidance_names_one() {
+        let tc = Toolchain {
+            package_manager: None,
+            lockfile: Some("bun.lockb".into()),
+            test_command: Some("npm test".into()),
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let doc = "- Run `npm install`, then `npm run dev`.\n- No `npm run build` as a smoke test; dev mode is enough.\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", doc), &tc);
+        assert!(!p.proposals.iter().any(|prop| prop.pack == "package-manager"), "{:?}", p.proposals);
+        assert!(p.left_as_prose.iter().any(|l| l.reason.contains("two lockfiles")), "{:?}", p.left_as_prose);
+
+        let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", "- Use npm.\n"), &tc);
+        let ids: Vec<&str> = p.proposals.iter().map(|prop| prop.rule.id.as_str()).collect();
+        assert_eq!(ids, ["npm-only"]);
+    }
 }

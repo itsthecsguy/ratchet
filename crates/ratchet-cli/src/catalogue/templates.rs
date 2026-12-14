@@ -11,7 +11,7 @@ use ratchet_syntax::guidance::Sentence;
 use ratchet_syntax::ja;
 use regex::bytes::Regex as BytesRegex;
 
-use crate::detect::{Language, Toolchain, LOCKFILES};
+use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 
 use super::pm::{
     is_pm_policy_sentence, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
@@ -566,7 +566,12 @@ impl<'a> Builder<'a> {
             })
         });
         let Some(pm) = pm else {
-            self.defer(&hits, "no lockfile says which package manager is the right one");
+            let reason = if js_lockfiles_disagree(self.tc) {
+                "two lockfiles name different package managers and package.json has no `packageManager` field: remove the stale lockfile, then run init again"
+            } else {
+                "no lockfile says which package manager is the right one"
+            };
+            self.defer(&hits, reason);
             return;
         };
         let Some((banned, suggest)) = manager_table(&pm) else { return };
@@ -626,7 +631,10 @@ impl<'a> Builder<'a> {
         );
 
         // Second lockfile (diff rule), JS managers with a lockfile only.
-        if let Some(own) = self.tc.lockfile.clone().filter(|l| JS_LOCKFILES.contains(&l.as_str())) {
+        // Not a lockfile of another manager, when two disagree and the
+        // guidance named this one.
+        let own_lockfile = |l: &String| LOCKFILES.iter().any(|(f, m)| *m == pm && l == f);
+        if let Some(own) = self.tc.lockfile.clone().filter(|l| JS_LOCKFILES.contains(&l.as_str()) && own_lockfile(l)) {
             let own_family: Vec<&str> =
                 LOCKFILES.iter().filter(|(_, m)| *m == pm).map(|(f, _)| *f).collect();
             let others: Vec<&str> = JS_LOCKFILES.iter().copied().filter(|f| !own_family.contains(f)).collect();

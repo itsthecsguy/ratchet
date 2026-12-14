@@ -160,11 +160,13 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                     Language::Python => "uv".to_string(),
                     _ => "pnpm".to_string(),
                 });
-            effective.package_manager = Some(pm.clone());
-            let s = vec![
-                pack_sentence(name, &format!("Always use {pm}.")),
-                pack_sentence(name, "Never hand-edit the lockfile."),
-            ];
+            // Two lockfiles that disagree name no manager to enforce.
+            let s = if crate::detect::js_lockfiles_disagree(tc) {
+                vec![pack_sentence(name, "Never hand-edit the lockfile.")]
+            } else {
+                effective.package_manager = Some(pm.clone());
+                vec![pack_sentence(name, &format!("Always use {pm}.")), pack_sentence(name, "Never hand-edit the lockfile.")]
+            };
             propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
         }
         "tests-before-done" => {

@@ -287,7 +287,9 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
         }
         let package_json = read_small(&dir.join("package.json"))
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-        if package_manager.is_none() {
+        detect::settle_js_lockfiles(&exists, &rel, package_json.as_ref(), &mut package_manager, &mut lockfile);
+        let js_conflict = lockfile.is_some() && package_manager.is_none();
+        if package_manager.is_none() && !js_conflict {
             if let Some(pm) = package_json
                 .as_ref()
                 .and_then(|v| v.get("packageManager"))
@@ -299,7 +301,7 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
                 }
             }
         }
-        if package_manager.is_none() && exists("Cargo.toml") {
+        if package_manager.is_none() && !js_conflict && exists("Cargo.toml") {
             package_manager = Some("cargo".to_string());
         }
         let has_gradle = exists("build.gradle") || exists("build.gradle.kts");
@@ -628,6 +630,26 @@ mod tests {
         assert!(props.iter().any(|p| p.rule.id == "pnpm-only"), "{props:?}");
         assert!(props.iter().any(|p| p.rule.id == "tests-fresh"), "{props:?}");
         assert!(props.iter().any(|p| p.rule.id == "no-skipped-tests"), "{props:?}");
+    }
+
+    /// init's own probe reads two disagreeing lockfiles as `detect` does,
+    /// and the starter packs then enforce no package manager.
+    #[test]
+    fn two_lockfiles_of_different_managers_propose_no_package_manager_rule() {
+        let root = std::env::temp_dir().join(format!("ratchet-shared-two-lockfiles-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("package.json"), "{\"name\":\"app\",\"scripts\":{\"dev\":\"vite\"}}").unwrap();
+        fs::write(root.join("bun.lockb"), "").unwrap();
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        let tc = detect_toolchain_fast(&root, false);
+        assert_eq!(tc, crate::detect::detect_toolchain_fast(&root));
+        assert_eq!(tc.package_manager, None);
+        let ids: Vec<String> = starter_pack_fallback(&tc).into_iter().map(|p| p.rule.id).collect();
+        assert!(!ids.iter().any(|id| id.ends_with("-only")), "{ids:?}");
+        let pack: Vec<String> = catalogue::build_starter_pack("package-manager", &tc).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(pack, ["no-lockfile-edits"]);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
