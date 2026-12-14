@@ -321,9 +321,12 @@ fn normalize_tag(raw: &str) -> Result<String> {
     Ok(tag)
 }
 
+/// `major.minor.patch`.
+type Triple = (u64, u64, u64);
+
 /// A version without its leading `v` and its `+build` metadata, split into
 /// `major.minor.patch` and the prerelease part (`rc.1`), if any.
-fn semver_parts(v: &str) -> Option<((u64, u64, u64), Option<&str>)> {
+fn semver_parts(v: &str) -> Option<(Triple, Option<&str>)> {
     let s = v.trim().strip_prefix('v').unwrap_or(v.trim());
     let s = s.split('+').next().unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
