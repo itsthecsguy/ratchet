@@ -153,7 +153,10 @@ pub struct Scope {
 /// - `subcommand`: the first non-flag argument is one of these;
 /// - `flags`: at least one is present anywhere in the arguments
 ///   (`--no-verify`; a single-letter flag such as `-n` also matches inside a
-///   cluster such as `-anm`; `--flag=value` matches `--flag`);
+///   cluster such as `-anm`; `--flag=value` matches `--flag`; for `rm`,
+///   `git clean` and `git rm`, a cluster such as `-fd` matches its letters
+///   in any order, apart, among others and by their long names: `-df`,
+///   `-f -d`, `-fdx`, `--force -d`);
 /// - `pattern`: this regex matches `SimpleCommand::text`. A match that
 ///   starts inside an argument containing whitespace (quoted prose such as
 ///   a commit message) does not count, and a rule with only `pattern`

@@ -336,6 +336,10 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
 /// - for `rm`, combined short flags (e.g. `-rf`) also match split short flags
 ///   (`-r -f`) and GNU long equivalents (`--recursive`, `--force`);
+/// - for a subcommand in `SWITCHES` (`git clean`, `git rm`), a flag made of
+///   its switches (`-fd`) also matches each of them in any order, apart and
+///   in other clusters (`-df`, `-f -d`, `-fdx`), and by its long name
+///   (`--force -d`);
 /// - the word after an option that takes a value is that value, not a flag
 ///   (`git commit -m -n`, `git commit --message -n`);
 /// - anything else must be equal.
@@ -346,11 +350,93 @@ fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
     if cmd.program == "rm" {
         return rm_flag_present(flag, cmd);
     }
-    flag_present_raw(flag, cmd)
+    flag_present_raw(flag, cmd) || switches_present(flag, cmd)
+}
+
+/// A subcommand whose short options are switches that may be written
+/// together or apart: `git clean -fdx` is `git clean -f -d -x`. Taken from
+/// the subcommand's own `-h`.
+struct Switches {
+    program: &'static str,
+    subcommand: &'static str,
+    /// The letters that are switches. A letter of an option that takes a
+    /// value is not here.
+    letters: &'static str,
+    /// The long name of a switch.
+    long: &'static [(char, &'static str)],
+    /// The options that take a value, so that a value is not read as
+    /// switches (`git clean -fed` excludes `d`).
+    values: ValueOptions,
+}
+
+/// Subcommands that read `-fd` as `-f -d`. A rule flag is split into its
+/// letters only for these, so `go test -race` stays one flag.
+const SWITCHES: &[Switches] = &[
+    Switches {
+        program: "git",
+        subcommand: "clean",
+        letters: "dfinqxX",
+        long: &[('f', "--force"), ('i', "--interactive"), ('n', "--dry-run"), ('q', "--quiet")],
+        values: ValueOptions {
+            required: "Cce",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exclude", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+        },
+    },
+    Switches {
+        program: "git",
+        subcommand: "rm",
+        letters: "fnqr",
+        long: &[('f', "--force"), ('n', "--dry-run"), ('q', "--quiet")],
+        values: ValueOptions {
+            required: "Cc",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--pathspec-from-file", "--super-prefix", "--work-tree"],
+        },
+    },
+];
+
+/// True when `flag` names switches of the command's subcommand (`-fd`,
+/// `-f`, `--force` for `git clean`) and each one is present in some
+/// spelling. False for any other flag or subcommand.
+fn switches_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    if !SWITCHES.iter().any(|s| s.program == cmd.program) {
+        return false;
+    }
+    let Some(sub) = subcommand(cmd) else { return false };
+    let Some(switches) = SWITCHES.iter().find(|s| s.program == cmd.program && s.subcommand == sub) else {
+        return false;
+    };
+    if flag.starts_with("--") {
+        return switches
+            .long
+            .iter()
+            .find(|(_, name)| *name == flag)
+            .is_some_and(|(letter, _)| switch_present(*letter, cmd, switches));
+    }
+    let Some(letters) = flag.strip_prefix('-') else { return false };
+    !letters.is_empty()
+        && letters.chars().all(|c| switches.letters.contains(c))
+        && letters.chars().all(|c| switch_present(c, cmd, switches))
+}
+
+/// One switch, as `-x`, inside a cluster or by its long name.
+fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> bool {
+    if !letter.is_ascii() {
+        return false;
+    }
+    let buf = [b'-', letter as u8];
+    let short = std::str::from_utf8(&buf).unwrap_or("");
+    flag_in(short, cmd, &switches.values)
+        || switches.long.iter().any(|(c, name)| *c == letter && flag_in(name, cmd, &switches.values))
 }
 
 fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
-    let opts = value_options(&cmd.program, subcommand(cmd));
+    flag_in(flag, cmd, &value_options(&cmd.program, subcommand(cmd)))
+}
+
+/// `flag_present_raw`, with `opts` saying which options take a value.
+fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
     let short = match flag.as_bytes() {
         [b'-', c] if *c != b'-' => Some(*c as char),
         _ => None,
@@ -4103,6 +4189,84 @@ mod tests {
         );
         assert!(rule_matches_commands(&find_exec, &[cmd("find", &[".", "-exec", "ls", ";"])]));
         assert!(!rule_matches_commands(&find_exec, &[cmd("find", &[".", "-e", "-x", "-c"])]));
+    }
+
+    /// Audit finding (accuracy-1): a rule on `git clean -fd` matched only
+    /// that spelling, so `-df`, `-fdx` and `-f -d` ran.
+    #[test]
+    fn a_cluster_of_switches_matches_them_in_any_spelling() {
+        let flags = |sub: &str, f: &[&str]| {
+            let m = ActionMatch { program: strs(&["git"]), subcommand: strs(&[sub]), flags: strs(f), ..ActionMatch::default() };
+            rule("no-clean", Level::Enforce, m)
+        };
+        let clean_fd = flags("clean", &["-fd"]);
+        for args in [
+            &["clean", "-fd"][..],
+            &["clean", "-df"],
+            &["clean", "-fdx"],
+            &["clean", "-xdf"],
+            &["clean", "-dxf"],
+            &["clean", "-f", "-d"],
+            &["clean", "-d", "-f"],
+            &["clean", "-d", "-x", "-f", "build"],
+            &["clean", "--force", "-d"],
+            &["clean", "-d", "--forc"],
+            &["clean", "-d", "-e", "keep", "-f"],
+            &["clean", "-d", "--exclude=-f", "-f"],
+            // Another switch beside them does not make it a different command.
+            &["clean", "-fdn"],
+        ] {
+            assert!(rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should match git clean -fd: {args:?}");
+        }
+        assert!(rule_matches_commands(&clean_fd, &[cmd("git", &["-C", "repo", "clean", "-d", "-f"])]));
+        for args in [
+            &["clean", "-f"][..],
+            &["clean", "-d"],
+            &["clean", "-dn"],
+            &["clean", "-x", "-f"],
+            &["clean", "--force"],
+            // After `--` come paths.
+            &["clean", "-f", "--", "-d"],
+            // The value of `-e` is a pattern, not switches.
+            &["clean", "-fed"],
+            &["clean", "-f", "-e", "-d"],
+            &["clean", "-f", "--exclude", "-d"],
+        ] {
+            assert!(!rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should NOT match git clean -fd: {args:?}");
+        }
+        // Each letter counts, and the case of a letter is its own switch.
+        let clean_fdx = flags("clean", &["-fdx"]);
+        assert!(rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-x", "-df"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fdX"])]));
+        // One switch and its long name are one flag.
+        let clean_f = flags("clean", &["-f"]);
+        assert!(rule_matches_commands(&clean_f, &[cmd("git", &["clean", "--force"])]));
+        let clean_force = flags("clean", &["--force"]);
+        assert!(rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-d"])]));
+        // A cluster with an option that takes a value is matched as written.
+        let clean_fe = flags("clean", &["-fe"]);
+        assert!(rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-fe"])]));
+        assert!(!rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-f", "-e", "x"])]));
+
+        let rm_rf = flags("rm", &["-rf"]);
+        for args in [&["rm", "-fr", "dir"][..], &["rm", "-r", "-f", "dir"], &["rm", "--force", "-r", "dir"], &["rm", "-rfq", "dir"]] {
+            assert!(rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should match git rm -rf: {args:?}");
+        }
+        for args in [&["rm", "-r", "dir"][..], &["rm", "--cached", "-r", "dir"], &["rm", "-f", "--pathspec-from-file", "-r"]] {
+            assert!(!rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should NOT match git rm -rf: {args:?}");
+        }
+
+        // A subcommand not known to take switches only is matched as written.
+        let branch_df = flags("branch", &["-df"]);
+        assert!(rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-df", "x"])]));
+        assert!(!rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-d", "-f", "x"])]));
+        // Single-dash long options of other programs are not split.
+        let race = ActionMatch { program: strs(&["go"]), flags: strs(&["-race"]), ..ActionMatch::default() };
+        let race = rule("race", Level::Enforce, race);
+        assert!(rule_matches_commands(&race, &[cmd("go", &["test", "-race", "./..."])]));
+        assert!(!rule_matches_commands(&race, &[cmd("go", &["test", "-run", "X", "-tags", "y", "-cover"])]));
     }
 
     #[test]
