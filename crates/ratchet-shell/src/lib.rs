@@ -34,7 +34,7 @@ const NESTED_BUDGET_BYTES: usize = 4 * MAX_COMMAND_BYTES;
 /// Every path a command writes or reads is recorded: a target past any
 /// fixed number would go unjudged. What bounds the lists is the line (each
 /// path takes at least two of its bytes, and a copy or move names two paths
-/// for each operand) and `SUBSTITUTION_BUDGET` for paths named through
+/// for each operand) and `Substitutions` for paths named through
 /// variables. A list is kept free of repeats with a scan while it is this
 /// short, and with one sorted pass at the end of `lex` once it is longer,
 /// so that a command with many paths costs O(n log n), not O(n²).
@@ -69,8 +69,9 @@ pub enum Opaque {
     StdinScript,
     /// More assignments than `MAX_SHELL_ENV`, or more carried text than
     /// `CARRY_BUDGET`, in one scope: the commands after that point are
-    /// listed without the assignments made before them. Also: more paths
-    /// named through the line's variables than are followed.
+    /// listed without the assignments made before them. Also: more paths,
+    /// or more text, named through the line's variables than are worked
+    /// out (`SUBSTITUTION_PATHS`, `SUBSTITUTION_BYTES`).
     CarryLimit,
     /// A path a command writes or reads names a variable the line sets to
     /// what it does not spell out: a command's output (`f=$(mktemp); echo
@@ -1384,13 +1385,13 @@ const CARRY_ENTRY_COST: usize = 48;
 /// The allowance of `CARRY_BUDGET` left for the line being lexed.
 struct Carry {
     left: usize,
-    /// What is left of `SUBSTITUTION_BUDGET`.
-    substitutions: usize,
+    /// What is left for the paths the line's variables name.
+    substitutions: Substitutions,
 }
 
 impl Carry {
     fn new() -> Self {
-        Carry { left: CARRY_BUDGET, substitutions: SUBSTITUTION_BUDGET }
+        Carry { left: CARRY_BUDGET, substitutions: Substitutions::new() }
     }
 
     /// A copy of `env` to put on a command or hand to a nested script.
@@ -1441,12 +1442,16 @@ fn merge_env(
 // Variables the line binds, for the paths a command names
 // ---------------------------------------------------------------------------
 
-/// A loop variable takes at most this many words of its list; past that,
-/// what it holds counts as unknown.
-const MAX_LOOP_WORDS: usize = 64;
 /// One line names at most this many paths through its variables (each is
-/// also looked up on disk by the hook). Past that the line is opaque.
-const SUBSTITUTION_BUDGET: usize = 4096;
+/// judged, and looked up on disk by the hook). Past that the line is
+/// opaque.
+const SUBSTITUTION_PATHS: usize = 4096;
+/// One line makes at most this many bytes of text for the paths its
+/// variables name, where a step of the matcher for a trim (`${f%.ts}`)
+/// counts as a byte: twice the longest line, so that a loop's list put
+/// once into a path fits. Past that the line is opaque. What is made is
+/// judged against every path rule, so this bounds that work too.
+const SUBSTITUTION_BYTES: usize = 2 * MAX_COMMAND_BYTES;
 /// A value names another variable this deep at most (`D=a; F=$D/x`).
 const MAX_SUBSTITUTION_DEPTH: u8 = 4;
 /// `${f%pattern}` is worked out for values and patterns this long at most.
@@ -1454,8 +1459,8 @@ const MAX_TRIM_VALUE: usize = 128;
 const MAX_TRIM_PATTERN: usize = 16;
 
 /// What a loop variable may hold (`for f in a b`): the words of the list
-/// as written. `unknown` when a word is a command's output (`for f in
-/// $(ls)`) or the list is longer than `MAX_LOOP_WORDS`.
+/// as written, all of them (they are on the line). `unknown` when a word
+/// is a command's output (`for f in $(ls)`).
 #[derive(Debug, Default)]
 struct Bound {
     values: Vec<String>,
@@ -1464,6 +1469,41 @@ struct Bound {
 
 /// The loop variables of a scope: the latest binding of each name.
 type LoopVars = Vec<(String, Rc<Bound>)>;
+
+/// What is left of a line's allowance for the paths its variables name
+/// (`SUBSTITUTION_PATHS`, `SUBSTITUTION_BYTES`). Once a step would take
+/// more than is left the allowance is spent: nothing more is put in on the
+/// line, and it is opaque (`CarryLimit`).
+struct Substitutions {
+    paths: usize,
+    bytes: usize,
+    spent: bool,
+}
+
+impl Substitutions {
+    fn new() -> Substitutions {
+        Substitutions { paths: SUBSTITUTION_PATHS, bytes: SUBSTITUTION_BYTES, spent: false }
+    }
+
+    /// Takes `paths` paths and `bytes` bytes, or spends the allowance and
+    /// returns false when that is more than is left.
+    fn take(&mut self, paths: usize, bytes: usize, opaque: &mut BTreeSet<Opaque>) -> bool {
+        if self.spent || paths > self.paths || bytes > self.bytes {
+            self.spend(opaque);
+            return false;
+        }
+        self.paths -= paths;
+        self.bytes -= bytes;
+        true
+    }
+
+    fn spend(&mut self, opaque: &mut BTreeSet<Opaque>) {
+        self.spent = true;
+        self.paths = 0;
+        self.bytes = 0;
+        opaque.insert(Opaque::CarryLimit);
+    }
+}
 
 /// Binds `name` to `bound` in the scope and in the scopes it shares a
 /// shell with (up to a subshell), as an assignment is.
@@ -1505,21 +1545,22 @@ impl<'a> Vars<'a> {
     }
 
     /// The values `name` may hold and whether there may be others, or
-    /// `None` when the line does not bind it.
-    fn get(&self, name: &str) -> Option<(Vec<&'a str>, bool)> {
+    /// `None` when the line does not bind it. O(1) past the lookup: the
+    /// values are not copied.
+    fn get(&self, name: &str) -> Option<(&'a [String], bool)> {
         if let Some((_, bound)) = self.loops.iter().find(|(k, _)| k == name) {
-            return Some((bound.values.iter().map(String::as_str).collect(), bound.unknown));
+            return Some((&bound.values, bound.unknown));
         }
         let (_, value) = self.env.iter().find(|(k, _)| k == name)?;
         if is_temp_path(value) {
             // Somewhere under the temporary directory, as a path the line
             // does not name.
-            Some((Vec::new(), false))
+            Some((&[], false))
         } else if value.contains("$(") || value.contains('`') {
             // A command's output is not on the line.
-            Some((Vec::new(), true))
+            Some((&[], true))
         } else {
-            Some((vec![value.as_str()], false))
+            Some((std::slice::from_ref(value), false))
         }
     }
 }
@@ -1569,11 +1610,16 @@ fn var_ref(s: &str, at: usize) -> Option<VarRef<'_>> {
     (name_end > at + 1).then(|| VarRef { start: at, end: name_end, name: &s[at + 1..name_end], op: "" })
 }
 
-/// `p` matches all of `s`: `*` any run of bytes, `?` one byte.
-fn glob_match(p: &[u8], s: &[u8]) -> bool {
+/// `p` matches all of `s`: `*` any run of bytes, `?` one byte. `steps`
+/// counts the steps taken; past `limit`, `None`.
+fn glob_match(p: &[u8], s: &[u8], steps: &mut usize, limit: usize) -> Option<bool> {
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
+        *steps += 1;
+        if *steps > limit {
+            return None;
+        }
         if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
             pi += 1;
             si += 1;
@@ -1585,21 +1631,34 @@ fn glob_match(p: &[u8], s: &[u8]) -> bool {
             si = ss + 1;
             star = Some((sp, ss + 1));
         } else {
-            return false;
+            return Some(false);
         }
     }
     while p.get(pi) == Some(&b'*') {
         pi += 1;
     }
-    pi == p.len()
+    Some(pi == p.len())
+}
+
+/// What `apply_op` made of a value.
+enum Applied {
+    /// The value, and the work it took (cut points tried and steps of the
+    /// matcher).
+    Value(String, usize),
+    /// An operation not worked out here.
+    Unknown,
+    /// It would take more work than was allowed.
+    TooCostly,
 }
 
 /// `value` as `${name<op>}` gives it: as is, or with `%`, `%%`, `#` or
-/// `##` trimming it. `None` for another operation, or one too long to work
-/// out here.
-fn apply_op(value: &str, op: &str) -> Option<String> {
+/// `##` trimming it. `Unknown` for another operation, or one too long to
+/// work out here; `TooCostly` when the trim would take more than `limit`
+/// steps (cut points tried plus steps of the matcher, at most about
+/// `MAX_TRIM_VALUE` squared times `MAX_TRIM_PATTERN`).
+fn apply_op(value: &str, op: &str, limit: usize) -> Applied {
     if op.is_empty() {
-        return Some(value.to_owned());
+        return Applied::Value(value.to_owned(), 0);
     }
     let (longest, suffix, pattern) = if let Some(p) = op.strip_prefix("%%") {
         (true, true, p)
@@ -1607,18 +1666,19 @@ fn apply_op(value: &str, op: &str) -> Option<String> {
         (false, true, p)
     } else if let Some(p) = op.strip_prefix("##") {
         (true, false, p)
+    } else if let Some(p) = op.strip_prefix('#') {
+        (false, false, p)
     } else {
-        (false, false, op.strip_prefix('#')?)
+        return Applied::Unknown;
     };
     if value.len() > MAX_TRIM_VALUE
         || pattern.len() > MAX_TRIM_PATTERN
         || pattern.contains(['$', '`', '\'', '"', '\\', '[', '('])
     {
-        return None;
+        return Applied::Unknown;
     }
     let p = pattern.as_bytes();
     let b = value.as_bytes();
-    let matches_at = |k: usize| if suffix { glob_match(p, &b[k..]) } else { glob_match(p, &b[..k]) };
     // Cut points from the shortest match to the longest.
     let mut cuts: Vec<usize> = (0..=b.len()).filter(|&k| value.is_char_boundary(k)).collect();
     if suffix {
@@ -1627,11 +1687,29 @@ fn apply_op(value: &str, op: &str) -> Option<String> {
     if longest {
         cuts.reverse();
     }
-    Some(match cuts.into_iter().find(|&k| matches_at(k)) {
+    let mut steps = 0;
+    let mut cut = None;
+    for k in cuts {
+        steps += 1;
+        let part = if suffix { &b[k..] } else { &b[..k] };
+        match glob_match(p, part, &mut steps, limit) {
+            None => return Applied::TooCostly,
+            Some(true) => {
+                cut = Some(k);
+                break;
+            }
+            Some(false) => {}
+        }
+    }
+    if steps > limit {
+        return Applied::TooCostly;
+    }
+    let trimmed = match cut {
         None => value.to_owned(),
         Some(k) if suffix => value[..k].to_owned(),
         Some(k) => value[k..].to_owned(),
-    })
+    };
+    Applied::Value(trimmed, steps)
 }
 
 /// The paths `text` names once the variables the line binds are put in
@@ -1639,9 +1717,14 @@ fn apply_op(value: &str, op: &str) -> Option<String> {
 /// of each such variable, also split at blanks where a value holds any.
 /// The text as typed is not among them. A variable whose values the line
 /// does not spell out makes the line opaque.
-fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+///
+/// Each text made, whole or with some of its variables put in, is taken
+/// from `left` before it is made, by its length, and so is the work of a
+/// trim: the cost of all calls on a line is O(`SUBSTITUTION_BYTES`) on top
+/// of reading `text`. Once `left` is spent nothing more is made.
+fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut Substitutions, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    if vars.is_empty() || !text.contains('$') {
+    if vars.is_empty() || !text.contains('$') || left.spent {
         return found;
     }
     // (text, where to look on from, how many values were put in, a value
@@ -1680,15 +1763,25 @@ fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut usize, opaque: &mut BTree
         }
         let mut put = false;
         for value in values {
-            let Some(value) = apply_op(value, &op) else {
-                opaque.insert(Opaque::DynamicTarget);
-                break;
+            let value: Cow<'_, str> = if op.is_empty() {
+                Cow::Borrowed(value.as_str())
+            } else {
+                match apply_op(value, &op, left.bytes) {
+                    Applied::Value(trimmed, cost) if left.take(0, cost, opaque) => Cow::Owned(trimmed),
+                    Applied::Value(..) => break,
+                    Applied::Unknown => {
+                        opaque.insert(Opaque::DynamicTarget);
+                        break;
+                    }
+                    Applied::TooCostly => {
+                        left.spend(opaque);
+                        break;
+                    }
+                }
             };
-            if *left == 0 {
-                opaque.insert(Opaque::CarryLimit);
+            if !left.take(1, start + value.len() + (s.len() - end), opaque) {
                 break;
             }
-            *left = left.saturating_sub(1 + if op.is_empty() { 0 } else { value.len() });
             let blank = blank || value.contains(|c: char| c.is_ascii_whitespace());
             let next = format!("{}{value}{}", &s[..start], &s[end..]);
             // Look again from the value on: it may name a variable too.
@@ -1708,7 +1801,7 @@ fn add_bound_paths(
     list: &mut Vec<String>,
     from: usize,
     vars: &Vars<'_>,
-    left: &mut usize,
+    left: &mut Substitutions,
     opaque: &mut BTreeSet<Opaque>,
     ignored: fn(&str) -> bool,
 ) {
@@ -1758,7 +1851,7 @@ impl ForHeader {
     /// One more word of the list. `from_command` when it holds a command
     /// substitution.
     fn add(&mut self, w: &Word, from_command: bool) {
-        if from_command || w.text.contains("$(") || w.text.contains('`') || self.bound.values.len() >= MAX_LOOP_WORDS {
+        if from_command || w.text.contains("$(") || w.text.contains('`') {
             self.bound.unknown = true;
         } else {
             self.bound.values.push(w.text.clone());

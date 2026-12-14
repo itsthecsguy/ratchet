@@ -333,3 +333,120 @@ fn a_group_that_is_a_later_pipeline_member_reads_the_pipe() {
         assert!(!stdin_script(line), "{line}");
     }
 }
+
+/// The bytes of every path the commands of `lexed` write or read.
+fn path_bytes(lexed: &Lexed) -> usize {
+    lexed.commands.iter().flat_map(|c| c.write_targets.iter().chain(&c.input_files)).map(String::len).sum()
+}
+
+#[test]
+fn a_loop_variable_put_into_long_paths_makes_text_up_to_a_bounded_size() {
+    let letters = "a b c d e f g h i j k l m n o p";
+    let words64: String = (0..64).map(|i| format!("v{i}")).collect::<Vec<_>>().join(" ");
+    for (list, uses, pad) in [
+        (letters, "$f$f$f", 600),
+        (letters, "$f$f$f", 2400),
+        (letters, "$f$f$f$f", 60_000),
+        (words64.as_str(), "$f$f", 500),
+    ] {
+        let line = format!("npm i; for f in {list}; do : >\"{uses}/{}\"; done", "p".repeat(pad));
+        if line.len() > MAX_COMMAND_BYTES {
+            continue;
+        }
+        let lexed = lex_in_time(&line);
+        assert_eq!(lexed.commands.first().map(|c| c.program.as_str()), Some("npm"));
+        assert!(lexed.opaque.contains(&Opaque::CarryLimit), "{:?}", lexed.opaque);
+        let made = path_bytes(&lexed);
+        assert!(made <= SUBSTITUTION_BYTES + line.len(), "{made} bytes of paths from {} bytes", line.len());
+    }
+    // The same through a read, and through an assignment.
+    let line = format!("npm i; for f in {letters}; do cat <\"$f$f$f/{}\"; done", "p".repeat(2400));
+    let lexed = lex_in_time(&line);
+    assert!(lexed.opaque.contains(&Opaque::CarryLimit));
+    assert!(path_bytes(&lexed) <= SUBSTITUTION_BYTES + line.len());
+    // Many paths of the line share one allowance: once it is spent, the
+    // rest are not worked out, and the line is still read to its end.
+    let mut line = format!("for f in {letters}; do");
+    for _ in 0..400 {
+        line.push_str(&format!(" : >\"$f$f/{}\";", "q".repeat(100)));
+    }
+    line.push_str(" done; npm i");
+    let lexed = lex_in_time(&line);
+    assert_eq!(lexed.commands.last().map(|c| c.program.as_str()), Some("npm"));
+    assert!(lexed.opaque.contains(&Opaque::CarryLimit));
+    assert!(path_bytes(&lexed) <= SUBSTITUTION_BYTES + line.len());
+    // A short loop is worked out in full, as before.
+    let lexed = lex("for f in a b; do : > \"$f$f.txt\"; done");
+    assert!(lexed.opaque.is_empty(), "{:?}", lexed.opaque);
+    let mut t = lexed.commands[0].write_targets.clone();
+    t.sort();
+    assert_eq!(t, ["$f$f.txt", "aa.txt", "ab.txt", "ba.txt", "bb.txt"]);
+}
+
+#[test]
+fn every_word_of_a_long_loop_list_is_put_in() {
+    // The protected path is judged at every position of the list.
+    for n in [0, 1, 63, 64, 100, 1000] {
+        let list: String = (0..n).map(|i| format!("src/gen{i}.rs ")).collect();
+        let line = format!("for f in {list}db/migrations/001.sql; do rm \"$f\"; done");
+        let lexed = lex(&line);
+        let rm = &lexed.commands[0];
+        assert_eq!(rm.write_targets.len(), n + 2, "{n}");
+        assert!(rm.write_targets.iter().any(|t| t == "db/migrations/001.sql"), "{n}");
+        assert!(!lexed.opaque.contains(&Opaque::DynamicTarget), "{n}: {:?}", lexed.opaque);
+    }
+    // Past the allowance the line is opaque, and what was put in stays.
+    let list: String = (0..SUBSTITUTION_PATHS + 10).map(|i| format!("f{i} ")).collect();
+    let lexed = lex_in_time(&format!("for f in {list}; do rm \"$f\"; done"));
+    assert!(lexed.opaque.contains(&Opaque::CarryLimit));
+    assert_eq!(lexed.commands[0].write_targets.len(), SUBSTITUTION_PATHS + 1);
+    // A list of a command's output is still unknown.
+    assert!(lex("for f in a $(ls); do rm \"$f\"; done").opaque.contains(&Opaque::DynamicTarget));
+}
+
+#[test]
+fn a_long_loop_list_named_many_times_costs_no_more_than_the_allowance() {
+    let list = "a ".repeat(10_000);
+    // Plain, after the allowance is spent, and with an operation that is
+    // not worked out (its values are not gone through).
+    for target in ["\"$f\"", "\"${f/a/b}\""] {
+        let line = format!("for f in {list}; do :{}; done; npm i", format!(" >{target}").repeat(5000));
+        let line = &line[..line.len().min(MAX_COMMAND_BYTES - 16)];
+        let line = format!("{line}\nnpm i");
+        let lexed = lex_in_time(&line);
+        assert!(lexed.commands.iter().any(|c| c.program == "npm"));
+    }
+}
+
+#[test]
+fn trims_are_worked_out_within_the_allowance() {
+    // Each of these trims is as costly as a trim worked out here can be;
+    // all of them were worked out, past the allowance. Together, these
+    // lines took seconds.
+    let started = std::time::Instant::now();
+    for (op, n) in [("%", 900), ("%", 2400), ("%%", 2400), ("#", 2400), ("##", 2400)] {
+        let trim = format!(" >\"${{F{op}*aaaaaaaaaaaaaab}}\"");
+        let line = format!("F={}; npm i; :{}", "a".repeat(128), trim.repeat(n));
+        let lexed = lex_in_time(&line);
+        assert!(lexed.commands.iter().any(|c| c.program == "npm"));
+        assert!(lexed.opaque.contains(&Opaque::CarryLimit), "{:?}", lexed.opaque);
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    // The work of one trim counts, not just its length.
+    let mut left = Substitutions::new();
+    left.bytes = 1000;
+    let mut opaque = BTreeSet::new();
+    let value = "a".repeat(128);
+    let env = vec![("F".to_owned(), value)];
+    let vars = Vars { loops: &[], env: &env };
+    assert!(bound_paths("${F%*aaaaaaaaaaaaaab}", &vars, &mut left, &mut opaque).is_empty());
+    assert!(left.spent && opaque.contains(&Opaque::CarryLimit));
+    // A trim within it is worked out, and charged.
+    let mut left = Substitutions::new();
+    let mut opaque = BTreeSet::new();
+    let env = vec![("F".to_owned(), "src/a.ts".to_owned())];
+    let vars = Vars { loops: &[], env: &env };
+    assert_eq!(bound_paths("${F%.ts}.js", &vars, &mut left, &mut opaque), ["src/a.js"]);
+    assert!(opaque.is_empty() && left.bytes < SUBSTITUTION_BYTES - "src/a.js".len());
+}
