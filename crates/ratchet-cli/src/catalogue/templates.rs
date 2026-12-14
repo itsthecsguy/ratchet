@@ -82,32 +82,78 @@ fn short_cluster(program: &str, flag: &str) -> Option<Vec<char>> {
     (out.len() >= 2).then_some(out)
 }
 
-/// The long spelling of `-<letter>` for `program sub`, from `FLAG_ALIASES`.
-fn long_alias(program: &str, sub: Option<&str>, letter: char) -> Option<&'static str> {
-    FLAG_ALIASES.iter().find_map(|(p, s, short, long)| {
-        (*p == program && Some(*s) == sub && short.strip_prefix('-') == Some(letter.encode_utf8(&mut [0; 4]))).then_some(*long)
-    })
+/// The other spellings of a short switch in a cluster of `CLUSTER_PROGRAMS`,
+/// where each is that same switch: (program, the last word before the
+/// flag or "" for any, letter, spellings). `cp -r` is `cp -R` and `cp
+/// --recursive`; `chmod -r` takes read permission away and has none.
+const CLUSTER_SPELLINGS: &[(&str, &str, char, &[&str])] = &[
+    ("chmod", "", 'R', &["--recursive"]),
+    ("chown", "", 'R', &["--recursive"]),
+    ("cp", "", 'R', &["-r", "--recursive"]),
+    ("cp", "", 'f', &["--force"]),
+    ("cp", "", 'r', &["-R", "--recursive"]),
+    ("docker", "prune", 'a', &["--all"]),
+    ("docker", "prune", 'f', &["--force"]),
+    ("mv", "", 'f', &["--force"]),
+    ("podman", "prune", 'a', &["--all"]),
+    ("podman", "prune", 'f', &["--force"]),
+];
+
+/// The other spellings of `-<letter>` for `program` with the words
+/// `positional` (`docker system prune`), from `FLAG_ALIASES` (by
+/// subcommand) and `CLUSTER_SPELLINGS`: another short letter or a long
+/// option.
+fn spellings(program: &str, positional: &[&str], letter: char) -> Vec<&'static str> {
+    let short = format!("-{letter}");
+    let sub = (positional.len() == 1).then(|| positional[0]);
+    let mut out: Vec<&'static str> = FLAG_ALIASES
+        .iter()
+        .filter(|(p, s, sh, _)| *p == program && Some(*s) == sub && *sh == short)
+        .map(|(_, _, _, long)| *long)
+        .collect();
+    for (p, last, l, other) in CLUSTER_SPELLINGS {
+        if *p == program && *l == letter && (last.is_empty() || positional.last() == Some(last)) {
+            out.extend(other.iter().copied());
+        }
+    }
+    out
 }
 
 /// A regex for one word that passes `-<letter>`: inside a cluster of short
-/// options or as its long spelling.
-fn letter_word(letter: char, long: Option<&str>) -> String {
-    match long {
-        Some(long) => format!(r"(?:-[A-Za-z]*{letter}[A-Za-z]*|{}(?:=\S*)?)", regex::escape(long)),
-        None => format!(r"-[A-Za-z]*{letter}[A-Za-z]*"),
+/// options (with another letter that is the same switch), or as a long
+/// spelling of it.
+fn letter_word(letter: char, spelled: &[&str]) -> String {
+    let class = letter_class(letter, spelled);
+    let mut alternatives = vec![format!(r"-[A-Za-z]*{class}[A-Za-z]*")];
+    alternatives.extend(spelled.iter().filter(|s| s.starts_with("--")).map(|long| format!(r"{}(?:=\S*)?", regex::escape(long))));
+    format!("(?:{})", alternatives.join("|"))
+}
+
+/// `-<letter>` and the other short letters that are the same switch, as a
+/// character class (`[rR]`), or the letter alone.
+fn letter_class(letter: char, spelled: &[&str]) -> String {
+    let others: String = spelled
+        .iter()
+        .filter_map(|s| s.strip_prefix('-').filter(|l| l.len() == 1 && !l.starts_with('-')))
+        .collect();
+    if others.is_empty() {
+        letter.to_string()
+    } else {
+        format!("[{letter}{others}]")
     }
 }
 
 /// A regex over a command line that passes every one of `letters` (one or
-/// two), combined in one cluster or in separate words, in either order.
-/// It starts at the space before the first word and ends at a space or the
-/// end of the line.
-fn letters_passed(letters: &[(char, Option<&str>)]) -> String {
+/// two), combined in one cluster or in separate words, in either order,
+/// each in any of its spellings. It starts at the space before the first
+/// word and ends at a space or the end of the line.
+fn letters_passed(letters: &[(char, Vec<&str>)]) -> String {
     match letters {
-        [(l, long)] => format!(r"\s{}(?:\s|$)", letter_word(*l, *long)),
-        [(l, l_long), (m, m_long)] => {
-            let (lw, mw) = (letter_word(*l, *l_long), letter_word(*m, *m_long));
-            format!(r"\s(?:-[A-Za-z]*(?:{l}[A-Za-z]*{m}|{m}[A-Za-z]*{l})[A-Za-z]*|{lw}\s(?:\S+\s)*?{mw}|{mw}\s(?:\S+\s)*?{lw})(?:\s|$)")
+        [(l, l_spelled)] => format!(r"\s{}(?:\s|$)", letter_word(*l, l_spelled)),
+        [(l, l_spelled), (m, m_spelled)] => {
+            let (lw, mw) = (letter_word(*l, l_spelled), letter_word(*m, m_spelled));
+            let (lc, mc) = (letter_class(*l, l_spelled), letter_class(*m, m_spelled));
+            format!(r"\s(?:-[A-Za-z]*(?:{lc}[A-Za-z]*{mc}|{mc}[A-Za-z]*{lc})[A-Za-z]*|{lw}\s(?:\S+\s)*?{mw}|{mw}\s(?:\S+\s)*?{lw})(?:\s|$)")
         }
         _ => String::new(),
     }
@@ -2297,9 +2343,11 @@ impl<'a> Builder<'a> {
                             last_defer = Some("quotes a cluster of more than three short flags");
                             continue;
                         }
-                        let long = |c: char| long_alias(&program, sub, c);
-                        flags = std::iter::once(format!("-{}", letters[0])).chain(long(letters[0]).map(str::to_string)).collect();
-                        others = letters_passed(&letters[1..].iter().map(|&c| (c, long(c))).collect::<Vec<_>>());
+                        let spelled = |c: char| spellings(&program, &positional, c);
+                        flags = std::iter::once(format!("-{}", letters[0]))
+                            .chain(spelled(letters[0]).into_iter().map(str::to_string))
+                            .collect();
+                        others = letters_passed(&letters[1..].iter().map(|&c| (c, spelled(c))).collect::<Vec<_>>());
                     }
                     let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
                     match positional.len() {
@@ -2355,6 +2403,17 @@ impl<'a> Builder<'a> {
                         matching.push(with(format!("-{}", all.chars().rev().collect::<String>())));
                         matching.push(with(split_flags.clone()));
                         matching.push(with(format!("-{all}{extra}")));
+                        // Each letter in its long spelling, where it has one.
+                        let long: Vec<String> = letters
+                            .iter()
+                            .map(|&c| {
+                                let spelled = spellings(&program, &positional, c);
+                                spelled.iter().find(|s| s.starts_with("--")).map_or_else(|| format!("-{c}"), |s| (*s).to_owned())
+                            })
+                            .collect();
+                        if long.iter().any(|w| w.starts_with("--")) {
+                            matching.push(with(long.join(" ")));
+                        }
                         no_match.push(with(format!("-{}", &all[..all.len() - 1])));
                     }
                     no_match.extend(inline_alt.clone());
@@ -2652,3 +2711,7 @@ impl<'a> Builder<'a> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_r2_clusters.rs"]
+mod tests_r2_clusters;
