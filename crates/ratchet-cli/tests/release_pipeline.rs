@@ -562,6 +562,35 @@ fn install_sh_with_require_attestation_installs_only_what_gh_verified() {
     assert!(installed.is_file());
 }
 
+/// scripts/install.ps1 reads `gh`'s answer from `$LASTEXITCODE`, which
+/// keeps the exit code of the last native command that ran: the
+/// `--help` probe's 0. It is reset to a code that neither verifies (0)
+/// nor counts as signed out (4) right before `gh attestation verify`, so
+/// a `gh` that did not run is not taken for one that verified, as
+/// install.sh starts GH_CODE at 0 and sets it from the call it makes.
+/// (No PowerShell runs here: ci.yml runs the script on Windows.)
+#[test]
+fn install_ps1_reads_the_exit_code_of_the_verify_call_and_no_other() {
+    let ps1 = fs::read_to_string(workspace_root().join("scripts/install.ps1")).unwrap();
+    let verify = ps1.find("& gh attestation verify $ArchivePath").expect("the verify call");
+    let probe = ps1.find("& gh attestation verify --help").expect("the --help probe");
+    let reset = ps1[..verify].rfind("$global:LASTEXITCODE = ").expect("an exit code reset before the verify call");
+    assert!(probe < reset, "the reset comes after the --help probe");
+    let between = &ps1[reset..verify];
+    assert_eq!(between.matches('&').count(), 0, "no other command between the reset and the call:\n{between}");
+    let value: i32 = between["$global:LASTEXITCODE = ".len()..].split_whitespace().next().unwrap().parse().unwrap();
+    assert!(value != 0 && value != 4, "{value} lets an install go on");
+    let after = &ps1[verify..];
+    let line_end = after.find('\n').unwrap();
+    assert!(after[line_end + 1..].trim_start().starts_with("$GhCode = $LASTEXITCODE"), "{}", &after[..200.min(after.len())]);
+    // The script never assigns the variable in its own scope, which would
+    // hide the one PowerShell sets.
+    for line in ps1.lines() {
+        let t = line.trim_start();
+        assert!(!t.starts_with("$LASTEXITCODE =") && !t.starts_with("$script:LASTEXITCODE"), "{line}");
+    }
+}
+
 /// `releases/latest` never names a prerelease; if it did, the installer
 /// would not take it unless RATCHET_VERSION names it.
 #[cfg(unix)]

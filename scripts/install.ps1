@@ -127,6 +127,9 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 $NotChecked = "this ``gh`` has no ``attestation verify`` (update ``gh``)"
             } else {
+                # $LASTEXITCODE still holds the --help probe's 0: a gh that
+                # did not run must not pass for one that verified.
+                $global:LASTEXITCODE = -1
                 $GhOut = (& gh attestation verify $ArchivePath --repo $Repo --hostname github.com --signer-workflow "$Repo/.github/workflows/release.yml" --source-ref "refs/tags/$Version" 2>&1 | Out-String)
                 $GhCode = $LASTEXITCODE
             }
