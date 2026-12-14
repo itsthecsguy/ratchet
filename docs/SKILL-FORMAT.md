@@ -388,6 +388,8 @@ CLAUDE.md:18:1: warning[W101]: rule `tests-before-done` has no examples
 - after `<!-- ratchet: advice -->`: a marker before the first heading covers the whole file; elsewhere it covers from its line to the next heading of the same or a higher level than its own section's heading;
 - in frontmatter, fences (also fences nested in a list item or a blockquote), HTML comments, headings and table rows.
 
+`ratchet init` and `ratchet setup` propose no rule from prose that an advice marker covers, and none from a question, from reported speech (`The old README said to never run ...`) or from a ban quoted as an example (`For example, a file might say "Never run ..."`). An advice heading does not stop them: a ban under `## Guidelines` is still proposed.
+
 ```text
 CLAUDE.md:31:1: warning[W102]: unchecked claim: "Never commit with --no-verify."
   hint: add a ```rule block to this section, or mark it `<!-- ratchet: advice -->`

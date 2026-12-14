@@ -1,5 +1,6 @@
 //! Built-in check template builders and Japanese/English sentence matchers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -11,10 +12,10 @@ use ratchet_syntax::guidance::Sentence;
 use ratchet_syntax::ja;
 use regex::bytes::Regex as BytesRegex;
 
-use crate::detect::{Language, Toolchain, LOCKFILES};
+use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 
 use super::pm::{
-    is_pm_policy_sentence, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
+    is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
 use super::{any_ascii_ci, compile_re, strs, LeftAsProse, Proposal, Proposals};
 
@@ -58,6 +59,60 @@ const FLAG_ALIASES: &[(&str, &str, &str, &str)] = &[
     ("git", "push", "-f", "--force"),
 ];
 
+/// Programs whose short options are switches that may be combined in any
+/// order: `git clean -fd` is `git clean -df`, `-f -d` and `-fdx`. Not `go`,
+/// `find` or `java`, where `-race`, `-name` and `-jar` are one word. `rm`
+/// is left out because the matcher already reads its clusters.
+const CLUSTER_PROGRAMS: &[&str] = &["git", "docker", "podman", "cp", "mv", "chmod", "chown", "ln", "rsync"];
+
+/// The letters of a quoted short-option cluster (`-fd` -> `f`, `d`) of a
+/// program in `CLUSTER_PROGRAMS`, each once, in order. `None` for a single
+/// letter, a long option, or any other program.
+fn short_cluster(program: &str, flag: &str) -> Option<Vec<char>> {
+    let letters = flag.strip_prefix('-').filter(|l| !l.starts_with('-'))?;
+    if !CLUSTER_PROGRAMS.contains(&program) || !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut out: Vec<char> = Vec::new();
+    for c in letters.chars() {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    (out.len() >= 2).then_some(out)
+}
+
+/// The long spelling of `-<letter>` for `program sub`, from `FLAG_ALIASES`.
+fn long_alias(program: &str, sub: Option<&str>, letter: char) -> Option<&'static str> {
+    FLAG_ALIASES.iter().find_map(|(p, s, short, long)| {
+        (*p == program && Some(*s) == sub && short.strip_prefix('-') == Some(letter.encode_utf8(&mut [0; 4]))).then_some(*long)
+    })
+}
+
+/// A regex for one word that passes `-<letter>`: inside a cluster of short
+/// options or as its long spelling.
+fn letter_word(letter: char, long: Option<&str>) -> String {
+    match long {
+        Some(long) => format!(r"(?:-[A-Za-z]*{letter}[A-Za-z]*|{}(?:=\S*)?)", regex::escape(long)),
+        None => format!(r"-[A-Za-z]*{letter}[A-Za-z]*"),
+    }
+}
+
+/// A regex over a command line that passes every one of `letters` (one or
+/// two), combined in one cluster or in separate words, in either order.
+/// It starts at the space before the first word and ends at a space or the
+/// end of the line.
+fn letters_passed(letters: &[(char, Option<&str>)]) -> String {
+    match letters {
+        [(l, long)] => format!(r"\s{}(?:\s|$)", letter_word(*l, *long)),
+        [(l, l_long), (m, m_long)] => {
+            let (lw, mw) = (letter_word(*l, *l_long), letter_word(*m, *m_long));
+            format!(r"\s(?:-[A-Za-z]*(?:{l}[A-Za-z]*{m}|{m}[A-Za-z]*{l})[A-Za-z]*|{lw}\s(?:\S+\s)*?{mw}|{mw}\s(?:\S+\s)*?{lw})(?:\s|$)")
+        }
+        _ => String::new(),
+    }
+}
+
 const JS_LOCKFILES: [&str; 5] = ["pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock", "package-lock.json"];
 
 fn source_globs(language: Language) -> Vec<String> {
@@ -80,6 +135,154 @@ fn sample_source(language: Language) -> &'static str {
         Language::Java => "src/Main.java",
         Language::Unknown => "src/a.txt",
     }
+}
+
+/// Typographic apostrophes that text pasted from an editor puts in `Don’t`.
+const APOSTROPHES: [char; 3] = ['\u{2019}', '\u{2018}', '\u{2BC}'];
+
+/// `text` with the apostrophes in [`APOSTROPHES`] made ASCII outside code
+/// spans, where they are part of a command.
+pub(super) fn ascii_apostrophes(text: &str) -> String {
+    let mut in_code = false;
+    text.chars()
+        .map(|c| {
+            if c == '`' {
+                in_code = !in_code;
+            }
+            if !in_code && APOSTROPHES.contains(&c) {
+                '\''
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Why a sentence that reads as a rule is not an instruction: a question
+/// (「Why do we never run `docker compose down -v`?」) or reported speech
+/// (「The old README said to never run `make deploy`」). The present
+/// 「the style guide says to never ...」 cites a rule in force and counts.
+fn not_an_instruction(text: &str) -> Option<&'static str> {
+    static REPORTED: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"(?i)\b(?:said|used\s+to\s+say|would\s+say|told\s+(?:us|me|them|you|people|everyone|agents?))\s+(?:to|that|not\s+to)\b",
+        )
+    });
+    let end = text.trim_end_matches(['*', '_', '"', '\'', '\u{201D}', '\u{2019}', ' ']);
+    if end.ends_with('?') || end.ends_with('？') {
+        return Some("a question, not an instruction");
+    }
+    REPORTED.is_match(text.as_bytes()).then_some("reported speech, not an instruction")
+}
+
+/// `text` with each double-quoted instruction that an example introduces
+/// (「For example, a file might say "Never run `make deploy`".」) blanked to
+/// spaces of the same length, or `None` when there is none. Quotes in code
+/// spans are part of a command.
+fn blank_quoted_examples(text: &str) -> Option<String> {
+    static LEAD: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)\b(?:for\s+example|for\s+instance|e\.g\.|such\s+as|like|an?\s+example|(?:might|may|could|would)\s+(?:say|read|write))\b")
+    });
+    static NORMATIVE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:never|always|don't|do\s+not|must|mustn't|avoid)\b"));
+    if !text.contains(['"', '\u{201C}']) {
+        return None;
+    }
+    let mut spans = Vec::new();
+    let mut in_code = false;
+    let mut open: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '`' => in_code = !in_code,
+            '"' if !in_code => match open {
+                Some(start) => {
+                    spans.push((start, i + 1));
+                    open = None;
+                }
+                None => open = Some(i),
+            },
+            '\u{201C}' if !in_code => open = Some(i),
+            '\u{201D}' if !in_code => {
+                if let Some(start) = open.take() {
+                    spans.push((start, i + c.len_utf8()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = text.to_string();
+    let mut any = false;
+    for (start, end) in spans {
+        if NORMATIVE.is_match(&text.as_bytes()[start..end]) && LEAD.is_match(&text.as_bytes()[..start]) {
+            out.replace_range(start..end, &" ".repeat(end - start));
+            any = true;
+        }
+    }
+    any.then_some(out)
+}
+
+/// The words of a test command without the wrappers that run the same tool:
+/// `uv run pytest -x` is `pytest -x`, `npm run test` is `npm test`,
+/// `./vendor/bin/phpunit` is `phpunit`.
+fn runner_words(command: &str) -> Vec<&str> {
+    let mut words: Vec<&str> = command.split_whitespace().collect();
+    loop {
+        let wrapper = match words.as_slice() {
+            ["uv" | "poetry" | "pdm" | "hatch", "run", ..] | ["python" | "python3", "-m", ..] | ["bundle", "exec", ..] => 2,
+            ["npx" | "bunx", ..] => 1,
+            _ => break,
+        };
+        words.drain(..wrapper);
+    }
+    if let ["npm" | "pnpm" | "yarn" | "bun", "run", ..] = words.as_slice() {
+        words.remove(1);
+    }
+    if let Some(first) = words.first().copied() {
+        words[0] = first.trim_start_matches("./").trim_start_matches("vendor/bin/");
+    }
+    words
+}
+
+/// Why tests-fresh left a sentence that names another runner as prose.
+fn other_runner_reason(named: &str, cmd: &str) -> String {
+    format!("the sentence names `{named}`; {OTHER_RUNNER}`{cmd}`")
+}
+
+const OTHER_RUNNER: &str = "the detected test command is ";
+
+/// Is `reason` the one [`other_runner_reason`] gives?
+pub(super) fn is_other_runner_reason(reason: &str) -> bool {
+    reason.starts_with("the sentence names `") && reason.contains(OTHER_RUNNER)
+}
+
+/// A test runner in backticks that is not `cmd` (compared on its first two
+/// words, so `go test ./internal/...` is `go test ./...`), when the sentence
+/// does not also name `cmd`.
+fn other_test_runner(text: &str, cmd: &str) -> Option<String> {
+    static CODE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"`([^`\n]+)`"));
+    static RUNNER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(
+            r"^(?:(?:uv|poetry|pdm|hatch)\s+run\s+|python3?\s+-m\s+|bundle\s+exec\s+|npx\s+|bunx\s+|pnpm\s+(?:exec\s+)?|yarn\s+)?(?:\./)?(?:vendor/bin/)?(?:pytest|phpunit|pest|jest|vitest|rspec|mocha|ava|tox|nox)\b|^(?:\./)?(?:npm|pnpm|yarn|bun|deno|cargo|go|mix|dotnet|gradlew|gradle|mvnw|mvn|composer|make|swift|flutter|dart)\s+(?:run\s+)?(?:test|tests|nextest|spec)\b",
+        )
+    });
+    if text.contains(cmd) {
+        return None;
+    }
+    let want = runner_words(cmd);
+    let n = want.len().min(2);
+    let mut named = None;
+    for caps in CODE.captures_iter(text.as_bytes()) {
+        let Ok(span) = std::str::from_utf8(&caps[1]) else { continue };
+        let span = span.trim();
+        let words = runner_words(span);
+        if n > 0 && words.len() >= n && words[..n] == want[..n] {
+            return None;
+        }
+        if named.is_none() && RUNNER.is_match(span.as_bytes()) {
+            named = Some(span.to_string());
+        }
+    }
+    named
 }
 
 // Japanese guidance puts the object first and the negation in the verb
@@ -131,15 +334,7 @@ fn ja_forbids_after(text: &str, from: usize, verbs: Option<&[String]>) -> bool {
 /// Does `text` have at least one Japanese prohibition not preceded by a conditional?
 fn ja_has_unconditional_prohibition(text: &str) -> bool {
     !ja::is_non_instruction(text)
-        && ja::prohibitions(text, true).iter().any(|&at| !ja::has_preceding_conditional(&text[..at]))
-}
-
-fn before_byte(text: &str, at: usize) -> &str {
-    let mut i = at.min(text.len());
-    while i > 0 && !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    &text[..i]
+        && ja::prohibitions(text, true).iter().any(|&at| !ja::conditional_governs(text, at))
 }
 
 /// Does `keyword` stand in `text` with a Japanese prohibition after it in
@@ -148,9 +343,124 @@ fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String
     if ja::is_non_instruction(text) {
         return false;
     }
+    // A match can span a contrastive comma (「`git push` してもよいが、
+    // `git push --force` は禁止」): a condition before it governs only when
+    // it governs the end of the match too.
     keyword.find_iter(text.as_bytes()).any(|m| {
-        !ja::has_preceding_conditional(before_byte(text, m.start())) && ja_forbids_after(text, m.end(), verbs)
+        !(ja::conditional_governs(text, m.start()) && ja::conditional_governs(text, m.end()))
+            && ja_forbids_after(text, m.end(), verbs)
     })
+}
+
+/// Does a Japanese sentence end by stating a rule the project adopted
+/// (「マイグレーションは追記のみとした」「〜としました」)? The past tense of
+/// 「とする」 is a decision that still holds, not a past state.
+fn ja_adopted_rule(text: &str) -> bool {
+    let end = text.trim_end_matches(['。', '．', '.', '！', '!', ' ', '\u{3000}', '*', '_']);
+    end.ends_with("とした") || end.ends_with("としました")
+}
+
+/// How `text` names the suppression `token` (`@ts-expect-error`,
+/// `#[expect(...)]`): `Some(true)` as banned ("never use `@ts-ignore` or
+/// `@ts-expect-error`"), `Some(false)` as the form to use instead ("use
+/// `@ts-expect-error` instead", "prefer `#[expect]` over `#[allow]`",
+/// 「`@ts-ignore` ではなく `@ts-expect-error` を使う」), `None` if not at all.
+fn suppression_named(text: &str, token: &BytesRegex) -> Option<bool> {
+    static NEGATIVE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid\w*|ban\w*|disallow\w*)\b"));
+    static USE_BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)\b(?:use|using|prefer\w*|switch\w*\s+to|replace\w*(?:\s+\S+)?\s+with|in\s+favou?r\s+of)\b")
+    });
+    static USE_AFTER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)^[^\s,;.]*[`'\x22]?\s*(?:\binstead\b|\bover\b|\brather\b|\bis\s+(?:fine|ok|allowed|preferred)\b|を\s*使|を\s*使用|を\s*利用|に置き換|を推奨)")
+    });
+    let mut named = None;
+    for m in token.find_iter(text.as_bytes()) {
+        let before = &text[..m.start()];
+        let clause = &before[before.rfind([',', ';', '.', '、', '。']).map_or(0, |at| at + 1)..];
+        let recommended = (!NEGATIVE.is_match(clause.as_bytes()) && USE_BEFORE.is_match(clause.as_bytes()))
+            || USE_AFTER.is_match(&text.as_bytes()[m.end()..]);
+        if recommended {
+            return Some(false);
+        }
+        named = Some(true);
+    }
+    named
+}
+
+/// Words that widen a 「では」 scope to more than the branch it names:
+/// 「main ではもちろん、どのブランチでも」「全ブランチで」「他のブランチでも」
+/// 「main 以外も」「develop も同様」.
+const JA_WIDENING: &[&str] = &["でも", "どの", "全", "他の", "すべて", "以外", "同様"];
+
+/// The branch a Japanese force-push ban is scoped to (「main への強制プッシュは
+/// 禁止」「main ブランチでは force push しない」), or `None` for every branch.
+/// `text` has `--force-with-lease=<ref>` removed. A branch counts when a
+/// force-push keyword stands next to it in the same clause, with no reason
+/// (「ので」「ため」) between them. `None` when two branches are named, when
+/// the branch is the last item of a list (「main / develop では」「main と
+/// develop へ」), when 「では」 is widened (`JA_WIDENING`, or `likewise_next`:
+/// the next sentence of the bullet says 「同様」), and for 「production では」
+/// 「release では」 without 「ブランチ」, which usually mean "in production" or
+/// "at release". Linear in the length of `text`: the keywords are found
+/// once, each branch is paired with its nearest keyword on either side, and
+/// a sentence that names more branches than `MAX_BRANCHES` is not scoped.
+fn ja_force_push_branch(text: &str, keyword: &BytesRegex, likewise_next: bool) -> Option<String> {
+    static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b[`*_]*\s*(?:ブランチ)?\s*(?:へ|に|では)")
+    });
+    const MAX_BRANCHES: usize = 8;
+    let keywords: Vec<(usize, usize)> = keyword.find_iter(text.as_bytes()).map(|m| (m.start(), m.end())).collect();
+    let pairs = |lo: usize, hi: usize| {
+        let between = &text[lo..hi];
+        ja::same_clause(text, lo, hi) && !between.contains("ので") && !between.contains("ため")
+    };
+    let mut found: Option<String> = None;
+    for (n, c) in JA_BRANCH_RE.captures_iter(text.as_bytes()).enumerate() {
+        if n == MAX_BRANCHES {
+            return None;
+        }
+        let (Some(full), Some(name)) = (c.get(0), c.get(1)) else { continue };
+        let (start, end) = (full.start(), full.end());
+        let name = text[name.start()..name.end()].to_ascii_lowercase();
+        let de_wa = text[..end].ends_with("では");
+        // 「main ではない」「main ではなく」.
+        if de_wa && text[end..].starts_with('な') {
+            continue;
+        }
+        if de_wa && matches!(name.as_str(), "production" | "release") && !text[start..end].contains("ブランチ") {
+            continue;
+        }
+        // The nearest keyword on each side, or one that overlaps the branch.
+        let next = keywords.partition_point(|&(_, kw_end)| kw_end <= start);
+        let overlaps = keywords.get(next).is_some_and(|&(kw_start, _)| kw_start < end);
+        let paired = overlaps
+            || next.checked_sub(1).is_some_and(|k| pairs(keywords[k].1, start))
+            || keywords.get(next).is_some_and(|&(kw_start, _)| pairs(end, kw_start));
+        if !paired {
+            continue;
+        }
+        if de_wa && (likewise_next || JA_WIDENING.iter().any(|w| text.contains(w))) {
+            return None;
+        }
+        // The last item of a list: 「main / develop」「main と develop」「main・release」.
+        let before = text[..start].trim_end_matches([' ', '\u{3000}', '`', '*', '_', '\t']);
+        let joined = ["/", "／", "・", "と", "や", "および", "及び", "または", "又は"]
+            .iter()
+            .find_map(|j| before.strip_suffix(j))
+            .is_some_and(|b| !b.trim_end().is_empty())
+            || [",", "、", "，"].iter().find_map(|j| before.strip_suffix(j)).is_some_and(|b| {
+                b.trim_end_matches([' ', '\u{3000}', '`', '*', '_', '\t']).ends_with(|ch: char| ch.is_ascii_alphanumeric())
+            });
+        if joined {
+            return None;
+        }
+        match &found {
+            Some(other) if *other != name => return None,
+            _ => found = Some(name),
+        }
+    }
+    found
 }
 
 /// Words that end a verb's object: what follows says why or when ("remove
@@ -299,31 +609,75 @@ pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
 }
 
 pub(super) struct Builder<'a> {
-    sentences: &'a [Sentence],
+    /// The sentences as the templates read them, with typographic
+    /// apostrophes outside code spans made ASCII (「Don’t」 is `Don't`).
+    sentences: Cow<'a, [Sentence]>,
+    /// The sentences as written: `from.quote` and the prose list quote these.
+    written: &'a [Sentence],
     tc: &'a Toolchain,
     /// Sentence indices covered by a template that produced a rule.
     covered: BTreeSet<usize>,
     /// Sentence index -> reason a matching template could not be filled.
     reasons: BTreeMap<usize, String>,
     ids: BTreeSet<String>,
+    /// Sentences that read as rules but are not instructions: a question
+    /// or reported speech. No template reads them.
+    not_claims: BTreeSet<usize>,
     pub(super) out: Vec<Proposal>,
 }
 
 impl<'a> Builder<'a> {
     pub(super) fn new(sentences: &'a [Sentence], tc: &'a Toolchain) -> Self {
+        let mut reasons = BTreeMap::new();
+        let mut not_claims = BTreeSet::new();
+        let mut changed = false;
+        let read: Vec<Option<String>> = sentences
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                if let Some(reason) = not_an_instruction(&s.text) {
+                    not_claims.insert(i);
+                    reasons.insert(i, reason.to_string());
+                }
+                let ascii = s.text.contains(APOSTROPHES).then(|| ascii_apostrophes(&s.text));
+                let text = ascii.as_deref().unwrap_or(&s.text);
+                let read = match blank_quoted_examples(text) {
+                    Some(blanked) => {
+                        reasons.insert(i, "an example in quotes, not an instruction".to_string());
+                        Some(blanked)
+                    }
+                    None => ascii,
+                };
+                changed |= read.is_some();
+                read
+            })
+            .collect();
+        let read = if changed {
+            Cow::Owned(
+                sentences
+                    .iter()
+                    .zip(read)
+                    .map(|(s, text)| Sentence { text: text.unwrap_or_else(|| s.text.clone()), ..s.clone() })
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(sentences)
+        };
         Self {
-            sentences,
+            sentences: read,
+            written: sentences,
             tc,
             covered: BTreeSet::new(),
-            reasons: BTreeMap::new(),
+            reasons,
             ids: BTreeSet::new(),
+            not_claims,
             out: Vec::new(),
         }
     }
 
     pub(super) fn into_proposals(self) -> Proposals {
         let mut left = Vec::new();
-        for (i, s) in self.sentences.iter().enumerate() {
+        for (i, s) in self.written.iter().enumerate() {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
@@ -335,7 +689,7 @@ impl<'a> Builder<'a> {
 
     fn eligible(&self, i: usize) -> bool {
         let s = &self.sentences[i];
-        s.normative || s.hedged
+        (s.normative || s.hedged) && !self.not_claims.contains(&i)
     }
 
     /// Indices of eligible sentences matching `keyword`, in file order.
@@ -383,7 +737,7 @@ impl<'a> Builder<'a> {
         spec: RuleSpec,
         tests: Fixtures,
     ) {
-        let s = &self.sentences[sentence];
+        let s = &self.written[sentence];
         let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
         let id = self.unique_id(id);
         self.out.push(Proposal {
@@ -415,7 +769,11 @@ impl<'a> Builder<'a> {
         }
         static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(pnpm|npm|npx|yarn|bun|bunx|uv|poetry|pip|pip3)\b"));
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid)\b"));
-        let hits = self.matching(&KEYWORD);
+        // Not a manager's name inside a file name (`pnpm-lock.yaml`) or
+        // before a registry subcommand (`npm publish`): those sentences are
+        // another template's.
+        let hits: Vec<usize> =
+            self.matching(&KEYWORD).into_iter().filter(|&i| names_manager_itself(&self.sentences[i].text, &KEYWORD)).collect();
         if hits.is_empty() {
             return;
         }
@@ -429,7 +787,12 @@ impl<'a> Builder<'a> {
             })
         });
         let Some(pm) = pm else {
-            self.defer(&hits, "no lockfile says which package manager is the right one");
+            let reason = if js_lockfiles_disagree(self.tc) {
+                "two lockfiles name different package managers and package.json has no `packageManager` field: remove the stale lockfile, then run init again"
+            } else {
+                "no lockfile says which package manager is the right one"
+            };
+            self.defer(&hits, reason);
             return;
         };
         let Some((banned, suggest)) = manager_table(&pm) else { return };
@@ -443,7 +806,10 @@ impl<'a> Builder<'a> {
             .copied()
             .find(|&i| {
                 let t = &self.sentences[i].text;
-                let negative = NEGATIVE.is_match(t.as_bytes()) || ja_has_unconditional_prohibition(t);
+                // The negation must be about the banned manager, not about
+                // something else in the sentence ("use `npx tsc`; never
+                // commit type errors").
+                let negative = manager_negated(t, banned_re) || ja_keyword_forbidden(t, banned_re, None);
                 negative && names_manager_itself(t, banned_re) && !pm_negated_in_sentence(t, &pm)
             })
             .or_else(|| {
@@ -460,7 +826,7 @@ impl<'a> Builder<'a> {
 
         let js = ["pnpm", "yarn", "bun", "npm"].contains(&pm.as_str());
         let message = if js {
-            format!("This repo uses {pm}; {{{{program}}}} would write a second lockfile.")
+            format!("This repo uses {pm}; run its commands and tools through {pm}, not {{{{program}}}}.")
         } else {
             format!("This repo uses {pm}; do not call {{{{program}}}} directly.")
         };
@@ -489,7 +855,10 @@ impl<'a> Builder<'a> {
         );
 
         // Second lockfile (diff rule), JS managers with a lockfile only.
-        if let Some(own) = self.tc.lockfile.clone().filter(|l| JS_LOCKFILES.contains(&l.as_str())) {
+        // Not a lockfile of another manager, when two disagree and the
+        // guidance named this one.
+        let own_lockfile = |l: &String| LOCKFILES.iter().any(|(f, m)| *m == pm && l == f);
+        if let Some(own) = self.tc.lockfile.clone().filter(|l| JS_LOCKFILES.contains(&l.as_str()) && own_lockfile(l)) {
             let own_family: Vec<&str> =
                 LOCKFILES.iter().filter(|(_, m)| *m == pm).map(|(f, _)| *f).collect();
             let others: Vec<&str> = JS_LOCKFILES.iter().copied().filter(|f| !own_family.contains(f)).collect();
@@ -523,10 +892,13 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn lockfile_edits(&mut self) {
-        if !self.any_eligible_contains(&[b"lock", "ロックファイル".as_bytes()]) {
+        if !self.any_eligible_contains(&[b"lock", b"shrinkwrap", b"go.sum", "ロックファイル".as_bytes()]) {
             return;
         }
-        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i:\block ?files?\b)|ロックファイル"));
+        // The word, or a lockfile's name: "Do not modify `pnpm-lock.yaml`".
+        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i:\block ?files?\b|(?:\b|`)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|go\.sum)\b)|ロックファイル")
+        });
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid|forbid|ban)\b")
         });
@@ -630,9 +1002,12 @@ impl<'a> Builder<'a> {
                 let neg_edit = neg_verb_then_target(t, &NEGATIVE, &EDIT_VERB, 4, |w| {
                     w.eq_ignore_ascii_case("migration") || w.eq_ignore_ascii_case("migrations")
                 }) || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT));
-                let append_immut = APPEND_IMMUT.find(t.as_bytes()).is_some_and(|m| {
-                    !ja::is_japanese(t) || (!ja::is_non_instruction(t) && !ja::has_preceding_conditional(&t[..m.start()]))
-                });
+                // Not 「変更不可とは限らない」「変更不可だった」, but 「追記のみとした」
+                // states the rule the project adopted. A clause before it
+                // (「デプロイ時に」「スキーマを変更したら、」) says when the
+                // migrations are written, not when the rule holds.
+                let append_immut = APPEND_IMMUT.is_match(t.as_bytes())
+                    && (!ja::is_japanese(t) || !ja::is_non_instruction(t) || ja_adopted_rule(t));
                 (neg_edit || append_immut) && (has_dirs || DB_CTX.is_match(t.as_bytes()))
             })
             .collect();
@@ -665,6 +1040,31 @@ impl<'a> Builder<'a> {
                 DiffFixture { base: vec![], modified: vec![], deleted: vec![], added: vec![new], expect: Expect::Pass },
             ]),
         );
+    }
+
+    /// The one branch a force-push ban in sentence `i` is about, or `None`
+    /// for every branch. `None` when the sentence names no branch, names
+    /// several (「main / develop では」, "to main or master"), or widens a
+    /// 「では」 scope (「main ではもちろん、どのブランチでも」「develop も同様」).
+    fn force_push_branch(&self, i: usize, lease: &BytesRegex, keyword: &BytesRegex) -> Option<String> {
+        static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
+        // "to main or develop", "to main/master": a list of branches.
+        static EN_LIST_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[`*_]*\s*(?:,|/|&|\bor\b|\band\b)\s*(?:(?:to|on|onto)\s+)?(?:the\s+)?[`*_]*(?:main|master|trunk|develop|development|dev|staging|production|prod|release)\b")
+        });
+        let s = &self.sentences[i];
+        let text = s.text.as_bytes();
+        if let Some(c) = BRANCH_RE.captures(text) {
+            if EN_LIST_RE.is_match(&text[c.get(0)?.end()..]) {
+                return None;
+            }
+            return std::str::from_utf8(&c[1]).ok().map(str::to_ascii_lowercase);
+        }
+        let cleaned = lease.replace_all(text, &b""[..]);
+        let cleaned = String::from_utf8_lossy(&cleaned);
+        // 「他のブランチでも同様。」 in the next sentence of the same bullet.
+        let likewise_next = self.sentences.get(i + 1).is_some_and(|n| n.source == s.source && n.line == s.line && n.text.contains("同様"));
+        ja_force_push_branch(&cleaned, keyword, likewise_next)
     }
 
     pub(super) fn git_hygiene(&mut self) {
@@ -812,45 +1212,16 @@ impl<'a> Builder<'a> {
                 }
             })
             .collect();
-        // "Never force-push to main" / "main への強制プッシュは禁止": only that branch is protected.
-        static BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:to|on|onto)\s+(?:the\s+)?`?(main|master|trunk|develop|production|release)\b"));
-        // 「main へ force push しない」「main ブランチに強制プッシュしない」.
-        static JA_BRANCH_RE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"\b((?i:main|master|trunk|develop|production|release))\b[`*_]*\s*(?:ブランチ)?\s*(?:へ|に|では)")
-        });
-        let named = hits.iter().find_map(|&i| {
-            let text = self.sentences[i].text.as_bytes();
-            BRANCH_RE
-                .captures(text)
-                .and_then(|c| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
-                .or_else(|| {
-                    let cleaned = FORCE_LEASE_RE.replace_all(text, &b""[..]);
-                    let cleaned_str = String::from_utf8_lossy(&cleaned);
-                    JA_BRANCH_RE.captures_iter(cleaned_str.as_bytes()).find_map(|c| {
-                        let full = c.get(0)?;
-                        let rest = &cleaned_str[full.end()..];
-                        if cleaned_str[..full.end()].ends_with("では") && rest.starts_with('な') {
-                            return None;
-                        }
-                        let same_force = FORCE_KW.find_iter(cleaned_str.as_bytes()).any(|kw| {
-                            let (lo, hi) = if full.end() <= kw.start() {
-                                (full.end(), kw.start())
-                            } else if kw.end() <= full.start() {
-                                (kw.end(), full.start())
-                            } else {
-                                return true;
-                            };
-                            let between = &cleaned_str[lo..hi];
-                            ja::same_clause(&cleaned_str, lo, hi)
-                                && !between.contains("ので")
-                                && !between.contains("ため")
-                        });
-                        same_force
-                            .then(|| std::str::from_utf8(&c[1]).ok().map(|b| (i, b.to_ascii_lowercase())))
-                            .flatten()
-                    })
-                })
-        });
+        // "Never force-push to main" / "main への強制プッシュは禁止": only that
+        // branch is protected, when every sentence that bans force-pushing
+        // names that one branch. A sentence that names no branch, lists
+        // several or widens the ban keeps the rule on every branch: one
+        // sentence about main does not lift a ban stated elsewhere.
+        let scopes: Vec<Option<String>> = hits.iter().map(|&i| self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW)).collect();
+        let named = match scopes.first() {
+            Some(Some(branch)) if scopes.iter().all(|s| s.as_deref() == Some(branch.as_str())) => Some((hits[0], branch.clone())),
+            _ => None,
+        };
         if let Some((chosen, branch)) = named {
             self.cover(&hits);
             // A force flag, the branch as a refspec target, and `+<branch>`.
@@ -903,7 +1274,7 @@ impl<'a> Builder<'a> {
                     ],
                 },
             );
-        } else if let Some(&chosen) = hits.first() {
+        } else if let Some(chosen) = hits.iter().zip(&scopes).find(|(_, s)| s.is_none()).map(|(&i, _)| i).or(hits.first().copied()) {
             self.cover(&hits);
             self.push(
                 "git-hygiene",
@@ -1011,17 +1382,25 @@ impl<'a> Builder<'a> {
             }
             false
         }
+        // Read as written, apart from quoted examples: `NEG_BEFORE` would see
+        // the `don't` of 「Don’t finish before `pnpm test` passes.」 only once
+        // it is ASCII, and drop the rule this sentence has always given.
+        let texts: Vec<Cow<'_, str>> = self
+            .written
+            .iter()
+            .map(|s| blank_quoted_examples(&s.text).map_or(Cow::Borrowed(s.text.as_str()), Cow::Owned))
+            .collect();
         let mut hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
                 if !self.eligible(i) {
                     return false;
                 }
-                let t = &self.sentences[i].text;
+                let t = &*texts[i];
                 let bytes = t.as_bytes();
                 if !ja::is_non_instruction(t)
                     && JA_TEST
                         .find_iter(bytes)
-                        .any(|m| !ja::has_preceding_conditional(before_byte(t, m.start())) && ja_test_follows_ok(t, m.end()))
+                        .any(|m| !ja::conditional_governs(t, m.start()) && ja_test_follows_ok(t, m.end()))
                 {
                     return true;
                 }
@@ -1047,12 +1426,12 @@ impl<'a> Builder<'a> {
                 }
                 None
             };
-            for i in 0..self.sentences.len() {
+            for (i, t) in texts.iter().enumerate() {
                 if self.eligible(i) && !hits.contains(&i) {
-                    let t = &self.sentences[i].text;
+                    let t = &**t;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
                         if ja::is_japanese(t) {
-                            if ja::is_non_instruction(t) || ja::has_preceding_conditional(&t[..at]) {
+                            if ja::is_non_instruction(t) || ja::conditional_governs(t, at) {
                                 continue;
                             }
                             let after = t[at + cmd.len()..].trim_start_matches('`');
@@ -1072,11 +1451,24 @@ impl<'a> Builder<'a> {
             }
             hits.sort_unstable();
         }
-        let Some(&first) = hits.first() else { return };
+        if hits.is_empty() {
+            return;
+        }
         let Some(cmd) = self.tc.test_command.clone() else {
             self.defer(&hits, "no test command detected (package.json, Cargo.toml, pyproject.toml, Makefile)");
             return;
         };
+        // 「Run tests from the plugin root: `phpunit`.」 is about another runner:
+        // requiring `cmd` would block an agent that did what it says.
+        let mut kept = Vec::with_capacity(hits.len());
+        for i in hits {
+            match other_test_runner(&self.sentences[i].text, &cmd) {
+                Some(named) => self.defer(&[i], &other_runner_reason(&named, &cmd)),
+                None => kept.push(i),
+            }
+        }
+        let hits = kept;
+        let Some(&first) = hits.first() else { return };
         // Prefer the sentence that names the command itself.
         let chosen = hits.iter().copied().find(|&i| self.sentences[i].text.contains(cmd.as_str())).unwrap_or(first);
         self.cover(&hits);
@@ -1300,6 +1692,23 @@ impl<'a> Builder<'a> {
                 .collect();
             let message = "{{file}}:{{line}} adds a lint or type suppression. Fix the underlying problem instead.";
             let artifact_exclude = strs(ARTIFACT_EXCLUDES);
+            // `@ts-expect-error` and `#[expect(...)]` are what linters
+            // recommend in place of `@ts-ignore` and `#[allow(...)]`: banned
+            // only when a sentence names them so, and no sentence says to
+            // use them.
+            static TS_EXPECT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"@?ts-expect-error"));
+            static RS_EXPECT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"#!?\[expect\b"));
+            let named = |token: &BytesRegex| -> Option<bool> {
+                let all: Vec<Option<bool>> = (0..self.sentences.len())
+                    .filter(|&i| self.eligible(i))
+                    .map(|i| suppression_named(&self.sentences[i].text, token))
+                    .collect();
+                if all.contains(&Some(false)) {
+                    Some(false)
+                } else {
+                    suppress_hits.iter().any(|&i| suppression_named(&self.sentences[i].text, token) == Some(true)).then_some(true)
+                }
+            };
             match language {
                 Language::Python => self.line_rule_from_hits(
                     "test-integrity",
@@ -1312,17 +1721,40 @@ impl<'a> Builder<'a> {
                     &["import os  # noqa", "x = f()  # type: ignore"],
                     &["import os"],
                 ),
-                Language::Rust => self.line_rule_from_hits(
-                    "test-integrity",
-                    "no-new-suppressions",
-                    &suppress_hits,
-                    Scope { paths: strs(&["**/*.rs"]), exclude: artifact_exclude },
-                    r"#!?\[allow\(",
-                    message,
-                    "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
-                    &["#[allow(dead_code)]"],
-                    &["#[derive(Debug)]"],
-                ),
+                Language::Rust => {
+                    let expect = named(&RS_EXPECT);
+                    let (pattern, fix, invalid, valid): (&str, &str, &[&str], &[&str]) = match expect {
+                        Some(true) => (
+                            r"#!?\[(?:allow|expect)\(",
+                            "Remove `#[allow(...)]` / `#[expect(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
+                            &["#[allow(dead_code)]", "#[expect(clippy::all)]"],
+                            &["#[derive(Debug)]"],
+                        ),
+                        Some(false) => (
+                            r"#!?\[allow\(",
+                            "Replace `#[allow(...)]` at {{file}}:{{line}} with a fix for the warning, or `#[expect(...)]` with a reason.",
+                            &["#[allow(dead_code)]"],
+                            &["#[derive(Debug)]", "#[expect(dead_code, reason = \"kept for the FFI\")]"],
+                        ),
+                        None => (
+                            r"#!?\[allow\(",
+                            "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
+                            &["#[allow(dead_code)]"],
+                            &["#[derive(Debug)]"],
+                        ),
+                    };
+                    self.line_rule_from_hits(
+                        "test-integrity",
+                        "no-new-suppressions",
+                        &suppress_hits,
+                        Scope { paths: strs(&["**/*.rs"]), exclude: artifact_exclude },
+                        pattern,
+                        message,
+                        fix,
+                        invalid,
+                        valid,
+                    )
+                }
                 Language::Go => self.line_rule_from_hits(
                     "test-integrity",
                     "no-new-suppressions",
@@ -1345,17 +1777,40 @@ impl<'a> Builder<'a> {
                     &["@SuppressWarnings(\"unchecked\")"],
                     &["@Override"],
                 ),
-                Language::Node => self.line_rule_from_hits(
-                    "test-integrity",
-                    "no-new-suppressions",
-                    &suppress_hits,
-                    Scope { paths: source_globs(Language::Node), exclude: artifact_exclude },
-                    r"@ts-ignore|@ts-nocheck|eslint-disable",
-                    message,
-                    "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
-                    &["// @ts-ignore", "/* eslint-disable no-console */"],
-                    &["const x: number = 1;"],
-                ),
+                Language::Node => {
+                    let expect = named(&TS_EXPECT);
+                    let (pattern, fix, invalid, valid): (&str, &str, &[&str], &[&str]) = match expect {
+                        Some(true) => (
+                            r"@ts-ignore|@ts-nocheck|@ts-expect-error|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `@ts-expect-error` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */", "// @ts-expect-error legacy"],
+                            &["const x: number = 1;"],
+                        ),
+                        Some(false) => (
+                            r"@ts-ignore|@ts-nocheck|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly, or use `@ts-expect-error` with a reason.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */"],
+                            &["const x: number = 1;", "// @ts-expect-error the types lag the API"],
+                        ),
+                        None => (
+                            r"@ts-ignore|@ts-nocheck|eslint-disable",
+                            "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
+                            &["// @ts-ignore", "/* eslint-disable no-console */"],
+                            &["const x: number = 1;"],
+                        ),
+                    };
+                    self.line_rule_from_hits(
+                        "test-integrity",
+                        "no-new-suppressions",
+                        &suppress_hits,
+                        Scope { paths: source_globs(Language::Node), exclude: artifact_exclude },
+                        pattern,
+                        message,
+                        fix,
+                        invalid,
+                        valid,
+                    )
+                }
                 Language::Unknown => {
                     if !suppress_hits.is_empty() {
                         self.defer(&suppress_hits, "language not detected; cannot choose suppression pattern");
@@ -1453,7 +1908,7 @@ impl<'a> Builder<'a> {
                     !ja::is_non_instruction(t)
                         && DOT_ENV.find_iter(bytes).any(|m| {
                             let start = m.start() + usize::from(bytes[m.start()] != b'.');
-                            !ja::has_preceding_conditional(&t[..start])
+                            !ja::conditional_governs(t, start)
                                 && !JA_DOTENV_VALUE.is_match(&bytes[m.end()..])
                                 && ja_forbids_after(t, m.end(), Some(verbs))
                         })
@@ -1598,6 +2053,9 @@ impl<'a> Builder<'a> {
         const JS_EXPORT_KEYWORDS: &[&str] = &[
             "const", "let", "var", "default", "function", "class", "type", "interface", "async", "enum",
         ];
+        // TypeScript operators that start an expression, not a command.
+        const TS_OPERATORS: &[&str] =
+            &["as", "typeof", "keyof", "satisfies", "instanceof", "infer", "readonly", "new", "await", "yield", "void", "delete"];
         // Reject ALL-CAPS SQL verbs like `TRUNCATE TABLE` or `DROP TABLE`.
         const SQL_UPPER_WORDS: &[&str] = &[
             "SELECT", "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "MERGE", "GRANT", "REVOKE",
@@ -1639,20 +2097,66 @@ impl<'a> Builder<'a> {
         static ALT_CMD: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:use|run|prefer)\s+`([^`]+)`")
         });
+        // Right after the quoted command: a condition under which the ban
+        // holds. Group 1 is the rest of the clause.
+        static RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_,]*(?:inside|within|outside(?:\s+of)?|when|whenever|while|during|unless|except|if|until|till|before|after|without|once)\b([^.;]*)")
+        });
+        // "without asking", "unless explicitly told to": the rule's block is
+        // the point.
+        static ASKING: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:ask\w*|the\s+user|a\s+human|explicit\w*|approv\w*|permission|confirm\w*|instruct\w*|told|request\w*|sign-?off|consent|authori[sz]\w*)\b")
+        });
+        static RUN_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|with|from|at|across|under)\s+(?:[`\w-])")
+        });
+        static RUN_NO_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^[\s)*_]*(?:in|for|on|across)\s+(?:(?:this|the|our|any|all|new)\s+)?(?:repo(?:sitory)?|codebase|project|code|source|files?|places?|cases?|circumstances?|reason|situations?)\b|^[\s)*_]*(?:for|under)\s+any\b|^\W*$")
+        });
+        static RUN_LEADING_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\W*(?:in|inside|within|for|when|while|during|on)\s+[^,;:.]{2,60}[,:]?\s")
+        });
+        // 「テストが通るまで `git commit` は実行しない」「リリース前に」
+        // 「CI 以外で」「本番の場合は」.
+        static JA_RUN_CONDITION: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?:まで|前に|前は|以外|の場合|のとき|の時|の際|の中|内)(?:で|では|には|は|に|も)?(?:、|,)?\s*$")
+        });
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
             let text = self.sentences[i].text.clone();
             let bytes = text.as_bytes();
-            let (verb, first_cmd, mut cursor, english) = if let Some(caps) = TEMPLATE.captures(bytes) {
-                let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
-                (verb, caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), caps.get(0).unwrap().end(), true)
+            // Each prohibition in the sentence, with the commands it lists:
+            // "Never run `a` or `b`, and never run `c`" is two.
+            // (verb, commands, where the prohibition starts, where its
+            // command list ends, where the next one starts).
+            type Ban = (Option<String>, Vec<String>, usize, usize, usize);
+            let mut bans: Vec<Ban> = Vec::new();
+            let english = TEMPLATE.is_match(bytes);
+            if english {
+                for caps in TEMPLATE.captures_iter(bytes).take(4) {
+                    let whole = caps.get(0).unwrap();
+                    let verb = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()).map(|s| s.to_ascii_lowercase());
+                    let Some(first_cmd) = caps.get(2).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()) else { continue };
+                    let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
+                    let mut cursor = whole.end();
+                    while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
+                        if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
+                            commands.push(next_cmd.trim().to_string());
+                        }
+                        cursor += next_caps.get(0).unwrap().end();
+                    }
+                    if let Some(last) = bans.last_mut() {
+                        last.4 = whole.start();
+                    }
+                    bans.push((verb, commands, whole.start(), cursor, bytes.len()));
+                }
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let start = caps.get(0).unwrap().start();
                 let end = caps.get(0).unwrap().end();
                 if ja::is_non_instruction(&text)
-                    || ja::has_preceding_conditional(&text[..start])
+                    || ja::conditional_governs(&text, start)
                     || !ja::forbids_before(&text[end..], text[..end].ends_with('ず'), false)
                 {
                     continue;
@@ -1667,161 +2171,248 @@ impl<'a> Builder<'a> {
                         "run"
                     }
                 });
-                (Some(verb.to_string()), caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()), end, false)
-            } else {
-                continue;
-            };
-            let Some(first_cmd) = first_cmd else { continue };
-            let mut commands: Vec<String> = vec![first_cmd.trim().to_string()];
-            if english {
-                while let Some(next_caps) = CONT.captures(&bytes[cursor..]) {
-                    if let Ok(next_cmd) = std::str::from_utf8(&next_caps[1]) {
-                        commands.push(next_cmd.trim().to_string());
-                    }
-                    cursor += next_caps.get(0).unwrap().end();
-                }
+                let Some(first_cmd) = caps.get(1).and_then(|m| std::str::from_utf8(m.as_bytes()).ok()) else { continue };
+                bans.push((Some(verb.to_string()), vec![first_cmd.trim().to_string()], start, end, bytes.len()));
             }
-            let inline_alt: Option<String> = ALT_CMD
-                .captures(&bytes[cursor..])
-                .and_then(|c| c.get(1))
-                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
-
             let mut any_proposed = false;
             let mut last_defer: Option<&'static str> = None;
-            for code in commands {
-                if code.contains("...") {
-                    last_defer = Some("quoted command contains a placeholder ellipsis");
-                    continue;
-                }
-                let words: Vec<&str> = code.split_whitespace().collect();
-                if words.is_empty() {
-                    last_defer = Some("the quoted text is not a plain command");
-                    continue;
-                }
-                // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
-                if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
-                    last_defer = Some("bare subcommand without a program name");
-                    continue;
-                }
-                if words.first() == Some(&"export")
-                    && words.get(1).is_some_and(|w| JS_EXPORT_KEYWORDS.contains(w))
-                {
-                    last_defer = Some("quoted text looks like code, not a shell command");
-                    continue;
-                }
-                if words.first().is_some_and(|w| SQL_UPPER_WORDS.contains(w)) {
-                    last_defer = Some("quoted text looks like SQL, not a shell command");
-                    continue;
-                }
-                let prog_ok = match verb.as_deref() {
-                    // Verbless prohibition (`Never `git push``): require a multi-word lowercase POSIX
-                    // command whose program is a known one, or which passes a flag.
-                    None => {
-                        words.len() > 1
-                            && POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
-                            && (KNOWN_PROGRAMS.contains(&words[0]) || words[1..].iter().any(|w| w.starts_with('-')))
-                    }
-                    // `use`/`call`/`invoke`: require lowercase POSIX program name; single-word allowed only for dangerous commands
-                    // (prevents MCP/agent tool names like `ask_user` or `create_goal` from becoming shell rules).
-                    Some("use" | "call" | "invoke") => {
-                        POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
-                            && (words.len() > 1 || DANGEROUS_SINGLE_COMMANDS.contains(&words[0]))
-                    }
-                    Some(_) => PROGRAM_RE.is_match(words[0].as_bytes()),
+            for (verb, commands, match_start, cursor, next_ban) in bans {
+                let after = &bytes[cursor..next_ban];
+                let inline_alt: Option<String> = ALT_CMD
+                    .captures(after)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
+
+                // Where the ban holds, as far as the sentence says. "before
+                // `pnpm test` passes", "without `-d`", "except when ...",
+                // 「テストが通るまで」: the command is allowed otherwise, so a rule
+                // that blocks it is not what the sentence says. "Without asking"
+                // and "unless told to" are what a blocking rule does. "in watch
+                // mode", "in this package": the rule would block more than the
+                // sentence, so it stays below enforce.
+                let (only_sometimes, narrower) = if english {
+                    let before = &bytes[..match_start];
+                    let conditional = RUN_CONDITION.captures(after).is_some_and(|c| !c.get(1).is_some_and(|rest| ASKING.is_match(rest.as_bytes())));
+                    let scoped = (RUN_WEAK_SCOPE.is_match(after) && !RUN_NO_SCOPE.is_match(after))
+                        || (RUN_LEADING_SCOPE.is_match(before) && !RUN_NO_SCOPE.is_match(before));
+                    (conditional, scoped)
+                } else {
+                    (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
                 };
-                let shape_ok = !words.is_empty()
-                    && words.len() <= 6
-                    && words.iter().all(|w| WORD_RE.is_match(w.as_bytes()))
-                    && prog_ok;
-                if !shape_ok {
-                    last_defer = Some("the quoted text is not a plain command");
-                    continue;
-                }
-                let program = words[0].to_string();
-                let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
-                // A rule matches when any one of its flags is passed, so
-                // "do not call `claude -p --resume`" would also block
-                // `claude -p`, which the sentence does not forbid.
-                if flags.len() > 1 {
-                    last_defer = Some("quotes several flags together; a rule would block each of them alone");
-                    continue;
-                }
-                let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
-                // The other spelling of a quoted flag means the same thing:
-                // "never use `git add -A`" also covers `git add --all`.
-                let mut alias_fixture = None;
-                if let [sub] = positional[..] {
-                    for (p, s, short, long) in FLAG_ALIASES {
-                        if *p != program || *s != sub {
-                            continue;
+                for code in commands {
+                    if only_sometimes {
+                        last_defer = Some("the ban holds only sometimes (\"before ...\", \"without `-x`\", \"except when ...\", 「〜まで」): a rule would block the command when the sentence allows it");
+                        continue;
+                    }
+                    if code.contains("...") {
+                        last_defer = Some("quoted command contains a placeholder ellipsis");
+                        continue;
+                    }
+                    let words: Vec<&str> = code.split_whitespace().collect();
+                    if words.is_empty() {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
+                    // Japanese guides drop the program as often as not: 「`add -A` は使わない」.
+                    if (words.len() == 1 || !english) && BARE_SUBCOMMANDS.contains(&words[0].to_ascii_lowercase().as_str()) {
+                        last_defer = Some("bare subcommand without a program name");
+                        continue;
+                    }
+                    if words.first() == Some(&"export")
+                        && words.get(1).is_some_and(|w| JS_EXPORT_KEYWORDS.contains(w))
+                    {
+                        last_defer = Some("quoted text looks like code, not a shell command");
+                        continue;
+                    }
+                    // `as any`, `typeof x`, `new Date()`: TypeScript, not a program.
+                    if words.len() > 1 && words.first().is_some_and(|w| TS_OPERATORS.contains(w)) {
+                        last_defer = Some("quoted text looks like code, not a shell command");
+                        continue;
+                    }
+                    if words.first().is_some_and(|w| SQL_UPPER_WORDS.contains(w)) {
+                        last_defer = Some("quoted text looks like SQL, not a shell command");
+                        continue;
+                    }
+                    let prog_ok = match verb.as_deref() {
+                        // Verbless prohibition (`Never `git push``): require a multi-word lowercase POSIX
+                        // command whose program is a known one, or which passes a flag.
+                        None => {
+                            words.len() > 1
+                                && POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
+                                && (KNOWN_PROGRAMS.contains(&words[0]) || words[1..].iter().any(|w| w.starts_with('-')))
                         }
-                        for (have, other) in [(short, long), (long, short)] {
-                            if flags.iter().any(|f| f.as_str() == *have) && !flags.iter().any(|f| f.as_str() == *other) {
-                                flags.push(other.to_string());
-                                alias_fixture = Some(format!("{program} {sub} {other}"));
+                        // `use`/`call`/`invoke`: require lowercase POSIX program name; single-word allowed only for dangerous commands
+                        // (prevents MCP/agent tool names like `ask_user` or `create_goal` from becoming shell rules).
+                        Some("use" | "call" | "invoke") => {
+                            POSIX_PROGRAM_RE.is_match(words[0].as_bytes())
+                                && (words.len() > 1 || DANGEROUS_SINGLE_COMMANDS.contains(&words[0]))
+                        }
+                        Some(_) => PROGRAM_RE.is_match(words[0].as_bytes()),
+                    };
+                    let shape_ok = !words.is_empty()
+                        && words.len() <= 6
+                        && words.iter().all(|w| WORD_RE.is_match(w.as_bytes()))
+                        && prog_ok;
+                    if !shape_ok {
+                        last_defer = Some("the quoted text is not a plain command");
+                        continue;
+                    }
+                    let program = words[0].to_string();
+                    let mut flags: Vec<String> = words[1..].iter().filter(|w| w.starts_with('-')).map(|w| w.to_string()).collect();
+                    // A rule matches when any one of its flags is passed, so
+                    // "do not call `claude -p --resume`" would also block
+                    // `claude -p`, which the sentence does not forbid.
+                    if flags.len() > 1 {
+                        last_defer = Some("quotes several flags together; a rule would block each of them alone");
+                        continue;
+                    }
+                    let positional: Vec<&str> = words[1..].iter().copied().filter(|w| !w.starts_with('-')).collect();
+                    // The other spelling of a quoted flag means the same thing:
+                    // "never use `git add -A`" also covers `git add --all`.
+                    let mut alias_fixture = None;
+                    if let [sub] = positional[..] {
+                        for (p, s, short, long) in FLAG_ALIASES {
+                            if *p != program || *s != sub {
+                                continue;
+                            }
+                            for (have, other) in [(short, long), (long, short)] {
+                                if flags.iter().any(|f| f.as_str() == *have) && !flags.iter().any(|f| f.as_str() == *other) {
+                                    flags.push(other.to_string());
+                                    alias_fixture = Some(format!("{program} {sub} {other}"));
+                                }
                             }
                         }
                     }
-                }
-                let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
-                match positional.len() {
-                    0 => {}
-                    1 => matcher.subcommand = vec![positional[0].to_string()],
-                    _ => {
-                        let mut parts = vec![regex::escape(&program)];
-                        parts.extend(positional.iter().map(|w| regex::escape(w)));
-                        matcher.pattern = Some(format!(r"\b{}\b", parts.join(r"\s+(?:\S+\s+)*?")));
+                    // A cluster of switches (`git clean -fd`) is every letter in
+                    // it, combined or split and in any order: the first letter is
+                    // the rule's flag, the pattern requires the others. A rule on
+                    // the literal word would pass `-df`, `-f -d` and `-fdx`.
+                    let sub = (positional.len() == 1).then(|| positional[0]);
+                    let cluster = flags.first().and_then(|f| short_cluster(&program, f));
+                    let mut others = String::new();
+                    if let Some(letters) = &cluster {
+                        if letters.len() > 3 {
+                            last_defer = Some("quotes a cluster of more than three short flags");
+                            continue;
+                        }
+                        let long = |c: char| long_alias(&program, sub, c);
+                        flags = std::iter::once(format!("-{}", letters[0])).chain(long(letters[0]).map(str::to_string)).collect();
+                        others = letters_passed(&letters[1..].iter().map(|&c| (c, long(c))).collect::<Vec<_>>());
                     }
+                    let mut matcher = ActionMatch { program: vec![program.clone()], flags, ..ActionMatch::default() };
+                    match positional.len() {
+                        0 | 1 => {
+                            matcher.subcommand = sub.map(|s| vec![s.to_string()]).unwrap_or_default();
+                            matcher.pattern = (!others.is_empty()).then(|| others.clone());
+                        }
+                        _ => {
+                            let mut parts = vec![regex::escape(&program)];
+                            parts.extend(positional.iter().map(|w| regex::escape(w)));
+                            // The last word ends at a space or the end of the line:
+                            // `npm run build` is not `npm run build:web`, and `git
+                            // add .` must still match its own `.`.
+                            let words = parts.join(r"\s+(?:\S+\s+)*?");
+                            matcher.pattern = Some(if others.is_empty() {
+                                format!(r"\b{words}(?:\s|$)")
+                            } else {
+                                format!(r"\b{words}(?:\s\S+)*?{others}")
+                            });
+                        }
+                    }
+                    let narrowed = words.len() > 1;
+                    let slug: String = words
+                        .iter()
+                        .map(|w| {
+                            w.trim_start_matches('-')
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                                .collect::<String>()
+                        })
+                        .filter(|w| !w.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("-");
+                    let mut id = format!("no-{slug}");
+                    id.truncate(40);
+                    let id = id.trim_end_matches('-').to_string();
+                    let mut no_match = strs(&["echo ok"]);
+                    if narrowed {
+                        no_match.push(format!("{program} --help"));
+                    }
+                    let mut matching = vec![code.clone(), format!("cd sub && {code}")];
+                    matching.extend(alias_fixture);
+                    let mut split_flags = String::new();
+                    if let Some(letters) = &cluster {
+                        // The same cluster reversed, split, and with one more
+                        // letter; without its last letter it is another command.
+                        let with = |word: String| {
+                            words.iter().map(|w| if w.starts_with('-') { word.as_str() } else { w }).collect::<Vec<_>>().join(" ")
+                        };
+                        let all: String = letters.iter().collect();
+                        let extra = ['x', 'q', 'z'].into_iter().find(|c| !letters.contains(c)).unwrap_or('x');
+                        split_flags = letters.iter().map(|c| format!("-{c}")).collect::<Vec<_>>().join(" ");
+                        matching.push(with(format!("-{}", all.chars().rev().collect::<String>())));
+                        matching.push(with(split_flags.clone()));
+                        matching.push(with(format!("-{all}{extra}")));
+                        no_match.push(with(format!("-{}", &all[..all.len() - 1])));
+                    }
+                    no_match.extend(inline_alt.clone());
+                    let fix = if let Some(alt) = &inline_alt {
+                        format!("Use `{alt}` instead.")
+                    } else if cluster.is_some() {
+                        format!(
+                            "Re-run without {} (the same as {split_flags}, in any order or spelling) or use a non-destructive alternative (see {}).",
+                            words.iter().find(|w| w.starts_with('-')).copied().unwrap_or_default(),
+                            self.sentences[i].source
+                        )
+                    } else if !matcher.flags.is_empty() {
+                        format!(
+                            "Re-run without {} or use a non-destructive alternative (see {}).",
+                            matcher.flags.join("/"),
+                            self.sentences[i].source
+                        )
+                    } else {
+                        format!(
+                            "Skip running {code}; follow the approved workflow in {} or ask the user to run it.",
+                            self.sentences[i].source
+                        )
+                    };
+                    self.push(
+                        "prose",
+                        &id,
+                        Kind::Action,
+                        i,
+                        Scope::default(),
+                        format!("This repo's guidance says not to run `{code}`."),
+                        Some(fix),
+                        RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
+                        Fixtures::Action { matching, no_match },
+                    );
+                    // "Never run `vitest` in watch mode; use `vitest run`": a rule
+                    // on `vitest` blocks the alternative the sentence gives.
+                    if let Some(alt) = &inline_alt {
+                        let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
+                        let blocks_alt = rule.is_some_and(|rule| {
+                            let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
+                            !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
+                        });
+                        if blocks_alt {
+                            if let Some(p) = self.out.pop() {
+                                self.ids.remove(&p.rule.id);
+                            }
+                            last_defer = Some("a rule on the command would also block the alternative the sentence gives");
+                            continue;
+                        }
+                    }
+                    if narrower {
+                        if let Some(last) = self.out.last_mut() {
+                            last.hedged = true;
+                            last.rule.max_level = Some(Level::Warn);
+                        }
+                    }
+                    any_proposed = true;
                 }
-                let narrowed = words.len() > 1;
-                let slug: String = words
-                    .iter()
-                    .map(|w| {
-                        w.trim_start_matches('-')
-                            .chars()
-                            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-                            .collect::<String>()
-                    })
-                    .filter(|w| !w.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-");
-                let mut id = format!("no-{slug}");
-                id.truncate(40);
-                let id = id.trim_end_matches('-').to_string();
-                let mut no_match = strs(&["echo ok"]);
-                if narrowed {
-                    no_match.push(format!("{program} --help"));
-                }
-                let mut matching = vec![code.clone(), format!("cd sub && {code}")];
-                matching.extend(alias_fixture);
-                any_proposed = true;
-                let fix = if let Some(alt) = &inline_alt {
-                    format!("Use `{alt}` instead.")
-                } else if !matcher.flags.is_empty() {
-                    format!(
-                        "Re-run without {} or use a non-destructive alternative (see {}).",
-                        matcher.flags.join("/"),
-                        self.sentences[i].source
-                    )
-                } else {
-                    format!(
-                        "Skip running {code}; follow the approved workflow in {} or ask the user to run it.",
-                        self.sentences[i].source
-                    )
-                };
-                self.push(
-                    "prose",
-                    &id,
-                    Kind::Action,
-                    i,
-                    Scope::default(),
-                    format!("This repo's guidance says not to run `{code}`."),
-                    Some(fix),
-                    RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
-                    Fixtures::Action { matching, no_match },
-                );
             }
             if any_proposed {
                 self.cover(&[i]);
@@ -1908,7 +2499,7 @@ impl<'a> Builder<'a> {
             let caps = TEMPLATE.captures(text.as_bytes()).or_else(|| {
                 JA_SYM.captures_iter(text.as_bytes()).find(|c| {
                     let m = c.get(0).unwrap();
-                    !ja::has_preceding_conditional(&text[..m.start()])
+                    !ja::conditional_governs(&text, m.start())
                         && forbidden.contains(&m.end())
                 })
             });

@@ -103,6 +103,13 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
     b.into_proposals()
 }
 
+/// Did the guidance say to run a test runner other than the detected test
+/// command? tests-fresh then left that sentence as prose, and the starter
+/// packs leave out their tests-fresh for the same reason.
+pub fn names_another_test_runner(left: &[LeftAsProse]) -> bool {
+    left.iter().any(|l| templates::is_other_runner_reason(&l.reason))
+}
+
 /// Classifies one prose sentence against the catalogue. Returns the first
 /// proposed check when the sentence is enforceable by a built-in template,
 /// short-circuiting as soon as a pack matches (without constructing
@@ -249,6 +256,10 @@ mod tests {
         let pnpm_only = &p.proposals[0].rule;
         assert_eq!(pnpm_only.from.quote, "Never run npm, npx or yarn.");
         assert_eq!(pnpm_only.action().unwrap().matcher.program, ["npm", "npx", "yarn"]);
+        // `npx tsc` runs the project's binary: `pnpm exec`, not `pnpm dlx`,
+        // which fetches a package of that name. npx writes no lockfile.
+        assert_eq!(pnpm_only.action().unwrap().suggest["npx"], "pnpm exec {{args}}");
+        assert!(!pnpm_only.message.contains("lockfile"), "{}", pnpm_only.message);
         let left: Vec<&str> = p.left_as_prose.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(left, ["Domain code must never read the system clock.", "Name classes after the domain, never the framework."]);
     }
@@ -1678,6 +1689,14 @@ mod tests {
             (false, "`--force` は使わず `--force-with-lease` を使う。", "Never use --force; use --force-with-lease."),
             (false, "force push するときは `--force-with-lease` を使う。", ""),
             (false, "force push しなくてよい。", ""),
+            // A condition before a contrastive comma governs its own clause only.
+            (
+                false,
+                "必要なら `git push` してもよいが、`git push --force` は禁止。",
+                "If needed you may run `git push`, but never run `git push --force`.",
+            ),
+            (false, "必要なら、`git push --force` は禁止。", ""),
+            (false, "失敗したら、ログを確認して、`git push --force` は実行しない。", ""),
             // tests-before-done
             (false, "終える前にテストを実行する。", "Run the tests before you finish."),
             (false, "変更後は `pnpm test` を通すこと。", "After a change, `pnpm test` must pass."),
@@ -1911,8 +1930,26 @@ mod tests {
             (false, "`.env` を作成するのは禁止。", "Never edit `.env`."),
             (false, "`.env` を作っちゃダメ。", "Never edit `.env`."),
             (false, "`.env` を作成するな。", "Never edit `.env`."),
-            (false, "本番環境の場合は、マイグレーションは追記のみにする。", ""),
-            (false, "適用済みのマイグレーションは変更不可ではない。", ""),
+            // A clause before the rule says when migrations are written, not
+            // when the rule holds: 「時に」 is not a condition here, nor is
+            // 「同時に」 (at once).
+            (false, "本番環境の場合は、マイグレーションは追記のみにする。", "Keep migrations append-only."),
+            (false, "デプロイ時に適用されたマイグレーションは変更不可。", "Keep migrations append-only."),
+            (false, "同時に複数人が作業するため、マイグレーションは追記のみ。", "Keep migrations append-only."),
+            (false, "リリース時にマイグレーションは不変とする。", "Keep migrations append-only."),
+            (
+                false,
+                "スキーマを変更したら、新しいマイグレーションを追加し、既存のマイグレーションは変更不可。",
+                "Keep migrations append-only.",
+            ),
+            (false, "新しいテーブルを作るなら、既存のマイグレーションは編集せず追記のみにする。", "Keep migrations append-only."),
+            (false, "DB を変更するときは、マイグレーションは追記のみ。", "Keep migrations append-only."),
+            // A rule the project adopted, not a past state.
+            (false, "マイグレーションは追記のみ（変更不可）とした。", "Keep migrations append-only."),
+            (false, "マイグレーションは必ず追記のみとした。", "Keep migrations append-only."),
+            // Not a rule: a hedge over its scope, and the past.
+            (false, "適用済みのマイグレーションが変更不可とは限らない。", ""),
+            (false, "マイグレーションは変更不可だった。", ""),
         ];
         let ids = |text: &str, tc: &Toolchain| -> Vec<String> {
             if text.is_empty() {
@@ -1950,5 +1987,506 @@ mod tests {
             assert_eq!(ids(text, &no_pm), ["yarn-only:Action"], "{text}");
         }
         assert!(ids("yarn を使いこなすには慣れが要る。", &no_pm).is_empty());
+    }
+
+    /// What the `no-force-push` rule proposed for `doc` (a whole guidance
+    /// file) blocks: (`git push -f origin <branch>` denied, for each branch).
+    fn force_push_blocks(doc: &str, branches: &[&str]) -> Vec<bool> {
+        let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc);
+        let p = propose(&sentences, &pnpm());
+        let rule = p
+            .proposals
+            .iter()
+            .find(|prop| prop.rule.id == "no-force-push")
+            .unwrap_or_else(|| panic!("no `no-force-push` for {doc:?}: {:?}", p.proposals))
+            .rule
+            .clone();
+        match crate::commands::run_fixtures(&rule) {
+            crate::commands::FixtureOutcome::Ran { total, failures } => {
+                assert!(total >= 2 && failures.is_empty(), "{doc}: {failures:?}");
+            }
+            other => panic!("{doc}: unexpected fixture outcome: {other:?}"),
+        }
+        let plan = ratchet_core::types::Plan {
+            version: 1,
+            rules: vec![Rule { level: Level::Enforce, ..rule }],
+            source_hash: String::new(),
+            replaces_personal: false,
+        };
+        branches
+            .iter()
+            .map(|b| !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(&format!("git push -f origin {b}"))).is_empty())
+            .collect()
+    }
+
+    /// A force-push ban is narrowed to one branch only when every sentence
+    /// that states it names that one branch. A list of branches, a widened
+    /// 「では」, 「production では」 (in production) or a second sentence
+    /// with no branch keeps it on every branch.
+    #[test]
+    fn force_push_ban_is_scoped_to_a_branch_only_when_every_sentence_names_that_branch() {
+        for (doc, branch) in [
+            ("- `main` では force-push 禁止。\n", "main"),
+            ("- main ブランチでは強制プッシュしない。\n", "main"),
+            ("- main ブランチでは、force push は禁止。\n", "main"),
+            ("- `main` では絶対に force push しない。\n", "main"),
+            ("- **main** ではなく **develop** では force push 禁止。\n", "develop"),
+            ("- main へ force push してはいけない。\n", "main"),
+            ("- release ブランチでは特に、force push は厳禁。\n", "release"),
+            ("- Never force-push to main.\n", "main"),
+            ("- main へ force push しない。\n- main では強制プッシュ禁止。\n", "main"),
+        ] {
+            assert_eq!(force_push_blocks(doc, &[branch, "feature/x"]), [true, false], "{doc}");
+        }
+        for doc in [
+            // A list keeps every item, not the last one.
+            "- main / develop では force-push 禁止。\n",
+            "- main と develop では force push しない。\n",
+            "- main や develop では force push しないこと。\n",
+            "- main・release では強制プッシュ禁止。\n",
+            "- dev / main では force push 絶対禁止。\n",
+            "- `git push --force` または `--force-with-lease` は **dev / main では絶対禁止**\n",
+            "- main / develop へ force push しない。\n",
+            "- Never force-push to main or develop.\n",
+            "- Never force-push to `main`/`master`.\n",
+            // 「では」 widened in the same clause or the same bullet.
+            "- main ではもちろん、どのブランチでも force push しない。\n",
+            "- main では当然、他のブランチでも force push は禁止。\n",
+            "- main では squash merge を使い、どのブランチでも force push は禁止。\n",
+            "- main では強制プッシュ禁止、develop も同様。\n",
+            "- main では force push は禁止。他のブランチでも同様。\n",
+            "- main では全ブランチと同じく force push 禁止。\n",
+            "- main 以外の作業ブランチも含め、main では force push しない。\n",
+            // 「production では」「release では」: in production, at release.
+            "- production では force push しない。\n",
+            "- release では force push は禁止。\n",
+            // A ban with no branch elsewhere in the file stays.
+            "- force push は禁止。\n- 特に main では force push 絶対禁止。\n",
+            "- 特に main では force push 絶対禁止。\n- force push は禁止。\n",
+            "- Never force-push.\n- Never force-push to main.\n",
+            // Two sentences about two branches: neither is the only one.
+            "- main へ force push しない。\n- develop では強制プッシュ禁止。\n",
+        ] {
+            let blocks = force_push_blocks(doc, &["main", "develop", "release", "dev", "feature/x"]);
+            assert_eq!(blocks, [true; 5], "{doc}");
+        }
+    }
+
+    /// Pairing branches with force-push keywords is linear: a 30 KB line of
+    /// branch names and keywords is read in well under a second, where
+    /// pairing every branch with every keyword took minutes.
+    #[test]
+    fn a_long_line_of_branches_and_force_push_keywords_is_read_in_linear_time() {
+        let started = std::time::Instant::now();
+        for (unit, tail) in [("main ではため force push ため", " force push は禁止。"), ("main では ", "force push は禁止。")] {
+            let line = format!("- {}{tail}\n", unit.repeat(30_000 / unit.len()));
+            assert!(line.len() >= 29_000, "{}", line.len());
+            let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &line);
+            let p = propose(&sentences, &pnpm());
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "no-force-push"), "{:?}", p.proposals);
+            let text = line.trim_start_matches("- ").trim_end();
+            assert!(match_enforceable_sentence("CLAUDE.md", 1, text, &pnpm()).is_some());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    /// Does `rule`, at enforce, deny `command`?
+    fn denies(rule: &Rule, command: &str) -> bool {
+        let plan = ratchet_core::types::Plan {
+            version: 1,
+            rules: vec![Rule { level: Level::Enforce, ..rule.clone() }],
+            source_hash: String::new(),
+            replaces_personal: false,
+        };
+        !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(command)).is_empty()
+    }
+
+    /// The one rule proposed for `text` (no package manager detected), after
+    /// its fixtures pass.
+    fn only_rule(text: &str) -> Rule {
+        let sentences = ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n"));
+        let p = propose(&sentences, &Toolchain { package_manager: None, lockfile: None, ..pnpm() });
+        assert_eq!(p.proposals.len(), 1, "{text}: {:?}", p.proposals);
+        let rule = p.proposals[0].rule.clone();
+        match crate::commands::run_fixtures(&rule) {
+            crate::commands::FixtureOutcome::Ran { total, failures } => {
+                assert!(total >= 2 && failures.is_empty(), "{text}: {failures:?}");
+            }
+            other => panic!("{text}: unexpected fixture outcome: {other:?}"),
+        }
+        rule
+    }
+
+    /// A banned cluster of short switches (`git clean -fd`) is every letter
+    /// in it, combined or split, in any order and with more letters: the
+    /// rule does not stop at the literal word, and its fix does not suggest
+    /// another spelling of the same command.
+    #[test]
+    fn a_banned_cluster_of_short_flags_blocks_every_spelling_of_it() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "Do not run `git clean -fd`: it deletes untracked work.",
+                &[
+                    "git clean -fd",
+                    "git clean -df",
+                    "git clean -f -d",
+                    "git clean -d -f",
+                    "git clean -fdx",
+                    "git clean -xdf",
+                    "git clean --force -d",
+                    "git clean -d -e build -f",
+                    "git clean -fd -- src",
+                    "cd sub && git clean -dfx",
+                ],
+                &["git clean -f", "git clean -d", "git clean -n -d", "git clean -nd", "git status", "git clean --dry-run -f"],
+            ),
+            (
+                "`git clean -fdx` を使っちゃダメ。",
+                &["git clean -fdx", "git clean -xfd", "git clean -f -d -x", "git clean -fd -x", "git clean -x -df"],
+                &["git clean -fd", "git clean -fx", "git clean -dx"],
+            ),
+            (
+                "Never run `docker system prune -af`.",
+                &["docker system prune -af", "docker system prune -fa", "docker system prune -a -f", "docker system prune -a --volumes -f"],
+                &["docker system prune -a", "docker system prune -f", "docker image prune -af", "docker system df"],
+            ),
+            // Not a cluster: `go` reads `-race` as one word.
+            ("Never run `go test -race`.", &["go test -race ./..."], &["go test -run X -tags y -cover"]),
+        ];
+        for (text, blocked, allowed) in cases {
+            let rule = only_rule(text);
+            for command in *blocked {
+                assert!(denies(&rule, command), "{text}: `{command}` is allowed: {:?}", rule.action());
+            }
+            for command in *allowed {
+                assert!(!denies(&rule, command), "{text}: `{command}` is denied: {:?}", rule.action());
+            }
+        }
+        let fix = only_rule("Do not run `git clean -fd`.").fix.unwrap();
+        assert!(fix.contains("-f -d, in any order"), "{fix}");
+        // More than three letters is left as prose with a reason.
+        let p = propose(&[sentence(1, "Never run `git clean -fdxq`.")], &pnpm());
+        assert!(p.proposals.is_empty(), "{:?}", p.proposals);
+        assert!(p.left_as_prose[0].reason.contains("more than three"), "{:?}", p.left_as_prose);
+    }
+
+    /// A banned command of several words ends at a space or the end of the
+    /// line: `npm run build` is not `npm run build:web`, and `git add .`
+    /// passes its own fixtures.
+    #[test]
+    fn a_banned_command_of_several_words_ends_where_its_last_word_ends() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            (
+                "Never run `npm run build`; run `npm run build:web`.",
+                &["npm run build", "npm run build > out.log", "npm run build -- --mode x", "FOO=1 npm run build", "npm --prefix app run build"],
+                &["npm run build:web", "npm run build-storybook", "npm run builder"],
+            ),
+            (
+                "Never run `git add .`; stage files by name.",
+                &["git add .", "git add -A .", "git add src .", "git add . && git commit -m x"],
+                &["git add .gitignore", "git add ./src", "git add src"],
+            ),
+            ("Never run `git checkout .`.", &["git checkout .", "git checkout -- ."], &["git checkout ./a.ts", "git checkout main"]),
+            ("Never run `git restore .`.", &["git restore .", "git restore --staged ."], &["git restore .env.example"]),
+        ];
+        for (text, blocked, allowed) in cases {
+            let rule = only_rule(text);
+            for command in *blocked {
+                assert!(denies(&rule, command), "{text}: `{command}` is allowed: {:?}", rule.action());
+            }
+            for command in *allowed {
+                assert!(!denies(&rule, command), "{text}: `{command}` is denied: {:?}", rule.action());
+            }
+        }
+    }
+
+    /// A ban the sentence limits ("before", "without `-d`", "except when",
+    /// 「まで」) or narrows ("in watch mode", "in this package") is not an
+    /// enforce rule on the whole command, and no rule blocks the alternative
+    /// the sentence itself gives.
+    #[test]
+    fn a_limited_ban_on_a_command_is_not_enforced_on_every_use_of_it() {
+        let tc = Toolchain { package_manager: None, lockfile: None, ..pnpm() };
+        let doc = "- Never run `vitest` in watch mode; use `vitest run`.\n\
+                   - Do not run `pnpm test` in watch mode, use `pnpm test --run` instead.\n\
+                   - Never run `docker compose up` without `-d`.\n\
+                   - Do not run `git commit` before `pnpm test` passes.\n\
+                   - Do not run `npm install` except when package.json changed.\n\
+                   - テストが通るまで `git commit` は実行しない。\n\
+                   - Never run `npm run build` in this package; run `npm run build:web`.\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("packages/web/AGENTS.md", doc), &tc);
+        // 「テストが通るまで」 is also a tests-fresh rule, which is right.
+        let prose: Vec<&Proposal> = p.proposals.iter().filter(|prop| prop.pack == "prose").collect();
+        for prop in &prose {
+            assert_eq!(prop.rule.max_level, Some(Level::Warn), "{} is enforceable: {:?}", prop.rule.id, prop.rule.from.quote);
+            for alternative in ["vitest run", "pnpm test --run", "docker compose up -d", "npm run build:web"] {
+                assert!(!denies(&prop.rule, alternative), "{} blocks `{alternative}`", prop.rule.id);
+            }
+        }
+        let ids: Vec<&str> = prose.iter().map(|prop| prop.rule.id.as_str()).collect();
+        assert_eq!(ids, ["no-npm-run-build"], "{:?}", p.left_as_prose);
+        // What is left as prose says why (sentences that name no package
+        // manager, whose template would give its own reason first).
+        for (text, reason) in [
+            ("Never run `vitest` in watch mode; use `vitest run`.", "block the alternative"),
+            ("Never run `docker compose up` without `-d`.", "only sometimes"),
+            ("Do not run `git commit` before `make test` passes.", "only sometimes"),
+            ("Do not run `cargo update` except when Cargo.toml changed.", "only sometimes"),
+            ("リリース前に `git tag` は実行しない。", "only sometimes"),
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &tc);
+            assert!(!p.proposals.iter().any(|prop| prop.pack == "prose"), "{text}: {:?}", p.proposals);
+            assert!(p.left_as_prose.iter().any(|l| l.reason.contains(reason)), "{text}: {:?}", p.left_as_prose);
+        }
+
+        // Asking first is what a blocking rule makes the agent do.
+        for text in [
+            "Never run `git push` without asking.",
+            "**Never `git push` without an explicit instruction to push.**",
+            "Do not run `npm publish` unless the user asks.",
+            "Never run `terraform apply` in any circumstances.",
+            "Never run `make deploy`.",
+        ] {
+            let rule = only_rule(text);
+            assert_eq!(rule.max_level, None, "{text}");
+        }
+    }
+
+    /// "Never run `a` and never run `b`" bans both commands, and a
+    /// TypeScript expression (`as any`) is not a program to ban.
+    #[test]
+    fn every_prohibition_in_a_sentence_is_read_and_code_is_not_a_command() {
+        let tc = Toolchain { package_manager: None, lockfile: None, ..pnpm() };
+        let ids = |text: &str| -> Vec<String> {
+            propose(&[sentence(1, text)], &tc).proposals.iter().map(|p| p.rule.id.clone()).collect()
+        };
+        assert_eq!(ids("Never run `npm publish` and never run `make deploy`."), ["no-npm-publish", "no-make-deploy"]);
+        assert_eq!(ids("Never run `make a` or `make b`; never run `make c`."), ["no-make-a", "no-make-b", "no-make-c"]);
+        // Each ban's alternative is its own: `make deploy` is not the fix for
+        // `npm publish`.
+        let p = propose(&[sentence(1, "Never run `npm publish` and never run `make deploy`.")], &tc);
+        assert!(!p.proposals[0].rule.fix.as_deref().unwrap_or_default().contains("make deploy"), "{:?}", p.proposals[0].rule.fix);
+        for text in ["Don't use `as any`.", "Never use `typeof window`.", "Never use `new Date()`."] {
+            let p = propose(&[sentence(1, text)], &tc);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.kind == Kind::Action), "{text}: {:?}", p.proposals);
+        }
+    }
+
+    /// With two lockfiles that disagree, a guide that uses one manager does
+    /// not get a rule for the other: the sentence is left as prose and says
+    /// why, unless the guidance itself names the manager to use.
+    #[test]
+    fn two_disagreeing_lockfiles_give_no_package_manager_rule_unless_the_guidance_names_one() {
+        let tc = Toolchain {
+            package_manager: None,
+            lockfile: Some("bun.lockb".into()),
+            test_command: Some("npm test".into()),
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let doc = "- Run `npm install`, then `npm run dev`.\n- No `npm run build` as a smoke test; dev mode is enough.\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", doc), &tc);
+        assert!(!p.proposals.iter().any(|prop| prop.pack == "package-manager"), "{:?}", p.proposals);
+        assert!(p.left_as_prose.iter().any(|l| l.reason.contains("two lockfiles")), "{:?}", p.left_as_prose);
+
+        let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", "- Use npm.\n"), &tc);
+        let ids: Vec<&str> = p.proposals.iter().map(|prop| prop.rule.id.as_str()).collect();
+        assert_eq!(ids, ["npm-only"]);
+    }
+
+    /// A package-manager rule comes from a sentence whose negation is about
+    /// the other manager, not from any sentence that names it and says "no"
+    /// or "never" about something else.
+    #[test]
+    fn a_package_manager_rule_needs_a_negation_about_the_other_manager() {
+        for text in [
+            "Use `npx tsc --noEmit` to typecheck; never commit type errors.",
+            "Run `npm run type-check` - must exit 0 with no errors.",
+            "`npx prisma generate` を実行する（エラーがあってはいけない）。",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &pnpm());
+            assert!(!p.proposals.iter().any(|prop| prop.pack == "package-manager"), "{text}: {:?}", p.proposals);
+        }
+        for text in [
+            "Never use npm or yarn.",
+            "Use pnpm, never npm.",
+            "No `npm install`: this repo uses pnpm.",
+            "npm must not be used here.",
+            "npm は使わない。",
+            "npm と yarn は使わない。",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &pnpm());
+            assert_eq!(p.proposals.first().map(|prop| prop.rule.id.as_str()), Some("pnpm-only"), "{text}: {:?}", p.left_as_prose);
+        }
+    }
+
+    /// "Do not modify `pnpm-lock.yaml` by hand" is a lockfile rule, and a
+    /// package-manager rule from another sentence does not count it as
+    /// covered.
+    #[test]
+    fn a_lockfile_ban_that_names_the_file_is_a_lockfile_rule() {
+        for doc in [
+            "- Use pnpm.\n- Do not modify `pnpm-lock.yaml` by hand.\n",
+            "- Do not modify `pnpm-lock.yaml` by hand.\n",
+            "- `pnpm-lock.yaml` を手で編集しない。\n",
+            "- Never edit package-lock.json or yarn.lock directly.\n",
+            "- Do not hand-edit `Cargo.lock` or `go.sum`.\n",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc), &pnpm());
+            let rule = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "no-lockfile-edits")
+                .unwrap_or_else(|| panic!("{doc}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.from.line, Some(if doc.starts_with("- Use") { 2 } else { 1 }), "{doc}");
+            assert!(p.left_as_prose.is_empty(), "{doc}: {:?}", p.left_as_prose);
+        }
+        // Not a lockfile rule: committing it, or a lock a process holds.
+        for text in ["Always commit `pnpm-lock.yaml`.", "Never delete the lock file in /tmp/ while the server runs."] {
+            let p = propose(&[sentence(1, text)], &pnpm());
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "no-lockfile-edits"), "{text}: {:?}", p.proposals);
+        }
+    }
+
+    /// `@ts-expect-error` and `#[expect(...)]` are in the suppression rule
+    /// when the sentence bans them, and are allowed when the guidance says
+    /// to use them instead.
+    /// A sentence that says to run another test runner is not a rule that
+    /// requires the detected command: the agent that runs `phpunit`, as told,
+    /// is not blocked until it runs `npm test`.
+    #[test]
+    fn a_test_sentence_that_names_another_runner_does_not_require_the_detected_command() {
+        let npm = Toolchain { package_manager: Some("npm".into()), lockfile: Some("package-lock.json".into()), test_command: Some("npm test".into()), ..pnpm() };
+        let propose_for = |text: &str, tc: &Toolchain| propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("{text}\n")), tc);
+        for text in [
+            "Run tests from the plugin root: `phpunit`.",
+            "Always run the tests with `./vendor/bin/phpunit` before finishing.",
+            "- `npm run test:schema` -- Run schema validation tests only",
+            "Run the tests with `pytest` before you finish.",
+        ] {
+            let p = propose_for(text, &npm);
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?}", p.proposals);
+            // (The package-manager template reads the npm entry first and
+            // gives its own reason.)
+            assert!(
+                text.contains("npm")
+                    || p.left_as_prose.iter().any(|l| l.reason.ends_with("the detected test command is `npm test`")),
+                "{text}: {:?}",
+                p.left_as_prose
+            );
+        }
+        // The detected command, a spelling of it, or no command at all still
+        // gives the rule.
+        let uv = Toolchain { test_command: Some("uv run pytest".into()), language: Language::Python, ..npm.clone() };
+        for (text, tc) in [
+            ("Run the tests before you finish.", &npm),
+            ("Always run `npm run test` before finishing.", &npm),
+            ("Run `npm test` before finishing; the PHP tests run with `phpunit`.", &npm),
+            ("Run the tests with `pytest -x` before you finish.", &uv),
+            ("Run tests with `./gradlew test` before finishing.", &Toolchain { test_command: Some("gradlew test".into()), ..npm.clone() }),
+        ] {
+            let p = propose_for(text, tc);
+            assert!(p.proposals.iter().any(|prop| prop.rule.id == "tests-fresh"), "{text}: {:?} {:?}", p.proposals, p.left_as_prose);
+        }
+    }
+
+    /// 「Don’t」 pasted from an editor reads as `Don't` for every template,
+    /// and the rule still quotes the sentence as written.
+    #[test]
+    fn a_typographic_apostrophe_reads_as_an_ascii_one() {
+        let cases = [
+            "Don't run `cargo publish`.",
+            "Don't edit `.env`.",
+            "Don't hand-edit lockfiles.",
+            "Don't force-push to main.",
+            "Don't force-push.",
+            "Don't use npm.",
+            "Don't commit with --no-verify.",
+            "Don't add .only or .skip to tests.",
+            "Don't add @ts-ignore comments.",
+            "Don't edit a migration that exists at HEAD.",
+            "Don't call `Date.now()`.",
+            "You mustn't run `terraform apply`.",
+            "Always run `pnpm test` before finishing; don't skip it.",
+        ];
+        let ids = |text: &str| {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("{text}\n")), &pnpm());
+            (p.proposals.iter().map(|p| (p.rule.id.clone(), p.rule.from.quote.clone())).collect::<Vec<_>>(), p.left_as_prose)
+        };
+        for ascii in cases {
+            let (want, _) = ids(ascii);
+            assert!(!want.is_empty(), "{ascii}");
+            for apostrophe in ['\u{2019}', '\u{2018}', '\u{2BC}'] {
+                let typographic = ascii.replace('\'', &apostrophe.to_string());
+                let (got, prose) = ids(&typographic);
+                let got_ids: Vec<&String> = got.iter().map(|(id, _)| id).collect();
+                let want_ids: Vec<&String> = want.iter().map(|(id, _)| id).collect();
+                assert_eq!(got_ids, want_ids, "{typographic}: {prose:?}");
+                assert!(got.iter().all(|(_, quote)| *quote == typographic), "{typographic}: {got:?}");
+            }
+        }
+        // tests-fresh reads the sentence as written, as before.
+        let typographic = "Don\u{2019}t finish before `pnpm test` passes.";
+        assert_eq!(ids(typographic).0.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["tests-fresh"]);
+        // In a code span the character is part of the command.
+        assert_eq!(super::templates::ascii_apostrophes("Don\u{2019}t run `echo \u{2019}x\u{2019}`."), "Don't run `echo \u{2019}x\u{2019}`.");
+    }
+
+    /// Text that is not a claim for lint is not a rule for init: prose under
+    /// `<!-- ratchet: advice -->`, a question, a ban quoted as an example and
+    /// reported speech. A rule cited in the present tense still counts.
+    #[test]
+    fn advice_questions_quoted_examples_and_reported_speech_give_no_rule() {
+        let doc = "# Project\n\n## Guidelines\n\nNever run `make deploy-a`.\n\n## Release\n\n<!-- ratchet: advice -->\nNever run `make deploy-b`.\n\n## FAQ\n\nWhy do we never run `docker compose down -v`?\n\nFor example, a guidance file might say \"Never run `make deploy-c`\".\n\nThe old README said to never run `make deploy-d`, but that no longer applies.\n\nThe style guide says to never run `make deploy-e`.\n\nNever run `make deploy-f` (why would you?).\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc), &Toolchain { package_manager: None, lockfile: None, ..pnpm() });
+        let lines: Vec<u32> = p.proposals.iter().map(|p| p.rule.from.line.unwrap()).collect();
+        assert_eq!(lines, [5, 20, 22], "{:?}", p.proposals.iter().map(|p| &p.rule.id).collect::<Vec<_>>());
+        for (line, reason) in [(14, "a question"), (16, "an example in quotes"), (18, "reported speech")] {
+            assert!(
+                p.left_as_prose.iter().any(|l| l.line == line && l.reason.starts_with(reason)),
+                "{line}: {:?}",
+                p.left_as_prose
+            );
+        }
+        assert!(!p.left_as_prose.iter().any(|l| l.line == 10), "{:?}", p.left_as_prose);
+        // tests-fresh does not read a quoted example either.
+        let quoted = "Keep test names short.\n\nFor example, a guide might say \"`pnpm test` must pass before you finish\".\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", quoted), &pnpm());
+        assert!(p.proposals.is_empty(), "{:?}", p.proposals);
+        // A double-quoted name is not an example: `Never edit ".env".`
+        let env = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", "Never edit \".env\" files.\n"), &pnpm());
+        assert_eq!(env.proposals.len(), 1, "{:?}", env.left_as_prose);
+    }
+
+    #[test]
+    fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
+        let rust = Toolchain { language: Language::Rust, ..pnpm() };
+        let cases: &[(&Toolchain, &str, &str, bool)] = &[
+            (&pnpm(), "NEVER use `as any`, `@ts-ignore`, or `@ts-expect-error`.", "// @ts-expect-error legacy", true),
+            (&pnpm(), "`@ts-ignore` や `@ts-expect-error` を書かない。", "// @ts-expect-error legacy", true),
+            (&pnpm(), "Never use `@ts-ignore`; use `@ts-expect-error` instead.", "// @ts-expect-error legacy", false),
+            (&pnpm(), "Do not add @ts-ignore or eslint-disable comments.", "// @ts-expect-error legacy", false),
+            (&rust, "Do not add `#[allow(clippy::...)]` or `#[expect(clippy::...)]` to silence lints.", "#[expect(clippy::all)]", true),
+            (&rust, "Never add `#[allow(...)]` to silence lints; prefer `#[expect(...)]` with a reason.", "#[expect(clippy::all)]", false),
+            (&rust, "Do not add lint suppressions.", "#[expect(clippy::all)]", false),
+        ];
+        for (tc, text, line, flagged) in cases {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), tc);
+            let rule = &p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "no-new-suppressions")
+                .unwrap_or_else(|| panic!("{text}: {:?}", p.proposals))
+                .rule;
+            match crate::commands::run_fixtures(rule) {
+                crate::commands::FixtureOutcome::Ran { failures, .. } => assert!(failures.is_empty(), "{text}: {failures:?}"),
+                other => panic!("{text}: {other:?}"),
+            }
+            let RuleSpec::Artifact(ArtifactCheck::Line(check)) = &rule.spec else { panic!("{text}: {:?}", rule.spec) };
+            assert_eq!(Regex::new(&check.pattern).unwrap().is_match(line), *flagged, "{text}: {} on {line}", check.pattern);
+            // The other suppression is flagged either way.
+            let other = if line.starts_with('#') { "#[allow(dead_code)]" } else { "// @ts-ignore" };
+            assert!(Regex::new(&check.pattern).unwrap().is_match(other), "{text}");
+        }
     }
 }
