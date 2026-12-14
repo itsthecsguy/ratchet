@@ -186,3 +186,34 @@ fn trimming_a_value_works_out_shortest_and_longest_matches() {
     assert_eq!(apply_op("abc", ":-x"), None);
     assert_eq!(apply_op("abc", "%[a]"), None);
 }
+
+#[test]
+fn a_shift_in_an_arithmetic_command_opens_no_here_document() {
+    let l = lex("(( x = 1 << 2 ))\nnpm i");
+    assert!(l.commands.iter().any(|c| c.program == "npm"), "{l:?}");
+    assert!(!l.opaque.contains(&Opaque::Unterminated), "{l:?}");
+    // Still opaque: the arithmetic is not followed.
+    assert!(l.opaque.contains(&Opaque::Syntax));
+    assert!(has("(( x <<= 1 )); npm i", "npm"));
+    // Nested subshells are not arithmetic, and a here-document after the
+    // arithmetic is one.
+    assert!(has("((npm i); (ls))", "npm"));
+    assert_eq!(programs("(( x = 1 ))\ncat <<EOF\nnpm i\nEOF\nls").last().map(String::as_str), Some("ls"));
+    assert!(!has("(( x = 1 ))\ncat <<EOF\nnpm i\nEOF", "npm"));
+    // `$(( ))` was already arithmetic.
+    assert!(has("x=$(( 1 << 2 ))\nnpm i", "npm"));
+}
+
+#[test]
+fn a_command_after_an_array_element_assignment_is_read() {
+    assert!(has("a[0]=x npm i", "npm"));
+    assert!(has("a[i+1]+=x B=1 c[2]= npm i", "npm"));
+    assert!(has("a[0]= npm i", "npm"));
+    let cmds = parse("a[0]=x B=1 npm i");
+    let npm = cmds.iter().find(|c| c.program == "npm").expect("npm");
+    assert_eq!(npm.env, [("B".to_owned(), "1".to_owned())]);
+    // On its own it assigns and runs nothing more.
+    assert_eq!(programs("a[0]=x"), ["a[0]=x"]);
+    assert_eq!(programs("echo a[0]=x npm"), ["echo"]);
+    assert_eq!(programs("a[0] npm"), ["a[0]"]);
+}

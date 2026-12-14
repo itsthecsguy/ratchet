@@ -503,6 +503,9 @@ struct Tokenizer<'a> {
     pending: Vec<PendingHeredoc>,
     w: Option<WordBuf>,
     redir: Option<Redir>,
+    /// The end of an arithmetic command `(( ... ))` being read, where
+    /// `<<` shifts and opens no here-document.
+    arith_until: usize,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
@@ -516,6 +519,7 @@ fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>
         pending: Vec::new(),
         w: None,
         redir: None,
+        arith_until: 0,
         opaque,
     };
     t.run();
@@ -897,6 +901,15 @@ impl<'a> Tokenizer<'a> {
             self.process_substitution();
             return;
         }
+        if c == b'<' && n1 == Some(b'<') && self.i < self.arith_until {
+            // A shift in `(( x = 1 << 2 ))`. The words of the arithmetic are
+            // read as a command, as before, and the line is opaque, since
+            // what it does is not followed.
+            self.opaque.insert(Opaque::Syntax);
+            self.redir = Some(Redir::Plain);
+            self.i += 2;
+            return;
+        }
         let (kind, width) = match (c, n1, n2) {
             (b'<', Some(b'<'), Some(b'<')) => (Redir::HereString, 3),
             (b'<', Some(b'<'), Some(b'-')) => (Redir::Heredoc { strip_tabs: true }, 3),
@@ -984,6 +997,14 @@ impl<'a> Tokenizer<'a> {
                         self.i = (end + 1).min(self.b.len());
                     } else {
                         self.flush();
+                        if next == Some(b'(') && self.i >= self.arith_until {
+                            // `(( ... ))`, when the second parenthesis closes
+                            // right before a `)`, is arithmetic (bash's test).
+                            let (end, ok) = scan_balanced(self.b, self.i + 2, St::Paren);
+                            if ok && self.b.get(end + 1) == Some(&b')') {
+                                self.arith_until = end + 2;
+                            }
+                        }
                         self.redir = None;
                         self.toks.push(Tok::LParen);
                         self.i += 1;
@@ -2484,7 +2505,15 @@ impl Frame {
             // These run their command zero or many times, or forever.
             let inner_conditional =
                 conditional || matches!(program.as_str(), "find" | "parallel" | "trap" | "watch" | "xargs");
-            match unwrap_command(&program, rest) {
+            let unwrap = if is_element_assignment(w0) {
+                // `a[0]=x npm i`: bash takes the first word for an
+                // assignment it refuses, and runs the command after it. The
+                // word stays the program, as it was read before.
+                element_assignment_command(rest)
+            } else {
+                unwrap_command(&program, rest)
+            };
+            match unwrap {
                 Unwrap::None => {}
                 Unwrap::Wrapped(ranges) => {
                     for (s, e, wrap_env) in ranges {
@@ -3910,6 +3939,42 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     }
     if i < args.len() {
         Unwrap::Wrapped(vec![(i, args.len(), env)])
+    } else {
+        Unwrap::None
+    }
+}
+
+/// `name[subscript]=value` (or `+=`): an array element assigned in front of
+/// a command, which bash refuses (`not a valid identifier`) and then runs
+/// the command.
+fn is_element_assignment(w: &Word) -> bool {
+    let t = w.text.as_bytes();
+    let name = t.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+    if name == 0 || t[0].is_ascii_digit() || t.get(name) != Some(&b'[') {
+        return false;
+    }
+    let Some(close) = find_byte(t, name + 1, b']') else { return false };
+    match t.get(close + 1) {
+        Some(b'=') => true,
+        Some(b'+') => t.get(close + 2) == Some(&b'='),
+        _ => false,
+    }
+}
+
+/// The command after `a[0]=x` and the assignments that follow it.
+fn element_assignment_command(rest: &[Word]) -> Unwrap {
+    let mut env = Vec::new();
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        if let Some(pair) = w.assignment() {
+            env.push(pair);
+        } else if !is_element_assignment(w) {
+            break;
+        }
+        i += 1;
+    }
+    if i < rest.len() {
+        Unwrap::Wrapped(vec![(i, rest.len(), env)])
     } else {
         Unwrap::None
     }
