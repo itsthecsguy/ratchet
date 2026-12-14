@@ -56,7 +56,6 @@ fn step<'a>(job: &'a str, name: &str) -> &'a str {
 }
 
 /// The value of a key of a step (`if`, `shell`, ...).
-#[cfg(unix)]
 fn step_key<'a>(step: &'a str, key: &str) -> Option<&'a str> {
     step.lines().find_map(|line| line.strip_prefix(&format!("        {key}: ")))
 }
@@ -537,6 +536,24 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     assert_ne!(out.code, 0);
     assert!(asked.is_empty(), "{asked}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A release whose archives could not be attested is not published: the
+/// workflow `ratchet ci init` writes refuses an archive without an
+/// attestation, and one cannot be added to a published tag. A failed
+/// attestation fails the publish job before the release is created, and
+/// the Homebrew tap and crates.io wait on that job.
+#[test]
+fn a_failed_attestation_fails_the_publish_job_before_the_release_is_created() {
+    let yml = release_yml();
+    let publish = job(&yml, "publish");
+    let attest = step(publish, "Attest build provenance");
+    assert_eq!(step_key(attest, "continue-on-error"), None, "{attest}");
+    assert!(!attest.contains("continue-on-error"), "{attest}");
+    let attest_at = publish.find("      - name: Attest build provenance\n").unwrap();
+    let create_at = publish.find("      - name: Create GitHub Release\n").unwrap();
+    assert!(attest_at < create_at, "{publish}");
+    assert!(!publish.contains("continue-on-error"), "{publish}");
 }
 
 /// The Homebrew tap and crates.io are left alone on a prerelease tag; a
