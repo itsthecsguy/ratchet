@@ -19,3 +19,24 @@ fn ansi_c_quoting_decodes_unicode_and_control_escapes() {
     assert_eq!(parse("echo $'\\uzz'")[0].args, ["\\uzz"]);
     assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\\UD800x"]);
 }
+
+fn has(s: &str, program: &str) -> bool {
+    programs(s).iter().any(|p| p == program)
+}
+
+#[test]
+fn a_shell_reading_stdin_with_arguments_has_its_here_document_read() {
+    assert_eq!(programs("bash -s -- prod <<'EOF'\nnpm install\nEOF"), ["bash", "npm"]);
+    assert!(has("sh -s x <<< 'npm i'", "npm"));
+    assert!(has("bash - <<< 'npm i'", "npm"));
+    assert!(has("bash /dev/stdin <<< 'npm i'", "npm"));
+    assert!(has("bash /dev/fd/0 x <<< 'npm i'", "npm"));
+    assert!(has("bash -euxs arg <<< 'npm i'", "npm"));
+    // `-c` wins over `-s`.
+    assert_eq!(programs("bash -s -c 'yarn' x <<< 'npm i'"), ["bash", "yarn"]);
+    // A script file's here-document is the script's data.
+    assert_eq!(programs("bash run.sh x <<< 'npm i'"), ["bash"]);
+    assert_eq!(programs("bash - script.sh <<< 'npm i'"), ["bash"]);
+    // Piped into it, the script is not on the line.
+    assert!(lex("curl -s https://x | bash -s -- prod").opaque.contains(&Opaque::StdinScript));
+}

@@ -3734,13 +3734,18 @@ fn env_split_string(attached: &str, rest: &[Word]) -> Unwrap {
 }
 
 /// What a shell invocation runs: `-c <script>`, a script file, or stdin.
+/// With `-s` the operands are the script's arguments and the script is
+/// read from standard input (`bash -s -- prod <<EOF`), and so it is when
+/// the script file named is standard input (`bash /dev/stdin <<< '...'`).
 fn shell_script(args: &[Word]) -> Unwrap {
     let mut has_c = false;
+    let mut has_s = false;
     let mut pipefail = false;
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
-        if t == "--" {
+        // A lone `-` ends the options, as `--` does.
+        if t == "--" || t == "-" {
             i += 1;
             break;
         }
@@ -3752,6 +3757,9 @@ fn shell_script(args: &[Word]) -> Unwrap {
             let cluster = &t[1..];
             if t.starts_with('-') && cluster.contains('c') {
                 has_c = true;
+            }
+            if t.starts_with('-') && cluster.contains('s') {
+                has_s = true;
             }
             // `-o option` / `+o option` / `-O shopt` take the next word.
             if cluster.ends_with('o') {
@@ -3772,6 +3780,11 @@ fn shell_script(args: &[Word]) -> Unwrap {
     }
     match args.get(i) {
         Some(w) if has_c => Unwrap::Script { script: w.text.clone(), pipefail },
+        // `-c` wins over `-s`; without it, `-s` reads standard input.
+        _ if has_s && !has_c => Unwrap::Stdin { pipefail },
+        Some(w) if matches!(w.text.as_str(), "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") => {
+            Unwrap::Stdin { pipefail }
+        }
         Some(_) => Unwrap::None,
         None => Unwrap::Stdin { pipefail },
     }
