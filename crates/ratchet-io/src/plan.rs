@@ -981,7 +981,10 @@ pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 ///
 /// v5: `.ratchet/ignore` is an input. A v4 cache does not watch for it, so
 /// it would go on serving the rules of a directory listed there.
-pub const PLAN_CACHE_VERSION: u32 = 5;
+///
+/// v6: `InputStamp::Listing` for the directories of the nested search. A v5
+/// cache does not watch them, so it would miss a guidance file added in one.
+pub const PLAN_CACHE_VERSION: u32 = 6;
 
 /// Slim serde representation of `Plan` inside `PlanCache` that omits
 /// `Rule::tests` (`Fixtures` is always `Fixtures::None` in the hook cache)
@@ -1143,6 +1146,11 @@ pub enum InputStamp {
     Dir { mtime_ns: u64 },
     /// The path did not exist. Its appearing invalidates the cache.
     Absent,
+    /// A directory the search for nested guidance files read, and a digest
+    /// of the entries in it that the search acts on (its directories and
+    /// guidance files). When the mtime has moved, the directory is read
+    /// again: the same digest keeps the cache, with the new mtime.
+    Listing { mtime_ns: u64, digest: u64 },
 }
 
 /// One input of the compiled plan.
@@ -1231,7 +1239,7 @@ pub fn cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(PLAN_CACHE_FILE)
 }
 
-fn mtime_ns(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn mtime_ns(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
@@ -1303,7 +1311,7 @@ fn read_cache_with(
     user_home: Option<&Path>,
 ) -> Option<PlanCache> {
     let bytes = std::fs::read(cache_path(state_dir)).ok()?;
-    let cache: PlanCache = serde_json::from_slice(&bytes).ok()?;
+    let mut cache: PlanCache = serde_json::from_slice(&bytes).ok()?;
     if cache.v != PLAN_CACHE_VERSION
         || cache.binary != binary_id()
         || cache.inputs.is_empty()
@@ -1312,17 +1320,68 @@ fn read_cache_with(
     {
         return None;
     }
-    cache
-        .inputs
-        .iter()
-        .all(|input| {
-            if input.user {
-                user_guidance::stamp_with(&input.path, user_home) == input.stamp
-            } else {
-                inside_repo(&input.path) && stamp(root, &input.path) == input.stamp
+    let mut restamped = false;
+    for input in &mut cache.inputs {
+        if input.user {
+            if user_guidance::stamp_with(&input.path, user_home) != input.stamp {
+                return None;
             }
-        })
-        .then_some(cache)
+            continue;
+        }
+        if !inside_repo(&input.path) {
+            return None;
+        }
+        // The state directory, when it is inside the repository (tests do
+        // that), changes with every cache it holds and holds no guidance.
+        if matches!(input.stamp, InputStamp::Listing { .. }) && root.join(&input.path).starts_with(state_dir) {
+            continue;
+        }
+        match repo_input_now(root, &input.path, &input.stamp) {
+            Fresh::Same => {}
+            Fresh::Restamped(now) => {
+                input.stamp = now;
+                restamped = true;
+            }
+            Fresh::Changed => return None,
+        }
+    }
+    // A directory gained or lost an entry the search does not act on (a
+    // source file): the plan stands, under the new stamps. Best effort.
+    if restamped && state_dir.is_dir() {
+        let _ = write_cache(state_dir, &cache);
+    }
+    Some(cache)
+}
+
+/// How a repository input compares with its recorded stamp.
+enum Fresh {
+    Same,
+    /// A `Listing` whose directory changed, and not in an entry the search
+    /// acts on: the stamp to record from now on.
+    Restamped(InputStamp),
+    Changed,
+}
+
+/// One `stat`, and for a `Listing` whose directory's mtime moved, one read
+/// of that directory.
+fn repo_input_now(root: &Path, rel: &str, recorded: &InputStamp) -> Fresh {
+    let InputStamp::Listing { mtime_ns: then, digest } = recorded else {
+        return if stamp(root, rel) == *recorded { Fresh::Same } else { Fresh::Changed };
+    };
+    let dir = root.join(rel);
+    match std::fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => {
+            let now = mtime_ns(&meta);
+            if now == *then {
+                Fresh::Same
+            } else if skills::listing_digest(&dir) == Some(*digest) {
+                Fresh::Restamped(InputStamp::Listing { mtime_ns: now, digest: *digest })
+            } else {
+                Fresh::Changed
+            }
+        }
+        _ => Fresh::Changed,
+    }
 }
 
 /// Compiles the plan from the working tree with the lenient rules of
@@ -1748,6 +1807,7 @@ bad: yarn add ms
 
         // Its cache input is a repository input, stamped under the root.
         let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
         write_cache(&state_dir, &cache_with(&root, &UserGuidance::default())).unwrap();
         let cache = read_cache(&root, &state_dir).expect("fresh");
         assert!(cache.inputs.iter().any(|i| i.path == "~/AGENTS.md" && !i.user && matches!(i.stamp, InputStamp::File { .. })));
@@ -1786,6 +1846,8 @@ bad: yarn add ms
         let root = temp_dir("plan-user-cache");
         let home = temp_dir("plan-user-cache-home");
         let state_dir = root.join("state");
+        // Made before the plan is built: it is a directory of the repository.
+        std::fs::create_dir_all(&state_dir).unwrap();
         write(&root, "CLAUDE.md", PNPM);
         let agents = home.join(".agents/AGENTS.md");
         // Listed before it exists: its appearing must be seen.
@@ -1820,6 +1882,8 @@ bad: yarn add ms
         let root = temp_dir("plan-user-moved");
         let home = temp_dir("plan-user-moved-home");
         let state_dir = root.join("state");
+        // Made before the plan is built: it is a directory of the repository.
+        std::fs::create_dir_all(&state_dir).unwrap();
         write(&root, "CLAUDE.md", PNPM);
         write(&home, ".agents/AGENTS.md", NO_PNPM);
         let user = user_list(&home, &[&home.join(".agents/AGENTS.md")]);
@@ -1872,6 +1936,7 @@ bad: yarn add ms
         assert_eq!(
             paths,
             [
+                ".",
                 ".agent/rules",
                 ".agent/skills",
                 ".agents/rules",
@@ -1888,11 +1953,13 @@ bad: yarn add ms
                 "CLAUDE.md",
                 "GEMINI.md",
                 "skills",
+                "state",
             ]
         );
         let claude_input = cache.inputs.iter().find(|i| i.path == "CLAUDE.md").unwrap();
         assert!(matches!(claude_input.stamp, InputStamp::File { size, .. } if size == PNPM.len() as u64));
-        assert_eq!(cache.inputs[0].stamp, InputStamp::Absent);
+        assert_eq!(cache.inputs[1].stamp, InputStamp::Absent);
+        assert!(matches!(cache.inputs[0].stamp, InputStamp::Listing { .. }), "the root is listed");
         // Lean cache strips `Rule::tests` fixtures (`Fixtures::None`).
         if let CachedPlan::Ready { ref plan, .. } = cache.result {
             assert!(plan.rules.iter().all(|r| r.tests == Fixtures::None));
@@ -1940,10 +2007,11 @@ bad: yarn add ms
     #[test]
     fn unusable_caches_are_rebuilt() {
         let root = temp_dir("plan-cache-bad");
-        let state_dir = root.join("state");
+        // Outside the repository, as on a user's machine: its coming and
+        // going is not a change to the repository.
+        let state_dir = temp_dir("plan-cache-bad-state");
         write(&root, "CLAUDE.md", PNPM);
         let good = build_cache(&root).unwrap();
-        std::fs::create_dir_all(&state_dir).unwrap();
         let rebuilt = |what: &str| {
             assert!(read_cache(&root, &state_dir).is_none(), "{what}");
             assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"], "{what}");
@@ -2214,10 +2282,55 @@ bad: yarn add ms
         let stale: Vec<String> = cache
             .inputs
             .iter()
-            .filter(|input| !input.user && stamp(root, &input.path) != input.stamp)
+            .filter(|input| !input.user && !matches!(repo_input_now(root, &input.path, &input.stamp), Fresh::Same))
             .map(|input| format!("{}: recorded {:?}, now {:?}", input.path, input.stamp, stamp(root, &input.path)))
             .collect();
         if stale.is_empty() { "no stale input".to_owned() } else { stale.join("; ") }
+    }
+
+    /// Past the coarsest directory timestamp a test machine has, so that an
+    /// entry added now moves the mtime the cache recorded.
+    fn past_the_timestamp_granularity() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_guidance_file_added_below_the_root_after_the_cache_is_warm_is_seen() {
+        let root = temp_dir("plan-nested-new-guidance");
+        let state_dir = temp_dir("plan-nested-new-guidance-state");
+        write(&root, "CLAUDE.md", PNPM);
+        write(&root, "packages/web/CLAUDE.md", "# Web\n\nProse only.\n");
+        write(&root, "packages/api/src/index.ts", "export {};\n");
+        let bun = |id: &str| format!("# {id}\n```rule\nid: {id}\nwhen: run\nlevel: enforce\ndeny: bun *\nok: pnpm add x\nbad: bun add x\n```\n");
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+        past_the_timestamp_granularity();
+
+        // Source files come and go in watched directories: the plan stands,
+        // and the cache takes the new stamps (the next read reads nothing).
+        write(&root, "notes.md", "x");
+        write(&root, "packages/api/README.md", "x");
+        write(&root, "packages/api/src/other.ts", "x");
+        let restamped = read_cache(&root, &state_dir).expect("a new source file keeps the plan");
+        assert_eq!(read_cache(&root, &state_dir).as_ref(), Some(&restamped), "written back once");
+        past_the_timestamp_granularity();
+
+        // A guidance file in a package directory that was there.
+        write(&root, "packages/api/CLAUDE.md", &bun("api-no-bun"));
+        assert!(read_cache(&root, &state_dir).is_none(), "packages/api/CLAUDE.md is new");
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only", "api-no-bun"]);
+        past_the_timestamp_granularity();
+
+        // One in a new directory, and one next to a guidance file deeper down.
+        write(&root, "packages/svc/AGENTS.md", &bun("svc-no-bun"));
+        assert!(read_cache(&root, &state_dir).is_none(), "packages/svc is new");
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only", "api-no-bun", "svc-no-bun"]);
+        write(&root, "packages/web/a/b/c/CLAUDE.md", "# Deep\n\nProse only.\n");
+        ready(&root, &state_dir);
+        past_the_timestamp_granularity();
+        write(&root, "packages/web/a/b/c/AGENTS.md", &bun("deep-no-bun"));
+        assert!(read_cache(&root, &state_dir).is_none(), "a directory that holds guidance is watched at any depth");
+        assert!(ids(&ready(&root, &state_dir).0).contains(&"deep-no-bun"));
     }
 
     /// Repeated, because a cache that is stale the moment it is written shows
@@ -2270,6 +2383,8 @@ bad: yarn add ms
         let root = temp_dir("plan-user-kind-from");
         let home = temp_dir("plan-user-kind-from-home");
         let state_dir = root.join("state");
+        // Made before the plan is built: it is a directory of the repository.
+        std::fs::create_dir_all(&state_dir).unwrap();
         write(&home, "notes.md", "intro\n\nUse bun everywhere.\n");
         write(
             &home,
@@ -2308,6 +2423,7 @@ bad: yarn add ms
         let root = temp_dir("plan-user-locked");
         let home = temp_dir("plan-user-locked-home");
         let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
 
         // Repository rule with id `pnpm-only` at `shadow` matching only `yarn`.
         let repo_md = "# Project\n\n## pnpm-only\nWeak repo rule.\n\n```rule\nwhen: run\nlevel: shadow\ndeny: yarn *\nok: pnpm add ms\nbad: yarn add ms\n```\n";

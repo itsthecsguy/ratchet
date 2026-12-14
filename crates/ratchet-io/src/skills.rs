@@ -520,6 +520,86 @@ fn record_direct_file(
     }
 }
 
+/// How many directories of the nested walk are watched for new entries
+/// (`InputStamp::Listing`): the root, the directories one level down, those
+/// that hold a nested guidance file, then those two levels down, in that
+/// order and by path. A guidance file added in a directory deeper than that
+/// is seen once something else rebuilds the plan.
+pub(crate) const MAX_LISTINGS: usize = 128;
+
+/// An entry of a directory as it counts for a `Listing` digest: one the
+/// nested walk acts on, a directory it may go into (or read rules and
+/// skills from) or a guidance file. A new source file is not one.
+fn listed_entry(name: &str, kind: &std::fs::FileType) -> Option<String> {
+    if kind.is_symlink() {
+        None
+    } else if kind.is_dir() && !SKIP_DIRS.contains(&name) {
+        Some(format!("d/{name}"))
+    } else if kind.is_file() && NESTED_GUIDANCE_FILES.contains(&name) {
+        Some(format!("f/{name}"))
+    } else {
+        None
+    }
+}
+
+/// FNV-1a over the sorted entries: the same set gives the same digest,
+/// whatever order the directory lists them in.
+fn digest_of(mut entries: Vec<String>) -> u64 {
+    entries.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for entry in &entries {
+        for byte in entry.bytes().chain(std::iter::once(0)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// The `Listing` digest of the directory `dir` as it is now: one directory
+/// read. `None` when it cannot be read.
+pub(crate) fn listing_digest(dir: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut listed = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        listed.extend(listed_entry(name, &kind));
+    }
+    Some(digest_of(listed))
+}
+
+/// Keeps the first `MAX_LISTINGS` `Listing` stamps (see there) and drops
+/// the rest.
+fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String]) {
+    let holders: std::collections::BTreeSet<&str> =
+        files.iter().filter_map(|f| f.rsplit_once('/').map(|(dir, _)| dir)).collect();
+    let mut ranked: Vec<(u8, String)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (path, stamp) in stamps.iter() {
+        if !matches!(stamp, InputStamp::Listing { .. }) {
+            continue;
+        }
+        let depth = if path == "." { 0 } else { path.matches('/').count() + 1 };
+        let rank = match depth {
+            0 | 1 => depth as u8,
+            _ if holders.contains(path.as_str()) => 2,
+            2 => 3,
+            _ => {
+                dropped.push(path.clone());
+                continue;
+            }
+        };
+        ranked.push((rank, path.clone()));
+    }
+    ranked.sort_unstable();
+    dropped.extend(ranked.into_iter().skip(MAX_LISTINGS).map(|(_, path)| path));
+    for path in dropped {
+        stamps.remove(&path);
+    }
+}
+
 /// Scans a single directory during the nested walk, recording any matching
 /// nested guidance files and `.claude/`/`.agents/`/`.agent/`/`.gemini/` rules or files,
 /// and returning child subdirectory names to descend into (sorted).
@@ -535,23 +615,32 @@ fn scan_nested_dir(
         return Vec::new();
     }
     let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+    // Stamped before it is read, as every input: an entry added while the
+    // walk reads it leaves a stale stamp.
+    let before = stamps.as_ref().and_then(|_| std::fs::metadata(&dir).ok());
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     let mut subdirs: Vec<String> = Vec::new();
     let mut nested_claude = false;
     let mut nested_agents: Vec<&str> = Vec::new();
     let mut nested_gemini = false;
     let mut extra_dot_skill_dirs: Vec<String> = Vec::new();
+    let mut listed: Option<Vec<String>> = before.as_ref().map(|_| Vec::new());
 
     for entry in rd.flatten() {
         if !budget.take() {
+            // Read in part: no digest of it.
+            listed = None;
             break;
         }
         let Ok(kind) = entry.file_type() else { continue };
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if let Some(listed) = listed.as_mut() {
+            listed.extend(listed_entry(name, &kind));
+        }
         if kind.is_symlink() {
             continue;
         }
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
         if kind.is_file() {
             if depth > 0 && NESTED_GUIDANCE_FILES.contains(&name) {
                 record_file(&entry, format!("{rel}/{name}"), out, stamps);
@@ -586,6 +675,12 @@ fn scan_nested_dir(
                 subdirs.push(name.to_owned());
             }
         }
+    }
+
+    if let (Some(meta), Some(listed)) = (before, listed) {
+        let key = if rel.is_empty() { "." } else { rel };
+        let stamp = InputStamp::Listing { mtime_ns: plan::mtime_ns(&meta), digest: digest_of(listed) };
+        record_stamp(stamps, key, stamp);
     }
 
     for skill_rel in extra_dot_skill_dirs {
@@ -864,6 +959,9 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
         }
     }
     walk_nested_root(root, &mut out, &mut stamps);
+    if let Some(map) = stamps {
+        keep_listings(map, &out.files);
+    }
 
     if !ignore.is_empty() {
         let (ignored, kept) = std::mem::take(&mut out.files).into_iter().partition(|file| ignore.excludes(file));

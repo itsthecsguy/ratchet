@@ -1432,6 +1432,25 @@ fn a_git_entry_below_the_root_does_not_switch_the_repository_rules_off() {
 }
 
 #[test]
+fn a_rule_added_in_a_package_after_the_plan_is_cached_is_enforced() {
+    let dir = repo("nested-guidance", &ENFORCE);
+    write(&dir, "packages/api/src/index.ts", "export {};\n");
+    for _ in 0..3 {
+        // The first call makes the state directory, the second the cache.
+        assert!(deny_reason(&bash(&dir, "nested-guidance", "npm i")).contains("pnpm-only"));
+    }
+    assert!(ratchet_io::plan::read_cache(&dir, &state_of(&dir)).is_some(), "the plan is cached");
+    assert!(bash(&dir, "nested-guidance", "bun add x").stdout.is_empty());
+    std::thread::sleep(Duration::from_millis(30));
+    write(
+        &dir,
+        "packages/api/CLAUDE.md",
+        "# API\n\n## api-no-bun\nNever use bun here.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: bun *\nok: pnpm add x\nbad: bun add x\n```\n",
+    );
+    assert!(deny_reason(&bash(&dir, "nested-guidance", "bun add x")).contains("api-no-bun"));
+}
+
+#[test]
 fn pre_tool_use_is_fast() {
     let dir = repo("speed", &ENFORCE);
     let state = scratch("speed-state");
