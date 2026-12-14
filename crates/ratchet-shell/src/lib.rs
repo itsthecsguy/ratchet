@@ -32,6 +32,9 @@ pub const MAX_UNWRAP: usize = 16;
 const NESTED_BUDGET_BYTES: usize = 4 * MAX_COMMAND_BYTES;
 /// At most this many write targets are recorded per simple command.
 const MAX_WRITE_TARGETS: usize = 64;
+/// At most this many files of one `apply_patch` are recorded; a patch that
+/// names more makes the line opaque (`Opaque::TooMany`).
+const MAX_PATCH_TARGETS: usize = 512;
 
 /// Why (part of) a command line could not be followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,7 +44,8 @@ pub enum Opaque {
     /// Nesting beyond `MAX_DEPTH`, a launcher chain beyond `MAX_UNWRAP`, or
     /// the nested-script budget was exhausted; the rest was not followed.
     TooDeep,
-    /// More than `MAX_COMMANDS` simple commands; the list is cut.
+    /// More than `MAX_COMMANDS` simple commands, or an `apply_patch` that
+    /// names more than `MAX_PATCH_TARGETS` files; the list is cut.
     TooMany,
     /// A quote, substitution, group or here-document was not closed.
     Unterminated,
@@ -1855,6 +1859,20 @@ impl Frame {
             };
             let mut write_trees = Vec::new();
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
+            if is_apply_patch(&program) {
+                // Codex's patch tool, run from the shell: the patch is its
+                // argument or arrives as a here-document.
+                let body = args.first().filter(|a| a.contains("*** ")).map(String::as_str).or(cur.stdin_script.as_deref());
+                let paths = body.map(apply_patch_paths).unwrap_or_default();
+                if paths.len() > MAX_PATCH_TARGETS {
+                    opaque.insert(Opaque::TooMany);
+                }
+                for path in paths.into_iter().take(MAX_PATCH_TARGETS) {
+                    if !is_ignored_write_target(&path) && !write_targets.contains(&path) {
+                        write_targets.push(path);
+                    }
+                }
+            }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
             out.push(SimpleCommand {
                 program: program.clone(),
@@ -2053,6 +2071,30 @@ fn is_ignored_write_target(target: &str) -> bool {
 
 fn is_ignored_input_file(source: &str) -> bool {
     source.is_empty() || source == "-" || source.starts_with('&') || matches!(source, "/dev/null" | "/dev/stdin" | "/dev/tty")
+}
+
+/// `apply_patch` and its old name: Codex's patch tool, which models also
+/// run as a shell command.
+fn is_apply_patch(program: &str) -> bool {
+    matches!(program, "apply_patch" | "applypatch")
+}
+
+/// The files a patch in Codex's `apply_patch` format names, in patch
+/// order and without repeats: the paths of its `*** Update File:`,
+/// `*** Add File:`, `*** Delete File:` and `*** Move to:` lines.
+pub fn apply_patch_paths(patch: &str) -> Vec<String> {
+    const PREFIXES: [&str; 4] = ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"];
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut paths = Vec::new();
+    for line in patch.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = PREFIXES.iter().find_map(|prefix| trimmed.strip_prefix(prefix)) else { continue };
+        let path = rest.trim().trim_matches('"').trim_matches('\'');
+        if !path.is_empty() && seen.insert(path) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
 }
 
 fn push_write_target(out: &mut Vec<String>, target: String) {

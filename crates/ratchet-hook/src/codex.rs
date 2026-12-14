@@ -51,26 +51,7 @@ pub fn parse_event(event: &str) -> Option<HookEventName> {
 /// Recognizes `*** Update File:`, `*** Add File:`, `*** Delete File:`, and
 /// `*** Move to:` headers.
 pub fn extract_apply_patch_paths(patch: &str) -> Vec<String> {
-    const PREFIXES: [&str; 4] = [
-        "*** Update File:",
-        "*** Add File:",
-        "*** Delete File:",
-        "*** Move to:",
-    ];
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        for prefix in PREFIXES {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let path = rest.trim().trim_matches('"').trim_matches('\'');
-                if !path.is_empty() && !paths.iter().any(|p| p == path) {
-                    paths.push(path.to_owned());
-                }
-                break;
-            }
-        }
-    }
-    paths
+    ratchet_shell::apply_patch_paths(patch)
 }
 
 /// Handles one Codex CLI event from raw stdin bytes without exiting.
@@ -424,6 +405,32 @@ checks:
                 assert_eq!(out, HookOutput::silent(), "{tool} {argv}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_run_through_a_shell_tool_is_checked_against_write_rules() {
+        let dir = temp_repo_with("shell-patch", PUBLISH_AND_MIGRATIONS);
+        let patch = "*** Begin Patch\n*** Update File: db/migrations/001.sql\n@@\n-create table t(id int);\n+drop table t;\n*** End Patch\n";
+        let heredoc = format!("apply_patch <<'EOF'\n{patch}EOF\n");
+        let in_repo = format!("cd {} && {heredoc}", dir.display());
+        let calls = [
+            ("apply_patch", json!({ "command": patch })),
+            ("shell", json!({ "command": ["apply_patch", patch] })),
+            ("shell", json!({ "command": ["bash", "-lc", heredoc] })),
+            ("exec_command", json!({ "cmd": heredoc })),
+            ("shell_command", json!({ "command": heredoc })),
+            ("Bash", json!({ "command": heredoc })),
+            ("Bash", json!({ "command": ["apply_patch", patch] })),
+            ("Bash", json!({ "command": in_repo })),
+        ];
+        for (tool, input) in calls {
+            let out = codex_pre(&dir, tool, input.clone());
+            assert!(is_denied(&out), "{tool} {input}: {out:?}");
+        }
+        let fine = "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch\n";
+        let out = codex_pre(&dir, "Bash", json!({ "command": format!("apply_patch <<'EOF'\n{fine}EOF\n") }));
+        assert_eq!(out, HookOutput::silent());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
