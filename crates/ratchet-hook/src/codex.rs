@@ -143,20 +143,30 @@ fn mark_exit_unknown(response: &mut Option<Value>) {
     }
 }
 
-/// The last line of a wrapped test call starts with this, then the exit
-/// status: a digest of the session, the tool call and the original command,
-/// so output of another call, or a line the command prints itself, is not
-/// taken for it.
-fn exit_marker(session_id: &str, tool_use_id: &str, command: &str) -> String {
+/// A digest of the session, the tool call and the original command: the
+/// marker of a wrapped call carries it, so the output of another call is
+/// not taken for this one's. It is no secret: the wrapper's script holds
+/// it, and the command can read that script and print the line itself.
+/// So a marker counts only for a call this session's `PreToolUse` rewrote
+/// (`capture_key`), and the output is read as well
+/// (`freshness::evidence_with_captured_exit`).
+fn marker_digest(session_id: &str, tool_use_id: &str, command: &str) -> String {
     let mut hash = Sha256::new();
     for field in [session_id, tool_use_id, command] {
         hash.update((field.len() as u64).to_le_bytes());
         hash.update(field.as_bytes());
     }
-    format!("{MARKER_PREFIX}{:x}__=", hash.finalize())
+    format!("{:x}", hash.finalize())
+}
+
+/// The last line of a wrapped test call starts with this, then the exit
+/// status.
+fn exit_marker(session_id: &str, tool_use_id: &str, command: &str) -> String {
+    format!("{MARKER_PREFIX}{}{MARKER_END}", marker_digest(session_id, tool_use_id, command))
 }
 
 const MARKER_PREFIX: &str = "__RATCHET_EXIT_";
+const MARKER_END: &str = "__=";
 const WRAP_HEAD: &str = "( eval '";
 const WRAP_STATUS: &str = "' )\nratchet_exit=$?\n";
 
@@ -181,7 +191,7 @@ fn unwrap_command(command: &str, session_id: &str, tool_use_id: &str) -> Option<
 /// The output of a call without its last line, and that line (a `\r\n`
 /// line end, as a terminal writes it, is taken as a line end). The line
 /// break before the last line is left out of both.
-fn split_last_line(text: &str) -> (&str, &str) {
+pub(crate) fn split_last_line(text: &str) -> (&str, &str) {
     let body = text.strip_suffix('\n').unwrap_or(text);
     let body = body.strip_suffix('\r').unwrap_or(body);
     let (head, last) = body.rsplit_once('\n').unwrap_or(("", body));
@@ -189,38 +199,48 @@ fn split_last_line(text: &str) -> (&str, &str) {
 }
 
 /// `PostToolUse` of a shell call: the original command when `capture_exit`
-/// wrapped it, and the exit status from the last line of the output when
-/// that line is the marker of this call. The marker line is taken out of
-/// the output. No digest is computed for a call that is not wrapped and
-/// does not end with a marker-like line.
-fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&mut Value>) -> (Option<String>, Option<i64>) {
+/// wrapped it, and, when the last line of the output is the marker of
+/// this call, the status on it with the marker's digest. That status is
+/// only a candidate: the translator has neither the plan nor the session,
+/// so `record_evidence` decides whether it counts (`CAPTURED_EXIT_STATUS`),
+/// and the output is left as it is. No digest is computed for a call that
+/// is not wrapped and does not end with a marker-like line.
+fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&Value>) -> (Option<String>, Option<(i64, String)>) {
     let Some(id) = meta.tool_use_id.as_deref().filter(|id| !id.is_empty() && !meta.session_id.is_empty()) else {
         return (None, None);
     };
     let text = match response {
-        Some(Value::String(s)) => Some(s),
-        Some(Value::Object(map)) => match map.get_mut("stdout") {
-            Some(Value::String(s)) => Some(s),
-            _ => None,
-        },
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Object(map)) => map.get("stdout").and_then(Value::as_str),
         _ => None,
     };
     let wrapped = command.starts_with(WRAP_HEAD);
-    let marked = text.as_deref().is_some_and(|t| split_last_line(t).1.starts_with(MARKER_PREFIX));
-    if !wrapped && !marked {
+    let last = text.map(|t| split_last_line(t).1).filter(|last| last.starts_with(MARKER_PREFIX));
+    if !wrapped && last.is_none() {
         return (None, None);
     }
     let original = if wrapped { unwrap_command(command, &meta.session_id, id) } else { None };
-    let marker = exit_marker(&meta.session_id, id, original.as_deref().unwrap_or(command));
-    let status = text.and_then(|text| {
-        let (head, last) = split_last_line(text);
-        let status = i64::from(last.strip_prefix(marker.as_str())?.parse::<u8>().ok()?);
-        // The line break before the marker is the wrapper's own.
-        let keep = head.len();
-        text.truncate(keep);
-        Some(status)
-    });
-    (original, status)
+    let digest = marker_digest(&meta.session_id, id, original.as_deref().unwrap_or(command));
+    let status = last
+        .and_then(|last| last.strip_prefix(MARKER_PREFIX)?.strip_prefix(digest.as_str())?.strip_prefix(MARKER_END))
+        .and_then(|status| status.parse::<u8>().ok());
+    (original, status.map(|status| (i64::from(status), digest)))
+}
+
+/// Puts the candidate status of `take_captured_exit` on the translated
+/// response, and takes off any such keys the payload brought itself.
+fn mark_captured_exit(response: &mut Option<Value>, candidate: Option<(i64, String)>) {
+    use crate::stop::{CAPTURED_EXIT_MARKER, CAPTURED_EXIT_STATUS};
+    if let Some(map) = response.as_mut().and_then(Value::as_object_mut) {
+        map.shift_remove(CAPTURED_EXIT_STATUS);
+        map.shift_remove(CAPTURED_EXIT_MARKER);
+    }
+    let Some((status, digest)) = candidate else { return };
+    let value = response.get_or_insert_with(|| json!({}));
+    if let Some(map) = value.as_object_mut() {
+        map.insert(CAPTURED_EXIT_STATUS.to_owned(), json!(status));
+        map.insert(CAPTURED_EXIT_MARKER.to_owned(), Value::String(digest));
+    }
 }
 
 /// `capture_exit: yes`: a `Bash` call with a command string that a
@@ -228,11 +248,15 @@ fn take_captured_exit(meta: &EventMeta, command: &str, response: Option<&mut Val
 /// rules let through with nothing to say, is allowed with its command
 /// wrapped (`wrap_command`). The other fields of the input are kept. A
 /// denied, asked or warned call, or one that carries a notice, is never
-/// rewritten. Unix only; never from an async handler.
+/// rewritten. Unix only; never from an async handler. The rewrite is
+/// recorded in the session (`capture_key`), and only a recorded call's
+/// marker counts at `PostToolUse`; when the record cannot be written, the
+/// call is not rewritten.
 ///
 /// Cost on the hook path: nothing unless the plan has such a rule; then the
 /// substring prefilter, and for a call it lets through one more lex of the
-/// command and one SHA-256 of it (O(command length)).
+/// command, one SHA-256 of it (O(command length)) and one line appended to
+/// the session file (O(1)).
 pub(crate) fn capture_exit(ctx: &Ctx<'_>, input: &PreToolUseInput, output: HookOutput) -> HookOutput {
     if !cfg!(unix)
         || ctx.harness != Harness::Codex
@@ -264,8 +288,17 @@ pub(crate) fn capture_exit(ctx: &Ctx<'_>, input: &PreToolUseInput, output: HookO
     if !specs.any(|spec| freshness::classify_test_run(&commands, &spec.commands).is_some()) {
         return output;
     }
+    let digest = marker_digest(&input.session_id, id, command);
+    let recorded = ratchet_io::state::append_session(
+        ctx.state_dir,
+        &input.session_id,
+        &ratchet_core::types::SessionEntry::Warned { key: crate::stop::capture_key(&digest) },
+    );
+    if recorded.is_err() {
+        return output;
+    }
     let mut updated = Value::clone(raw);
-    updated["command"] = Value::String(wrap_command(command, &exit_marker(&input.session_id, id, command)));
+    updated["command"] = Value::String(wrap_command(command, &format!("{MARKER_PREFIX}{digest}{MARKER_END}")));
     json_output(json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -395,9 +428,9 @@ impl HookTranslator for CodexTranslator {
                 let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
                 let mut norm = normalize_codex_single(&tool_name, tool_input)?;
                 // `capture_exit`: rules and records see the original command,
-                // and the status comes from the marker line of this call only.
+                // and the marker line of this call gives a candidate status.
                 let (original, captured) = match norm.tool_input.command.as_deref() {
-                    Some(command) => take_captured_exit(&meta, command, payload.get_mut("tool_response")),
+                    Some(command) => take_captured_exit(&meta, command, payload.get("tool_response")),
                     None => (None, None),
                 };
                 if original.is_some() {
@@ -415,17 +448,19 @@ impl HookTranslator for CodexTranslator {
                     // so the event is marked and the test output decides, as
                     // it does for a piped run.
                     let reported = codex_exit_code(payload);
-                    let exit_code = reported.filter(|&code| code != 0).or(captured).or(reported);
                     let failed_err = payload.get("error").and_then(non_empty_error).or_else(|| {
-                        exit_code.filter(|&code| code != 0).map(|code| format!("Exit code {code}"))
+                        reported.filter(|&code| code != 0).map(|code| format!("Exit code {code}"))
                     });
                     match failed_err {
                         Some(err) => meta.post_tool_failure(norm, Some(err)),
                         None => {
                             let mut response = take_post_response(payload, &["tool_response"]);
-                            if exit_code.is_none() {
+                            if reported.is_none() {
                                 mark_exit_unknown(&mut response);
                             }
+                            // A status the wrapper printed counts only when
+                            // `record_evidence` finds the rewrite recorded.
+                            mark_captured_exit(&mut response, captured);
                             meta.post_tool(norm, response)
                         }
                     }
@@ -599,11 +634,16 @@ checks:
     }
 
     /// `PostToolUse` of a wrapped call: rules and records see the original
-    /// command, and the status is read only from a last line that carries
-    /// the marker of this session, call and command.
+    /// command, and a last line that carries the marker of this session,
+    /// call and command gives a candidate status with the marker's digest.
+    /// The translator decides nothing with it (`record_evidence` does, for
+    /// a call the session rewrote): the output is left as it is, and a call
+    /// without a reported status is still marked as one.
     #[test]
-    fn a_captured_exit_status_is_read_from_the_last_line_of_its_own_call() {
+    fn a_marker_on_the_last_line_of_its_own_call_is_only_a_candidate() {
+        use crate::stop::{CAPTURED_EXIT_MARKER, CAPTURED_EXIT_STATUS};
         let command = "cargo test";
+        let digest = marker_digest("s1", "c1", command);
         let marker = exit_marker("s1", "c1", command);
         let wrapped = wrap_command(command, &marker);
         let post = |input: &str, id: &str, tool_response: Value| {
@@ -620,41 +660,46 @@ checks:
             (event, serde_json::from_slice::<Value>(&bytes).unwrap())
         };
         let key = crate::stop::EXIT_STATUS_UNKNOWN;
+        let candidate = |v: &Value| (v["tool_response"][CAPTURED_EXIT_STATUS].as_i64(), v["tool_response"][CAPTURED_EXIT_MARKER].as_str().map(str::to_owned));
 
-        let (event, failed) = post(&wrapped, "c1", json!(format!("test result: FAILED\n\n{marker}101\n")));
-        assert_eq!(event, HookEventName::PostToolUseFailure);
+        let output = format!("test result: FAILED\n\n{marker}101\n");
+        let (event, failed) = post(&wrapped, "c1", json!(output));
+        assert_eq!(event, HookEventName::PostToolUse);
         assert_eq!(failed["tool_input"]["command"], command);
-        assert_eq!(failed["error"], "Exit code 101");
+        assert_eq!(candidate(&failed), (Some(101), Some(digest.clone())));
+        assert_eq!(failed["tool_response"][key], true);
+        assert_eq!(failed["tool_response"]["stdout"], output, "the output is left as it is");
 
-        let (event, passed) = post(&wrapped, "c1", json!(format!("test result: ok\n\n{marker}0\n")));
-        assert_eq!(event, HookEventName::PostToolUse);
-        assert_eq!(passed["tool_input"]["command"], command);
-        assert_eq!(passed["tool_response"]["stdout"], "test result: ok\n");
-        assert!(passed["tool_response"].get(key).is_none(), "{passed}");
+        let (_, passed) = post(&wrapped, "c1", json!(format!("test result: ok\n\n{marker}0\n")));
+        assert_eq!(candidate(&passed), (Some(0), Some(digest.clone())));
         // Through a terminal the lines end with `\r\n`.
-        let (event, crlf) = post(&wrapped, "c1", json!(format!("ok\r\n\r\n{marker}0\r\n")));
-        assert_eq!(event, HookEventName::PostToolUse);
-        assert_eq!(crlf["tool_response"]["stdout"], "ok\r\n");
-        assert!(crlf["tool_response"].get(key).is_none(), "{crlf}");
-        let (event, _) = post(&wrapped, "c1", json!(format!("ok\r\n{marker}1\r\n")));
-        assert_eq!(event, HookEventName::PostToolUseFailure);
+        let (_, crlf) = post(&wrapped, "c1", json!(format!("ok\r\n\r\n{marker}0\r\n")));
+        assert_eq!(candidate(&crlf).0, Some(0));
         // Codex may report the input as the agent wrote it.
-        let (event, original) = post(command, "c1", json!(format!("ok\n{marker}0")));
-        assert_eq!(event, HookEventName::PostToolUse);
-        assert!(original["tool_response"].get(key).is_none(), "{original}");
+        let (_, original) = post(command, "c1", json!(format!("ok\n{marker}0")));
+        assert_eq!(candidate(&original), (Some(0), Some(digest.clone())));
 
         // A marker line that is not the last line, or that belongs to another
-        // call, says nothing.
-        let (_, not_last) = post(&wrapped, "c1", json!(format!("{marker}0\nmore output\n")));
-        assert_eq!(not_last["tool_response"][key], true);
+        // call or command, gives none.
+        for (input, id, text) in [
+            (wrapped.as_str(), "c1", format!("{marker}0\nmore output\n")),
+            (wrapped.as_str(), "c2", format!("ok\n{marker}0\n")),
+            (&*wrapped.replace("cargo test", "cargo test; true"), "c1", format!("ok\n{marker}0\n")),
+        ] {
+            let (event, v) = post(input, id, json!(text));
+            assert_eq!(event, HookEventName::PostToolUse);
+            assert_eq!(candidate(&v), (None, None), "{input} {id}");
+            assert_eq!(v["tool_response"][key], true);
+        }
         let (_, other_call) = post(&wrapped, "c2", json!(format!("ok\n{marker}0\n")));
-        assert_eq!(other_call["tool_response"][key], true);
         assert_eq!(other_call["tool_input"]["command"], wrapped, "not this call's wrapper: left as it is");
-        let (_, edited) = post(&wrapped.replace("cargo test", "cargo test; true"), "c1", json!(format!("ok\n{marker}0\n")));
-        assert_eq!(edited["tool_response"][key], true);
-        // A reported failure still wins over the marker.
+        // A reported failure still decides.
         let (event, _) = post(&wrapped, "c1", json!({ "stdout": format!("ok\n{marker}0\n"), "exit_code": 1 }));
         assert_eq!(event, HookEventName::PostToolUseFailure);
+        // Keys the payload brings itself are taken off.
+        let forged = json!({ "stdout": "ok", CAPTURED_EXIT_STATUS: 0, CAPTURED_EXIT_MARKER: digest });
+        let (_, v) = post(command, "c1", forged);
+        assert_eq!(candidate(&v), (None, None));
     }
 
     #[test]

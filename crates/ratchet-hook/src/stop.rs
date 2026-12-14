@@ -22,6 +22,20 @@ use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output
 /// `record_evidence` then lets the output decide instead of assuming a pass.
 pub(crate) const EXIT_STATUS_UNKNOWN: &str = "ratchet_exit_status_unknown";
 
+/// Keys the Codex adapter sets on the translated `tool_response` when the
+/// last line of a shell call's output is the `capture_exit` marker of that
+/// session, call and command: the status on it, and the marker's digest.
+/// `record_evidence` takes the status only while the plan has a
+/// `capture_exit` rule and only for a call this session's `PreToolUse`
+/// rewrote (`capture_key`); otherwise the call is decided as without it.
+pub(crate) const CAPTURED_EXIT_STATUS: &str = "ratchet_captured_exit_status";
+pub(crate) const CAPTURED_EXIT_MARKER: &str = "ratchet_captured_exit_marker";
+
+/// The `warned` key `capture_exit` records for a call it rewrote.
+pub(crate) fn capture_key(marker_digest: &str) -> String {
+    format!("capture-exit:{marker_digest}")
+}
+
 /// Source of a `PostToolUse` response payload.
 pub(crate) enum PostResponse<'a> {
     /// Claude path: unparsed `RawValue` JSON slice (deserialized lazily).
@@ -151,9 +165,19 @@ pub(crate) fn record_evidence(
     let exit_unknown = !failure
         && matches!(&response, PostResponse::Value(Some(val))
             if val.get(EXIT_STATUS_UNKNOWN).and_then(Value::as_bool) == Some(true));
+    // A status the `capture_exit` wrapper printed, and its marker's digest:
+    // a candidate until the session shows the call was rewritten.
+    let candidate = match &response {
+        PostResponse::Value(Some(val)) if !failure => val
+            .get(CAPTURED_EXIT_STATUS)
+            .and_then(Value::as_i64)
+            .zip(val.get(CAPTURED_EXIT_MARKER).and_then(Value::as_str).map(str::to_owned)),
+        _ => None,
+    };
 
     let needs_streams = !failure
         && (exit_unknown
+            || candidate.is_some()
             || primary_run.masked
             || ctx.plan.rules_of(Kind::Freshness).any(|r| {
                 r.freshness()
@@ -204,10 +228,26 @@ pub(crate) fn record_evidence(
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
-    let evidence = if exit_unknown {
-        freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
-    } else {
-        freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    let captured = candidate
+        .filter(|(_, digest)| {
+            ctx.plan
+                .rules_of(Kind::Freshness)
+                .filter(|rule| rule.level != Level::Shadow)
+                .filter_map(|rule| rule.freshness())
+                .any(|spec| spec.capture_exit)
+                && session.warned.contains(&capture_key(digest))
+        })
+        .map(|(status, _)| status);
+    let evidence = match captured {
+        Some(status) => {
+            // The marker line is the wrapper's, not the run's.
+            let streams = [crate::codex::split_last_line(&stdout).0, stderr.as_str()];
+            freshness::evidence_with_captured_exit(ctx.plan, &commands, success && status == 0, &streams, &changes, state::now_secs())
+        }
+        None if exit_unknown => {
+            freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+        }
+        None => freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs()),
     };
     if let Some(evidence) = evidence {
         state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;

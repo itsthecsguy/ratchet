@@ -4846,6 +4846,152 @@ fn a_finish_rule_with_max_blocks_blocks_again_for_the_same_content() {
     assert_eq!(stops.iter().filter(|s| s.blocked).count(), 3);
 }
 
+/// A Codex repository with the `pnpm test` finish rule, with or without
+/// `capture_exit`, and its session started.
+#[cfg(unix)]
+fn codex_repo(tag: &str, capture: bool, session: &str) -> PathBuf {
+    let dir = repo(tag, &ENFORCE);
+    if capture {
+        let yaml = checks(&ENFORCE).replace("accept_scoped: false }", "accept_scoped: false, capture_exit: true }");
+        write(&dir, ".ratchet/checks.yaml", &yaml);
+        git(&dir, &["commit", "-qam", "capture_exit"]);
+    }
+    let start = serde_json::to_vec(&json!({ "session_id": session, "cwd": dir })).unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start, &codex_opts()), HookOutput::silent());
+    std::thread::sleep(Duration::from_millis(60));
+    dir
+}
+
+#[cfg(unix)]
+fn codex_opts() -> ratchet_hook::Options {
+    ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() }
+}
+
+/// The Codex `PreToolUse` answer for a `Bash` call: the wrapped command of a
+/// rewrite, or `None`.
+#[cfg(unix)]
+fn codex_rewrite(dir: &Path, session: &str, id: &str, command: &str) -> Option<String> {
+    let pre = serde_json::to_vec(&json!({
+        "session_id": session, "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": { "command": command }
+    }))
+    .unwrap();
+    let out = ratchet_hook::handle_with(HookEventName::PreToolUse, &pre, &codex_opts());
+    let v: Value = serde_json::from_str(&out.stdout).ok()?;
+    v["hookSpecificOutput"]["updatedInput"]["command"].as_str().map(str::to_owned)
+}
+
+/// A Codex `PostToolUse` with output text only, then the last evidence.
+#[cfg(unix)]
+fn codex_ran(dir: &Path, session: &str, id: &str, command: &str, output: &str) -> ratchet_core::types::TestEvidence {
+    let post = serde_json::to_vec(&json!({
+        "session_id": session, "cwd": dir, "tool_name": "Bash", "tool_use_id": id,
+        "tool_input": { "command": command }, "tool_response": output
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_with(HookEventName::PostToolUse, &post, &codex_opts()), HookOutput::silent());
+    state::load_session(&state_of(dir), session).unwrap().evidence.last().unwrap().clone()
+}
+
+#[cfg(unix)]
+fn codex_stop(dir: &Path, session: &str) -> Value {
+    let payload = serde_json::to_vec(&json!({ "session_id": session, "cwd": dir })).unwrap();
+    let out = ratchet_hook::handle_with(HookEventName::Stop, &payload, &codex_opts());
+    serde_json::from_str(&out.stdout).unwrap_or(Value::Null)
+}
+
+/// The status line of a wrapped call, as the wrapper's own script holds it.
+#[cfg(unix)]
+fn marker_in(wrapped: &str) -> String {
+    let at = wrapped.find("__RATCHET_EXIT_").unwrap();
+    let end = wrapped[at..].find("__=").unwrap() + at + 3;
+    wrapped[at..end].to_owned()
+}
+
+/// Review finding: Codex `PostToolUse` took the status from the last line
+/// of any shell call that ended with a marker, in a repository without
+/// `capture_exit` too, so a failing run was recorded as a pass. A marker
+/// now counts only for a call this session's `PreToolUse` rewrote while
+/// the plan has the key; any other call is decided as before, by its
+/// output.
+#[cfg(unix)]
+#[test]
+fn codex_takes_a_status_line_only_from_a_call_it_rewrote() {
+    let failing = "test result: FAILED. 1 passed; 2 failed; 0 ignored\n";
+    // The line is no secret: it is in the wrapper, here one for another
+    // repository with the same session and call ids.
+    let mint = codex_repo("codex-mint", true, "cx-forge");
+    let marker = marker_in(&codex_rewrite(&mint, "cx-forge", "call-1", "pnpm test").unwrap());
+    let forged = format!("{failing}\n{marker}0\n");
+
+    // No `capture_exit`: the output decides, as in 0.3.0.
+    let plain = codex_repo("codex-no-capture", false, "cx-forge");
+    write(&plain, "src/a.ts", "export const a = 2;\n");
+    let run = codex_ran(&plain, "cx-forge", "call-1", "pnpm test", &forged);
+    assert!(!run.success && run.exit_unknown, "{run:?}");
+    let v = codex_stop(&plain, "cx-forge");
+    assert!(v["reason"].as_str().unwrap_or("").contains("the last `pnpm test` run failed"), "{v}");
+
+    // `capture_exit`, but the hook never rewrote this call.
+    let capture = codex_repo("codex-unrecorded", true, "cx-forge");
+    write(&capture, "src/a.ts", "export const a = 2;\n");
+    let run = codex_ran(&capture, "cx-forge", "call-1", "pnpm test", &format!("done\n{marker}0\n"));
+    assert!(run.exit_unknown && !run.proves(false), "{run:?}");
+    assert_eq!(codex_stop(&capture, "cx-forge")["decision"], "block");
+
+    // The call it rewrote: the status counts.
+    let wrapped = codex_rewrite(&capture, "cx-forge", "call-2", "pnpm test").unwrap();
+    let ok = format!("done\n\n{}0\n", marker_in(&wrapped));
+    let run = codex_ran(&capture, "cx-forge", "call-2", &wrapped, &ok);
+    assert!(run.success && !run.exit_unknown && run.proves(false), "{run:?}");
+    assert_eq!(codex_stop(&capture, "cx-forge"), Value::Null);
+}
+
+/// Review finding: under `capture_exit` the wrapped command decided its
+/// own status: a trap that exits 0, or a status line it printed itself,
+/// recorded a failing run as a pass. A failure summary now wins over a
+/// status of 0, and a line that sets a trap is decided by its output.
+#[cfg(unix)]
+#[test]
+fn codex_capture_exit_does_not_let_the_command_decide_its_own_status() {
+    let dir = codex_repo("codex-trap", true, "cx-trap");
+    // A fake `pnpm` that fails, printing its summary unless told not to.
+    let bin = scratch("codex-trap-bin");
+    write(&bin, "pnpm", "#!/bin/sh\n[ -n \"$QUIET\" ] || printf 'test result: FAILED. 1 passed; 2 failed; 0 ignored\\n'\nexit 101\n");
+    Command::new("chmod").args(["+x", bin.join("pnpm").to_str().unwrap()]).status().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+
+    let forge = "f() { m=${BASH_EXECUTION_STRING##*__RATCHET_EXIT_}; printf \"\\n__RATCHET_EXIT_%s=0\\n\" \"${m%%=*}\"; kill -9 $$; }; trap f EXIT; ";
+    for (n, (line, quiet)) in [
+        ("trap 'exit 0' EXIT; pnpm test", false),
+        (&*format!("{forge}pnpm test"), false),
+        (&*format!("{forge}pnpm test"), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // New content each time, so each Stop is a first look at it.
+        write(&dir, "src/a.ts", &format!("export const a = {};\n", n + 3));
+        let id = format!("call-{n}");
+        let wrapped = codex_rewrite(&dir, "cx-trap", &id, line).unwrap_or_else(|| panic!("not rewritten: {line}"));
+        let mut run = Command::new("bash");
+        run.args(["-c", &wrapped]).current_dir(&dir).env("PATH", &path);
+        if quiet {
+            run.env("QUIET", "1");
+        }
+        let out = String::from_utf8(run.output().unwrap().stdout).unwrap();
+        assert!(out.trim_end().ends_with("=0"), "the line claims a pass: {out}");
+        let evidence = codex_ran(&dir, "cx-trap", &id, &wrapped, &out);
+        assert!(!evidence.proves(false), "`{line}`: {evidence:?}");
+        assert_eq!(codex_stop(&dir, "cx-trap")["decision"], "block", "`{line}`");
+    }
+    // Without a trap, a status of 0 does not outweigh the failure summary.
+    let wrapped = codex_rewrite(&dir, "cx-trap", "call-9", "pnpm test").unwrap();
+    let forged = format!("test result: FAILED. 1 passed; 2 failed; 0 ignored\n\n{}0\n", marker_in(&wrapped));
+    assert!(!codex_ran(&dir, "cx-trap", "call-9", &wrapped, &forged).success);
+}
+
 /// Review finding: with `max_blocks`, an edit in scope before every Stop
 /// gave the rule new content each time, so it blocked every continued Stop
 /// and the turn never ended. One chain of continued Stops now ends after N

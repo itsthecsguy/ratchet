@@ -80,6 +80,7 @@ pub fn scope_digest(changes: &ChangeSet, include: &[String], exclude: &[String])
 pub fn evidence_for(plan: &Plan, commands: &[SimpleCommand], success: bool, changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
 pub fn evidence_with_output(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>;
 pub fn evidence_with_unknown_exit(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>; // the harness reported no exit status: every run is masked, the output decides
+pub fn evidence_with_captured_exit(plan: &Plan, commands: &[SimpleCommand], success: bool, streams: &[&str], changes: &ChangeSet, ts: u64) -> Option<TestEvidence>; // `capture_exit` read the status: a failure summary outweighs a 0
 pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding>;
 pub fn trace_fails(rule: &Rule, fixture: &TraceFixture, lex: &dyn Fn(&str) -> Vec<SimpleCommand>) -> bool;
 pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec>;
@@ -94,7 +95,7 @@ pub fn tail(text: &str) -> &str;
 pub fn strip_ansi(text: &str) -> String;
 pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict;
 ```
-The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
+The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`, a `trap` that sets an action anywhere on the line; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
 
 `ratchet-core/src/render.rs`
 ```rust
