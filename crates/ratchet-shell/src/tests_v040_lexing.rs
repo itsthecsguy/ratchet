@@ -381,4 +381,6 @@ fn a_fixed_text_piped_into_a_shell_is_read_and_the_line_stays_opaque() {
     // The text goes to the next member only.
     assert!(!has("echo npm i; sh", "npm"));
     assert!(!has("echo npm i | cat && cat | sh", "npm"));
+    assert!(!has("echo npm i | (cat); (true) | sh", "npm"));
+    assert!(!has("echo npm i | { cat; } && { true; } | sh", "npm"));
 }

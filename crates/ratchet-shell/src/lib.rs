@@ -1800,6 +1800,7 @@ impl Ctx {
         }
         self.members = 0;
         self.negated = false;
+        self.piped_text = None;
     }
 
     fn operator(&mut self, op: Operator, out: &mut [SimpleCommand]) {
