@@ -537,13 +537,14 @@ fn open_substitution(word: &str) -> Option<(usize, char)> {
 
 /// The word before a subcommand stands as the program when it names
 /// `ratchet` or expands (`names_or_expands`). One exception: a word that
-/// opens a command substitution of plain words (`"$(direnv` in `eval
-/// "$(direnv hook zsh)"`) is the start of another command, whose output
-/// lands where that word stands. There `sub` counts when that command's
-/// program names `ratchet`, or when the word `before` the substitution
-/// stands as the program (`$R $(echo hook)`). A substitution with an
-/// expansion, a quote, a pipe or a redirect in it, and every word on a line
-/// that `redefines` names, is read the first way.
+/// starts (after quotes) with a command substitution of plain words
+/// (`"$(direnv` in `eval "$(direnv hook zsh)"`) is the start of another
+/// command, whose output lands where that word stands. There `sub` counts
+/// when that command's program names `ratchet`, or when the word `before`
+/// the substitution (flags passed over) stands as the program (`$R $(echo
+/// hook)`). A substitution joined to text before it (`"$R"$'\x20'"$(echo`),
+/// one with an expansion, a quote, a pipe or a redirect in it, and every
+/// word on a line that `redefines` names, are read the first way.
 fn stands_as_the_program(command: &str, word: &str, before: Option<&str>, redefines: bool) -> bool {
     let Some((start, close)) = open_substitution(word).filter(|_| !redefines) else {
         return names_or_expands(word);
@@ -553,7 +554,9 @@ fn stands_as_the_program(command: &str, word: &str, before: Option<&str>, redefi
     let rest = command.get(at..).unwrap_or_default();
     let inner = rest.split(close).next().unwrap_or(rest);
     let plain = inner.bytes().all(|b| b.is_ascii_alphanumeric() || b" _-./:,=@%+".contains(&b));
-    if !plain {
+    let opener = if close == ')' { 2 } else { 1 };
+    let starts_the_word = word[..start - opener].bytes().all(|b| b == b'"' || b == b'\'');
+    if !plain || !starts_the_word {
         return names_or_expands(word);
     }
     names_or_expands(&word[start..]) || before.is_some_and(names_or_expands)
@@ -588,7 +591,9 @@ fn follows_the_program_reading(command: &str, sub: &str, skip_values: bool, rede
         if word_bare == sub && prev.is_some_and(|p| stands_as_the_program(command, p, before, redefines)) {
             return true;
         }
-        before = prev;
+        if prev.is_some_and(|p| !bare(p).starts_with('-')) {
+            before = prev;
+        }
         prev = Some(word);
     }
     false
