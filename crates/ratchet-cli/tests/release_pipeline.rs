@@ -1,5 +1,6 @@
 //! The way from a tag to an installed `ratchet`: `.github/workflows/release.yml`,
-//! the Homebrew formula renderer and `scripts/install.sh`.
+//! the Homebrew formula renderer, `scripts/install.sh`, and the Install step
+//! of the workflow `ratchet ci init` writes.
 //!
 //! The shell parts run against a fake GitHub: a `curl` that serves files
 //! from a directory and a `gh` that verifies an attestation only when it has
@@ -9,6 +10,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
@@ -50,6 +53,12 @@ fn step<'a>(job: &'a str, name: &str) -> &'a str {
         offset += line.len();
     }
     &rest[..end]
+}
+
+/// The value of a key of a step (`if`, `shell`, ...).
+#[cfg(unix)]
+fn step_key<'a>(step: &'a str, key: &str) -> Option<&'a str> {
+    step.lines().find_map(|line| line.strip_prefix(&format!("        {key}: ")))
 }
 
 /// The `env:` of a step, with GitHub's `${{ github.token }}` filled in.
@@ -200,6 +209,13 @@ impl FakeGitHub {
         }
     }
 
+    /// The installer of this checkout, served at `tag` as raw.githubusercontent.com does.
+    fn serve_installer(&self, tag: &str) {
+        let dest = self.root.join(format!("serve/raw/{tag}/scripts/install.sh"));
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(workspace_root().join("scripts/install.sh"), dest).unwrap();
+    }
+
     /// A release `tag` whose `ratchet` prints `ratchet <version> (fixture)`.
     fn publish(&self, tag: &str) {
         use sha2::{Digest, Sha256};
@@ -276,7 +292,165 @@ impl Drop for FakeGitHub {
 }
 
 // ---------------------------------------------------------------------------
+// The workflow `ratchet ci init` writes.
+
+fn ci_template() -> String {
+    let home = scratch("ci-home");
+    let out = output(
+        Command::new(BIN)
+            .args(["ci", "init", "--print"])
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("RATCHET_STATE_DIR", home.join("state")),
+    );
+    let _ = fs::remove_dir_all(&home);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    out.stdout
+}
+
+/// The Install step as GitHub runs it: its `env:`, its script under the
+/// default shell (`bash -e`), and then a later step with GITHUB_PATH in
+/// front of PATH.
+#[cfg(unix)]
+fn run_install_step(gh: &FakeGitHub, template: &str, planted: Option<&Path>, without: &[&str]) -> (Out, String) {
+    let install = step(template, "Install ratchet");
+    assert_eq!(step_key(install, "shell"), None, "this test runs the step under the default shell:\n{install}");
+    let env: Vec<(String, String)> =
+        step_env(install).into_iter().filter(|(k, _)| !without.contains(&k.as_str())).collect();
+    fs::write(gh.root.join("step.sh"), step_run(install)).unwrap();
+    let _ = fs::remove_file(gh.github_path());
+    let path = gh.path(planted);
+    let out = gh.run(&path, "bash", &["-e", "step.sh"], &env);
+
+    // GitHub puts each GITHUB_PATH line in front of PATH for the later steps.
+    let mut later_path: Vec<String> = gh.log("GITHUB_PATH").lines().rev().map(str::to_owned).collect();
+    later_path.push(path);
+    let next = gh.run(&later_path.join(":"), "bash", &["-e", "-c", "ratchet --version"], &[]);
+    (out, next.stdout + &next.stderr)
+}
+
+#[cfg(unix)]
+fn pinned_tag() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The pinned release is installed into the job's own directory even when a
+/// `ratchet` is already on PATH, the step gives `gh` the job's token so the
+/// build provenance is verified, and the later steps run what was installed.
+#[cfg(unix)]
+#[test]
+fn ci_init_installs_the_pinned_release_with_verified_provenance_over_a_ratchet_on_path() {
+    let template = ci_template();
+    let gh = FakeGitHub::new("ci-install");
+    let tag = pinned_tag();
+    gh.serve_installer(&tag);
+    gh.publish(&tag);
+    let planted = gh.root.join("planted");
+    write_executable(&planted.join("ratchet"), "#!/bin/sh\necho 'ratchet 0.1.7 (left on the runner)'\n");
+
+    let (out, next) = run_install_step(&gh, &template, Some(&planted), &[]);
+    assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains(&format!("Verified: SHA-256, and the build provenance attestation (release workflow of itsthecsguy/ratchet at {tag})")),
+        "{}",
+        out.stdout
+    );
+    assert!(gh.log("gh.log").contains(&format!("--source-ref refs/tags/{tag}")), "{}", gh.log("gh.log"));
+    let bin_dir = gh.runner_temp().join("ratchet-bin");
+    assert!(bin_dir.join("ratchet").is_file(), "nothing installed in the job's directory");
+    assert_eq!(gh.log("GITHUB_PATH"), format!("{}\n", bin_dir.display()));
+    let version = tag.trim_start_matches('v');
+    assert!(next.contains(&format!("ratchet {version} (fixture)")) && !next.contains("left on the runner"), "{next}");
+}
+
+/// Without a token `gh` cannot check the build provenance, and the step
+/// fails instead of installing on the checksum alone. So does a download of
+/// the installer that fails.
+#[cfg(unix)]
+#[test]
+fn ci_init_install_step_fails_when_provenance_or_the_installer_cannot_be_had() {
+    let template = ci_template();
+    let gh = FakeGitHub::new("ci-install-fails");
+    let tag = pinned_tag();
+    gh.publish(&tag);
+
+    // The installer is not there to download.
+    let (out, _) = run_install_step(&gh, &template, None, &[]);
+    assert_ne!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(!gh.runner_temp().join("ratchet-bin/ratchet").exists());
+    assert_eq!(gh.log("GITHUB_PATH"), "");
+
+    // gh signed out.
+    gh.serve_installer(&tag);
+    let (out, next) = run_install_step(&gh, &template, None, &["GH_TOKEN"]);
+    assert_ne!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("was not checked: `gh` is not signed in") && out.stderr.contains("RATCHET_REQUIRE_ATTESTATION is set"),
+        "{}",
+        out.stderr
+    );
+    assert!(!gh.runner_temp().join("ratchet-bin/ratchet").exists(), "installed without a verified provenance");
+    assert!(!next.contains("(fixture)"), "{next}");
+}
+
+/// The template's permissions are the two that reading and verifying need,
+/// and the token is the Install step's alone: the later steps read files of
+/// the pull request.
+#[test]
+fn ci_init_gives_the_token_to_the_install_step_only() {
+    let template = ci_template();
+    let before_jobs = template.split("\njobs:\n").next().unwrap();
+    assert!(before_jobs.ends_with("permissions:\n  contents: read\n  attestations: read\n"), "{template}");
+    let install = step(&template, "Install ratchet");
+    let env = step_env(install);
+    assert!(env.iter().any(|(k, v)| k == "GH_TOKEN" && v == "fixture-token"), "{install}");
+    assert!(env.iter().any(|(k, v)| k == "RATCHET_REQUIRE_ATTESTATION" && v == "1"), "{install}");
+    assert_eq!(template.matches("GH_TOKEN").count(), 1, "{template}");
+    assert!(!template.contains("command -v ratchet"), "{template}");
+}
+
+// ---------------------------------------------------------------------------
 // scripts/install.sh
+
+/// RATCHET_REQUIRE_ATTESTATION installs an archive only once `gh` has
+/// verified it; without it, an install `gh` could not check goes on as before.
+#[cfg(unix)]
+#[test]
+fn install_sh_with_require_attestation_installs_only_what_gh_verified() {
+    let gh = FakeGitHub::new("install-require");
+    gh.publish("v9.9.9");
+    let dir = gh.root.join("bin");
+    let dir_s = dir.to_str().unwrap().to_owned();
+    let installed = dir.join("ratchet");
+    let base = [("RATCHET_VERSION", "v9.9.9"), ("RATCHET_INSTALL_DIR", dir_s.as_str())];
+    let with = |extra: &[(&'static str, &'static str)]| -> Vec<(&str, &str)> { base.iter().chain(extra).copied().collect() };
+
+    for (extra, why) in [
+        (&[("RATCHET_REQUIRE_ATTESTATION", "1")][..], "`gh` is not signed in"),
+        (&[("RATCHET_REQUIRE_ATTESTATION", "1"), ("GH_TOKEN", "t"), ("FAKE_GH_OLD", "1")][..], "this `gh` has no `attestation verify`"),
+        (&[("RATCHET_REQUIRE_ATTESTATION", "1"), ("GH_TOKEN", "t"), ("RATCHET_SKIP_ATTESTATION", "1")][..], "RATCHET_SKIP_ATTESTATION is set"),
+    ] {
+        let out = gh.install_sh(&with(extra));
+        assert_ne!(out.code, 0, "{extra:?}: {}", out.stdout);
+        assert!(
+            out.stderr.contains(&format!("was not checked: {why}")) && out.stderr.contains("Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set"),
+            "{extra:?}: {}",
+            out.stderr
+        );
+        assert!(!installed.exists(), "{extra:?} installed");
+    }
+
+    // Unchanged without it: signed out installs on the checksum, and says so.
+    let out = gh.install_sh(&with(&[]));
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("Build provenance not checked: `gh` is not signed in"), "{}", out.stdout);
+    fs::remove_file(&installed).unwrap();
+
+    let out = gh.install_sh(&with(&[("RATCHET_REQUIRE_ATTESTATION", "1"), ("GH_TOKEN", "t")]));
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("and the build provenance attestation"), "{}", out.stdout);
+    assert!(installed.is_file());
+}
 
 /// `releases/latest` never names a prerelease; if it did, the installer
 /// would not take it unless RATCHET_VERSION names it.

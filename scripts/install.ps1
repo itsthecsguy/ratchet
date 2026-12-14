@@ -8,7 +8,8 @@
 # installed and signed in, its build provenance attestation is verified too:
 # built by this repository's release workflow, from the tag. An archive that
 # fails that check is not installed. $env:RATCHET_SKIP_ATTESTATION = "1"
-# installs on the checksum alone.
+# installs on the checksum alone. $env:RATCHET_REQUIRE_ATTESTATION = "1"
+# installs nothing unless `gh` verified the attestation.
 
 $ErrorActionPreference = "Stop"
 
@@ -141,6 +142,9 @@ try {
         }
     }
     if ($NotChecked) {
+        if ($env:RATCHET_REQUIRE_ATTESTATION -and $env:RATCHET_REQUIRE_ATTESTATION.Trim()) {
+            throw "ratchet install: the build provenance of $Archive was not checked: $NotChecked.`nNothing was installed: RATCHET_REQUIRE_ATTESTATION is set, so an archive is installed only once ``gh`` has verified it. In GitHub Actions, give the step the job's token (GH_TOKEN: `${{ github.token }}) and ``attestations: read``."
+        }
         Write-Host "Verified: SHA-256. Build provenance not checked: $NotChecked."
     } else {
         Write-Host "Verified: SHA-256, and the build provenance attestation (release workflow of $Repo at $Version)."

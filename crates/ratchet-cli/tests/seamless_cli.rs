@@ -300,6 +300,12 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     assert!(printed.contains(&format!("RATCHET_VERSION: {tag}\n")), "{printed}");
     assert!(printed.contains("ratchet/$RATCHET_VERSION/scripts/install.sh") && !printed.contains("/main/"), "{printed}");
+    // `gh` has a token, so the build provenance is verified, and the step
+    // fails when it cannot be; the pinned release is installed whatever
+    // `ratchet` the runner has.
+    assert!(printed.contains("GH_TOKEN: ${{ github.token }}") && printed.contains("attestations: read"), "{printed}");
+    assert!(printed.contains("RATCHET_REQUIRE_ATTESTATION: \"1\""), "{printed}");
+    assert!(printed.contains("RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"") && !printed.contains("command -v ratchet"), "{printed}");
     assert!(printed.contains("if: github.event_name == 'pull_request'\n        run: ratchet check --ci"), "{printed}");
     assert!(!repo.dir.join(".github/workflows/ratchet.yml").exists());
 
