@@ -89,25 +89,53 @@ pub(crate) fn handle_entry(
     run_adapter_entry(&CodexTranslator, event, stdin, options, arm_watchdog, started)
 }
 
+/// The command line of a shell call: the `command` (or `cmd`) string, or an
+/// argv array (`["bash", "-lc", "npm install"]`) written as a command line.
 fn extract_shell_command(tool_input: &Value) -> Option<String> {
+    shell_command_forms(tool_input).map(|(line, _)| line)
+}
+
+/// `extract_shell_command`, plus, for an argv array whose words need
+/// quoting, the words joined as 0.3.0 joined them (`parts.join(" ")`).
+///
+/// The array is a program and its arguments, so each word is quoted for
+/// the shell (`["/bin/zsh", "-lc", "cargo publish"]` is
+/// `/bin/zsh -lc 'cargo publish'`, and the lexer reads the script inside).
+/// The unquoted join is kept as a second reading for `PreToolUse`, so a
+/// call that reading denied is still denied.
+fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
     if let Some(cmd) = non_empty_str(tool_input, "command").or_else(|| non_empty_str(tool_input, "cmd")) {
-        return Some(cmd);
+        return Some((cmd, None));
     }
-    if let Some(arr) = tool_input.get("command").and_then(Value::as_array) {
-        let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-        if parts.is_empty() {
-            return None;
-        }
-        // `["bash", "-lc", "npm install"]` -> unwrap the script argument directly.
-        if parts.len() >= 3
-            && matches!(parts[0], "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash")
-            && matches!(parts[1], "-c" | "-lc")
-        {
-            return Some(parts[2].to_owned());
-        }
-        return Some(parts.join(" "));
+    let arr = tool_input.get("command").and_then(Value::as_array)?;
+    let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    if parts.is_empty() {
+        return None;
     }
-    None
+    // `["bash", "-lc", "npm install"]` -> unwrap the script argument directly.
+    if parts.len() >= 3
+        && matches!(parts[0], "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash")
+        && matches!(parts[1], "-c" | "-lc")
+    {
+        return Some((parts[2].to_owned(), None));
+    }
+    let quoted: Vec<String> = parts.iter().map(|p| quote_word(p)).collect();
+    let line = quoted.join(" ");
+    let joined = parts.join(" ");
+    let legacy = (joined != line).then_some(joined);
+    Some((line, legacy))
+}
+
+/// One argv word as the shell reads it back: bare when it holds only
+/// characters the shell takes literally, else in single quotes.
+fn quote_word(word: &str) -> String {
+    let bare = !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b','));
+    if bare {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// The exit status of a finished shell call, where the payload has one: at
@@ -210,6 +238,17 @@ impl HookTranslator for CodexTranslator {
                         .collect();
                     return Some(Translation::Batch(batch));
                 }
+                if SHELL_TOOLS.contains(&tool_name.as_str()) {
+                    let (line, legacy) = shell_command_forms(&tool_input)?;
+                    let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
+                    let first = meta.clone().pre_tool(NormalizedTool::bash(line, bg));
+                    // Both readings of an argv array are checked; a deny of
+                    // either stands.
+                    return Some(match legacy {
+                        Some(joined) => Translation::Batch(vec![first, meta.pre_tool(NormalizedTool::bash(joined, bg))]),
+                        None => Translation::single(first),
+                    });
+                }
                 Some(Translation::single(meta.pre_tool(normalize_codex_single(&tool_name, tool_input)?)))
             }
             HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
@@ -311,6 +350,100 @@ mod tests {
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    const PUBLISH_AND_MIGRATIONS: &str = r#"ratchet: 1
+checks:
+  - id: no-publish
+    kind: action
+    from: { source: AGENTS.md, quote: "Never run cargo publish" }
+    level: enforce
+    match: { program: [cargo], subcommand: [publish] }
+    message: "The release workflow publishes."
+    tests:
+      match: ["cargo publish -p x"]
+      no_match: ["cargo build"]
+  - id: no-migration-edits
+    kind: action
+    from: { source: AGENTS.md, quote: "Never edit a migration" }
+    level: enforce
+    match: { write: ["db/migrations/**"] }
+    message: "Migrations are append-only."
+    tests:
+      match: ["db/migrations/001.sql"]
+      no_match: ["src/a.ts"]
+"#;
+
+    fn temp_repo_with(tag: &str, checks: &str) -> PathBuf {
+        let dir = temp_write_rule_repo(tag);
+        std::fs::write(dir.join(".ratchet/checks.yaml"), checks).unwrap();
+        dir
+    }
+
+    fn codex_pre(dir: &std::path::Path, tool_name: &str, tool_input: Value) -> HookOutput {
+        let payload = json!({
+            "session_id": "cx-argv",
+            "cwd": dir,
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "tool_use_id": "c1",
+        });
+        let opts = Options { harness: Harness::Codex, ..Options::default() };
+        handle(HookEventName::PreToolUse, &serde_json::to_vec(&payload).unwrap(), &opts)
+    }
+
+    fn is_denied(out: &HookOutput) -> bool {
+        serde_json::from_str::<Value>(&out.stdout)
+            .is_ok_and(|v| v["hookSpecificOutput"]["permissionDecision"] == "deny")
+    }
+
+    #[test]
+    fn an_argv_array_is_quoted_so_a_shell_script_in_it_is_read_whatever_the_shell_is_called() {
+        let dir = temp_repo_with("argv", PUBLISH_AND_MIGRATIONS);
+        let script = "cargo publish -p x";
+        for tool in ["shell", "Bash"] {
+            for argv in [
+                json!(["bash", "-lc", script]),
+                json!(["/bin/zsh", "-lc", script]),
+                json!(["/usr/bin/bash", "-lc", script]),
+                json!(["bash", "-l", "-c", script]),
+                json!(["/opt/homebrew/bin/bash", "-c", script]),
+                json!(["/usr/bin/env", "bash", "-c", script]),
+                json!(["cargo", "publish", "-p", "x"]),
+                json!(["/bin/zsh", "-lc", "rm db/migrations/001.sql"]),
+                // A word with shell syntax given to a program that does not
+                // run it was denied by the unquoted reading in 0.3.0; it
+                // still is.
+                json!(["echo", "a; cargo publish"]),
+            ] {
+                let out = codex_pre(&dir, tool, json!({ "command": argv }));
+                assert!(is_denied(&out), "{tool} {argv}: {out:?}");
+            }
+            for argv in [json!(["cargo", "build"]), json!(["/bin/zsh", "-lc", "cargo build && echo 'a b'"])] {
+                let out = codex_pre(&dir, tool, json!({ "command": argv }));
+                assert_eq!(out, HookOutput::silent(), "{tool} {argv}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn argv_words_are_quoted_for_the_shell() {
+        assert_eq!(quote_word("cargo"), "cargo");
+        assert_eq!(quote_word("-lc"), "-lc");
+        assert_eq!(quote_word("/usr/bin/bash"), "/usr/bin/bash");
+        assert_eq!(quote_word("cargo publish"), "'cargo publish'");
+        assert_eq!(quote_word("it's"), "'it'\\''s'");
+        assert_eq!(quote_word(""), "''");
+        assert_eq!(quote_word("a;b"), "'a;b'");
+        let forms = |v: Value| shell_command_forms(&json!({ "command": v })).unwrap();
+        assert_eq!(forms(json!(["bash", "-lc", "npm i"])), ("npm i".to_owned(), None));
+        assert_eq!(forms(json!(["cargo", "test"])), ("cargo test".to_owned(), None));
+        assert_eq!(
+            forms(json!(["/bin/zsh", "-lc", "npm i"])),
+            ("/bin/zsh -lc 'npm i'".to_owned(), Some("/bin/zsh -lc npm i".to_owned()))
+        );
+    }
 
     fn temp_write_rule_repo(tag: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
