@@ -1467,8 +1467,12 @@ struct Bound {
     unknown: bool,
 }
 
-/// The loop variables of a scope: the latest binding of each name.
-type LoopVars = Vec<(String, Rc<Bound>)>;
+/// The loop variables of a shell: the latest binding of each name. Held
+/// by the scope that starts the shell (a frame's root or a subshell) and
+/// shared, not copied, with what starts from it (a subshell, a nested
+/// script); a change copies it once if it is shared (at most
+/// `MAX_SHELL_ENV` entries).
+type LoopVars = Rc<Vec<(String, Rc<Bound>)>>;
 
 /// What is left of a line's allowance for the paths its variables name
 /// (`SUBSTITUTION_PATHS`, `SUBSTITUTION_BYTES`). Once a step would take
@@ -1505,30 +1509,29 @@ impl Substitutions {
     }
 }
 
-/// Binds `name` to `bound` in the scope and in the scopes it shares a
-/// shell with (up to a subshell), as an assignment is.
+/// Binds `name` to `bound` in the shell of the innermost scope (up to a
+/// subshell), as an assignment is: O(`MAX_SHELL_ENV`), however deep the
+/// brace groups around it.
 fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
-    for ctx in ctxs.iter_mut().rev() {
-        if let Some(slot) = ctx.loop_vars.iter_mut().find(|(k, _)| k == name) {
-            slot.1 = Rc::clone(bound);
-        } else if ctx.loop_vars.len() < MAX_SHELL_ENV {
-            ctx.loop_vars.push((name.to_owned(), Rc::clone(bound)));
-        } else {
-            opaque.insert(Opaque::CarryLimit);
-        }
-        if ctx.kind == Group::Paren {
-            break;
-        }
+    let Some(base) = ctxs.last().map(|c| c.base) else { return };
+    let Some(ctx) = ctxs.get_mut(base) else { return };
+    let vars = Rc::make_mut(&mut ctx.loop_vars);
+    if let Some(slot) = vars.iter_mut().find(|(k, _)| k == name) {
+        slot.1 = Rc::clone(bound);
+    } else if vars.len() < MAX_SHELL_ENV {
+        vars.push((name.to_owned(), Rc::clone(bound)));
+    } else {
+        opaque.insert(Opaque::CarryLimit);
     }
 }
 
 /// An assignment (or `unset`) of `name` ends the loop's binding of it.
+/// O(`MAX_SHELL_ENV`).
 fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
-    for ctx in ctxs.iter_mut().rev() {
-        ctx.loop_vars.retain(|(k, _)| k != name);
-        if ctx.kind == Group::Paren {
-            break;
-        }
+    let Some(base) = ctxs.last().map(|c| c.base) else { return };
+    let Some(ctx) = ctxs.get_mut(base) else { return };
+    if ctx.loop_vars.iter().any(|(k, _)| k == name) {
+        Rc::make_mut(&mut ctx.loop_vars).retain(|(k, _)| k != name);
     }
 }
 
@@ -2109,8 +2112,13 @@ struct Ctx {
     or_mark: Option<(usize, usize)>,
     /// Where this scope may be, once a `cd` was seen.
     dirs: Option<Box<DirState>>,
-    /// The loop variables in scope (`for f in a b`).
+    /// The loop variables of the shell this scope starts (`for f in a
+    /// b`): kept only by a frame's root and a subshell.
     loop_vars: LoopVars,
+    /// Where in the frame's stack the scope is that holds the loop
+    /// variables of this one: itself for a root or a subshell, else the
+    /// innermost one around it.
+    base: usize,
     /// The text the latest simple command writes into the pipe after it,
     /// when that text is fixed (`echo 'x' | sh`), with its member number.
     piped_text: Option<(u32, String)>,
@@ -2180,7 +2188,8 @@ impl Ctx {
             after_or: false,
             or_mark: None,
             dirs: None,
-            loop_vars: Vec::new(),
+            loop_vars: LoopVars::default(),
+            base: 0,
             piped_text: None,
             stdin_pipe: None,
         }
@@ -2379,6 +2388,19 @@ impl Frame {
         }
     }
 
+    /// The loop variables in scope where the frame is.
+    fn loops(&self) -> &[(String, Rc<Bound>)] {
+        let base = self.ctxs.last().map_or(0, |c| c.base);
+        self.ctxs.get(base).map_or(&[], |c| &c.loop_vars[..])
+    }
+
+    /// A share of the loop variables in scope, for a script that starts
+    /// here. O(1).
+    fn loop_vars(&self) -> LoopVars {
+        let base = self.ctxs.last().map_or(0, |c| c.base);
+        self.ctxs.get(base).map(|c| Rc::clone(&c.loop_vars)).unwrap_or_default()
+    }
+
     fn top(&mut self) -> &mut Ctx {
         if self.ctxs.is_empty() {
             let mut root = Ctx::new(Group::Root, 0, self.start);
@@ -2479,6 +2501,12 @@ impl Frame {
 
     fn open_group(&mut self, kind: Group, out: &mut [SimpleCommand]) {
         let fn_body = kind == Group::Brace && std::mem::take(&mut self.fn_pending);
+        // A subshell starts a shell of its own, with a share of the loop
+        // variables; a brace group uses those of the shell it is in.
+        let (loop_vars, base) = match kind {
+            Group::Paren => (self.loop_vars(), self.ctxs.len().max(1)),
+            _ => (LoopVars::default(), self.ctxs.last().map_or(0, |c| c.base)),
+        };
         let top = self.top();
         top.begin_member(out);
         // What the group reads on its standard input.
@@ -2494,7 +2522,8 @@ impl Frame {
         let mut ctx = Ctx::new(kind, depth, out.len());
         ctx.pipefail = top.pipefail;
         ctx.shell_env = top.shell_env.clone();
-        ctx.loop_vars = top.loop_vars.clone();
+        ctx.loop_vars = loop_vars;
+        ctx.base = base;
         ctx.conditional = top.conditional || top.after_or || fn_body;
         ctx.stdin_pipe = stdin_pipe;
         // The group starts where the shell is, with and-or lists of its own.
@@ -2688,11 +2717,11 @@ impl Frame {
     /// $(ls)`, `case $(x) in`): their scripts are walked next, masked, and
     /// as commands that may not run (the loop or `case` is a compound).
     fn walk_swallowed_subs(&mut self, nested: &mut Vec<Nested>, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
+        let loop_vars = self.loop_vars();
         let ctx = self.top();
         let depth = ctx.depth.saturating_add(1);
         let dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
         let env = carry.copy(&ctx.shell_env, opaque);
-        let loop_vars = ctx.loop_vars.clone();
         for script in std::mem::take(&mut self.swallowed_subs) {
             nested.push(Nested {
                 script,
@@ -2712,7 +2741,7 @@ impl Frame {
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
         let found = match self.ctxs.last() {
             Some(ctx) if path.contains('$') => {
-                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+                let vars = Vars { loops: self.loops(), env: &ctx.shell_env };
                 bound_paths(&path, &vars, &mut carry.substitutions, opaque)
             }
             _ => Vec::new(),
@@ -2830,6 +2859,7 @@ impl Frame {
             Some(Tok::Op(op)) => Some(*op),
             _ => None,
         };
+        let loop_vars = self.loop_vars();
         let ctx = self.top();
         // A fixed text the member before this one wrote into the pipe, and
         // the one this command writes for the next.
@@ -2855,7 +2885,6 @@ impl Frame {
         // Where this command runs, and where a script it starts begins.
         let place = ctx.dirs.as_deref().map(DirState::places);
         let nested_dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
-        let loop_vars = ctx.loop_vars.clone();
         let first = out.len();
         // A statement that only assigns (`A=1; B=2`) runs nothing that could
         // carry the assignments before it, so it takes no copy of them.
@@ -2965,7 +2994,7 @@ impl Frame {
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
             if let Some(ctx) = self.ctxs.last() {
-                let vars = Vars { loops: &ctx.loop_vars, env: &ctx.shell_env };
+                let vars = Vars { loops: self.loops(), env: &ctx.shell_env };
                 let trees = write_trees.len();
                 add_bound_paths(&mut write_trees, 0, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
                 for tree in &write_trees[trees..] {

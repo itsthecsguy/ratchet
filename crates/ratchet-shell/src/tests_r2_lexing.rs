@@ -450,3 +450,58 @@ fn trims_are_worked_out_within_the_allowance() {
     assert_eq!(bound_paths("${F%.ts}.js", &vars, &mut left, &mut opaque), ["src/a.js"]);
     assert!(opaque.is_empty() && left.bytes < SUBSTITUTION_BYTES - "src/a.js".len());
 }
+
+fn bound_targets(line: &str, program: &str) -> Vec<String> {
+    let mut t: Vec<String> =
+        parse(line).into_iter().filter(|c| c.program == program).flat_map(|c| c.write_targets).collect();
+    t.sort();
+    t
+}
+
+#[test]
+fn loops_inside_deep_brace_groups_are_read_in_linear_time() {
+    // Each binding once went through every group around it. Together,
+    // these lines took seconds.
+    let started = std::time::Instant::now();
+    let mut lines = vec![format!("npm i; {}{}", "{ ".repeat(15_000), "for f in a; do :; done; ".repeat(1300))];
+    for body in ["for f do :;done;", "for f in a;do :;done;", "for f do :;done;for g do :;done;", "select f do :;done;"] {
+        let mut line = format!("npm i;{}", "{ ".repeat(16_000));
+        while line.len() + body.len() <= MAX_COMMAND_BYTES {
+            line.push_str(body);
+        }
+        lines.push(line);
+    }
+    for line in &lines {
+        let lexed = lex_in_time(line);
+        assert_eq!(lexed.commands.first().map(|c| c.program.as_str()), Some("npm"));
+        assert!(lexed.opaque.contains(&Opaque::Unterminated), "{:?}", lexed.opaque);
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    // A loop variable bound deep inside is still put in.
+    let line = format!("{}for f in .env; do :; done; rm \"$f\"{}", "{ ".repeat(5000), "; }".repeat(5000));
+    let lexed = lex_in_time(&line);
+    let mut t = lexed.commands.iter().find(|c| c.program == "rm").map(|c| c.write_targets.clone()).unwrap_or_default();
+    t.sort();
+    assert_eq!(t, ["$f", ".env"]);
+}
+
+#[test]
+fn a_loop_variable_is_bound_in_the_shell_it_is_set_in() {
+    // A brace group shares its shell: the binding stays after it.
+    assert_eq!(bound_targets("{ for f in .env; do :; done; }; rm \"$f\"", "rm"), ["$f", ".env"]);
+    assert_eq!(bound_targets("{ { for f in .env; do :; done; }; }; rm \"$f\"", "rm"), ["$f", ".env"]);
+    // A subshell has a shell of its own: it sees the bindings before it,
+    // and its own do not leave it.
+    assert_eq!(bound_targets("for f in .env; do :; done; ( rm \"$f\" )", "rm"), ["$f", ".env"]);
+    assert_eq!(bound_targets("( for f in .env; do :; done ); rm \"$f\"", "rm"), ["$f"]);
+    assert_eq!(bound_targets("( { for f in a; do :; done; }; rm \"$f\" ); rm \"$f\"", "rm"), ["$f", "$f", "a"]);
+    assert_eq!(bound_targets("for f in a; do :; done; ( for f in b; do :; done ); rm \"$f\"", "rm"), ["$f", "a"]);
+    // An assignment or `unset` in a brace group ends the binding.
+    assert_eq!(bound_targets("for f in .env; do :; done; { f=x.txt; }; rm \"$f\"", "rm"), ["$f", "x.txt"]);
+    assert_eq!(bound_targets("for f in .env; do :; done; { unset f; }; rm \"$f\"", "rm"), ["$f"]);
+    // In a subshell it ends it there only.
+    assert_eq!(bound_targets("for f in .env; do :; done; ( unset f ); rm \"$f\"", "rm"), ["$f", ".env"]);
+    // A nested script starts with the bindings where it starts.
+    assert_eq!(bound_targets("for f in .env; do :; done; { sh -c 'rm x' && rm \"$f\"; }", "rm"), ["$f", ".env", "x"]);
+}

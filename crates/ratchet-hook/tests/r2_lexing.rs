@@ -143,6 +143,7 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
         ("loop substitutions", format!("npm i; for f in {letters}; do : >\"$f$f$f/{}\"; done", "p".repeat(2400))),
         ("double parentheses", format!("npm i\n{})", "(( ".repeat(12_000))),
         ("trims", format!("F={}; npm i; :{}", "a".repeat(128), " >\"${F%*aaaaaaaaaaaaaab}\"".repeat(2400))),
+        ("deep braces", format!("npm i; {}{}", "{ ".repeat(15_000), "for f in a; do :; done; ".repeat(1300))),
     ];
     for (what, line) in &lines {
         let reason = deny_reason(&bash(&dir, line), what);
