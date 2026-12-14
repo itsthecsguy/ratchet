@@ -213,6 +213,7 @@ pub fn lex(command_line: &str) -> Lexed {
         dedup_paths(&mut cmd.write_targets);
         dedup_paths(&mut cmd.write_trees);
         dedup_paths(&mut cmd.input_files);
+        dedup_paths(&mut cmd.bound_reads);
     }
     note_new_links(&out, &mut opaque);
     Lexed { commands: out, opaque }
@@ -415,6 +416,11 @@ impl Word {
     fn assignment(&self) -> Option<(String, String)> {
         let (name_end, val_start) = self.assign?;
         Some((self.text.get(..name_end)?.to_owned(), self.text.get(val_start..)?.to_owned()))
+    }
+
+    /// `NAME+=value`: the value is added to what `NAME` holds.
+    fn appends(&self) -> bool {
+        self.assign.is_some_and(|(name_end, val_start)| val_start == name_end + 2)
     }
 }
 
@@ -1405,15 +1411,27 @@ const CARRY_ENTRY_COST: usize = 48;
 /// The allowance of `CARRY_BUDGET` left for the line being lexed.
 struct Carry {
     left: usize,
-    /// What is left for the paths the line's variables name.
+    /// What is left for the paths the line's variables name, read as
+    /// 0.4.0-rc.1 read them (the loop variables and the environment).
     substitutions: Substitutions,
+    /// The same allowance again, apart, for the paths named through what
+    /// the assignments and the like bind (`ShellVars::set`) and for the
+    /// files read through variables: spent apart, so that every path the
+    /// first allowance finds is still found however many assignments the
+    /// line has.
+    set_substitutions: Substitutions,
     /// The commands listed so far, by source.
     listed: Listed,
 }
 
 impl Carry {
     fn new() -> Self {
-        Carry { left: CARRY_BUDGET, substitutions: Substitutions::new(), listed: Listed::default() }
+        Carry {
+            left: CARRY_BUDGET,
+            substitutions: Substitutions::new(),
+            set_substitutions: Substitutions::new(),
+            listed: Listed::default(),
+        }
     }
 
     /// A copy of `env` to put on a command or hand to a nested script.
@@ -1479,22 +1497,67 @@ const MAX_SUBSTITUTION_DEPTH: u8 = 4;
 /// `${f%pattern}` is worked out for values and patterns this long at most.
 const MAX_TRIM_VALUE: usize = 128;
 const MAX_TRIM_PATTERN: usize = 16;
+/// A variable the line assigns takes at most this many values (`G+=$f` in
+/// a loop makes one for each value `G` held and each value of `$f`); past
+/// that, what it holds counts as unknown. Each value made is also taken
+/// from the line's second allowance (`Carry::set_substitutions`).
+const MAX_ASSIGNED_VALUES: usize = 64;
 
 /// What a loop variable may hold (`for f in a b`): the words of the list
 /// as written, all of them (they are on the line). `unknown` when a word
-/// is a command's output (`for f in $(ls)`).
+/// is a command's output (`for f in $(ls)`). For a variable the line
+/// assigns, the values `Frame::assigned_values` gives it.
 #[derive(Debug, Default)]
 struct Bound {
     values: Vec<String>,
     unknown: bool,
 }
 
-/// The loop variables of a shell: the latest binding of each name. Held
-/// by the scope that starts the shell (a frame's root or a subshell) and
-/// shared, not copied, with what starts from it (a subshell, a nested
-/// script); a change copies it once if it is shared (at most
-/// `MAX_SHELL_ENV` entries).
-type LoopVars = Rc<Vec<(String, Rc<Bound>)>>;
+/// The variables a shell binds of one kind: the latest binding of each
+/// name, at most `MAX_SHELL_ENV` of them.
+type Bindings = Vec<(String, Rc<Bound>)>;
+
+/// The variables of a shell that a path may name through, apart from its
+/// environment: its loop variables (`for f in a b`) as 0.4.0-rc.1 bound
+/// them, and apart from them what the assignments, `declare`, `read` and
+/// their kind bind since (`set`). Kept apart so that a path is still
+/// judged as 0.4.0-rc.1 judged it, within an allowance of its own, and as
+/// these say as well.
+#[derive(Clone, Debug, Default)]
+struct ShellVars {
+    loops: Bindings,
+    set: Bindings,
+}
+
+/// Which list of `ShellVars`.
+#[derive(Clone, Copy)]
+enum VarList {
+    Loops,
+    Set,
+}
+
+impl ShellVars {
+    fn list(&self, which: VarList) -> &Bindings {
+        match which {
+            VarList::Loops => &self.loops,
+            VarList::Set => &self.set,
+        }
+    }
+
+    fn list_mut(&mut self, which: VarList) -> &mut Bindings {
+        match which {
+            VarList::Loops => &mut self.loops,
+            VarList::Set => &mut self.set,
+        }
+    }
+}
+
+/// The variables of a shell (`ShellVars`). Held by the scope that starts
+/// the shell (a frame's root or a subshell) and shared, not copied, with
+/// what starts from it (a subshell, a nested script); a change copies it
+/// once if it is shared (at most twice `MAX_SHELL_ENV` entries). A brace
+/// group uses those of the shell it is in.
+type LoopVars = Rc<ShellVars>;
 
 /// What is left of a line's allowance for the paths its variables name
 /// (`SUBSTITUTION_PATHS`, `SUBSTITUTION_BYTES`). Once a step would take
@@ -1531,49 +1594,64 @@ impl Substitutions {
     }
 }
 
-/// Binds `name` to `bound` in the shell of the innermost scope (up to a
-/// subshell), as an assignment is: O(`MAX_SHELL_ENV`), however deep the
-/// brace groups around it.
-fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
+/// Binds `name` to `bound` in list `which` of the shell of the innermost
+/// scope (up to a subshell), as an assignment is: O(`MAX_SHELL_ENV`),
+/// however deep the brace groups around it.
+fn bind_in(ctxs: &mut [Ctx], which: VarList, name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
     let Some(base) = ctxs.last().map(|c| c.base) else { return };
     let Some(ctx) = ctxs.get_mut(base) else { return };
-    let vars = Rc::make_mut(&mut ctx.loop_vars);
-    if let Some(slot) = vars.iter_mut().find(|(k, _)| k == name) {
+    let list = Rc::make_mut(&mut ctx.loop_vars).list_mut(which);
+    if let Some(slot) = list.iter_mut().find(|(k, _)| k == name) {
         slot.1 = Rc::clone(bound);
-    } else if vars.len() < MAX_SHELL_ENV {
-        vars.push((name.to_owned(), Rc::clone(bound)));
+    } else if list.len() < MAX_SHELL_ENV {
+        list.push((name.to_owned(), Rc::clone(bound)));
     } else {
         opaque.insert(Opaque::CarryLimit);
     }
 }
 
-/// An assignment (or `unset`) of `name` ends the loop's binding of it.
+/// Ends the binding of `name` in list `which`, as `bind_in` made it.
 /// O(`MAX_SHELL_ENV`).
-fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
+fn unbind_in(ctxs: &mut [Ctx], which: VarList, name: &str) {
     let Some(base) = ctxs.last().map(|c| c.base) else { return };
     let Some(ctx) = ctxs.get_mut(base) else { return };
-    if ctx.loop_vars.iter().any(|(k, _)| k == name) {
-        Rc::make_mut(&mut ctx.loop_vars).retain(|(k, _)| k != name);
+    if ctx.loop_vars.list(which).iter().any(|(k, _)| k == name) {
+        Rc::make_mut(&mut ctx.loop_vars).list_mut(which).retain(|(k, _)| k != name);
     }
 }
 
-/// The variables a path may name: the loop variables of the scope, then
-/// its assignments.
+/// A loop binds `name` to `bound`: what an assignment set it to before is
+/// over.
+fn bind_loop_var(ctxs: &mut [Ctx], name: &str, bound: &Rc<Bound>, opaque: &mut BTreeSet<Opaque>) {
+    bind_in(ctxs, VarList::Loops, name, bound, opaque);
+    unbind_in(ctxs, VarList::Set, name);
+}
+
+/// An assignment (or `unset`) of `name` ends the loop's binding of it.
+fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
+    unbind_in(ctxs, VarList::Loops, name);
+}
+
+/// The variables a path may name: what the assignments and the like bind,
+/// the loop variables of the shell, then its environment.
 struct Vars<'a> {
+    /// What the assignments and the like bind (`ShellVars::set`), looked
+    /// at first; empty to read the line as 0.4.0-rc.1 read it.
+    set: &'a [(String, Rc<Bound>)],
     loops: &'a [(String, Rc<Bound>)],
     env: &'a [(String, String)],
 }
 
 impl<'a> Vars<'a> {
     fn is_empty(&self) -> bool {
-        self.loops.is_empty() && self.env.is_empty()
+        self.set.is_empty() && self.loops.is_empty() && self.env.is_empty()
     }
 
     /// The values `name` may hold and whether there may be others, or
-    /// `None` when the line does not bind it. O(1) past the lookup: the
-    /// values are not copied.
+    /// `None` when the line does not bind it: from `set`, else `loops`,
+    /// else `env`. O(1) past the lookup: the values are not copied.
     fn get(&self, name: &str) -> Option<(&'a [String], bool)> {
-        if let Some((_, bound)) = self.loops.iter().find(|(k, _)| k == name) {
+        if let Some((_, bound)) = self.set.iter().chain(self.loops).find(|(k, _)| k == name) {
             return Some((&bound.values, bound.unknown));
         }
         let (_, value) = self.env.iter().find(|(k, _)| k == name)?;
@@ -1746,10 +1824,18 @@ fn apply_op(value: &str, op: &str, limit: usize) -> Applied {
 /// Each text made, whole or with some of its variables put in, is taken
 /// from `left` before it is made, by its length, and so is the work of a
 /// trim: the cost of all calls on a line is O(`SUBSTITUTION_BYTES`) on top
-/// of reading `text`. Once `left` is spent nothing more is made.
+/// of reading `text`. Once `left` is spent nothing more is made, and only
+/// a variable `text` names whose values are not known is still looked for
+/// (`names_unknown`), so the line says why it is opaque as before.
 fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut Substitutions, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    if vars.is_empty() || !text.contains('$') || left.spent {
+    if vars.is_empty() || !text.contains('$') {
+        return found;
+    }
+    if left.spent {
+        if names_unknown(text, vars) {
+            opaque.insert(Opaque::DynamicTarget);
+        }
         return found;
     }
     // (text, where to look on from, how many values were put in, a value
@@ -1820,11 +1906,26 @@ fn bound_paths(text: &str, vars: &Vars<'_>, left: &mut Substitutions, opaque: &m
     found
 }
 
-/// Adds to `list` the paths its entries from `from` on name through the
+/// `text` names a variable the line binds to what it does not spell out
+/// (`for f in $(ls)`, `read f`). O(length of `text`) and a lookup for each
+/// variable it names; nothing is made.
+fn names_unknown(text: &str, vars: &Vars<'_>) -> bool {
+    let mut at = 0;
+    while let Some(p) = find_byte(text.as_bytes(), at, b'$') {
+        match var_ref(text, p) {
+            Some(r) if vars.get(r.name).is_some_and(|(_, unknown)| unknown) => return true,
+            Some(r) => at = r.end,
+            None => at = p + 1,
+        }
+    }
+    false
+}
+
+/// Adds to `list` the paths its entries `from..to` name through the
 /// variables the line binds, unless `ignored`.
 fn add_bound_paths(
     list: &mut Vec<String>,
-    from: usize,
+    (from, to): (usize, usize),
     vars: &Vars<'_>,
     left: &mut Substitutions,
     opaque: &mut BTreeSet<Opaque>,
@@ -1833,7 +1934,7 @@ fn add_bound_paths(
     if vars.is_empty() {
         return;
     }
-    for i in from..list.len() {
+    for i in from..to.min(list.len()) {
         if !list[i].contains('$') {
             continue;
         }
@@ -2183,11 +2284,30 @@ struct Ctx {
     /// The text the latest simple command writes into the pipe after it,
     /// when that text is fixed (`echo 'x' | sh`), with its member number.
     piped_text: Option<(u32, String)>,
+    /// The same for a patch (`printf '%s' '*** Begin Patch ...' |
+    /// apply_patch`), read as `patch_output` reads it.
+    piped_patch: Option<(u32, String)>,
     /// The group reads a pipe (`echo 'x' | (sh)`: it is a later member of
     /// a pipeline, or the first member of one in a group that reads a
     /// pipe). A command that starts a pipeline in the group reads that
     /// pipe.
     stdin_pipe: Option<PipeText>,
+}
+
+/// The text `echo` or `printf` writes, or the here-document or here-string
+/// `cat` reads, when it holds a line of a patch in Codex's format (one with
+/// `*** ` in it): what `apply_patch` reads after it in a pipe. Read
+/// loosely, each word on a line of its own and `\n` as a line break, so
+/// that every file the patch may name is found. O(the words) for those
+/// three programs before a pipe; nothing for any other command.
+fn patch_output(cur: &Cur) -> Option<String> {
+    let (first, rest) = cur.words.split_first()?;
+    let text = match first.text.as_str() {
+        "echo" | "printf" => rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join("\n").replace("\\n", "\n"),
+        "cat" if rest.is_empty() => cur.stdin_script.clone()?,
+        _ => return None,
+    };
+    text.contains("*** ").then_some(text)
 }
 
 /// The fixed text written into a pipe that a group reads, while it is
@@ -2258,6 +2378,7 @@ impl Ctx {
             loop_vars: LoopVars::default(),
             base: 0,
             piped_text: None,
+            piped_patch: None,
             stdin_pipe: None,
         }
     }
@@ -2298,6 +2419,7 @@ impl Ctx {
         self.members = 0;
         self.negated = false;
         self.piped_text = None;
+        self.piped_patch = None;
     }
 
     fn operator(&mut self, op: Operator, out: &mut [SimpleCommand]) {
@@ -2358,6 +2480,8 @@ fn mask(out: &mut [SimpleCommand], from: usize, to: usize) {
 struct Cur {
     started: bool,
     env: Vec<(String, String)>,
+    /// For each of `env`: it was written `NAME+=value`.
+    env_appends: Vec<bool>,
     words: Vec<Word>,
     subs: Vec<String>,
     /// The substitutions of its here-document bodies.
@@ -2482,10 +2606,32 @@ impl Frame {
         }
     }
 
-    /// The loop variables in scope where the frame is.
-    fn loops(&self) -> &[(String, Rc<Bound>)] {
-        let base = self.ctxs.last().map_or(0, |c| c.base);
-        self.ctxs.get(base).map_or(&[], |c| &c.loop_vars[..])
+    /// The variables of the shell the frame is in (`ShellVars`), held by
+    /// its base scope.
+    fn shell_vars(&self) -> Option<&ShellVars> {
+        let base = self.ctxs.last()?.base;
+        self.ctxs.get(base).map(|c| &*c.loop_vars)
+    }
+
+    /// The variables a path may name where the frame is: as 0.4.0-rc.1
+    /// read them (the loop variables and the environment), or `with_set`
+    /// also what the assignments and the like bind, looked at first.
+    fn vars(&self, with_set: bool) -> Vars<'_> {
+        let shell = self.shell_vars();
+        Vars {
+            set: match shell {
+                Some(s) if with_set => &s.set,
+                _ => &[],
+            },
+            loops: shell.map_or(&[], |s| &s.loops),
+            env: self.ctxs.last().map_or(&[], |c| &c.shell_env),
+        }
+    }
+
+    /// The assignments and the like bind something where the frame is: a
+    /// path is then also read with `vars(true)`.
+    fn has_set(&self) -> bool {
+        self.shell_vars().is_some_and(|s| !s.set.is_empty())
     }
 
     /// A share of the loop variables in scope, for a script that starts
@@ -2834,17 +2980,142 @@ impl Frame {
 
     /// `path` and the paths it names through the variables the line binds.
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
-        let found = match self.ctxs.last() {
-            Some(ctx) if path.contains('$') => {
-                let vars = Vars { loops: self.loops(), env: &ctx.shell_env };
-                bound_paths(&path, &vars, &mut carry.substitutions, opaque)
+        // As 0.4.0-rc.1 read it, then with what the assignments and the
+        // like bind, each within an allowance of its own.
+        let found = if path.contains('$') && !self.ctxs.is_empty() {
+            let mut found = bound_paths(&path, &self.vars(false), &mut carry.substitutions, opaque);
+            if self.has_set() {
+                for p in bound_paths(&path, &self.vars(true), &mut carry.set_substitutions, opaque) {
+                    push_path(&mut found, p);
+                }
             }
-            _ => Vec::new(),
+            found
+        } else {
+            Vec::new()
         };
         let mut all = Vec::with_capacity(1 + found.len());
         all.push(path);
         all.extend(found);
         all
+    }
+
+    /// `name=value` (or `name+=value`) in this shell, up to a subshell. A
+    /// bare assignment or `export` (`carried`) is carried to the commands
+    /// after it and ends a loop's binding of `name`, as in 0.4.0-rc.1,
+    /// which read `declare` and its kind not at all. For all of them, a
+    /// path a later command names through `name` is also judged as
+    /// `assigned_values` says.
+    fn assign(&mut self, name: &str, value: &str, appends: bool, carried: bool, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
+        let bound = self.assigned_values(name, value, appends, carry, opaque);
+        if carried {
+            for ctx in self.ctxs.iter_mut().rev() {
+                set_env(&mut ctx.shell_env, name.to_owned(), value.to_owned(), opaque);
+                if ctx.kind == Group::Paren {
+                    break;
+                }
+            }
+            unbind_loop_var(&mut self.ctxs, name);
+        }
+        match bound {
+            Some(bound) => bind_in(&mut self.ctxs, VarList::Set, name, &Rc::new(bound), opaque),
+            // Not carried, the value is not in the environment: bound here.
+            None if !carried => {
+                let bound = Bound { values: vec![value.to_owned()], unknown: false };
+                bind_in(&mut self.ctxs, VarList::Set, name, &Rc::new(bound), opaque);
+            }
+            None => unbind_in(&mut self.ctxs, VarList::Set, name),
+        }
+    }
+
+    /// What `name` holds after `name=value` (or `name+=value`), for a path
+    /// a later command names through it, when the value as typed does not
+    /// say it all: the value with the variables the line binds put in now,
+    /// as the shell does (`D=a; F=$D/x; D=b`: `F` is `a/x`), after what
+    /// `name` held for `+=`. The value as typed is kept among them and read
+    /// where the path is, as 0.4.0-rc.1 read it (`b/x`, and `+=` as `=`),
+    /// so that no path read before is missed. Unknown, which makes such a
+    /// path opaque, when the value holds a command's output or a variable
+    /// that does, when `+=` adds to a value the line does not set, or past
+    /// `MAX_ASSIGNED_VALUES` values. `None` when the value as typed is all
+    /// there is. O(length of the value) and the values it takes, at most
+    /// `MAX_ASSIGNED_VALUES`, within the line's `Carry::set_substitutions`:
+    /// the texts the value names are taken from it as `bound_paths` makes
+    /// them, and each value `+=` makes by its length before it is made.
+    fn assigned_values(
+        &self,
+        name: &str,
+        value: &str,
+        appends: bool,
+        carry: &mut Carry,
+        opaque: &mut BTreeSet<Opaque>,
+    ) -> Option<Bound> {
+        if self.ctxs.is_empty() {
+            return None;
+        }
+        let vars = self.vars(true);
+        // What could not be followed in the value counts where `name` is
+        // used, not here; but a spent allowance is the line's.
+        let mut missed = BTreeSet::new();
+        let now = if value.contains('$') && !vars.is_empty() {
+            bound_paths(value, &vars, &mut carry.set_substitutions, &mut missed)
+        } else {
+            Vec::new()
+        };
+        if missed.contains(&Opaque::CarryLimit) {
+            opaque.insert(Opaque::CarryLimit);
+        }
+        if !appends && now.is_empty() && missed.is_empty() {
+            return None;
+        }
+        // The value as typed comes first, so that no cap drops it.
+        let mut bound = Bound {
+            values: vec![value.to_owned()],
+            unknown: !missed.is_empty() || value.contains("$(") || value.contains('`'),
+        };
+        let made = if now.is_empty() { vec![value.to_owned()] } else { now };
+        // Room for one more value of `len` bytes: past `MAX_ASSIGNED_VALUES`
+        // values, or past the line's allowance, the rest are not made and
+        // the binding is unknown. `false` then, to stop.
+        let mut room = |bound: &mut Bound, len: usize, opaque: &mut BTreeSet<Opaque>| {
+            if bound.values.len() >= MAX_ASSIGNED_VALUES || !carry.set_substitutions.take(1, len, opaque) {
+                bound.unknown = true;
+                return false;
+            }
+            true
+        };
+        if appends {
+            match vars.get(name) {
+                Some((before, before_unknown)) => {
+                    bound.unknown |= before_unknown;
+                    'made: for b in before {
+                        for m in &made {
+                            // Taken before the text is made.
+                            if !room(&mut bound, b.len() + m.len(), opaque) {
+                                break 'made;
+                            }
+                            let v = format!("{b}{m}");
+                            if !bound.values.contains(&v) {
+                                bound.values.push(v);
+                            }
+                        }
+                    }
+                }
+                // What it held before the line is not known.
+                None => bound.unknown = true,
+            }
+        } else {
+            // These texts were taken from the allowance as they were made.
+            for m in made {
+                if bound.values.len() >= MAX_ASSIGNED_VALUES {
+                    bound.unknown = true;
+                    break;
+                }
+                if !bound.values.contains(&m) {
+                    bound.values.push(m);
+                }
+            }
+        }
+        Some(bound)
     }
 
     fn word(&mut self, mut w: Word, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
@@ -2933,6 +3204,7 @@ impl Frame {
         if self.cur.words.is_empty() {
             if let Some(pair) = w.assignment() {
                 self.cur.env.push(pair);
+                self.cur.env_appends.push(w.appends());
                 return;
             }
         }
@@ -2960,8 +3232,10 @@ impl Frame {
         // the one this command writes for the next.
         let member = ctx.members;
         let mut fed = ctx.piped_text.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
+        let fed_patch = ctx.piped_patch.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
         if matches!(next_op, Some(Operator::Pipe)) {
             ctx.piped_text = fixed_output(&cur).map(|text| (member, text));
+            ctx.piped_patch = patch_output(&cur).map(|text| (member, text));
         }
         let depth = ctx.depth;
         let inner_depth = depth.saturating_add(1);
@@ -2978,6 +3252,8 @@ impl Frame {
         let place = ctx.dirs.as_deref().map(DirState::places);
         let nested_dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
         let first = out.len();
+        // `cmd < file`: what it reads on its standard input is a file.
+        let reads_a_file = !cur.input_files.is_empty();
         // A statement that only assigns (`A=1; B=2`) runs nothing that could
         // carry the assignments before it, so it takes no copy of them.
         let runs = !cur.words.is_empty()
@@ -3007,16 +3283,8 @@ impl Frame {
         // them forward to subsequent commands in the same shell scope so they
         // cannot bypass env/pattern rules.
         if words.is_empty() && !cur.env.is_empty() {
-            for ctx in self.ctxs.iter_mut().rev() {
-                for (k, v) in &cur.env {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
-                }
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
-            for (k, _) in &cur.env {
-                unbind_loop_var(&mut self.ctxs, k);
+            for (n, (k, v)) in cur.env.iter().enumerate() {
+                self.assign(k, v, cur.env_appends.get(n).copied().unwrap_or(false), true, carry, opaque);
             }
         }
         if words.is_empty()
@@ -3044,8 +3312,13 @@ impl Frame {
         let mut queue: VecDeque<Queued> = VecDeque::new();
         queue.push_back((0, words.len(), merge_env(base_env, std::mem::take(&mut cur.env), opaque), conditional, None));
         let mut emitted = 0;
-        let mut exported: Vec<(String, String)> = Vec::new();
+        // (name, value, `+=`) set by `export`, `declare` and their kind.
+        let mut exported: Vec<(String, String, bool)> = Vec::new();
+        // They come from `export`, which is carried to the commands after.
+        let mut exports = false;
         let mut unset_names: Vec<String> = Vec::new();
+        // Names set to what the line does not spell out (`read F`).
+        let mut unknown_names: Vec<String> = Vec::new();
         // Commands a launcher started in a directory of its own.
         let mut moved: Vec<(usize, Vec<Place>)> = Vec::new();
         while let Some((a, b, env, conditional, places)) = queue.pop_front() {
@@ -3068,12 +3341,11 @@ impl Frame {
             if w0.dynamic && (base.is_empty() || w0.text.len() - base.len() < w0.last_dyn_end) {
                 opaque.insert(Opaque::DynamicProgram);
             }
-            if emitted == 1 && program == "export" {
-                for w in &words[a + 1..b] {
-                    if let Some(pair) = w.assignment() {
-                        exported.push(pair);
-                    }
-                }
+            if emitted == 1 && matches!(program.as_str(), "export" | "declare" | "typeset" | "local" | "readonly") {
+                exports = program == "export";
+                declared(&program, &words[a + 1..b], &mut exported, &mut unknown_names);
+            } else if emitted == 1 && matches!(program.as_str(), "read" | "mapfile" | "readarray" | "printf") {
+                read_into(&program, &words[a + 1..b], &mut unknown_names);
             } else if emitted == 1 && program == "unset" {
                 for w in &words[a + 1..b] {
                     if !w.text.starts_with('-') {
@@ -3096,26 +3368,52 @@ impl Frame {
             let redirected = write_targets.len();
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
-            if let Some(ctx) = self.ctxs.last() {
-                let vars = Vars { loops: self.loops(), env: &ctx.shell_env };
-                let trees = write_trees.len();
-                add_bound_paths(&mut write_trees, 0, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+            // As 0.4.0-rc.1 read them, then with what the assignments and
+            // the like bind, each within a budget of its own.
+            if !self.ctxs.is_empty() {
+                let ignored = is_ignored_write_target;
+                let has_set = self.has_set();
+                let (trees, targets) = (write_trees.len(), write_targets.len());
+                add_bound_paths(&mut write_trees, (0, trees), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+                if has_set {
+                    add_bound_paths(&mut write_trees, (0, trees), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
+                }
                 for tree in &write_trees[trees..] {
                     push_write_target(&mut write_targets, tree.clone());
                 }
-                add_bound_paths(&mut write_targets, redirected, &vars, &mut carry.substitutions, opaque, is_ignored_write_target);
+                add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(false), &mut carry.substitutions, opaque, ignored);
+                if has_set {
+                    add_bound_paths(&mut write_targets, (redirected, targets), &self.vars(true), &mut carry.set_substitutions, opaque, ignored);
+                }
             }
             if is_apply_patch(&program) {
                 // Codex's patch tool, run from the shell: the patch is its
-                // argument or arrives as a here-document. Every file it
-                // names is recorded, as for any other command.
-                let body = args.first().filter(|a| a.contains("*** ")).map(String::as_str).or(cur.stdin_script.as_deref());
-                for path in body.map(apply_patch_paths).unwrap_or_default() {
-                    push_write_target(&mut write_targets, path);
+                // argument, arrives as a here-document, or is a fixed text
+                // piped into it. Every file it names is recorded, as for
+                // any other command. A patch it reads from a pipe or a file
+                // of anything else is not on the line: opaque.
+                let body = args
+                    .first()
+                    .filter(|a| a.contains("*** "))
+                    .map(String::as_str)
+                    .or(cur.stdin_script.as_deref())
+                    .or(fed_patch.as_deref().filter(|_| later_member));
+                match body {
+                    Some(body) => {
+                        for path in apply_patch_paths(body) {
+                            push_write_target(&mut write_targets, path);
+                        }
+                    }
+                    // A later pipeline member, or the first one in a group
+                    // that reads a pipe (`... | { apply_patch; }`).
+                    None if reads_pipe || reads_a_file => {
+                        opaque.insert(Opaque::DynamicTarget);
+                    }
+                    None => {}
                 }
             }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };
-            out.push(SimpleCommand {
+            let mut cmd = SimpleCommand {
                 program: program.clone(),
                 program_raw: w0.text.clone(),
                 args,
@@ -3127,10 +3425,16 @@ impl Frame {
                 operator_after: None,
                 conditional,
                 write_targets,
-                input_files,
                 write_trees,
                 ..SimpleCommand::default()
-            });
+            };
+            // `cat "$f"` in `for f in a b`: the files `$f` names too (the
+            // `< "$f"` redirects have theirs already).
+            if !self.ctxs.is_empty() {
+                cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
+            }
+            cmd.input_files = input_files;
+            out.push(cmd);
             if let Some(places) = &places {
                 moved.push((out.len() - 1, places.clone()));
             }
@@ -3254,18 +3558,28 @@ impl Frame {
                 }
             }
         }
-        if !exported.is_empty() {
-            for ctx in self.ctxs.iter_mut().rev() {
-                for (k, v) in &exported {
-                    set_env(&mut ctx.shell_env, k.clone(), v.clone(), opaque);
-                }
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
-            for (k, _) in &exported {
-                unbind_loop_var(&mut self.ctxs, k);
-            }
+        // A name set to what the line does not spell out may also still
+        // hold what it held, as 0.4.0-rc.1 read it (`F=.env; read F`):
+        // those values are kept, and the binding is unknown. O(the names
+        // and their values, up to MAX_ASSIGNED_VALUES each: a loop's list
+        // has no such limit, and the first reading still has it all).
+        let unknown_bound: Vec<(String, Rc<Bound>)> = if unknown_names.is_empty() || self.ctxs.is_empty() {
+            Vec::new()
+        } else {
+            let vars = self.vars(true);
+            unknown_names
+                .iter()
+                .map(|k| {
+                    let values = vars.get(k).map(|(v, _)| v.iter().take(MAX_ASSIGNED_VALUES).cloned().collect()).unwrap_or_default();
+                    (k.clone(), Rc::new(Bound { values, unknown: true }))
+                })
+                .collect()
+        };
+        for (k, v, appends) in &exported {
+            self.assign(k, v, *appends, exports, carry, opaque);
+        }
+        for (k, bound) in &unknown_bound {
+            bind_in(&mut self.ctxs, VarList::Set, k, bound, opaque);
         }
         if !unset_names.is_empty() {
             for ctx in self.ctxs.iter_mut().rev() {
@@ -3276,6 +3590,7 @@ impl Frame {
             }
             for k in &unset_names {
                 unbind_loop_var(&mut self.ctxs, k);
+                unbind_in(&mut self.ctxs, VarList::Set, k);
             }
         }
         if let Some((dirs, unknown)) = place {
@@ -3361,6 +3676,101 @@ impl Frame {
     }
 }
 
+/// A shell variable name (`F`, `_x1`).
+fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// The `NAME=value` words of `export`, `declare`, `typeset`, `local` and
+/// `readonly`, after their options, into `assigned` (with whether each is
+/// `+=`). A name the options make hold what the line does not spell out
+/// goes into `unknown` instead: a reference to another name (`-n`), an
+/// array (`-a`, `-A`), a number worked out (`-i`), a value whose case is
+/// changed (`-l`, `-u`, `-c`). `export -n` only stops exporting.
+fn declared(program: &str, args: &[Word], assigned: &mut Vec<(String, String, bool)>, unknown: &mut Vec<String>) {
+    let mut options = true;
+    let mut changes = false;
+    for w in args {
+        if options {
+            if w.text == "--" {
+                options = false;
+                continue;
+            }
+            if w.text.len() > 1 && w.text.starts_with(['-', '+']) {
+                changes |= program != "export" && w.text.starts_with('-') && w.text[1..].contains(['n', 'a', 'A', 'i', 'l', 'u', 'c']);
+                continue;
+            }
+            options = false;
+        }
+        if let Some((name, value)) = w.assignment() {
+            if changes {
+                unknown.push(name);
+            } else {
+                let appends = w.appends();
+                assigned.push((name, value, appends));
+            }
+        }
+    }
+}
+
+/// The names `read`, `mapfile` / `readarray` and `printf -v` set to what
+/// they read or print, which the line does not spell out: into `unknown`.
+fn read_into(program: &str, args: &[Word], unknown: &mut Vec<String>) {
+    // The element of an array (`a[1]`) names the array.
+    let mut add = |name: &str| {
+        let name = name.split('[').next().unwrap_or(name);
+        if is_name(name) {
+            unknown.push(name.to_owned());
+        }
+    };
+    if program == "printf" {
+        match args.first().map(|w| w.text.as_str()) {
+            Some("-v") => args.get(1).into_iter().for_each(|w| add(&w.text)),
+            Some(t) if t.len() > 2 && t.starts_with("-v") => add(&t[2..]),
+            _ => {}
+        }
+        return;
+    }
+    // Options that take a value; `read -a NAME` names an array.
+    let (takes, default) = if program == "read" { ("adinNptu", "REPLY") } else { ("dnOsuCc", "MAPFILE") };
+    let mut named = false;
+    let mut i = 0;
+    while let Some(w) = args.get(i) {
+        let t = w.text.as_str();
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        if t.len() < 2 || !t.starts_with('-') {
+            i -= 1;
+            break;
+        }
+        for (at, c) in t[1..].char_indices() {
+            if takes.contains(c) {
+                let attached = &t[1 + at + c.len_utf8()..];
+                let value = if attached.is_empty() {
+                    i += 1;
+                    args.get(i - 1).map(|w| w.text.as_str())
+                } else {
+                    Some(attached)
+                };
+                if c == 'a' && program == "read" {
+                    value.into_iter().for_each(&mut add);
+                    named = true;
+                }
+                break;
+            }
+        }
+    }
+    for w in args.get(i..).unwrap_or_default() {
+        add(&w.text);
+        named = true;
+    }
+    if !named {
+        add(default);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Write-target extraction
 // ---------------------------------------------------------------------------
@@ -3370,6 +3780,31 @@ fn is_ignored_write_target(target: &str) -> bool {
         || target == "-"
         || target.starts_with('&')
         || matches!(target, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty")
+}
+
+/// The files the file arguments of `cmd` (as `shell_read_targets` takes
+/// them) name through the variables the line binds, for
+/// `SimpleCommand::bound_reads`: as `bound_paths` puts them in, so a
+/// variable whose values the line does not spell out makes the line
+/// opaque. Nothing is done for a line that binds no variable, or a command
+/// with no `$` in its arguments; otherwise O(arguments) and the paths put
+/// in, within the line's `Carry::set_substitutions`.
+fn bound_reads(cmd: &SimpleCommand, vars: &Vars<'_>, left: &mut Substitutions, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    let mut found = Vec::new();
+    if vars.is_empty() || !cmd.args.iter().any(|a| a.contains('$')) {
+        return found;
+    }
+    for raw in ratchet_core::action::shell_read_targets(cmd) {
+        if !raw.contains('$') {
+            continue;
+        }
+        for path in bound_paths(&raw, vars, left, opaque) {
+            if !is_ignored_input_file(&path) {
+                push_path(&mut found, path);
+            }
+        }
+    }
+    found
 }
 
 fn is_ignored_input_file(source: &str) -> bool {
@@ -3822,11 +4257,12 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
     match sub {
         "rm" | "clean" => {
             // `git rm --cached` takes the paths out of the index and leaves
-            // the files. Only the option in full counts; the last of
-            // `--cached` and `--no-cached` wins.
+            // the files. Only the option in full turns that on; the last of
+            // `--cached` and `--no-cached` wins, and git takes the negation
+            // by any start (`--no-cach`), which turns it off.
             let cached = rest.iter().take_while(|a| *a != "--").fold(false, |cached, a| match a.as_str() {
                 "--cached" => true,
-                "--no-cached" => false,
+                a if a.len() >= 5 && "--no-cached".starts_with(a) => false,
                 _ => cached,
             });
             if sub == "rm" && cached {
@@ -3858,10 +4294,12 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
             // (`git checkout docs/update` is not a write to `docs/`).
             // With `--ours` or `--theirs` git takes no branch or commit,
             // so every operand is a path (`git checkout --theirs a.lock`).
-            let stage = rest
-                .iter()
-                .take_while(|a| *a != "--")
-                .any(|a| matches!(a.as_str(), "--ours" | "--theirs" | "-2" | "-3"));
+            // git takes them by any unique start: `--ou` (`--orphan` and
+            // `--overlay` share `--o`) and `--th` (`--track`: `--t`).
+            let stage = rest.iter().take_while(|a| *a != "--").any(|a| {
+                let a = a.as_str();
+                matches!(a, "-2" | "-3") || (a.len() >= 4 && ("--ours".starts_with(a) || "--theirs".starts_with(a)))
+            });
             if !dashed {
                 for p in before.into_iter().skip(usize::from(!stage)).filter(|p| one_path(p)) {
                     push_write_tree(out, trees, in_git_dir(&dir, p));
@@ -3897,9 +4335,21 @@ fn url_file_name(url: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// True when a word of wget may turn `--spider` off: any start of
+/// `--no-spider` (getopt_long takes one that is unique, and one that is
+/// not makes wget stop), or `--spider` (or a start of it) given a value.
+/// Only `--spider` in full turns it on.
+fn wget_spider_off(arg: &str) -> bool {
+    match arg.split_once('=') {
+        Some((option, _)) => option.len() >= 5 && ("--spider".starts_with(option) || "--no-spider".starts_with(option)),
+        None => arg.len() >= 5 && "--no-spider".starts_with(arg),
+    }
+}
+
 /// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`. `wget
 /// --spider` checks that a page is there and saves nothing, unless it
-/// recurses (`-r`, `-m`): then it saves the pages it follows links in.
+/// recurses (`-r`, `-m`) or fetches what a page needs (`-p`): then it
+/// saves the pages it follows links in.
 fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String>) {
     let curl = program == "curl";
     // Options that take a value, so that the value is not read as a URL.
@@ -3918,6 +4368,8 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 "--output" | "--output-document" => named.push(value),
                 "--output-dir" | "--directory-prefix" => dir = Some(value),
                 _ if !curl && option.len() >= 4 && "--execute".starts_with(option) => recursive = true,
+                _ if !curl && option.len() >= 4 && "--page-requisites".starts_with(option) => recursive = true,
+                _ if !curl && wget_spider_off(arg) => spider = false,
                 _ => {}
             }
             i += 1;
@@ -3927,10 +4379,13 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 "--output-dir" | "--directory-prefix" => dir = next,
                 "--remote-name" | "--remote-name-all" => remote_names = true,
                 "--spider" if !curl => spider = true,
-                "--no-spider" if !curl => spider = false,
+                _ if !curl && wget_spider_off(arg) => spider = false,
                 // Also abbreviated; `--execute` runs a wgetrc command, which
                 // may turn recursion on.
-                _ if !curl && arg.len() >= 4 && ["--recursive", "--mirror", "--execute"].iter().any(|o| o.starts_with(arg)) => {
+                _ if !curl
+                    && arg.len() >= 4
+                    && ["--recursive", "--mirror", "--execute", "--page-requisites"].iter().any(|o| o.starts_with(arg)) =>
+                {
                     recursive = true
                 }
                 _ => {}
@@ -3967,7 +4422,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
                 } else if !curl && c == 'n' {
                     // `-nc`, `-nd`, `-nv`: one option of two letters.
                     break;
-                } else if !curl && matches!(c, 'r' | 'm') {
+                } else if !curl && matches!(c, 'r' | 'm' | 'p') {
                     recursive = true;
                 } else if val_short.contains(c) {
                     recursive |= !curl && c == 'e';
@@ -4482,6 +4937,12 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("exec", "a", &[], 0, false),
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
+    // The names util-linux links to `setarch` (`i386`, `x86_64`,
+    // `linux64`, `uname26`, `ppc64`, ...), which then takes no
+    // architecture: `x86_64 [options] command`. None of its options takes
+    // a value.
+    launcher("i386", "", &[], 0, false),
+    launcher("ia64", "", &[], 0, false),
     launcher("ionice", "cn", &["--class", "--classdata"], 0, false),
     launcher("linux32", "", &[], 0, false),
     launcher("linux64", "", &[], 0, false),
@@ -4492,6 +4953,9 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         false,
     ),
+    launcher("mips", "", &[], 0, false),
+    launcher("mips32", "", &[], 0, false),
+    launcher("mips64", "", &[], 0, false),
     launcher("nice", "n", &["--adjustment"], 0, false),
     // zsh's precommand modifiers.
     launcher("nocorrect", "", &[], 0, false),
@@ -4500,7 +4964,13 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("not", "", &[], 0, false),
     launcher("nsenter", "tSG", &["--target", "--setuid", "--setgid"], 0, false),
     launcher("or", "", &[], 0, false),
+    launcher("parisc", "", &[], 0, false),
+    launcher("parisc32", "", &[], 0, false),
+    launcher("parisc64", "", &[], 0, false),
     launcher("pkexec", "", &["--user"], 0, false),
+    launcher("ppc", "", &[], 0, false),
+    launcher("ppc32", "", &[], 0, false),
+    launcher("ppc64", "", &[], 0, false),
     launcher("prlimit", "op", &["--output", "--pid"], 0, false),
     launcher(
         "run0",
@@ -4531,6 +5001,8 @@ const LAUNCHERS: &[Launcher] = &[
         0,
         false,
     ),
+    launcher("s390", "", &[], 0, false),
+    launcher("s390x", "", &[], 0, false),
     launcher(
         "setpriv",
         "",
@@ -4558,6 +5030,10 @@ const LAUNCHERS: &[Launcher] = &[
         false,
     ),
     launcher("setsid", "", &[], 0, false),
+    launcher("sparc", "", &[], 0, false),
+    launcher("sparc32", "", &[], 0, false),
+    launcher("sparc32bash", "", &[], 0, false),
+    launcher("sparc64", "", &[], 0, false),
     launcher("stdbuf", "ioe", &["--input", "--output", "--error"], 0, false),
     launcher(
         "strace",
@@ -4641,6 +5117,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("time", "fo", &["--format", "--output"], 0, false),
     launcher("timeout", "sk", &["--signal", "--kill-after"], 1, false),
     launcher("toybox", "", &[], 0, false),
+    launcher("uname26", "", &[], 0, false),
     launcher("unbuffer", "", &[], 0, false),
     launcher(
         "unshare",
@@ -4666,6 +5143,7 @@ const LAUNCHERS: &[Launcher] = &[
     // Read by `watch_command`.
     launcher("watch", "nqs", &["--interval", "--equexit", "--shotsdir"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
+    launcher("x86_64", "", &[], 0, false),
     launcher(
         "xargs",
         "IEnPLsda",
@@ -4699,11 +5177,118 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
+/// Every long option of the launchers that read them with getopt_long,
+/// which takes an option by any start that is unique among them (`env --ch
+/// dir` is `env --chdir dir`). Sorted.
+const GETOPT_LONG: &[(&str, &[&str])] = &[
+    (
+        "env",
+        &[
+            "--argv0",
+            "--block-signal",
+            "--chdir",
+            "--debug",
+            "--default-signal",
+            "--help",
+            "--ignore-environment",
+            "--ignore-signal",
+            "--list-signal-handling",
+            "--null",
+            "--split-string",
+            "--unset",
+            "--version",
+        ],
+    ),
+    (
+        "sudo",
+        &[
+            "--askpass",
+            "--auth-type",
+            "--background",
+            "--bell",
+            "--chdir",
+            "--chroot",
+            "--close-from",
+            "--command-timeout",
+            "--edit",
+            "--group",
+            "--help",
+            "--host",
+            "--list",
+            "--login",
+            "--login-class",
+            "--non-interactive",
+            "--other-user",
+            "--preserve-env",
+            "--preserve-groups",
+            "--prompt",
+            "--remove-timestamp",
+            "--reset-timestamp",
+            "--role",
+            "--set-home",
+            "--shell",
+            "--stdin",
+            "--type",
+            "--user",
+            "--validate",
+            "--version",
+        ],
+    ),
+];
+
+/// `word` (`--ch`, `--ch=dir`) with the long option it names in full, when
+/// `program` reads its options with getopt_long and exactly one of them
+/// starts so. Anything else is returned as it is: an option in full, one
+/// that no option starts with, or a start several share (getopt_long
+/// refuses it, and nothing runs). O(options) for a long option of such a
+/// launcher; nothing for any other word.
+fn full_long_option<'w>(program: &str, word: &'w str) -> Cow<'w, str> {
+    let Some((_, options)) = GETOPT_LONG.iter().find(|(p, _)| *p == program) else { return Cow::Borrowed(word) };
+    let (name, value) = match word.split_once('=') {
+        Some((name, _)) => (name, &word[name.len()..]),
+        None => (word, ""),
+    };
+    if name.len() < 3 || !name.starts_with("--") || options.contains(&name) {
+        return Cow::Borrowed(word);
+    }
+    let mut starting = options.iter().filter(|o| o.starts_with(name));
+    match (starting.next(), starting.next()) {
+        (Some(full), None) => Cow::Owned(format!("{full}{value}")),
+        _ => Cow::Borrowed(word),
+    }
+}
+
 /// Launchers read since 0.4.0. A rule with `on_opaque: ask` or `deny`
 /// still reads the words after them one by one, as it does after a
 /// program the lexer does not follow, so that it misses nothing it found
 /// before.
-const NEW_LAUNCHERS: &[&str] = &["arch", "nocorrect", "noglob", "sem", "setarch", "sg"];
+const NEW_LAUNCHERS: &[&str] = &[
+    "arch",
+    "i386",
+    "ia64",
+    "mips",
+    "mips32",
+    "mips64",
+    "nocorrect",
+    "noglob",
+    "parisc",
+    "parisc32",
+    "parisc64",
+    "ppc",
+    "ppc32",
+    "ppc64",
+    "s390",
+    "s390x",
+    "sem",
+    "setarch",
+    "sg",
+    "sparc",
+    "sparc32",
+    "sparc32bash",
+    "sparc64",
+    "uname26",
+    "x86_64",
+];
 
 fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     if SHELLS.contains(&program) {
@@ -4788,20 +5373,27 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     let Some(l) = LAUNCHERS.iter().find(|l| l.name == program || (l.name == "wsl" && program.eq_ignore_ascii_case("wsl"))) else {
         return Unwrap::None;
     };
-    let reading = launcher_reading(program, l, args);
-    // Where 0.3.0 read this launcher's options with another table and put
-    // the command elsewhere, that reading is kept as one that may not run.
-    let old = OLD_LAUNCHERS
+    let reading = launcher_reading(program, l, args, true);
+    // Where an earlier reading of the words puts the command elsewhere, it
+    // is kept as one that may not run: the one that does not take an
+    // abbreviated long option for the option it starts (0.4.0-rc.1), and
+    // the one with the table 0.3.0 had for this launcher.
+    let plain = GETOPT_LONG
         .iter()
-        .find(|o| o.name == program)
-        .and_then(|o| launcher_reading(program, o, args).ok())
-        .filter(|o| reading.as_ref().map_or(true, |r| r.start != o.start))
-        .map(|o| Range { maybe: true, ..o });
-    match (reading, old) {
-        (Ok(r), Some(o)) => Unwrap::Wrapped(vec![r, o]),
-        (Ok(r), None) => Unwrap::Wrapped(vec![r]),
-        (Err(Unwrap::None), Some(o)) => Unwrap::Wrapped(vec![o]),
-        (Err(Unwrap::Script { script, .. }), Some(o)) => Unwrap::Mixed { script, ranges: vec![o] },
+        .any(|(p, _)| *p == program)
+        .then(|| launcher_reading(program, l, args, false).ok())
+        .flatten();
+    let old = OLD_LAUNCHERS.iter().find(|o| o.name == program).and_then(|o| launcher_reading(program, o, args, false).ok());
+    let mut others: Vec<Range> = Vec::new();
+    for o in plain.into_iter().chain(old) {
+        if reading.as_ref().map_or(true, |r| r.start != o.start) && !others.iter().any(|k| k.start == o.start) {
+            others.push(Range { maybe: true, ..o });
+        }
+    }
+    match (reading, others.is_empty()) {
+        (Ok(r), _) => Unwrap::Wrapped(std::iter::once(r).chain(others).collect()),
+        (Err(Unwrap::None), false) => Unwrap::Wrapped(others),
+        (Err(Unwrap::Script { script, .. }), false) => Unwrap::Mixed { script, ranges: others },
         (Err(other), _) => other,
     }
 }
@@ -4816,7 +5408,9 @@ fn argv_assignment(text: &str) -> Option<(String, String)> {
 /// Where the command of launcher `l` starts among `args`, with the
 /// assignments and the directory its options give it; or, as `Err`, what
 /// the launcher does instead (`env -S '...'`, `command -v`, nothing).
-fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range, Unwrap> {
+/// With `abbrev`, a long option of a launcher of `GETOPT_LONG` is read as
+/// the option it starts (`full_long_option`).
+fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) -> Result<Range, Unwrap> {
     // The option that starts the command in a directory.
     let chdir_short = match program {
         "env" => Some('C'),
@@ -4842,7 +5436,9 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range,
                 continue;
             }
         }
-        if let Some(long) = t.strip_prefix("--") {
+        let full = if abbrev && t.starts_with("--") { full_long_option(program, t) } else { Cow::Borrowed(t) };
+        if let Some(long) = full.strip_prefix("--") {
+            let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
                 return Err(env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
             }
@@ -4979,7 +5575,7 @@ fn watch_command(args: &[Word]) -> Unwrap {
     let old = OLD_LAUNCHERS
         .iter()
         .find(|o| o.name == "watch")
-        .and_then(|o| launcher_reading("watch", o, args).ok())
+        .and_then(|o| launcher_reading("watch", o, args, false).ok())
         .map(|o| Range { maybe: true, ..o });
     if exec {
         let mut ranges = Vec::new();
@@ -5365,8 +5961,18 @@ fn cmd_script(args: &[Word]) -> Unwrap {
     Unwrap::None
 }
 
+/// The name of a PowerShell switch: after its `-` or `/`, and after a
+/// second `-` (pwsh reads `--Command` as `-Command`). `None` for a word
+/// that is not a switch.
+fn ps_switch(flag: &str) -> Option<&str> {
+    match flag.strip_prefix('-') {
+        Some(rest) => Some(rest.strip_prefix('-').unwrap_or(rest)),
+        None => flag.strip_prefix('/'),
+    }
+}
+
 fn is_ps_command_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     rest.eq_ignore_ascii_case("c")
@@ -5375,7 +5981,7 @@ fn is_ps_command_flag(flag: &str) -> bool {
 }
 
 fn is_ps_value_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     let lower = rest.to_ascii_lowercase();
@@ -5403,7 +6009,7 @@ fn is_ps_value_flag(flag: &str) -> bool {
 /// `-EncodedCommand` (`-e`, `-ec`, `-enc`, ...) and `-EncodedArguments`
 /// (`-ea`): a base64 script or arguments.
 fn is_ps_encoded_flag(flag: &str) -> bool {
-    let Some(rest) = flag.strip_prefix('-').or_else(|| flag.strip_prefix('/')) else {
+    let Some(rest) = ps_switch(flag) else {
         return false;
     };
     let lower = rest.to_ascii_lowercase();
@@ -5452,8 +6058,8 @@ fn powershell_script(args: &[Word]) -> Unwrap {
                 Unwrap::Script { script: rest.join(" "), pipefail: false }
             };
         }
-        if t.starts_with('-') || t.starts_with('/') {
-            let lower = t[1..].to_ascii_lowercase();
+        if let Some(switch) = ps_switch(t) {
+            let lower = switch.to_ascii_lowercase();
             if matches!(lower.as_str(), "file" | "f") {
                 return Unwrap::None;
             }
@@ -5657,3 +6263,5 @@ mod tests_v040_lexing;
 mod tests_v040_targets;
 #[cfg(test)]
 mod tests_r2_lexing;
+#[cfg(test)]
+mod tests_r2_targets;

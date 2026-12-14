@@ -365,6 +365,10 @@ struct Switches {
     letters: &'static str,
     /// The long name of a switch.
     long: &'static [(char, &'static str)],
+    /// Every long option of the subcommand, so that a start of a long name
+    /// (`--fo` for `--force`) is known to be one git takes for it: git
+    /// takes any start that no other option has.
+    long_options: &'static [&'static str],
     /// The options that take a value, so that a value is not read as
     /// switches (`git clean -fed` excludes `d`).
     values: ValueOptions,
@@ -378,6 +382,7 @@ const SWITCHES: &[Switches] = &[
         subcommand: "clean",
         letters: "dfinqxX",
         long: &[('f', "--force"), ('i', "--interactive"), ('n', "--dry-run"), ('q', "--quiet")],
+        long_options: &["--dry-run", "--exclude", "--force", "--interactive", "--quiet"],
         values: ValueOptions {
             required: "Cce",
             attached: "",
@@ -389,6 +394,16 @@ const SWITCHES: &[Switches] = &[
         subcommand: "rm",
         letters: "fnqr",
         long: &[('f', "--force"), ('n', "--dry-run"), ('q', "--quiet")],
+        long_options: &[
+            "--cached",
+            "--dry-run",
+            "--force",
+            "--ignore-unmatch",
+            "--pathspec-file-nul",
+            "--pathspec-from-file",
+            "--quiet",
+            "--sparse",
+        ],
         values: ValueOptions {
             required: "Cc",
             attached: "",
@@ -421,7 +436,10 @@ fn switches_present(flag: &str, cmd: &SimpleCommand) -> bool {
         && letters.chars().all(|c| switch_present(c, cmd, switches))
 }
 
-/// One switch, as `-x`, inside a cluster or by its long name.
+/// One switch, as `-x`, inside a cluster or by its long name, also
+/// abbreviated to any start no other long option of the subcommand has
+/// (`git clean --fo`). `-f` of `git clean` is also given by setting
+/// `clean.requireForce` to false on the line (`clean_force_off`).
 fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> bool {
     if !letter.is_ascii() {
         return false;
@@ -429,7 +447,85 @@ fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> boo
     let buf = [b'-', letter as u8];
     let short = std::str::from_utf8(&buf).unwrap_or("");
     flag_in(short, cmd, &switches.values)
-        || switches.long.iter().any(|(c, name)| *c == letter && flag_in(name, cmd, &switches.values))
+        || switches.long.iter().any(|(c, name)| {
+            // Never longer than the five characters `flag_in` takes, so
+            // that a start read before is still read.
+            *c == letter && flag_in_abbreviated(name, cmd, &switches.values, unique_start(name, switches.long_options).min(5))
+        })
+        || (letter == 'f' && switches.subcommand == "clean" && clean_force_off(cmd))
+}
+
+/// The length of the shortest start of the long option `name` that no
+/// other of `options` has (`--f` for `--force` among `git clean`'s), and
+/// never less than `--` and a letter. O(options × length).
+fn unique_start(name: &str, options: &[&str]) -> usize {
+    let mut len = 3.min(name.len());
+    for other in options.iter().filter(|o| **o != name) {
+        let shared = name.bytes().zip(other.bytes()).take_while(|(a, b)| a == b).count();
+        len = len.max(shared + 1);
+    }
+    len.min(name.len())
+}
+
+/// True when the line tells git not to ask `git clean` for `-f`: the last
+/// value it gives `clean.requireForce` is false (`-c
+/// clean.requireForce=false` before the subcommand, `--config-env`, or in
+/// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` or
+/// `GIT_CONFIG_PARAMETERS`). Then `git clean -d` deletes what `git clean
+/// -fd` deletes. Read in the order git reads them: the environment's, then
+/// the words'. O(assignments and arguments).
+fn clean_force_off(cmd: &SimpleCommand) -> bool {
+    let is_key = |k: &str| k.eq_ignore_ascii_case("clean.requireForce");
+    let env = |name: &str| cmd.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let mut off: Option<bool> = None;
+    let mut set = |entry: &str| match entry.split_once('=') {
+        Some((k, v)) if is_key(k) => off = Some(is_git_false(v)),
+        None if is_key(entry) => off = Some(false),
+        _ => {}
+    };
+    if let Some(count) = env("GIT_CONFIG_COUNT").and_then(|c| c.parse::<usize>().ok()) {
+        for n in 0..count.min(cmd.env.len()) {
+            if let Some(key) = env(&format!("GIT_CONFIG_KEY_{n}")) {
+                set(&format!("{key}={}", env(&format!("GIT_CONFIG_VALUE_{n}")).unwrap_or("")));
+            }
+        }
+    }
+    for entry in env("GIT_CONFIG_PARAMETERS").map(git_config_parameters).unwrap_or_default() {
+        set(&entry);
+    }
+    let end = subcommand_index(cmd).unwrap_or(cmd.args.len());
+    let mut i = 0;
+    while i < end {
+        let arg = cmd.args[i].as_str();
+        match arg {
+            "-c" => {
+                i += 1;
+                cmd.args.get(i).into_iter().for_each(|e| set(e));
+            }
+            "--config-env" => {
+                i += 1;
+                if let Some((k, var)) = cmd.args.get(i).and_then(|s| s.split_once('=')) {
+                    set(&format!("{k}={}", env(var).unwrap_or("")));
+                }
+            }
+            _ => {
+                if let Some((k, var)) = arg.strip_prefix("--config-env=").and_then(|s| s.split_once('=')) {
+                    set(&format!("{k}={}", env(var).unwrap_or("")));
+                }
+            }
+        }
+        i += 1;
+    }
+    off == Some(true)
+}
+
+/// A value git reads as false: `false`, `no`, `off` (in any case), empty,
+/// or a number that is 0 (`0`, `00`, `0k`).
+fn is_git_false(value: &str) -> bool {
+    let number = value.trim_start_matches(['+', '-']).trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G']);
+    value.is_empty()
+        || ["false", "no", "off"].iter().any(|f| value.eq_ignore_ascii_case(f))
+        || (!number.is_empty() && number.bytes().all(|b| b == b'0'))
 }
 
 fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
@@ -438,6 +534,12 @@ fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
 
 /// `flag_present_raw`, with `opts` saying which options take a value.
 fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
+    flag_in_abbreviated(flag, cmd, opts, 5)
+}
+
+/// `flag_in`, where a long flag also matches a start of it at least
+/// `shortest` bytes long (`--no-verif` for `--no-verify` at 5).
+fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, shortest: usize) -> bool {
     let short = match flag.as_bytes() {
         [b'-', c] if *c != b'-' => Some(*c as char),
         _ => None,
@@ -457,7 +559,7 @@ fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
         if arg.starts_with("--") {
             if long {
                 let name = arg.split('=').next().unwrap_or(arg);
-                if name == flag || (name.len() >= 5 && flag.starts_with(name)) {
+                if name == flag || (name.len() >= shortest && flag.starts_with(name)) {
                     return true;
                 }
             }
@@ -1718,7 +1820,127 @@ fn only_takes_words(cmd: &SimpleCommand) -> bool {
             _ => false,
         };
     }
+    // `kubectl annotate` and `kubectl label` set text on a resource.
+    if program == "kubectl" {
+        return subcommand(cmd).is_some_and(|sub| matches!(sub, "annotate" | "label"));
+    }
     program == "git" && subcommand(cmd).is_some_and(|sub| GIT_WORD_SUBCOMMANDS.contains(&sub))
+}
+
+/// The words of `cmd` that are data a program sends and does not run: the
+/// values of curl's `-d`, `--data*`, `-F`, `--form*` and `--json`, and of
+/// `gh api`'s `-f`, `-F`, `--field` and `--raw-field` (`-f title='npm ci
+/// fails'`). Their text is not read as a script, as the text of `git
+/// commit -m` is not. Empty for any other program; O(arguments) for these.
+fn data_words(cmd: &SimpleCommand) -> Vec<usize> {
+    let (short, long): (&str, &[&str]) = match cmd.program.as_str() {
+        "curl" => (
+            "dF",
+            &["--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--form", "--form-string", "--json"],
+        ),
+        "gh" if cmd.args.first().is_some_and(|a| a == "api") => ("fF", &["--field", "--raw-field"]),
+        _ => return Vec::new(),
+    };
+    // curl's options that take a value, so that a value is not read as
+    // options; gh's take theirs after `=` or as the next word.
+    let takes = if cmd.program == "curl" { "AbcCdDeEFHKmoPQrtTuUwxXyYz" } else { "fFHpqtX" };
+    let mut data = Vec::new();
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let arg = cmd.args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            break;
+        }
+        if let Some(name) = arg.strip_prefix("--") {
+            match name.split_once('=') {
+                Some((name, _)) if long.iter().any(|l| l[2..] == *name) => data.push(i - 1),
+                None if long.contains(&arg) => {
+                    data.push(i);
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if arg.len() < 2 || !arg.starts_with('-') {
+            continue;
+        }
+        // A cluster of short options; the first that takes a value ends it.
+        for (at, c) in arg[1..].char_indices() {
+            if takes.contains(c) {
+                let attached = at + c.len_utf8() + 1 < arg.len();
+                let at_word = if attached { i - 1 } else { i };
+                if short.contains(c) {
+                    data.push(at_word);
+                }
+                if !attached {
+                    i += 1;
+                }
+                break;
+            }
+        }
+    }
+    data
+}
+
+/// What git takes as config from its environment and not from its words:
+/// the values of `GIT_CONFIG_VALUE_<n>`, the `name=value` entries of
+/// `GIT_CONFIG_PARAMETERS`, and `name=value` for each `--config-env
+/// name=VAR` before the subcommand whose `VAR` the line sets. Read as `git
+/// -c name=value` is by a strict rule (`scripts_in`). O(assignments and
+/// arguments).
+fn git_env_config(cmd: &SimpleCommand) -> Vec<String> {
+    let mut words = Vec::new();
+    for (k, v) in &cmd.env {
+        if k.starts_with("GIT_CONFIG_VALUE_") {
+            words.push(v.clone());
+        } else if k == "GIT_CONFIG_PARAMETERS" {
+            words.extend(git_config_parameters(v));
+        }
+    }
+    let end = subcommand_index(cmd).unwrap_or(cmd.args.len());
+    let mut i = 0;
+    while i < end {
+        let arg = cmd.args[i].as_str();
+        let spec = match arg.strip_prefix("--config-env") {
+            Some("") => {
+                i += 1;
+                cmd.args.get(i).map(String::as_str)
+            }
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some((name, var)) = spec.and_then(|s| s.split_once('=')) {
+            if let Some((_, value)) = cmd.env.iter().rev().find(|(k, _)| k == var) {
+                words.push(format!("{name}={value}"));
+            }
+        }
+        i += 1;
+    }
+    words
+}
+
+/// The entries of `GIT_CONFIG_PARAMETERS`: words quoted the way git quotes
+/// them (`'alias.p=!npm i'`, `'alias.p'='!npm i'`), unquoted. O(length).
+fn git_config_parameters(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut chars = value.chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                cur.get_or_insert_with(String::new);
+            }
+            '\\' if !quoted => cur.get_or_insert_with(String::new).extend(chars.next()),
+            c if c.is_whitespace() && !quoted => entries.extend(cur.take()),
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    entries.extend(cur);
+    entries
 }
 
 /// How many words of one command are read as the possible start of another.
@@ -1902,6 +2124,10 @@ pub fn evaluate_behind_unknown_scripts(
         // full never uses one up.
         let mut scripts: Vec<[Option<ScriptRead>; READINGS]> = Vec::new();
         let mut budgets = [BEHIND_SCRIPT_BYTES; READINGS];
+        // Data a program sends is not a script; what git takes as config
+        // from its environment is read as its `-c` words are.
+        let data = data_words(cmd);
+        let config = if cmd.program == "git" { git_env_config(cmd) } else { Vec::new() };
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
@@ -1909,7 +2135,9 @@ pub fn evaluate_behind_unknown_scripts(
             }
             let mut found = command_in_words(cmd, spec, matcher, program_of);
             if found.is_none() {
-                'words: for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
+                let words = cmd.args.iter().enumerate().take(BEHIND_WORDS).filter(|(i, _)| !data.contains(i));
+                let words = words.chain(config.iter().enumerate().map(|(j, w)| (cmd.args.len() + j, w)));
+                'words: for (i, word) in words {
                     for (k, script) in scripts_in(word).into_iter().enumerate() {
                         let Some(script) = script else { continue };
                         if scripts.len() <= i {
@@ -2428,6 +2656,8 @@ const MAX_READ_TARGETS: usize = 32_768;
 /// a script or a filter is not a file, and neither is the value of a flag
 /// unless that flag names a file to read (`grep -f patterns.txt`). For `cp`,
 /// `scp` and `rsync` the destination is left out; for `dd` only `if=` counts.
+/// Then `SimpleCommand::bound_reads`: the files those arguments name
+/// through the line's variables.
 pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     let program = cmd.program.as_str();
     let mut out: Vec<String> = cmd.input_files.clone();
@@ -2489,6 +2719,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
                 push(p);
             }
         }
+        for p in &cmd.bound_reads {
+            push(p);
+        }
         return out;
     }
     if !SHELL_READERS.contains(&program) {
@@ -2499,6 +2732,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
             if let Some(path) = arg.strip_prefix("if=") {
                 push(path);
             }
+        }
+        for p in &cmd.bound_reads {
+            push(p);
         }
         return out;
     }
@@ -2585,6 +2821,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     }
     for f in files.into_iter().chain(plain) {
         push(f);
+    }
+    for p in &cmd.bound_reads {
+        push(p);
     }
     out
 }
@@ -4464,3 +4703,7 @@ mod tests {
         assert_eq!(fs[0].path.as_deref(), Some(".env"));
     }
 }
+
+#[cfg(test)]
+#[path = "action_r2_tests.rs"]
+mod r2_tests;

@@ -71,6 +71,13 @@ pub struct SimpleCommand {
     /// such a directory applies to it (`action::evaluate_command_writes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_trees: Vec<String>,
+    /// The files a command reads through a variable the line binds,
+    /// extracted by `ratchet-shell`: each value a file argument (as
+    /// `action::shell_read_targets` takes them from `args`) names when the
+    /// variables are put in (`cat "$F"` after `F=.env` reads `.env`).
+    /// `shell_read_targets` lists them after the arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_reads: Vec<String>,
     /// Where the command may run, when a `cd` earlier in the line moved
     /// the shell: directories relative to where the line starts (`""` is
     /// that place; an absolute one is kept as written). Empty when the

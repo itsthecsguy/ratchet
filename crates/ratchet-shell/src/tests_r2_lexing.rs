@@ -470,14 +470,14 @@ fn trims_are_worked_out_within_the_allowance() {
     let mut opaque = BTreeSet::new();
     let value = "a".repeat(128);
     let env = vec![("F".to_owned(), value)];
-    let vars = Vars { loops: &[], env: &env };
+    let vars = Vars { set: &[], loops: &[], env: &env };
     assert!(bound_paths("${F%*aaaaaaaaaaaaaab}", &vars, &mut left, &mut opaque).is_empty());
     assert!(left.spent && opaque.contains(&Opaque::CarryLimit));
     // A trim within it is worked out, and charged.
     let mut left = Substitutions::new();
     let mut opaque = BTreeSet::new();
     let env = vec![("F".to_owned(), "src/a.ts".to_owned())];
-    let vars = Vars { loops: &[], env: &env };
+    let vars = Vars { set: &[], loops: &[], env: &env };
     assert_eq!(bound_paths("${F%.ts}.js", &vars, &mut left, &mut opaque), ["src/a.js"]);
     assert!(opaque.is_empty() && left.bytes < SUBSTITUTION_BYTES - "src/a.js".len());
 }
