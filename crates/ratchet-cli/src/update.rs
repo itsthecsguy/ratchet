@@ -302,40 +302,82 @@ fn normalize_tag(raw: &str) -> Result<String> {
     Ok(tag)
 }
 
-/// Parses a `major.minor.patch` tuple (ignoring optional leading `v` and any
-/// `-prerelease` / `+build` suffix) for simple version comparison.
-fn parse_semver(v: &str) -> Option<(u64, u64, u64, bool)> {
+/// A version without its leading `v` and its `+build` metadata, split into
+/// `major.minor.patch` and the prerelease part (`rc.1`), if any.
+fn semver_parts(v: &str) -> Option<((u64, u64, u64), Option<&str>)> {
     let s = v.trim().strip_prefix('v').unwrap_or(v.trim());
-    let (core, is_pre) = match s.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (s.split('+').next().unwrap_or(s), false),
+    let s = s.split('+').next().unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
     let patch = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
+    if parts.next().is_some() || pre.is_some_and(|p| p.split('.').any(str::is_empty)) {
         return None;
     }
-    Some((major, minor, patch, is_pre))
+    Some(((major, minor, patch), pre))
 }
 
-/// True when `target` is strictly newer than `current` (falls back to string
-/// inequality if either version is non-semver).
+/// Parses a `major.minor.patch` tuple (ignoring optional leading `v` and any
+/// `-prerelease` / `+build` suffix), and whether there is a prerelease part.
+fn parse_semver(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let ((major, minor, patch), pre) = semver_parts(v)?;
+    Some((major, minor, patch, pre.is_some()))
+}
+
+/// Semver precedence of two prerelease parts (`rc.9` < `rc.10`): each
+/// identifier in turn, numeric ones as numbers and below alphanumeric
+/// ones, and more identifiers above fewer when the rest are equal.
+fn prerelease_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let numeric = |id: &str| id.bytes().all(|c| c.is_ascii_digit());
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        let order = match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => match (numeric(x), numeric(y)) {
+                // Compared as numbers without a limit on their size.
+                (true, true) => {
+                    let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                }
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
+/// True when `target` is strictly newer than `current` by semver
+/// precedence (a release is newer than its prereleases, `rc.2` than
+/// `rc.1`, and build metadata does not count). Either one not semver:
+/// true when they differ.
 fn is_newer(current: &str, target: &str) -> bool {
     let cur_clean = current.trim().strip_prefix('v').unwrap_or(current.trim());
     let tgt_clean = target.trim().strip_prefix('v').unwrap_or(target.trim());
     if cur_clean == tgt_clean {
         return false;
     }
-    match (parse_semver(cur_clean), parse_semver(tgt_clean)) {
-        (Some((cmaj, cmin, cpat, cpre)), Some((tmaj, tmin, tpat, tpre))) => {
-            if (tmaj, tmin, tpat) != (cmaj, cmin, cpat) {
-                (tmaj, tmin, tpat) > (cmaj, cmin, cpat)
-            } else {
-                // Stable (false) > prerelease (true) for the same triple.
-                cpre && !tpre
-            }
+    match (semver_parts(cur_clean), semver_parts(tgt_clean)) {
+        (Some((cur, cur_pre)), Some((tgt, tgt_pre))) => {
+            let order = tgt.cmp(&cur).then_with(|| match (tgt_pre, cur_pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                // A release is newer than its prereleases.
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(t), Some(c)) => prerelease_cmp(t, c),
+            });
+            order == std::cmp::Ordering::Greater
         }
         _ => true,
     }
@@ -853,6 +895,37 @@ mod tests {
         assert!(!is_newer("0.1.1", "v0.1.1"));
         assert!(!is_newer("0.2.0", "v0.1.1"));
         assert!(!is_newer("0.1.1", "v0.1.1-rc.1"));
+    }
+
+    /// Semver precedence between prereleases: identifiers left to right,
+    /// numeric ones as numbers and below alphanumeric ones, and more
+    /// identifiers above fewer when the rest are equal. Build metadata
+    /// plays no part.
+    #[test]
+    fn prereleases_of_one_version_are_ordered_as_semver_says() {
+        assert!(is_newer("0.4.0-rc.1", "v0.4.0-rc.2"));
+        assert!(!is_newer("0.4.0-rc.2", "v0.4.0-rc.1"));
+        assert!(is_newer("0.4.0-rc.9", "v0.4.0-rc.10"));
+        assert!(!is_newer("0.4.0-rc.10", "v0.4.0-rc.9"));
+        assert!(is_newer("0.4.0-rc.1", "v0.4.0-rc.1.1"));
+        assert!(is_newer("0.4.0-alpha", "v0.4.0-alpha.1"));
+        assert!(is_newer("0.4.0-alpha.1", "v0.4.0-alpha.beta"));
+        assert!(is_newer("0.4.0-alpha.beta", "v0.4.0-beta"));
+        assert!(is_newer("0.4.0-beta.11", "v0.4.0-rc.1"));
+        assert!(is_newer("0.4.0-1", "v0.4.0-alpha"));
+        assert!(is_newer("0.4.0-rc.2", "v0.4.0"));
+        assert!(is_newer("0.4.0-rc.2", "v0.4.1-rc.1"));
+        assert!(!is_newer("0.4.0-rc.1", "v0.4.0-rc.1"));
+        assert!(!is_newer("0.4.0", "v0.4.0-rc.2"));
+        assert!(!is_newer("0.4.1-rc.1", "v0.4.0"));
+        // Build metadata is not a version.
+        assert!(!is_newer("0.4.0", "v0.4.0+build-5"));
+        assert!(!is_newer("0.4.0-rc.1+a", "v0.4.0-rc.1+b"));
+        assert!(is_newer("0.4.0-rc.1", "v0.4.0-rc.2+build.7"));
+        assert_eq!(parse_semver("v0.4.0+build-5"), Some((0, 4, 0, false)));
+        assert_eq!(parse_semver("0.4.0-rc.1+build-5"), Some((0, 4, 0, true)));
+        // Not semver: offered, as before.
+        assert!(is_newer("0.4.0", "vnext"));
     }
 
     #[test]
