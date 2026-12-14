@@ -15,9 +15,10 @@ fn ansi_c_quoting_decodes_unicode_and_control_escapes() {
     assert_eq!(parse("echo $'\\u00e9'")[0].args, ["é"]);
     assert_eq!(parse("echo $'a\\bb\\fc\\vd'")[0].args, ["a\u{8}b\u{c}c\u{b}d"]);
     assert_eq!(parse("echo $'\\ca'")[0].args, ["\u{1}"]);
-    // No digits, or no such character: as written.
+    // No digits: as written. A surrogate is encoded as bash encodes it,
+    // which is not UTF-8.
     assert_eq!(parse("echo $'\\uzz'")[0].args, ["\\uzz"]);
-    assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\\UD800x"]);
+    assert_eq!(parse("echo $'\\UD800x'")[0].args, ["\u{fffd}\u{fffd}\u{fffd}x"]);
 }
 
 fn has(s: &str, program: &str) -> bool {

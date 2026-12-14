@@ -596,6 +596,148 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
     subs
 }
 
+/// The bytes bash 5 makes of the text between `$'` and its closing quote,
+/// in a UTF-8 locale:
+/// - `\a \b \e \E \f \n \r \t \v` the control characters, and `\\ \' \"
+///   \?` the character itself;
+/// - `\NNN` one to three octal digits, `\xHH` one or two hex digits (`\x`
+///   with none is kept as written), `\x{H...}` any number of them, each
+///   giving the low byte of the value;
+/// - `\uHHHH` and `\UHHHHHHHH` (one digit or more) the character, encoded
+///   as bash encodes it (up to six bytes; nothing past `\U7FFFFFFF`), or
+///   kept as written with no digit;
+/// - `\cX` the control character of the byte X (`\c?` is DEL), where
+///   `\c\\` takes both backslashes and `\c` at the end is kept;
+/// - a backslash before anything else is kept, with what follows it.
+///
+/// A NUL byte ends the value: bash's strings stop there (`$'np\0x'm` is
+/// `npm`). O(length).
+fn ansi_c_decode(s: &[u8]) -> Vec<u8> {
+    let hex = |c: Option<&u8>| c.and_then(|&d| (d as char).to_digit(16));
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        let Some(&e) = s.get(i + 1).filter(|_| c == b'\\') else {
+            out.push(c);
+            i += 1;
+            continue;
+        };
+        i += 2;
+        let byte = match e {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'e' | b'E' => 0x1b,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            b'\\' | b'\'' | b'"' | b'?' => e,
+            b'0'..=b'7' => {
+                let mut value = u32::from(e - b'0');
+                for _ in 0..2 {
+                    match s.get(i) {
+                        Some(&d @ b'0'..=b'7') => {
+                            value = value * 8 + u32::from(d - b'0');
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                (value & 0xff) as u8
+            }
+            b'x' if s.get(i) == Some(&b'{') => {
+                i += 1;
+                let mut value = 0;
+                while let Some(d) = hex(s.get(i)) {
+                    value = (value * 16 + d) & 0xff;
+                    i += 1;
+                }
+                if s.get(i) == Some(&b'}') {
+                    i += 1;
+                }
+                value as u8
+            }
+            b'x' => {
+                let from = i;
+                let mut value = 0;
+                while i - from < 2 {
+                    let Some(d) = hex(s.get(i)) else { break };
+                    value = value * 16 + d;
+                    i += 1;
+                }
+                if i == from {
+                    out.extend_from_slice(b"\\x");
+                    continue;
+                }
+                value as u8
+            }
+            b'u' | b'U' => {
+                let max = if e == b'u' { 4 } else { 8 };
+                let from = i;
+                let mut value: u32 = 0;
+                while i - from < max {
+                    let Some(d) = hex(s.get(i)) else { break };
+                    value = value * 16 + d;
+                    i += 1;
+                }
+                if i == from {
+                    out.extend_from_slice(&[b'\\', e]);
+                    continue;
+                }
+                if value > 0x7f {
+                    push_bash_utf8(&mut out, value);
+                    continue;
+                }
+                value as u8
+            }
+            b'c' => {
+                let Some(&x) = s.get(i) else {
+                    out.extend_from_slice(b"\\c");
+                    continue;
+                };
+                i += 1;
+                if x == b'\\' && s.get(i) == Some(&b'\\') {
+                    i += 1;
+                }
+                if x == b'?' {
+                    0x7f
+                } else {
+                    x & 0x1f
+                }
+            }
+            _ => {
+                out.extend_from_slice(&[b'\\', e]);
+                continue;
+            }
+        };
+        if byte == 0 {
+            break;
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// A code point above 0x7f as bash writes it for `\u` and `\U`: UTF-8, with
+/// the old five and six byte forms past U+1FFFFF, and nothing past
+/// 0x7FFFFFFF.
+fn push_bash_utf8(out: &mut Vec<u8>, value: u32) {
+    let (lead, extra): (u32, u32) = match value {
+        0..=0x7ff => (0xc0, 1),
+        0x800..=0xffff => (0xe0, 2),
+        0x1_0000..=0x1f_ffff => (0xf0, 3),
+        0x20_0000..=0x3ff_ffff => (0xf8, 4),
+        0x400_0000..=0x7fff_ffff => (0xfc, 5),
+        _ => return,
+    };
+    out.push((lead | (value >> (6 * extra))) as u8);
+    for k in (0..extra).rev() {
+        out.push((0x80 | ((value >> (6 * k)) & 0x3f)) as u8);
+    }
+}
+
 struct Tokenizer<'a> {
     src: &'a str,
     b: &'a [u8],
@@ -786,100 +928,30 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    /// `$'...'`: ANSI-C quoting.
+    /// `$'...'`: ANSI-C quoting. The string ends where bash's parser ends
+    /// it: at the first `'` that no backslash takes, where a backslash
+    /// takes the byte after it, whatever that is. Only then is the text
+    /// decoded (`ansi_c_decode`), so no escape can move the end.
+    /// O(length of the string).
     fn ansi_c(&mut self) {
         self.lit(0, 0);
-        self.i += 2;
-        loop {
-            let Some(&c) = self.b.get(self.i) else {
-                self.opaque.insert(Opaque::Unterminated);
-                return;
-            };
-            if c == b'\'' {
-                self.i += 1;
-                return;
-            }
-            if c != b'\\' {
-                self.lit(self.i, self.i + 1);
-                self.i += 1;
-                continue;
-            }
-            let Some(&e) = self.b.get(self.i + 1) else {
-                self.i += 1;
-                continue;
-            };
-            self.i += 2;
-            let simple = match e {
-                b'n' => Some(b'\n'),
-                b't' => Some(b'\t'),
-                b'r' => Some(b'\r'),
-                b'a' => Some(0x07),
-                b'b' => Some(0x08),
-                b'f' => Some(0x0c),
-                b'v' => Some(0x0b),
-                b'e' | b'E' => Some(0x1b),
-                b'\\' | b'\'' | b'"' | b'?' => Some(e),
-                _ => None,
-            };
-            if let Some(v) = simple {
-                self.word().bytes.push(v);
-                continue;
-            }
-            if e == b'c' {
-                // `\cX`: the control character of X.
-                if let Some(&x) = self.b.get(self.i).filter(|&&x| x != b'\'') {
-                    self.word().bytes.push(x & 0x1f);
-                    self.i += 1;
-                } else {
-                    self.word().bytes.extend_from_slice(b"\\c");
+        let start = self.i + 2;
+        let mut j = start;
+        let end = loop {
+            match self.b.get(j) {
+                None => {
+                    self.opaque.insert(Opaque::Unterminated);
+                    break self.b.len();
                 }
-                continue;
+                Some(b'\\') => j += 2,
+                Some(b'\'') => break j,
+                Some(_) => j += 1,
             }
-            if matches!(e, b'u' | b'U') {
-                // `\uHHHH` and `\UHHHHHHHH`: a character by its code point,
-                // as bash writes it in a UTF-8 locale.
-                let max = if e == b'u' { 4 } else { 8 };
-                let start = self.i;
-                let mut value: u32 = 0;
-                while self.i - start < max {
-                    let Some(d) = self.b.get(self.i).and_then(|&d| (d as char).to_digit(16)) else { break };
-                    value = value * 16 + d;
-                    self.i += 1;
-                }
-                match char::from_u32(value).filter(|_| self.i > start) {
-                    Some(ch) => {
-                        let mut buf = [0u8; 4];
-                        self.word().bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                    None => {
-                        // No digits, or no such character: kept as written.
-                        let (b, end) = (self.b, self.i);
-                        let w = self.word();
-                        w.bytes.extend_from_slice(&[b'\\', e]);
-                        w.bytes.extend_from_slice(&b[start..end]);
-                    }
-                }
-                continue;
-            }
-            let (radix, max, first) = match e {
-                b'x' => (16, 2, None),
-                b'0'..=b'7' => (8, 2, Some(e)),
-                _ => {
-                    self.word().bytes.extend_from_slice(&[b'\\', e]);
-                    continue;
-                }
-            };
-            let mut value: u32 = first.map(|d| u32::from(d - b'0')).unwrap_or(0);
-            let mut n = 0;
-            while n < max {
-                let Some(d) = self.b.get(self.i).and_then(|&d| (d as char).to_digit(radix)) else { break };
-                value = value * radix + d;
-                self.i += 1;
-                n += 1;
-            }
-            // A decoded byte >= 0x80 could split a character; `lossy` repairs it.
-            self.word().bytes.push((value & 0xff) as u8);
-        }
+        };
+        let decoded = ansi_c_decode(self.b.get(start..end).unwrap_or_default());
+        // A decoded byte >= 0x80 could split a character; `lossy` repairs it.
+        self.word().bytes.extend_from_slice(&decoded);
+        self.i = (end + 1).min(self.b.len());
     }
 
     fn dollar(&mut self, in_dq: bool) {
@@ -5169,3 +5241,5 @@ mod tests;
 mod tests_v040_lexing;
 #[cfg(test)]
 mod tests_v040_targets;
+#[cfg(test)]
+mod tests_r2_lexing;
