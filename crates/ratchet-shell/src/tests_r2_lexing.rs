@@ -505,3 +505,74 @@ fn a_loop_variable_is_bound_in_the_shell_it_is_set_in() {
     // A nested script starts with the bindings where it starts.
     assert_eq!(bound_targets("for f in .env; do :; done; { sh -c 'rm x' && rm \"$f\"; }", "rm"), ["$f", ".env", "x"]);
 }
+
+#[test]
+fn readings_ratchet_derives_do_not_push_a_typed_command_off_the_list() {
+    let lines = [
+        format!("{}npm i", "watch :;".repeat(1400)),
+        format!("{}npm i", "env -a a :;".repeat(1400)),
+        format!("{}npm i", "echo :|sh;".repeat(1400)),
+        format!("{}npm i", "sudo :;".repeat(2100)),
+        format!("cat <<E\n{}\nE\nnpm i", "$(:)".repeat(4100)),
+        format!("for f in {}; do :; done; npm i", "$(:) ".repeat(4100)),
+        format!("echo {}; npm i", "$(:)".repeat(4100)),
+        format!("sh -c '{}'; npm i", ":;".repeat(4100)),
+    ];
+    for line in &lines {
+        let lexed = lex_in_time(line);
+        assert_eq!(lexed.commands.last().map(|c| c.program.as_str()), Some("npm"), "{}", &line[..40]);
+        assert!(lexed.commands.len() <= 3 * MAX_COMMANDS);
+    }
+    // Readings do not push a command of a script the line spells out off
+    // the list either.
+    let line = format!("cat <<E\n{}\nE\nsh -c 'npm i'", "$(:)".repeat(4100));
+    assert!(lex_in_time(&line).commands.iter().any(|c| c.program == "npm"));
+    let line = format!("echo :|sh;{}eval 'npm i'", "echo :|sh;".repeat(4100 / 3 + 10));
+    assert!(lex_in_time(&line).commands.iter().any(|c| c.program == "npm"));
+    // Where a source is cut the line is opaque, as before.
+    let lexed = lex(&format!("cat <<E\n{}\nE\nnpm i", "$(:)".repeat(4100)));
+    assert!(lexed.opaque.contains(&Opaque::TooMany));
+    assert!(lexed.commands.iter().all(|c| c.status_masked));
+    // More commands typed on the line than are listed: cut, as before.
+    let lexed = lex(&format!("{}npm i", ":;".repeat(MAX_COMMANDS + 4)));
+    assert_eq!(lexed.commands.len(), MAX_COMMANDS);
+    assert!(lexed.opaque.contains(&Opaque::TooMany));
+    assert!(!lexed.commands.iter().any(|c| c.program == "npm"));
+}
+
+#[test]
+fn many_substitutions_of_one_command_are_read_in_linear_time() {
+    // The scripts of one command's substitutions are made together, and
+    // each masked its commands from the start of the first: quadratic.
+    let started = std::time::Instant::now();
+    for line in [
+        format!("cat <<E\n{}\nE\nnpm i", "$(:)".repeat(4000)),
+        format!("echo {}; npm i", "$(:)".repeat(4000)),
+        format!("echo {}; npm i", "`:`".repeat(4000)),
+        format!("cat <<E\n{}\nE\nnpm i", "$(: | :)".repeat(2000)),
+    ] {
+        let lexed = lex_in_time(&line);
+        assert_eq!(lexed.commands.last().map(|c| c.program.as_str()), Some("npm"));
+        assert!(!lexed.commands.last().is_some_and(|c| c.status_masked));
+    }
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    // Each script's commands are masked and flagged on their own.
+    let cmds = parse("echo $(a | b) $(c &) $(d || e); f");
+    let p: Vec<(&str, bool, bool, Option<Operator>)> =
+        cmds.iter().map(|c| (c.program.as_str(), c.piped, c.status_masked, c.operator_after)).collect();
+    assert_eq!(
+        p,
+        [
+            ("echo", false, true, Some(Operator::Seq)),
+            ("a", true, true, Some(Operator::Pipe)),
+            ("b", true, true, None),
+            ("c", false, true, Some(Operator::Background)),
+            ("d", false, true, Some(Operator::Or)),
+            ("e", false, true, None),
+            ("f", false, false, None),
+        ]
+    );
+    let cmds = parse("x $(a &) $(b) && y");
+    assert_eq!(cmds.iter().map(|c| c.status_masked).collect::<Vec<_>>(), [false, true, true, false]);
+}

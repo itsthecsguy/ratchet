@@ -24,7 +24,10 @@ pub use ratchet_core::types::{Operator, SimpleCommand};
 pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
 /// `sh -c` / substitution nesting deeper than this is not followed.
 pub const MAX_DEPTH: u8 = 8;
-/// At most this many simple commands are returned.
+/// At most this many simple commands of the line are returned, and at most
+/// this many of each other source (`Source`): the commands a launcher or a
+/// nested script runs, and those of a second reading Ratchet makes. So a
+/// reading never pushes a command typed on the line off the list.
 pub const MAX_COMMANDS: usize = 4096;
 /// At most this many commands are listed for one written simple command
 /// (launcher chains such as `env env env ...`).
@@ -55,7 +58,8 @@ pub enum Opaque {
     /// Nesting beyond `MAX_DEPTH`, a launcher chain beyond `MAX_UNWRAP`, or
     /// the nested-script budget was exhausted; the rest was not followed.
     TooDeep,
-    /// More than `MAX_COMMANDS` simple commands; the list is cut.
+    /// More than `MAX_COMMANDS` simple commands of one source; the list
+    /// of that source is cut.
     TooMany,
     /// A quote, substitution, group or here-document was not closed.
     Unterminated,
@@ -141,15 +145,20 @@ pub fn lex(command_line: &str) -> Lexed {
     let mut frames = vec![Frame::new(command_line, 0, false, false, false, Vec::new(), None, 0, &mut opaque)];
     let mut nested: Vec<Nested> = Vec::new();
     while let Some(frame) = frames.last_mut() {
-        if out.len() >= MAX_COMMANDS {
+        if carry.listed.full(frame.source) {
             opaque.insert(Opaque::TooMany);
-            // Flags of the commands already listed may be incomplete: be
-            // conservative for evidence.
-            for c in &mut out {
-                c.status_masked = true;
+            if frames.len() == 1 {
+                break;
             }
-            break;
+            // A nested script of a source that is full is not read on;
+            // the script around it is.
+            frames.pop();
+            continue;
         }
+        if !frame.begun {
+            frame.rebase(out.len());
+        }
+        let source = frame.source;
         nested.clear();
         if frame.step(&mut out, &mut opaque, &mut nested, &mut carry) {
             let left_at = frames.pop().and_then(|done| done.left_at);
@@ -162,6 +171,11 @@ pub fn lex(command_line: &str) -> Lexed {
             }
         }
         for n in nested.drain(..).rev() {
+            let source = if n.reading || source == Source::Reading { Source::Reading } else { Source::Nested };
+            if carry.listed.full(source) {
+                opaque.insert(Opaque::TooMany);
+                continue;
+            }
             if n.depth > MAX_DEPTH || n.script.len() > budget {
                 opaque.insert(Opaque::TooDeep);
                 continue;
@@ -182,11 +196,18 @@ pub fn lex(command_line: &str) -> Lexed {
             ));
             if let Some(frame) = frames.last_mut() {
                 frame.same_shell = same_shell;
+                frame.source = source;
                 frame.top().loop_vars = loop_vars;
             }
         }
     }
-    out.truncate(MAX_COMMANDS);
+    if opaque.contains(&Opaque::TooMany) {
+        // Flags of the commands already listed may be incomplete: be
+        // conservative for evidence.
+        for c in &mut out {
+            c.status_masked = true;
+        }
+    }
     for cmd in &mut out {
         dedup_paths(&mut cmd.write_targets);
         dedup_paths(&mut cmd.write_trees);
@@ -1387,11 +1408,13 @@ struct Carry {
     left: usize,
     /// What is left for the paths the line's variables name.
     substitutions: Substitutions,
+    /// The commands listed so far, by source.
+    listed: Listed,
 }
 
 impl Carry {
     fn new() -> Self {
-        Carry { left: CARRY_BUDGET, substitutions: Substitutions::new() }
+        Carry { left: CARRY_BUDGET, substitutions: Substitutions::new(), listed: Listed::default() }
     }
 
     /// A copy of `env` to put on a command or hand to a nested script.
@@ -1879,6 +1902,45 @@ struct Nested {
     same_shell: bool,
     /// The loop variables in scope where the script starts.
     loop_vars: LoopVars,
+    /// A second reading of text the line holds (`Source::Reading`).
+    reading: bool,
+}
+
+/// Where a listed command comes from, for `MAX_COMMANDS`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// A simple command of the line itself (the first command of it).
+    Line,
+    /// A command a launcher runs (`env npm i`), or one of a script the
+    /// line spells out (`sh -c '...'`, `$( ... )`, `eval`).
+    Nested,
+    /// A command of a second reading of text the line holds: a fixed text
+    /// piped into a shell, the substitutions of a here-document body or of
+    /// a loop's list, the script `watch` or `script` may run instead.
+    Reading,
+}
+
+/// How many commands of each `Source` are listed.
+#[derive(Default)]
+struct Listed {
+    counts: [usize; 3],
+}
+
+impl Listed {
+    fn full(&self, source: Source) -> bool {
+        self.counts[source as usize] >= MAX_COMMANDS
+    }
+
+    /// Counts one more command of `source`, or returns false (and the
+    /// line is opaque) when that source is full.
+    fn add(&mut self, source: Source, opaque: &mut BTreeSet<Opaque>) -> bool {
+        if self.full(source) {
+            opaque.insert(Opaque::TooMany);
+            return false;
+        }
+        self.counts[source as usize] += 1;
+        true
+    }
 }
 
 /// One place the shell may be: a directory relative to where the line
@@ -2293,6 +2355,8 @@ struct Cur {
     env: Vec<(String, String)>,
     words: Vec<Word>,
     subs: Vec<String>,
+    /// The substitutions of its here-document bodies.
+    reading_subs: Vec<String>,
     /// Output redirection target paths attached to this simple command.
     write_targets: Vec<String>,
     /// Input redirection source paths (`< file`) attached to it.
@@ -2346,6 +2410,12 @@ struct Frame {
     same_shell: bool,
     /// Where the script left its shell, once it is finished.
     left_at: Option<Vec<Place>>,
+    /// Where its commands come from (`Source::Line` for the line itself;
+    /// a launcher's command in it is `Source::Nested`).
+    source: Source,
+    /// It has been stepped: `start` and its root scope are where its
+    /// commands begin.
+    begun: bool,
 }
 
 impl Frame {
@@ -2385,6 +2455,25 @@ impl Frame {
             extend_last: false,
             same_shell: false,
             left_at: None,
+            source: Source::Line,
+            begun: false,
+        }
+    }
+
+    /// Puts where the frame's commands begin at `at`, when it is first
+    /// stepped. Scripts started by one command are made together, and
+    /// each begins after the commands of those walked before it: a masked
+    /// script masks its own commands, not theirs, so a command with many
+    /// substitutions costs O(commands), not O(commands²).
+    fn rebase(&mut self, at: usize) {
+        self.begun = true;
+        self.start = at;
+        if let [root] = self.ctxs.as_mut_slice() {
+            root.list_start = at;
+            root.pipe_start = at;
+            root.member_start = at;
+            root.masked_upto = at;
+            root.last = (at, at);
         }
     }
 
@@ -2570,7 +2659,7 @@ impl Frame {
             self.extend_last = false;
         }
         loop {
-            if out.len() >= MAX_COMMANDS {
+            if carry.listed.full(self.source) {
                 return false;
             }
             if self.pos >= self.toks.len() {
@@ -2679,7 +2768,7 @@ impl Frame {
                     self.cur.redirects += 1;
                     self.begin(out);
                     if let Some(doc) = self.heredocs.get_mut(idx) {
-                        self.cur.subs.append(&mut doc.subs);
+                        self.cur.reading_subs.append(&mut doc.subs);
                         self.cur.stdin_script = Some(std::mem::take(&mut doc.body));
                     }
                 }
@@ -2733,6 +2822,7 @@ impl Frame {
                 dirs: dirs.clone(),
                 same_shell: false,
                 loop_vars: loop_vars.clone(),
+                reading: true,
             });
         }
     }
@@ -2890,10 +2980,12 @@ impl Frame {
         // carry the assignments before it, so it takes no copy of them.
         let runs = !cur.words.is_empty()
             || !cur.subs.is_empty()
+            || !cur.reading_subs.is_empty()
             || !cur.write_targets.is_empty()
             || !cur.input_files.is_empty();
         let base_env = if runs { carry.copy(&ctx.shell_env, opaque) } else { Vec::new() };
-        for script in cur.subs.drain(..) {
+        let subs = cur.subs.drain(..).map(|s| (s, false));
+        for (script, reading) in subs.chain(cur.reading_subs.drain(..).map(|s| (s, true))) {
             nested.push(Nested {
                 script,
                 depth: inner_depth,
@@ -2904,6 +2996,7 @@ impl Frame {
                 dirs: nested_dirs.clone(),
                 same_shell: false,
                 loop_vars: loop_vars.clone(),
+                reading,
             });
         }
         let words = &cur.words;
@@ -2924,7 +3017,10 @@ impl Frame {
                 unbind_loop_var(&mut self.ctxs, k);
             }
         }
-        if words.is_empty() && (!cur.write_targets.is_empty() || !cur.input_files.is_empty()) {
+        if words.is_empty()
+            && (!cur.write_targets.is_empty() || !cur.input_files.is_empty())
+            && carry.listed.add(self.source, opaque)
+        {
             out.push(SimpleCommand {
                 program: String::new(),
                 program_raw: String::new(),
@@ -2959,6 +3055,11 @@ impl Frame {
                 break;
             }
             emitted += 1;
+            // What a launcher runs is a source of its own.
+            let source = if emitted == 1 || self.source == Source::Reading { self.source } else { Source::Nested };
+            if !carry.listed.add(source, opaque) {
+                break;
+            }
             let w0 = &words[a];
             let base = basename(&w0.text);
             let program = normalize_program(&w0.text).into_owned();
@@ -3073,6 +3174,7 @@ impl Frame {
                         dirs: script_dirs.clone(),
                         same_shell: program == "eval",
                         loop_vars: loop_vars.clone(),
+                        reading: false,
                     });
                     self.extend_last = true;
                 }
@@ -3093,6 +3195,7 @@ impl Frame {
                         dirs: script_dirs.clone(),
                         same_shell: false,
                         loop_vars: loop_vars.clone(),
+                        reading: true,
                     });
                     self.extend_last = true;
                 }
@@ -3111,6 +3214,7 @@ impl Frame {
                             dirs: script_dirs.clone(),
                             same_shell: false,
                             loop_vars: loop_vars.clone(),
+                            reading: false,
                         });
                         self.extend_last = true;
                     }
@@ -3129,6 +3233,7 @@ impl Frame {
                                 dirs: script_dirs.clone(),
                                 same_shell: false,
                                 loop_vars: loop_vars.clone(),
+                                reading: true,
                             });
                             self.extend_last = true;
                         }

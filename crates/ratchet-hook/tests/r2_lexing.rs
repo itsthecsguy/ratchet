@@ -144,6 +144,9 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
         ("double parentheses", format!("npm i\n{})", "(( ".repeat(12_000))),
         ("trims", format!("F={}; npm i; :{}", "a".repeat(128), " >\"${F%*aaaaaaaaaaaaaab}\"".repeat(2400))),
         ("deep braces", format!("npm i; {}{}", "{ ".repeat(15_000), "for f in a; do :; done; ".repeat(1300))),
+        ("launcher readings", format!("{}npm i", "watch :;".repeat(1400))),
+        ("piped readings", format!("{}npm i", "echo :|sh;".repeat(1400))),
+        ("here-document readings", format!("cat <<E\n{}\nE\nnpm i", "$(:)".repeat(4100))),
     ];
     for (what, line) in &lines {
         let reason = deny_reason(&bash(&dir, line), what);
@@ -154,4 +157,5 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
     let line = format!("for f in {list}migrations/001.sql; do rm \"$f\"; done");
     let reason = deny_reason(&bash(&dir, &line), "a long loop list");
     assert!(reason.contains("no-migration-edits"), "{reason}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
