@@ -1349,6 +1349,43 @@ fn a_line_with_more_linked_paths_than_a_call_resolves_is_denied() {
     assert_eq!(fail_bytes(&state), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_path_through_more_links_than_a_call_resolves_is_denied() {
+    use std::os::unix::fs::symlink;
+    let dir = repo("link-budget-path", &ENFORCE);
+    let state = scratch("link-budget-path-state");
+    // A directory 150 levels deep, and a chain of 30 links, each of which
+    // goes down it and back up five times before it names the next one:
+    // the kernel follows the chain to `.env`, one hook call stops before.
+    const DEPTH: usize = 150;
+    const LINKS: usize = 30;
+    std::fs::create_dir_all(dir.join(vec!["a"; DEPTH].join("/"))).unwrap();
+    let rounds = format!("{}{}", "a/".repeat(DEPTH), "../".repeat(DEPTH)).repeat(5);
+    for i in 0..LINKS {
+        let next = if i + 1 == LINKS { String::from(".env") } else { format!("l{}", i + 1) };
+        symlink(format!("{rounds}{next}"), dir.join(format!("l{i}"))).unwrap();
+    }
+    write(&dir, ".env", "A=1\n");
+    assert_eq!(std::fs::canonicalize(dir.join("l0")).unwrap(), std::fs::canonicalize(dir.join(".env")).unwrap());
+    let payload = with(
+        common(&dir, "budget-path", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join("l0").to_str().unwrap(), "content": "A=2\n" } }),
+    );
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("more symbolic links than one hook call resolves"), "{reason}");
+    // The last links of the chain are within reach.
+    let payload = with(
+        common(&dir, "budget-path", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join(format!("l{}", LINKS - 2)).to_str().unwrap(), "content": "A=2\n" } }),
+    );
+    let (d, reason) = decision(&run_entry(&["PreToolUse"], &payload, &[], &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("no-env-writes"), "{reason}");
+    assert_eq!(fail_bytes(&state), 0);
+}
+
 #[test]
 fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
     // A cold plan build that outlasts the deadline: the main thread's deny

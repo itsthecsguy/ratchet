@@ -49,14 +49,13 @@ pub(crate) fn normalize_cli_path(root: &Path, cwd: &Path, raw: &str) -> String {
 /// The repo-relative paths a `--write` / `--read` argument names, as the
 /// hook would see a tool call made from `cwd`: as typed, then as resolved
 /// through symlinks. Never empty: a path outside the repository is kept as
-/// written.
-fn cli_path_targets(root: &Path, cwd: &Path, raw: &str) -> Vec<String> {
-    let targets = paths::repo_relative_targets(root, cwd, raw);
-    if targets.is_empty() {
-        vec![normalize_cli_path(root, cwd, raw)]
-    } else {
-        targets
-    }
+/// written. True with them when the path leads through more links than
+/// one hook call resolves, as the hook would find.
+fn cli_path_targets(root: &Path, cwd: &Path, raw: &str) -> (Vec<String>, bool) {
+    let resolver = paths::Resolver::new(root);
+    let targets = resolver.targets(cwd, raw);
+    let targets = if targets.is_empty() { vec![normalize_cli_path(root, cwd, raw)] } else { targets };
+    (targets, resolver.gave_up())
 }
 
 /// Everything the `PreToolUse` hook would find in one shell line: command
@@ -190,9 +189,12 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
     let (mode, input_str, findings, freshness_matches, path_aliases) = if let Some(raw_path) = opts.write {
-        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let (targets, gave_up) = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
         let mut findings: Vec<Finding> = Vec::new();
+        if gave_up {
+            findings.extend(action::unresolved_path_finding(&loaded.plan, raw_path));
+        }
         for target in &targets {
             let mut found = compiled.evaluate_write("Write", target);
             if let Some(text) = opts.content {
@@ -207,9 +209,12 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
         ratchet_core::types::sort_findings(&mut findings);
         ("write", rel, findings, Vec::new(), targets)
     } else if let Some(raw_path) = opts.read {
-        let targets = cli_path_targets(&root, &cwd, raw_path);
+        let (targets, gave_up) = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
         let mut findings: Vec<Finding> = Vec::new();
+        if gave_up {
+            findings.extend(action::unresolved_path_finding(&loaded.plan, raw_path));
+        }
         for target in &targets {
             for f in action::evaluate_read(&loaded.plan, "Read", target) {
                 if !findings.iter().any(|have| have.rule_id == f.rule_id) {

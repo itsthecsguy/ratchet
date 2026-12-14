@@ -628,6 +628,33 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }
 
+#[test]
+fn a_path_through_more_links_than_a_hook_call_resolves_is_denied_by_the_hook_and_try() {
+    let repo = Repo::new("link-budget", READ_AND_WRITE);
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo.write(".env", "SECRET=1\n");
+    // A directory 150 levels deep, and a chain of 30 links, each of which
+    // goes down it and back up five times before it names the next one:
+    // the kernel follows the chain to `.env`, one hook call stops before.
+    const DEPTH: usize = 150;
+    const LINKS: usize = 30;
+    std::fs::create_dir_all(repo.dir.join(vec!["a"; DEPTH].join("/"))).unwrap();
+    let rounds = format!("{}{}", "a/".repeat(DEPTH), "../".repeat(DEPTH)).repeat(5);
+    for i in 0..LINKS {
+        let next = if i + 1 == LINKS { String::from(".env") } else { format!("l{}", i + 1) };
+        symlink(format!("{rounds}{next}"), repo.dir.join(format!("l{i}"))).unwrap();
+    }
+    for (tool, flag) in [("Write", "--write"), ("Read", "--read")] {
+        let input = json!({ "file_path": repo.dir.join("l0").to_str().unwrap(), "content": "x" });
+        let hook = repo.call_as_claude(tool, input);
+        assert!(hook.is_deny() && hook.text().contains("more symbolic links than one hook call resolves"), "{tool}: {hook:?}");
+        let out = repo.command(&["try", flag, "l0"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "try {flag} l0: {stdout}");
+        assert!(stdout.contains("more symbolic links than one hook call resolves"), "try {flag} l0: {stdout}");
+    }
+}
+
 // ---- 0.1.2: shell write targets, read rules, unreadable lines ---------------
 
 const READ_AND_WRITE: &str = "# Rules\n\n## no-env-edits\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n";

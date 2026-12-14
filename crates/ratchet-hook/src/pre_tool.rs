@@ -380,6 +380,10 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             } else {
                 None
             };
+            // Past the resolver's budget the path was judged as typed.
+            if resolver.gave_up() {
+                findings.extend(action::unresolved_path_finding(ctx.plan, &file_path));
+            }
             for rel in &write_targets {
                 let rel = rel.as_str();
                 let mut target_findings = action::evaluate_write(ctx.plan, &tool, rel);
@@ -411,6 +415,9 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             let read_targets = resolver.targets(cwd, &file_path);
             if read_targets.len() > 1 {
                 path_aliases = read_targets.clone();
+            }
+            if resolver.gave_up() {
+                findings.extend(action::unresolved_path_finding(ctx.plan, &file_path));
             }
             for rel in &read_targets {
                 let mut target_findings = action::evaluate_read(ctx.plan, &tool, rel);

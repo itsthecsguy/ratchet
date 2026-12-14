@@ -363,6 +363,13 @@ pub struct Resolver {
     gave_up: std::cell::Cell<bool>,
 }
 
+/// The cost of one look at `path`: the kernel walks every component of it,
+/// so a path deeper than `MAX_MEMO_DEPTH` costs one more unit for each
+/// `MAX_MEMO_DEPTH` components.
+fn lookup_cost(path: &Path) -> u32 {
+    u32::try_from(1 + path.components().count() / MAX_MEMO_DEPTH).unwrap_or(u32::MAX)
+}
+
 /// The memo key of a path: its components, so `a//b` and `a/./b` are `a/b`
 /// (`..` is kept: it is the walk's to resolve).
 fn key(path: &Path) -> PathBuf {
@@ -431,11 +438,11 @@ impl Resolver {
     }
 
     fn lstat(&self, path: &Path) -> Option<std::io::Result<std::fs::Metadata>> {
-        self.spend(1).then(|| self.charge(std::fs::symlink_metadata(path)))
+        self.spend(lookup_cost(path)).then(|| self.charge(std::fs::symlink_metadata(path)))
     }
 
     fn read_link(&self, path: &Path) -> Option<std::io::Result<PathBuf>> {
-        self.spend(1).then(|| self.charge(std::fs::read_link(path)))
+        self.spend(lookup_cost(path)).then(|| self.charge(std::fs::read_link(path)))
     }
 
     fn remember(&self, path: &Path, result: Option<PathBuf>) {
@@ -917,6 +924,21 @@ mod tests {
         // One lstat a path, and the walk down to the repository once.
         assert!(resolver.spent() < 10_100, "spent {} for 10,000 paths", resolver.spent());
         assert!(!resolver.gave_up());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_look_deep_in_the_tree_costs_more_than_one_near_the_root() {
+        let dir = crate::testutil::temp_dir("paths-deep");
+        let deep = vec!["a"; 200].join("/");
+        std::fs::create_dir_all(dir.join(&deep)).unwrap();
+        let resolver = Resolver::new(&dir);
+        assert_eq!(resolver.targets(&dir, &format!("{deep}/f")), [format!("{deep}/f")]);
+        // The kernel walks every component of every path it is given: the
+        // 200 looks below the root cost what 200 components each cost.
+        let base = dir.components().count();
+        let expected: usize = (1..=200).map(|depth| 1 + (base + depth) / MAX_MEMO_DEPTH).sum();
+        assert!(resolver.spent() as usize >= expected, "spent {} for {expected}", resolver.spent());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
