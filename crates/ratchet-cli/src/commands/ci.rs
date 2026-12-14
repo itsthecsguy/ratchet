@@ -211,14 +211,15 @@ pub(crate) fn lint_cmd(
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
-    let mid_report = if !dry_run && safe_result.fixes_applied > 0 {
+    let (mid_input, mid_report) = if !dry_run && safe_result.fixes_applied > 0 {
         let refreshed = crate::lint::collect(&base)?;
-        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
+        let report = crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict);
+        (refreshed, report)
     } else {
-        report
+        (input, report)
     };
     let rule_result = if rules {
-        crate::lint::apply_rule_fixes(&mid_report, dry_run)?
+        crate::lint::apply_rule_fixes(&mid_input, &mid_report, dry_run)?
     } else {
         crate::lint::LintFixResult::default()
     };
@@ -243,6 +244,7 @@ pub(crate) fn lint_cmd(
                 "rules_inserted": rule_result.fixes_applied,
                 "details": rule_result.details,
                 "blocks": rule_result.blocks,
+                "skipped": rule_result.skipped,
             });
         }
         crate::style::out_json(&doc)?;
@@ -285,6 +287,22 @@ pub(crate) fn lint_cmd(
                 for detail in &rule_result.details {
                     outln!("  {detail}");
                 }
+            }
+            printed_any = true;
+        }
+        if !rule_result.skipped.is_empty() {
+            if printed_any {
+                outln!();
+            }
+            // A block that would fail lint is not written; the claim
+            // stays a warning, and this says why.
+            outln!(
+                "{} {}:",
+                if dry_run { "Would skip" } else { "Skipped" },
+                plural(rule_result.skipped.len(), "rule block", "rule blocks"),
+            );
+            for s in &rule_result.skipped {
+                outln!("  {}:{}: rule `{}`: {}", s.file, s.line, s.id, s.reason);
             }
             printed_any = true;
         }

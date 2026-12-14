@@ -28,6 +28,8 @@ pub struct LintFixResult {
     pub details: Vec<String>,
     /// The rule blocks of `--fix --rules`, in the order of `details`.
     pub blocks: Vec<RuleInsertion>,
+    /// The rule blocks `--fix --rules` did not write, by file and line.
+    pub skipped: Vec<SkippedRule>,
 }
 
 /// One rule block `ratchet lint --fix --rules` wrote, or would write.
@@ -324,21 +326,90 @@ pub fn apply_safe_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
     Ok(result)
 }
 
+/// One rule block `--fix --rules` did not write, and why.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkippedRule {
+    pub file: String,
+    /// The line of the claim.
+    pub line: u32,
+    pub id: String,
+    /// `error[E005]: ...`: what lint would have said with the block written.
+    pub reason: String,
+}
+
+/// A block `--fix --rules` means to write into a file.
+#[derive(Debug, Clone)]
+struct Candidate {
+    line: u32,
+    id: String,
+    /// The block as rendered, fences included.
+    block: String,
+}
+
+/// The blocks for one file, and its text with them.
+struct FilePlan {
+    abs_path: PathBuf,
+    display: String,
+    original: String,
+    accepted: Vec<Candidate>,
+}
+
+impl FilePlan {
+    fn text_with(&self, blocks: &[Candidate]) -> Option<String> {
+        let insertions: Vec<(u32, String)> = blocks.iter().map(|c| (c.line, c.block.clone())).collect();
+        skill::insert_rule_blocks(&self.original, &insertions).ok()
+    }
+}
+
+fn skipped(display: &str, c: &Candidate, reason: String) -> SkippedRule {
+    SkippedRule { file: display.to_owned(), line: c.line, id: c.id.clone(), reason }
+}
+
+fn errors_of(report: &LintReport) -> Vec<Diagnostic> {
+    report.diagnostics.iter().filter(|d| d.severity() == Severity::Error).cloned().collect()
+}
+
+/// What lint says about a block, for the line that names it: the first
+/// error it brings, without the position of a text that was not written.
+fn reason(new: &[Diagnostic], before: &[Diagnostic]) -> String {
+    let had: BTreeSet<(Code, &str)> = before.iter().map(|d| (d.code, d.message.as_str())).collect();
+    let d = new.iter().find(|d| !had.contains(&(d.code, d.message.as_str()))).or(new.first());
+    match d {
+        Some(d) => format!("error[{}]: {}", d.code.as_str(), d.message),
+        None => String::from("it would not pass `ratchet lint`"),
+    }
+}
+
+/// `wanted`, or `wanted-2`, `wanted-3`, ...: the first that `taken` lacks.
+fn unique_id(wanted: &str, taken: &BTreeSet<String>) -> String {
+    let mut id = wanted.to_owned();
+    let mut n = 2;
+    while taken.contains(&id) {
+        id = format!("{wanted}-{n}");
+        n += 1;
+    }
+    id
+}
+
 /// Turns enforceable `W102` prose claims in `report` into inline ```` ```rule ````
-/// blocks (`level: shadow`) inserted safely at the end of each claim's section.
+/// blocks inserted at the end of each claim's section. `input` is what
+/// `report` was linted from.
 ///
-/// For each file with enforceable `W102` diagnostics:
 /// - Matches each claim via `catalogue::match_enforceable_sentence` using the
 ///   repository's detected toolchain.
-/// - Deduplicates rule IDs within the file (and against existing file / sidecar rules).
-/// - Renders blocks with `ratchet_syntax::skill::render_rule_block` and inserts
-///   them with `ratchet_syntax::skill::insert_rule_blocks`.
-/// - Re-lints the resulting markdown in memory BEFORE writing; if any
-///   `E001`–`E005` diagnostic appears, skips that file so user markdown is never
-///   corrupted.
+/// - A rule whose id the same file already has is not written again. An id
+///   that another file of the repository or its checks.yaml has, or that a
+///   block of this run took, gets a `-2` (`-3`, ...) suffix: ids are unique
+///   across a repository, named files or not.
+/// - A file that already has lint errors gets no block.
+/// - Re-lints each file in memory BEFORE writing, with all its blocks and,
+///   if that brings an error, one block at a time: a block that brings an
+///   `E001`–`E005` error is skipped and named in `skipped`, the others are
+///   written. Then the whole input is re-linted with every file changed, so
+///   that a block that conflicts with a rule of another file is skipped too.
 /// - Writes modified files atomically via `ratchet_io::state::write_atomic`
 ///   unless `dry_run` is `true`.
-pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
+pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
     let mut by_file: BTreeMap<PathBuf, (String, Vec<&Diagnostic>)> = BTreeMap::new();
     for d in &report.diagnostics {
         if !report.is_enforceable_w102(d) {
@@ -356,7 +427,11 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut toolchains: BTreeMap<PathBuf, Toolchain> = BTreeMap::new();
     let mut sidecars: BTreeMap<PathBuf, Vec<Rule>> = BTreeMap::new();
+    // Rule ids per repository (a file outside one is its own): every block
+    // of its guidance files, its checks.yaml, and the blocks of this run.
+    let mut taken: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     let mut result = LintFixResult::default();
+    let mut plans: Vec<FilePlan> = Vec::new();
 
     for (abs_path, (display, mut diags)) in by_file {
         let original = std::fs::read_to_string(&abs_path)
@@ -396,12 +471,21 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
 
         let parsed = skill::parse_skill_file(&display, &original);
         let existing_compiled = skill::compile_file(&parsed);
-        let mut used_ids: BTreeSet<String> = existing_compiled
-            .rules
-            .iter()
-            .map(|r| r.rule.id.clone())
-            .chain(sidecar.iter().map(|r| r.id.clone()))
-            .collect();
+        let mut file_ids: BTreeSet<String> = existing_compiled.rules.iter().map(|r| r.rule.id.clone()).collect();
+        let repo_ids = taken.entry(root.clone().unwrap_or_else(|| abs_path.clone())).or_insert_with(|| {
+            let mut ids = file_ids.clone();
+            if let Some(r) = &root {
+                if let Ok(set) = ratchet_io::skills::load_working_tree(r) {
+                    ids.extend(set.rules.into_iter().map(|r| r.rule.id));
+                }
+                for f in input.files.iter().filter(|f| f.root.as_deref() == Some(r.as_path())) {
+                    ids.extend(f.compiled.rules.iter().map(|r| r.rule.id.clone()));
+                }
+                ids.extend(sidecar.iter().map(|r| r.id.clone()));
+            }
+            ids
+        });
+        repo_ids.extend(file_ids.iter().cloned());
         let covered_sections: BTreeSet<usize> = parsed
             .blocks
             .iter()
@@ -419,9 +503,7 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             .collect();
 
         diags.sort_unstable_by_key(|d| (d.line, d.col));
-        let mut insertions: Vec<(u32, String)> = Vec::new();
-        let mut file_details: Vec<String> = Vec::new();
-        let mut file_blocks: Vec<RuleInsertion> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
 
         for d in diags {
             let Some(prose_line) = prose_by_line.get(&d.line).copied() else { continue };
@@ -453,55 +535,133 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             } else {
                 Level::Shadow
             };
-            if !used_ids.insert(rule.id.clone()) {
+            // The same rule twice in one file is written once.
+            if file_ids.contains(&rule.id) {
                 continue;
             }
+            if repo_ids.contains(&rule.id) {
+                rule.id = unique_id(&rule.id, repo_ids);
+            }
+            repo_ids.insert(rule.id.clone());
+            file_ids.insert(rule.id.clone());
             let heading_slug = parsed
                 .heading_of(prose_line.section)
                 .map(|h| h.slug.as_str())
                 .filter(|s| !s.is_empty());
             let block = skill::render_rule_block(&rule, heading_slug);
-            file_details.push(format!("{}:{}: inserted rule `{}`", display, d.line, rule.id));
-            file_blocks.push(RuleInsertion { file: display.clone(), line: d.line, id: rule.id.clone(), block: block.trim_end().to_owned() });
-            insertions.push((d.line, block));
+            candidates.push(Candidate { line: d.line, id: rule.id.clone(), block });
         }
 
-        if insertions.is_empty() {
+        if candidates.is_empty() {
             continue;
         }
 
-        let Ok(updated) = skill::insert_rule_blocks(&original, &insertions) else {
-            continue;
+        // Re-lint the resulting markdown in memory BEFORE writing; a block
+        // that brings an E001–E005 error is not written.
+        let relint = |text: &str| -> Vec<Diagnostic> {
+            let check_lf = LintFile::new(&display, text, root.clone(), rel.clone());
+            let mut check_input = LintInput { files: vec![check_lf], ..LintInput::default() };
+            if let Some(r) = &root {
+                if !sidecar.is_empty() {
+                    check_input.sidecars.insert(r.clone(), sidecar.clone());
+                }
+            }
+            errors_of(&lint(&check_input, &DiskFacts, false))
         };
-        if updated == original {
+        let mut plan = FilePlan { abs_path, display: display.clone(), original, accepted: Vec::new() };
+        let before = relint(&plan.original);
+        if !before.is_empty() {
+            for c in &candidates {
+                repo_ids.remove(&c.id);
+                result.skipped.push(skipped(&display, c, String::from("the file already has lint errors: fix them first")));
+            }
             continue;
         }
-
-        // Re-lint the resulting markdown in memory BEFORE writing; if any
-        // E001–E005 diagnostic appears, skip this file so we never corrupt it.
-        let check_lf = LintFile::new(&display, &updated, root.clone(), rel.clone());
-        let mut check_input = LintInput { files: vec![check_lf], ..LintInput::default() };
-        if let Some(r) = &root {
-            if !sidecar.is_empty() {
-                check_input.sidecars.insert(r.clone(), sidecar.clone());
+        if plan.text_with(&candidates).is_some_and(|text| relint(&text).is_empty()) {
+            plan.accepted = candidates;
+        } else {
+            for c in candidates {
+                let mut trial = plan.accepted.clone();
+                trial.push(c.clone());
+                let why = match plan.text_with(&trial) {
+                    None => String::from("there is no place in the file to write it"),
+                    Some(text) => {
+                        let errors = relint(&text);
+                        if errors.is_empty() {
+                            plan.accepted.push(c);
+                            continue;
+                        }
+                        reason(&errors, &before)
+                    }
+                };
+                repo_ids.remove(&c.id);
+                result.skipped.push(skipped(&display, &c, why));
             }
         }
-        let recheck = lint(&check_input, &DiskFacts, false);
-        let has_errors = recheck.diagnostics.iter().any(|d| d.severity() == Severity::Error);
-        if has_errors {
+        if !plan.accepted.is_empty() {
+            plans.push(plan);
+        }
+    }
+
+    // Each file was re-linted alone. With every change in place, the
+    // repository must not have more errors than it had (an id, or an
+    // `ok` example, against a rule of another file). If it does, the
+    // blocks are taken one at a time.
+    let before = errors_of(report);
+    let errors_with = |chosen: &[(usize, Vec<Candidate>)]| -> Vec<Diagnostic> {
+        let mut changed = input.clone();
+        for (i, blocks) in chosen {
+            let plan = &plans[*i];
+            let Some(text) = plan.text_with(blocks) else { continue };
+            if let Some(f) = changed.files.iter_mut().find(|f| f.file.path == plan.display) {
+                *f = LintFile::new(&plan.display, &text, f.root.clone(), f.rel.clone());
+            }
+        }
+        errors_of(&lint(&changed, &DiskFacts, false))
+    };
+    let all: Vec<(usize, Vec<Candidate>)> = plans.iter().enumerate().map(|(i, p)| (i, p.accepted.clone())).collect();
+    let chosen: Vec<(usize, Vec<Candidate>)> = if plans.is_empty() || errors_with(&all).len() <= before.len() {
+        all
+    } else {
+        let mut chosen: Vec<(usize, Vec<Candidate>)> = Vec::new();
+        let mut now = before.clone();
+        for (i, plan) in plans.iter().enumerate() {
+            chosen.push((i, Vec::new()));
+            for c in &plan.accepted {
+                chosen.last_mut().expect("pushed above").1.push(c.clone());
+                let errors = errors_with(&chosen);
+                if errors.len() <= before.len() {
+                    now = errors;
+                } else {
+                    chosen.last_mut().expect("pushed above").1.pop();
+                    result.skipped.push(skipped(&plan.display, c, reason(&errors, &now)));
+                }
+            }
+        }
+        chosen
+    };
+
+    for (i, blocks) in chosen {
+        let plan = &plans[i];
+        if blocks.is_empty() {
             continue;
         }
-
+        let Some(updated) = plan.text_with(&blocks) else { continue };
+        if updated == plan.original {
+            continue;
+        }
         if !dry_run {
-            ratchet_io::state::write_atomic(&abs_path, updated.as_bytes())
-                .with_context(|| format!("failed to write {}", abs_path.display()))?;
+            ratchet_io::state::write_atomic(&plan.abs_path, updated.as_bytes())
+                .with_context(|| format!("failed to write {}", plan.abs_path.display()))?;
         }
         result.files_modified += 1;
-        result.fixes_applied += file_details.len();
-        result.details.extend(file_details);
-        result.blocks.extend(file_blocks);
+        result.fixes_applied += blocks.len();
+        for c in blocks {
+            result.details.push(format!("{}:{}: inserted rule `{}`", plan.display, c.line, c.id));
+            result.blocks.push(RuleInsertion { file: plan.display.clone(), line: c.line, id: c.id, block: c.block.trim_end().to_owned() });
+        }
     }
+    result.skipped.sort_by(|a, b| (&a.file, a.line, &a.id).cmp(&(&b.file, b.line, &b.id)));
 
     Ok(result)
 }
-

@@ -2291,18 +2291,19 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("CLAUDE.md".to_owned()),
         );
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 4, "{report:?}");
 
         // Dry run reports deduplicated insertions without modifying disk.
-        let dry = apply_rule_fixes(&report, true).unwrap();
+        let dry = apply_rule_fixes(&fix_input, &report, true).unwrap();
         assert_eq!(dry.files_modified, 1, "{dry:?}");
         // `no-force-push` is deduplicated across sections -> 3 distinct rules inserted.
         assert_eq!(dry.fixes_applied, 3, "{dry:?}");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         // Real run writes valid inline ```rule blocks atomically.
-        let real = apply_rule_fixes(&report, false).unwrap();
+        let real = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(real, dry);
         let after = std::fs::read_to_string(&claude_path).unwrap();
         assert!(after.contains("```rule\n"), "{after}");
@@ -2334,9 +2335,10 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("AGENTS.md".to_owned()),
         );
-        let s_rep = lint(&input(vec![s_lf]), &DiskFacts, false);
+        let s_input = input(vec![s_lf]);
+        let s_rep = lint(&s_input, &DiskFacts, false);
         assert_eq!(s_rep.summary.enforceable_claims, 2, "{s_rep:?}");
-        let s_fix = apply_rule_fixes(&s_rep, false).unwrap();
+        let s_fix = apply_rule_fixes(&s_input, &s_rep, false).unwrap();
         assert_eq!((s_fix.files_modified, s_fix.fixes_applied), (1, 2), "{s_fix:?}");
         let s_after = std::fs::read_to_string(&single_path).unwrap();
         let s_lf2 = LintFile::new(
@@ -2376,12 +2378,17 @@ Never commit with --no-verify.
 ";
         std::fs::write(&claude_path, original).unwrap();
         let lf = LintFile::new(claude_path.to_str().unwrap(), original, None, None);
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 1);
 
-        let res = apply_rule_fixes(&report, false).unwrap();
+        let res = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(res.files_modified, 0, "{res:?}");
         assert_eq!(res.fixes_applied, 0, "{res:?}");
+        // The block is named, with why it was not written.
+        assert_eq!(res.skipped.len(), 1, "{res:?}");
+        assert_eq!((res.skipped[0].line, res.skipped[0].id.as_str()), (12, "no-verify"), "{res:?}");
+        assert_eq!(res.skipped[0].reason, "the file already has lint errors: fix them first");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);

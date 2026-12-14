@@ -53,7 +53,7 @@ Details: [SKILL-FORMAT.md section 5](SKILL-FORMAT.md#5-scanned-files-and-the-pla
 
 ## `ratchet lint [PATH...]` diagnostics
 
-Flags: `--all`, `--json`, `--format text|json|sarif|github`, `--no-baseline`, `--strict` (warnings fail), `--root <DIR>` (check the paths of a guidance file that is in no git repository against `DIR`, for a workspace folder that holds several repositories), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing). `--fix --rules --dry-run` prints each block it would write. Exit 1 on errors, 2 on a missing path or when `.ratchet/checks.yaml` itself is named (it is read with the guidance files; `ratchet test` runs its fixtures).
+Flags: `--all`, `--json`, `--format text|json|sarif|github`, `--no-baseline`, `--strict` (warnings fail), `--root <DIR>` (check the paths of a guidance file that is in no git repository against `DIR`, for a workspace folder that holds several repositories), `--fix [--dry-run]` (deterministic safe fixes for W103/W105 case mismatches and E001 4-space indented fences), `--fix --rules [--dry-run]` (also inserts enforced ` ```rule ` blocks for enforceable `W102` claims, re-linted in memory before writing; a block that would fail lint is skipped and named). `--fix --rules --dry-run` prints each block it would write. Exit 1 on errors, 2 on a missing path or when `.ratchet/checks.yaml` itself is named (it is read with the guidance files; `ratchet test` runs its fixtures).
 
 | Code | Meaning |
 |---|---|
