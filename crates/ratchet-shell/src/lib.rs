@@ -1807,6 +1807,25 @@ struct Ctx {
     /// The text the latest simple command writes into the pipe after it,
     /// when that text is fixed (`echo 'x' | sh`), with its member number.
     piped_text: Option<(u32, String)>,
+    /// The same for a patch (`printf '%s' '*** Begin Patch ...' |
+    /// apply_patch`), read as `patch_output` reads it.
+    piped_patch: Option<(u32, String)>,
+}
+
+/// The text `echo` or `printf` writes, or the here-document or here-string
+/// `cat` reads, when it holds a line of a patch in Codex's format (one with
+/// `*** ` in it): what `apply_patch` reads after it in a pipe. Read
+/// loosely, each word on a line of its own and `\n` as a line break, so
+/// that every file the patch may name is found. O(the words) for those
+/// three programs before a pipe; nothing for any other command.
+fn patch_output(cur: &Cur) -> Option<String> {
+    let (first, rest) = cur.words.split_first()?;
+    let text = match first.text.as_str() {
+        "echo" | "printf" => rest.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join("\n").replace("\\n", "\n"),
+        "cat" if rest.is_empty() => cur.stdin_script.clone()?,
+        _ => return None,
+    };
+    text.contains("*** ").then_some(text)
 }
 
 /// What a simple command writes to its standard output, for the few forms
@@ -1870,6 +1889,7 @@ impl Ctx {
             dirs: None,
             loop_vars: Vec::new(),
             piped_text: None,
+            piped_patch: None,
         }
     }
 
@@ -1909,6 +1929,7 @@ impl Ctx {
         self.members = 0;
         self.negated = false;
         self.piped_text = None;
+        self.piped_patch = None;
     }
 
     fn operator(&mut self, op: Operator, out: &mut [SimpleCommand]) {
@@ -2594,8 +2615,10 @@ impl Frame {
         // the one this command writes for the next.
         let member = ctx.members;
         let mut fed = ctx.piped_text.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
+        let fed_patch = ctx.piped_patch.take().and_then(|(m, text)| (m + 1 == member).then_some(text));
         if matches!(next_op, Some(Operator::Pipe)) {
             ctx.piped_text = fixed_output(&cur).map(|text| (member, text));
+            ctx.piped_patch = patch_output(&cur).map(|text| (member, text));
         }
         let depth = ctx.depth;
         let inner_depth = depth.saturating_add(1);
@@ -2609,6 +2632,8 @@ impl Frame {
         let nested_dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
         let loop_vars = ctx.loop_vars.clone();
         let first = out.len();
+        // `cmd < file`: what it reads on its standard input is a file.
+        let reads_a_file = !cur.input_files.is_empty();
         // A statement that only assigns (`A=1; B=2`) runs nothing that could
         // carry the assignments before it, so it takes no copy of them.
         let runs = !cur.words.is_empty()
@@ -2720,11 +2745,26 @@ impl Frame {
             }
             if is_apply_patch(&program) {
                 // Codex's patch tool, run from the shell: the patch is its
-                // argument or arrives as a here-document. Every file it
-                // names is recorded, as for any other command.
-                let body = args.first().filter(|a| a.contains("*** ")).map(String::as_str).or(cur.stdin_script.as_deref());
-                for path in body.map(apply_patch_paths).unwrap_or_default() {
-                    push_write_target(&mut write_targets, path);
+                // argument, arrives as a here-document, or is a fixed text
+                // piped into it. Every file it names is recorded, as for
+                // any other command. A patch it reads from a pipe or a file
+                // of anything else is not on the line: opaque.
+                let body = args
+                    .first()
+                    .filter(|a| a.contains("*** "))
+                    .map(String::as_str)
+                    .or(cur.stdin_script.as_deref())
+                    .or(fed_patch.as_deref().filter(|_| later_member));
+                match body {
+                    Some(body) => {
+                        for path in apply_patch_paths(body) {
+                            push_write_target(&mut write_targets, path);
+                        }
+                    }
+                    None if later_member || reads_a_file => {
+                        opaque.insert(Opaque::DynamicTarget);
+                    }
+                    None => {}
                 }
             }
             let input_files = if emitted == 1 { std::mem::take(&mut cur.input_files) } else { Vec::new() };

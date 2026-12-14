@@ -160,3 +160,16 @@ fn a_read_through_a_variable_the_line_sets_is_judged_as_its_value() {
     }
     assert_eq!(bash(&strict, "F=src/a.ts; cat \"$F\""), HookOutput::silent());
 }
+
+#[test]
+fn apply_patch_given_a_fixed_patch_through_a_pipe_writes_its_files() {
+    let patch = "*** Begin Patch\n*** Update File: migrations/001.sql\n@@\n-a\n+b\n*** End Patch";
+    let dir = repo("patch", "allow");
+    for command in [format!("cat <<'EOF' | apply_patch\n{patch}\nEOF\n"), format!("printf '%s' '{patch}' | apply_patch")] {
+        denied_by(&dir, &command, "no-env-edits");
+    }
+    // A patch read from a file is not on the line: `on_opaque` decides.
+    assert_eq!(bash(&dir, "cat p.patch | apply_patch"), HookOutput::silent());
+    let strict = repo("patch-strict", "deny");
+    denied_by(&strict, "cat p.patch | apply_patch", "DynamicTarget");
+}

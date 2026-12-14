@@ -247,3 +247,34 @@ fn a_file_a_command_reads_through_a_variable_the_line_sets_is_its_value() {
     // `/dev/null` through a variable reads nothing.
     assert_eq!(reads("F=/dev/null; cat \"$F\"", "cat"), ["$F"]);
 }
+
+const PATCH: &str = "*** Begin Patch\n*** Update File: db/migrations/001.sql\n@@\n-a\n+b\n*** End Patch";
+
+#[test]
+fn apply_patch_reads_a_fixed_patch_piped_into_it() {
+    for line in [
+        format!("cat <<'EOF' | apply_patch\n{PATCH}\nEOF\n"),
+        format!("cat <<EOF | apply_patch\n{PATCH}\nEOF\n"),
+        format!("printf '%s' '{PATCH}' | apply_patch"),
+        format!("printf '{PATCH}' | apply_patch"),
+        format!("echo '{PATCH}' | applypatch"),
+        format!("printf '%s\\n' '*** Begin Patch' '*** Update File: db/migrations/001.sql' | apply_patch"),
+        format!("echo -e '{}' | apply_patch", PATCH.replace('\n', "\\n")),
+        format!("cat <<< '{PATCH}' | apply_patch"),
+    ] {
+        let program = if line.contains("applypatch") { "applypatch" } else { "apply_patch" };
+        assert!(writes(&line, program, "db/migrations/001.sql"), "{line}: {:?}", parse(&line));
+        assert!(!lex(&line).is_opaque(), "{line}");
+    }
+    // A patch from anywhere else is not on the line.
+    for line in ["cat p.patch | apply_patch", "git diff | apply_patch", "apply_patch < p.patch", "echo hi | apply_patch"] {
+        assert!(dynamic(line), "{line}");
+    }
+    // The documented forms are read as before.
+    assert!(writes(&format!("apply_patch <<'EOF'\n{PATCH}\nEOF\n"), "apply_patch", "db/migrations/001.sql"));
+    assert!(writes(&format!("apply_patch '{PATCH}'"), "apply_patch", "db/migrations/001.sql"));
+    assert!(!lex("apply_patch").is_opaque());
+    // Text piped past another command is not the patch.
+    let line = format!("printf '%s' '{PATCH}' | tee x | apply_patch");
+    assert!(!writes(&line, "apply_patch", "db/migrations/001.sql") && dynamic(&line));
+}
