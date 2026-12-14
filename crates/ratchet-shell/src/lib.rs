@@ -617,12 +617,51 @@ impl<'a> Tokenizer<'a> {
                 b't' => Some(b'\t'),
                 b'r' => Some(b'\r'),
                 b'a' => Some(0x07),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0c),
+                b'v' => Some(0x0b),
                 b'e' | b'E' => Some(0x1b),
                 b'\\' | b'\'' | b'"' | b'?' => Some(e),
                 _ => None,
             };
             if let Some(v) = simple {
                 self.word().bytes.push(v);
+                continue;
+            }
+            if e == b'c' {
+                // `\cX`: the control character of X.
+                if let Some(&x) = self.b.get(self.i).filter(|&&x| x != b'\'') {
+                    self.word().bytes.push(x & 0x1f);
+                    self.i += 1;
+                } else {
+                    self.word().bytes.extend_from_slice(b"\\c");
+                }
+                continue;
+            }
+            if matches!(e, b'u' | b'U') {
+                // `\uHHHH` and `\UHHHHHHHH`: a character by its code point,
+                // as bash writes it in a UTF-8 locale.
+                let max = if e == b'u' { 4 } else { 8 };
+                let start = self.i;
+                let mut value: u32 = 0;
+                while self.i - start < max {
+                    let Some(d) = self.b.get(self.i).and_then(|&d| (d as char).to_digit(16)) else { break };
+                    value = value * 16 + d;
+                    self.i += 1;
+                }
+                match char::from_u32(value).filter(|_| self.i > start) {
+                    Some(ch) => {
+                        let mut buf = [0u8; 4];
+                        self.word().bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => {
+                        // No digits, or no such character: kept as written.
+                        let (b, end) = (self.b, self.i);
+                        let w = self.word();
+                        w.bytes.extend_from_slice(&[b'\\', e]);
+                        w.bytes.extend_from_slice(&b[start..end]);
+                    }
+                }
                 continue;
             }
             let (radix, max, first) = match e {
@@ -3824,3 +3863,5 @@ fn other_shell_script(shell: &OtherShell, args: &[Word]) -> Unwrap {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v040_lexing;
