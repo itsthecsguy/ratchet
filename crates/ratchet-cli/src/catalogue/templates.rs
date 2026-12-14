@@ -1,5 +1,6 @@
 //! Built-in check template builders and Japanese/English sentence matchers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
@@ -134,6 +135,27 @@ fn sample_source(language: Language) -> &'static str {
         Language::Java => "src/Main.java",
         Language::Unknown => "src/a.txt",
     }
+}
+
+/// Typographic apostrophes that text pasted from an editor puts in `Don’t`.
+const APOSTROPHES: [char; 3] = ['\u{2019}', '\u{2018}', '\u{2BC}'];
+
+/// `text` with the apostrophes in [`APOSTROPHES`] made ASCII outside code
+/// spans, where they are part of a command.
+pub(super) fn ascii_apostrophes(text: &str) -> String {
+    let mut in_code = false;
+    text.chars()
+        .map(|c| {
+            if c == '`' {
+                in_code = !in_code;
+            }
+            if !in_code && APOSTROPHES.contains(&c) {
+                '\''
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The words of a test command without the wrappers that run the same tool:
@@ -513,7 +535,11 @@ pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
 }
 
 pub(super) struct Builder<'a> {
-    sentences: &'a [Sentence],
+    /// The sentences as the templates read them, with typographic
+    /// apostrophes outside code spans made ASCII (「Don’t」 is `Don't`).
+    sentences: Cow<'a, [Sentence]>,
+    /// The sentences as written: `from.quote` and the prose list quote these.
+    written: &'a [Sentence],
     tc: &'a Toolchain,
     /// Sentence indices covered by a template that produced a rule.
     covered: BTreeSet<usize>,
@@ -525,8 +551,14 @@ pub(super) struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     pub(super) fn new(sentences: &'a [Sentence], tc: &'a Toolchain) -> Self {
+        let read = if sentences.iter().any(|s| s.text.contains(APOSTROPHES)) {
+            Cow::Owned(sentences.iter().map(|s| Sentence { text: ascii_apostrophes(&s.text), ..s.clone() }).collect())
+        } else {
+            Cow::Borrowed(sentences)
+        };
         Self {
-            sentences,
+            sentences: read,
+            written: sentences,
             tc,
             covered: BTreeSet::new(),
             reasons: BTreeMap::new(),
@@ -537,7 +569,7 @@ impl<'a> Builder<'a> {
 
     pub(super) fn into_proposals(self) -> Proposals {
         let mut left = Vec::new();
-        for (i, s) in self.sentences.iter().enumerate() {
+        for (i, s) in self.written.iter().enumerate() {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
@@ -597,7 +629,7 @@ impl<'a> Builder<'a> {
         spec: RuleSpec,
         tests: Fixtures,
     ) {
-        let s = &self.sentences[sentence];
+        let s = &self.written[sentence];
         let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
         let id = self.unique_id(id);
         self.out.push(Proposal {
@@ -1242,12 +1274,15 @@ impl<'a> Builder<'a> {
             }
             false
         }
+        // Read as written: `NEG_BEFORE` would see the `don't` of 「Don’t
+        // finish before `pnpm test` passes.」 only once it is ASCII, and
+        // drop the rule this sentence has always given.
         let mut hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
                 if !self.eligible(i) {
                     return false;
                 }
-                let t = &self.sentences[i].text;
+                let t = &self.written[i].text;
                 let bytes = t.as_bytes();
                 if !ja::is_non_instruction(t)
                     && JA_TEST
@@ -1280,7 +1315,7 @@ impl<'a> Builder<'a> {
             };
             for i in 0..self.sentences.len() {
                 if self.eligible(i) && !hits.contains(&i) {
-                    let t = &self.sentences[i].text;
+                    let t = &self.written[i].text;
                     if let Some(at) = find_cmd_bounded(t, cmd.as_str()) {
                         if ja::is_japanese(t) {
                             if ja::is_non_instruction(t) || ja::conditional_governs(t, at) {

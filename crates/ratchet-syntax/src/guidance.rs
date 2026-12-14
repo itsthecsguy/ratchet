@@ -72,7 +72,7 @@ const NORMATIVE_PHRASES: &[&str] = &["do not", "may not", "not allowed", "make s
 
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
-        .replace('’', "'")
+        .replace(['\u{2019}', '\u{2018}', '\u{2BC}'], "'")
         .split(|c: char| !(c.is_alphanumeric() || c == '\''))
         .filter(|w| !w.is_empty())
         .map(|w| w.trim_matches('\'').to_owned())
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn normative_markers() {
-        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database."] {
+        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database.", "Don\u{2018}t mock the database.", "Don\u{2BC}t mock the database."] {
             assert_eq!(classify(text), (true, false), "{text}");
         }
         for text in ["You should run the linter.", "Try to keep functions small.", "Typically one class per file."] {

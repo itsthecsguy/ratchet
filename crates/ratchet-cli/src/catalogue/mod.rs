@@ -2383,6 +2383,48 @@ mod tests {
         }
     }
 
+    /// 「Don’t」 pasted from an editor reads as `Don't` for every template,
+    /// and the rule still quotes the sentence as written.
+    #[test]
+    fn a_typographic_apostrophe_reads_as_an_ascii_one() {
+        let cases = [
+            "Don't run `cargo publish`.",
+            "Don't edit `.env`.",
+            "Don't hand-edit lockfiles.",
+            "Don't force-push to main.",
+            "Don't force-push.",
+            "Don't use npm.",
+            "Don't commit with --no-verify.",
+            "Don't add .only or .skip to tests.",
+            "Don't add @ts-ignore comments.",
+            "Don't edit a migration that exists at HEAD.",
+            "Don't call `Date.now()`.",
+            "You mustn't run `terraform apply`.",
+            "Always run `pnpm test` before finishing; don't skip it.",
+        ];
+        let ids = |text: &str| {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("{text}\n")), &pnpm());
+            (p.proposals.iter().map(|p| (p.rule.id.clone(), p.rule.from.quote.clone())).collect::<Vec<_>>(), p.left_as_prose)
+        };
+        for ascii in cases {
+            let (want, _) = ids(ascii);
+            assert!(!want.is_empty(), "{ascii}");
+            for apostrophe in ['\u{2019}', '\u{2018}', '\u{2BC}'] {
+                let typographic = ascii.replace('\'', &apostrophe.to_string());
+                let (got, prose) = ids(&typographic);
+                let got_ids: Vec<&String> = got.iter().map(|(id, _)| id).collect();
+                let want_ids: Vec<&String> = want.iter().map(|(id, _)| id).collect();
+                assert_eq!(got_ids, want_ids, "{typographic}: {prose:?}");
+                assert!(got.iter().all(|(_, quote)| *quote == typographic), "{typographic}: {got:?}");
+            }
+        }
+        // tests-fresh reads the sentence as written, as before.
+        let typographic = "Don\u{2019}t finish before `pnpm test` passes.";
+        assert_eq!(ids(typographic).0.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["tests-fresh"]);
+        // In a code span the character is part of the command.
+        assert_eq!(super::templates::ascii_apostrophes("Don\u{2019}t run `echo \u{2019}x\u{2019}`."), "Don't run `echo \u{2019}x\u{2019}`.");
+    }
+
     #[test]
     fn the_suppression_rule_covers_the_expect_forms_only_when_the_guidance_bans_them() {
         let rust = Toolchain { language: Language::Rust, ..pnpm() };
