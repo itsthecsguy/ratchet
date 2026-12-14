@@ -60,7 +60,7 @@ pub const WRAPPER_PROGRAMS: &[&str] = &[
 const VALUE_OPTIONS: &[(&str, &[&str])] = &[
     ("cargo", &["--color", "--config", "-C", "-Z"]),
     ("docker", &["--config", "--context", "--host", "--log-level", "-H", "-c", "-l"]),
-    ("git", &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
+    ("git", &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
     ("kubectl", &["--cluster", "--context", "--kubeconfig", "--namespace", "--user", "-n", "-s"]),
     ("npm", &["--prefix", "--registry", "--userconfig", "--workspace", "-w"]),
     ("pnpm", &["--dir", "--filter", "-C", "-F"]),
@@ -139,6 +139,7 @@ const GIT_GLOBAL_BOOL_FLAGS: &[&str] = &[
 const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-C",
     "-c",
+    "--attr-source",
     "--git-dir",
     "--work-tree",
     "--namespace",
@@ -237,6 +238,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "mFCct",
             attached: "uS",
             long: &[
+                "--attr-source",
                 "--author",
                 "--cleanup",
                 "--config-env",
@@ -261,6 +263,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "Cco",
             attached: "",
             long: &[
+                "--attr-source",
                 "--config-env",
                 "--exec",
                 "--exec-path",
@@ -277,7 +280,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
         ("git", _) => ValueOptions {
             required: "Cc",
             attached: "",
-            long: &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
         },
         _ => NO_VALUE_OPTIONS,
     }
@@ -2769,6 +2772,8 @@ mod tests {
         assert_eq!(subcommand(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])), Some("commit"));
         assert_eq!(subcommand(&cmd("git", &["-C", "sub", "--no-pager", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--git-dir=.git", "status"])), Some("status"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source", "HEAD", "push", "--force"])), Some("push"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source=HEAD", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--version"])), None);
         assert_eq!(subcommand(&cmd("git", &["-c"])), None);
         assert_eq!(subcommand(&cmd("cargo", &["+nightly", "build"])), Some("build"));
@@ -2889,7 +2894,9 @@ mod tests {
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--namespace", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--exec-path", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--super-prefix", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--attr-source", "-f", "push", "origin", "main"])]));
         assert!(rule_matches_commands(&r, &[cmd("git", &["-C", "repo", "push", "-f", "origin", "main"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
         let nv = no_verify();
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--git-dir", "-n", "commit", "-m", "x"])]));
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--work-tree", "-n", "commit", "-m", "x"])]));
@@ -3990,6 +3997,8 @@ mod tests {
             &["--literal-pathspecs", "push", "origin", "main"],
             &["-pC", "repo", "push", "origin", "main"],
             &["-C", "repo", "--no-pager", "--git-dir=.git", "--work-tree=.", "--bare", "push", "origin", "main"],
+            &["--attr-source", "HEAD", "push", "origin", "main"],
+            &["--attr-source=HEAD", "push", "origin", "main"],
         ] {
             assert!(rule_matches_commands(&deny_push, &[cmd("git", args)]), "subcommand should match: {args:?}");
         }
@@ -3999,6 +4008,7 @@ mod tests {
             &["--git-dir", "push", "status"],
             &["--work-tree", "push", "log"],
             &["-pC", "push", "status"],
+            &["--attr-source", "push", "status"],
         ] {
             assert!(!rule_matches_commands(&deny_push, &[cmd("git", args)]), "should not match: {args:?}");
         }
@@ -4015,6 +4025,8 @@ mod tests {
             &pat_push,
             &[cmd("git", &["--no-pager", "--git-dir=/tmp/g", "--work-tree=/tmp/w", "push", "origin", "main"])]
         ));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source=HEAD", "push", "--force"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "commit", "-m", "never git push"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "status"])]));
 
