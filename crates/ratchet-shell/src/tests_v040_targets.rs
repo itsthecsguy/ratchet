@@ -198,3 +198,21 @@ fn ln_and_install_into_an_existing_directory_write_the_file_they_make_there() {
     // cp and mv are as they were.
     assert_eq!(expanded("cp -T x.sql migrations"), ["migrations", "migrations/x.sql"]);
 }
+
+#[test]
+fn find_that_removes_from_where_it_runs_writes_that_directory() {
+    let none: [&str; 0] = [];
+    assert_eq!(trees("find . -type f -delete"), ["."]);
+    assert_eq!(trees("find . -mindepth 1 -delete"), ["."]);
+    assert_eq!(trees("find -type f -delete"), ["."]);
+    assert_eq!(trees("find -L -delete"), ["."]);
+    assert_eq!(trees("find .. -exec rm {} +"), [".."]);
+    let cmds = parse("cd migrations && find . -type f -delete");
+    let f = find_cmd(&cmds, "find");
+    assert_eq!((f.write_trees.clone(), f.dirs.clone()), (vec![".".to_owned()], vec!["migrations".to_owned()]));
+    // Narrowed, or removing nothing: as before.
+    assert_eq!(trees("find . -name '*.pyc' -delete"), none);
+    assert_eq!(trees("find -name '*.pyc' -delete"), none);
+    assert_eq!(trees("find . -type f"), none);
+    assert_eq!(trees("find"), none);
+}

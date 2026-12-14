@@ -3382,17 +3382,22 @@ fn extract_in_place_targets(args: &[String], out: &mut Vec<String>) {
     }
 }
 
-/// `find <paths> ... -delete`, and `-exec rm`: the paths it starts from,
-/// as trees, when nothing narrows what it finds. With a test of the name
-/// (`-name '*.pyc'`) what it removes is not known from the line, and a
-/// search of `.` is the whole repository: neither is followed.
+/// `find <paths> ... -delete`, and `-exec rm`: the paths it starts from
+/// (`.` when it names none), as trees, when nothing narrows what it finds.
+/// With a test of the name (`-name '*.pyc'`) what it removes is not known
+/// from the line: it is not followed. `.` is where the command runs: the
+/// whole repository at its root, which no rule names, and `migrations`
+/// after `cd migrations`.
 fn extract_find_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<String>) {
-    let starts: Vec<&str> = args
+    let mut starts: Vec<&str> = args
         .iter()
         .map(String::as_str)
         .skip_while(|a| matches!(*a, "-H" | "-L" | "-P"))
         .take_while(|a| !a.starts_with('-') && !matches!(*a, "(" | "!" | ")"))
         .collect();
+    if starts.is_empty() {
+        starts.push(".");
+    }
     let removes = args.iter().enumerate().any(|(i, a)| {
         a == "-delete"
             || (matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
@@ -3407,7 +3412,7 @@ fn extract_find_targets(args: &[String], out: &mut Vec<String>, trees: &mut Vec<
         )
     });
     if removes && !narrowed {
-        for start in starts.into_iter().filter(|s| !matches!(*s, "." | "./" | "..")) {
+        for start in starts {
             push_write_tree(out, trees, start.to_owned());
         }
     }

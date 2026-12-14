@@ -168,3 +168,29 @@ fn ln_and_install_into_an_existing_directory_are_judged_as_the_file_they_make() 
         assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
     }
 }
+
+#[test]
+fn find_that_removes_from_a_directory_the_line_moved_to_is_denied() {
+    let dir = repo("find");
+    for command in [
+        "cd migrations && find . -type f -delete",
+        "cd migrations && find . -mindepth 1 -delete",
+        "cd migrations && find -type f -delete",
+        "cd migrations && find . -exec rm {} +",
+        "cd src && find ../migrations -delete",
+    ] {
+        let reason = deny_reason(&bash(&dir, command), command);
+        assert!(reason.contains("no-migration-edits"), "{command}: {reason}");
+    }
+    // At the root `.` is the whole repository, which no rule names; a
+    // narrowed search is not followed.
+    for command in [
+        "find . -type f -delete",
+        "find -delete",
+        "cd src && find .. -delete",
+        "find . -name '*.pyc' -delete",
+        "cd src && find . -delete",
+    ] {
+        assert_eq!(bash(&dir, command), HookOutput::silent(), "{command}");
+    }
+}
