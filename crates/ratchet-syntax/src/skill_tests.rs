@@ -430,6 +430,35 @@ fn unknown_and_repeated_keys() {
     assert_eq!(errors(&block("when: later\nrequire: x\nzzz: 1")).len(), 2);
 }
 
+/// GUIDE.md once wrote `deny: "**/SKILL.md", skills/**`: the quotes were
+/// part of the glob, which matched no path, while `skills/**` caught the
+/// natural `bad:` example and lint stayed clean.
+#[test]
+fn a_quoted_glob_in_deny_in_or_after_is_the_glob_without_its_quotes() {
+    let r = rule(&block("when: write\ndeny: \"**/SKILL.md\", skills/**\nok: src/b.ts\nbad: skills/a/SKILL.md"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["**/SKILL.md", "skills/**"]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+    let r = rule(&block("when: read\ndeny: '.env', 'secrets/**'"));
+    assert_eq!(r.rule.action().unwrap().matcher.read, strings(&[".env", "secrets/**"]));
+    let r = rule(&block("when: tool\ndeny: \"mcp__prod__*\""));
+    assert_eq!(r.rule.action().unwrap().matcher.tool, strings(&["mcp__prod__*"]));
+    let r = rule(&block("when: finish\nrequire: pnpm test\nafter: \"src/**\""));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**"]));
+
+    // An `except` glob keeps its quotes: without them an exception that
+    // matched nothing would start letting writes through.
+    let r = rule(&block("when: write\ndeny: **/SKILL.md\nexcept: \"docs/**\""));
+    assert_eq!(r.rule.scope.exclude, strings(&["\"docs/**\""]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+
+    // Only one matching pair around something: what is left verbatim is
+    // what 0.3.0 read.
+    for (deny, kept) in [("\"\"", "\"\""), ("'a/**\"", "'a/**\""), ("\"a\"b\"", "\"a\"b\""), ("\" \"", "\" \"")] {
+        let r = rule(&block(&format!("when: write\ndeny: {deny}")));
+        assert_eq!(r.rule.action().unwrap().matcher.write, strings(&[kept]), "{deny}");
+    }
+}
+
 #[test]
 fn write_commit_and_finish_rules() {
     let r = rule(&block("when: write\ndeny: **/pnpm-lock.yaml, dist/**/*.{js,map}\nok: package.json\nbad: a/pnpm-lock.yaml"));
@@ -455,6 +484,10 @@ fn write_commit_and_finish_rules() {
         assert_eq!(r.rule.tests, Fixtures::Snippets { invalid: strings(&["console.log(, x"]), valid: strings(&["log('x')"]) });
     }
     assert_eq!(rule(&block("when: commit\npattern: x")).rule.scope, Scope::default());
+    assert_eq!(
+        rule(&block("when: commit\npattern: x\nin: 'src/**', \"lib/**\"\nexcept: \"src/vendor/**\"")).rule.scope,
+        Scope { paths: strings(&["src/**", "lib/**"]), exclude: strings(&["\"src/vendor/**\""]) }
+    );
     assert_eq!(errors(&block("when: commit\nin: src/**")), [(3, 1, "a `when: commit` rule needs `pattern:` or `command:`".into())]);
 
     let r = rule(&block("when: finish\nrequire: pnpm test\nrequire: npm test, really\nscoped: yes\nok:  edit src/a.js -> run pnpm test -> stop\nbad: run pnpm test -> edit src/a.js\nbad: edit a -> fail pnpm test"));
