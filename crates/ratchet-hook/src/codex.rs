@@ -108,11 +108,27 @@ fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
     {
         return Some((parts[2].to_owned(), None));
     }
-    let quoted: Vec<String> = parts.iter().map(|p| quote_word(p)).collect();
+    let quoted: Vec<String> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| if i > 0 && is_plain_assignment(p) { (*p).to_owned() } else { quote_word(p) })
+        .collect();
     let line = quoted.join(" ");
     let joined = parts.join(" ");
     let legacy = (joined != line).then_some(joined);
     Some((line, legacy))
+}
+
+/// `NAME=value` with a name the shell takes for one and a value of bytes it
+/// takes literally. After the program it is an ordinary word, so it is
+/// left bare: in quotes it would read as a program after `env`
+/// (`env 'FOO=1' bash -c ...`). The program word itself is always quoted.
+fn is_plain_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, value)| {
+        name.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b','))
+    })
 }
 
 /// One argv word as the shell reads it back: bare when it holds only
@@ -763,6 +779,11 @@ checks:
                 // run it was denied by the unquoted reading in 0.3.0; it
                 // still is.
                 json!(["echo", "a; cargo publish"]),
+                // Review finding: a quoted `NAME=value` read as env's program.
+                json!(["env", "FOO=1", "bash", "-c", script]),
+                json!(["env", "FOO=1", "/bin/zsh", "-lc", script]),
+                json!(["env", "-i", "PATH=/usr/bin", "bash", "-lc", script]),
+                json!(["env", "FOO=a b", "bash", "-c", script]),
             ] {
                 let out = codex_pre(&dir, tool, json!({ "command": argv }));
                 assert!(is_denied(&out), "{tool} {argv}: {out:?}");
@@ -817,6 +838,12 @@ checks:
             forms(json!(["/bin/zsh", "-lc", "npm i"])),
             ("/bin/zsh -lc 'npm i'".to_owned(), Some("/bin/zsh -lc npm i".to_owned()))
         );
+        // `NAME=value` after the program stays bare; as the program it is quoted.
+        assert_eq!(forms(json!(["env", "FOO=1", "bash", "-c", "npm i"])).0, "env FOO=1 bash -c 'npm i'");
+        assert_eq!(forms(json!(["env", "PATH=/usr/bin:/bin", "npm", "i"])).0, "env PATH=/usr/bin:/bin npm i");
+        assert_eq!(forms(json!(["env", "FOO=a b", "npm", "i"])).0, "env 'FOO=a b' npm i");
+        assert_eq!(forms(json!(["env", "=x", "npm", "i"])).0, "env '=x' npm i");
+        assert_eq!(forms(json!(["FOO=1", "npm", "i"])).0, "'FOO=1' npm i");
     }
 
     fn temp_write_rule_repo(tag: &str) -> PathBuf {
