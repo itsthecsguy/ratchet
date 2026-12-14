@@ -3182,8 +3182,14 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
             // the rest are paths. One operand alone is a branch or a
             // file, and the line does not say which: it is not followed
             // (`git checkout docs/update` is not a write to `docs/`).
+            // With `--ours` or `--theirs` git takes no branch or commit,
+            // so every operand is a path (`git checkout --theirs a.lock`).
+            let stage = rest
+                .iter()
+                .take_while(|a| *a != "--")
+                .any(|a| matches!(a.as_str(), "--ours" | "--theirs" | "-2" | "-3"));
             if !dashed {
-                for p in before.into_iter().skip(1).filter(|p| one_path(p)) {
+                for p in before.into_iter().skip(usize::from(!stage)).filter(|p| one_path(p)) {
                     push_write_tree(out, trees, in_git_dir(&dir, p));
                 }
             }

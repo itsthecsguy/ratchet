@@ -150,3 +150,21 @@ fn perl_and_ruby_in_place_edits_are_followed_through_l_and_0_in_a_cluster() {
     // A value of `-l` or `-0` is digits only: `-l` then `-i` with no code is no edit.
     assert_eq!(targets("perl -l -i script.pl .env"), none);
 }
+
+#[test]
+fn git_checkout_ours_or_theirs_writes_every_path_it_names() {
+    let none: [&str; 0] = [];
+    assert_eq!(targets("git checkout --theirs migrations/001.sql"), ["migrations/001.sql"]);
+    assert_eq!(targets("git checkout --ours migrations/001.sql"), ["migrations/001.sql"]);
+    assert_eq!(targets("git checkout --theirs migrations/001.sql .env"), ["migrations/001.sql", ".env"]);
+    assert_eq!(targets("git checkout -3 pnpm-lock.yaml"), ["pnpm-lock.yaml"]);
+    assert_eq!(targets("git checkout -2 a b"), ["a", "b"]);
+    assert_eq!(targets("git -C db checkout --theirs migrations/001.sql"), ["db/migrations/001.sql"]);
+    assert_eq!(targets("git checkout --theirs -- .env"), [".env"]);
+    // Without them, one operand is still a branch or a file, and the
+    // first of several is a commit.
+    assert_eq!(targets("git checkout docs/update"), none);
+    assert_eq!(targets("git checkout main a.txt"), ["a.txt"]);
+    assert_eq!(targets("git checkout -m a.txt"), none);
+    assert_eq!(targets("git checkout --theirs ."), none);
+}
