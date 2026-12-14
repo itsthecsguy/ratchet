@@ -3382,10 +3382,12 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
             // (`git checkout docs/update` is not a write to `docs/`).
             // With `--ours` or `--theirs` git takes no branch or commit,
             // so every operand is a path (`git checkout --theirs a.lock`).
-            let stage = rest
-                .iter()
-                .take_while(|a| *a != "--")
-                .any(|a| matches!(a.as_str(), "--ours" | "--theirs" | "-2" | "-3"));
+            // git takes them by any unique start: `--ou` (`--orphan` and
+            // `--overlay` share `--o`) and `--th` (`--track`: `--t`).
+            let stage = rest.iter().take_while(|a| *a != "--").any(|a| {
+                let a = a.as_str();
+                matches!(a, "-2" | "-3") || (a.len() >= 4 && ("--ours".starts_with(a) || "--theirs".starts_with(a)))
+            });
             if !dashed {
                 for p in before.into_iter().skip(usize::from(!stage)).filter(|p| one_path(p)) {
                     push_write_tree(out, trees, in_git_dir(&dir, p));
@@ -4240,6 +4242,87 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
+/// Every long option of the launchers that read them with getopt_long,
+/// which takes an option by any start that is unique among them (`env --ch
+/// dir` is `env --chdir dir`). Sorted.
+const GETOPT_LONG: &[(&str, &[&str])] = &[
+    (
+        "env",
+        &[
+            "--argv0",
+            "--block-signal",
+            "--chdir",
+            "--debug",
+            "--default-signal",
+            "--help",
+            "--ignore-environment",
+            "--ignore-signal",
+            "--list-signal-handling",
+            "--null",
+            "--split-string",
+            "--unset",
+            "--version",
+        ],
+    ),
+    (
+        "sudo",
+        &[
+            "--askpass",
+            "--auth-type",
+            "--background",
+            "--bell",
+            "--chdir",
+            "--chroot",
+            "--close-from",
+            "--command-timeout",
+            "--edit",
+            "--group",
+            "--help",
+            "--host",
+            "--list",
+            "--login",
+            "--login-class",
+            "--non-interactive",
+            "--other-user",
+            "--preserve-env",
+            "--preserve-groups",
+            "--prompt",
+            "--remove-timestamp",
+            "--reset-timestamp",
+            "--role",
+            "--set-home",
+            "--shell",
+            "--stdin",
+            "--type",
+            "--user",
+            "--validate",
+            "--version",
+        ],
+    ),
+];
+
+/// `word` (`--ch`, `--ch=dir`) with the long option it names in full, when
+/// `program` reads its options with getopt_long and exactly one of them
+/// starts so. Anything else is returned as it is: an option in full, one
+/// that no option starts with, or a start several share (getopt_long
+/// refuses it, and nothing runs). O(options) for a long option of such a
+/// launcher; nothing for any other word.
+fn full_long_option<'w>(program: &str, word: &'w str) -> Cow<'w, str> {
+    let Some((_, options)) = GETOPT_LONG.iter().find(|(p, _)| *p == program) else { return Cow::Borrowed(word) };
+    let (name, value) = match word.split_once('=') {
+        Some((name, _)) => (name, &word[name.len()..]),
+        None => (word, ""),
+    };
+    if name.len() < 3 || !name.starts_with("--") || options.contains(&name) {
+        return Cow::Borrowed(word);
+    }
+    let mut starting = options.iter().filter(|o| o.starts_with(name));
+    match (starting.next(), starting.next()) {
+        (Some(full), None) => Cow::Owned(format!("{full}{value}")),
+        _ => Cow::Borrowed(word),
+    }
+}
+
 /// Launchers read since 0.4.0. A rule with `on_opaque: ask` or `deny`
 /// still reads the words after them one by one, as it does after a
 /// program the lexer does not follow, so that it misses nothing it found
@@ -4329,20 +4412,27 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     let Some(l) = LAUNCHERS.iter().find(|l| l.name == program || (l.name == "wsl" && program.eq_ignore_ascii_case("wsl"))) else {
         return Unwrap::None;
     };
-    let reading = launcher_reading(program, l, args);
-    // Where 0.3.0 read this launcher's options with another table and put
-    // the command elsewhere, that reading is kept as one that may not run.
-    let old = OLD_LAUNCHERS
+    let reading = launcher_reading(program, l, args, true);
+    // Where an earlier reading of the words puts the command elsewhere, it
+    // is kept as one that may not run: the one that does not take an
+    // abbreviated long option for the option it starts (0.4.0-rc.1), and
+    // the one with the table 0.3.0 had for this launcher.
+    let plain = GETOPT_LONG
         .iter()
-        .find(|o| o.name == program)
-        .and_then(|o| launcher_reading(program, o, args).ok())
-        .filter(|o| reading.as_ref().map_or(true, |r| r.start != o.start))
-        .map(|o| Range { maybe: true, ..o });
-    match (reading, old) {
-        (Ok(r), Some(o)) => Unwrap::Wrapped(vec![r, o]),
-        (Ok(r), None) => Unwrap::Wrapped(vec![r]),
-        (Err(Unwrap::None), Some(o)) => Unwrap::Wrapped(vec![o]),
-        (Err(Unwrap::Script { script, .. }), Some(o)) => Unwrap::Mixed { script, ranges: vec![o] },
+        .any(|(p, _)| *p == program)
+        .then(|| launcher_reading(program, l, args, false).ok())
+        .flatten();
+    let old = OLD_LAUNCHERS.iter().find(|o| o.name == program).and_then(|o| launcher_reading(program, o, args, false).ok());
+    let mut others: Vec<Range> = Vec::new();
+    for o in plain.into_iter().chain(old) {
+        if reading.as_ref().map_or(true, |r| r.start != o.start) && !others.iter().any(|k| k.start == o.start) {
+            others.push(Range { maybe: true, ..o });
+        }
+    }
+    match (reading, others.is_empty()) {
+        (Ok(r), _) => Unwrap::Wrapped(std::iter::once(r).chain(others).collect()),
+        (Err(Unwrap::None), false) => Unwrap::Wrapped(others),
+        (Err(Unwrap::Script { script, .. }), false) => Unwrap::Mixed { script, ranges: others },
         (Err(other), _) => other,
     }
 }
@@ -4350,7 +4440,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
 /// Where the command of launcher `l` starts among `args`, with the
 /// assignments and the directory its options give it; or, as `Err`, what
 /// the launcher does instead (`env -S '...'`, `command -v`, nothing).
-fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range, Unwrap> {
+/// With `abbrev`, a long option of a launcher of `GETOPT_LONG` is read as
+/// the option it starts (`full_long_option`).
+fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) -> Result<Range, Unwrap> {
     // The option that starts the command in a directory.
     let chdir_short = match program {
         "env" => Some('C'),
@@ -4374,7 +4466,9 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word]) -> Result<Range,
                 continue;
             }
         }
-        if let Some(long) = t.strip_prefix("--") {
+        let full = if abbrev && t.starts_with("--") { full_long_option(program, t) } else { Cow::Borrowed(t) };
+        if let Some(long) = full.strip_prefix("--") {
+            let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
                 return Err(env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]));
             }
@@ -4511,7 +4605,7 @@ fn watch_command(args: &[Word]) -> Unwrap {
     let old = OLD_LAUNCHERS
         .iter()
         .find(|o| o.name == "watch")
-        .and_then(|o| launcher_reading("watch", o, args).ok())
+        .and_then(|o| launcher_reading("watch", o, args, false).ok())
         .map(|o| Range { maybe: true, ..o });
     if exec {
         let mut ranges = Vec::new();

@@ -50,3 +50,54 @@ fn an_abbreviated_negation_turns_the_index_only_and_spider_exemptions_off() {
     // curl's `-p` is a proxy tunnel, and saves nothing.
     assert!(targets("curl -p https://x/.env", "curl").is_empty());
 }
+
+#[test]
+fn git_checkout_takes_ours_and_theirs_by_a_unique_start() {
+    for line in ["git checkout --their a.lock", "git checkout --th a.lock", "git checkout --our a.lock", "git checkout --ou a.lock"] {
+        assert!(writes(line, "git", "a.lock"), "{line}");
+    }
+    // One operand alone is a branch or a file: not followed, as before.
+    assert!(targets("git checkout a.lock", "git").is_empty());
+    assert!(targets("git checkout --o a.lock", "git").is_empty());
+}
+
+fn place(line: &str, program: &str) -> Vec<String> {
+    let cmds = parse(line);
+    let c = cmds.iter().rev().find(|c| c.program == program).unwrap_or_else(|| panic!("{program} in {cmds:?}"));
+    c.dirs.clone()
+}
+
+fn programs(line: &str) -> Vec<String> {
+    parse(line).into_iter().map(|c| c.program).collect()
+}
+
+#[test]
+fn env_and_sudo_take_a_long_option_by_a_unique_start() {
+    for line in [
+        "env --ch=migrations rm 001.sql",
+        "env --chd=migrations rm 001.sql",
+        "env --ch migrations rm 001.sql",
+        "env --c migrations rm 001.sql",
+        "sudo --chd migrations rm 001.sql",
+        "sudo --chdi=migrations rm 001.sql",
+    ] {
+        assert_eq!(place(line, "rm"), ["", "migrations"], "{line}");
+    }
+    // A value-taking option, abbreviated, takes its value with it.
+    assert!(programs("env --uns X npm i").contains(&"npm".to_owned()));
+    assert!(programs("sudo --us root npm i").contains(&"npm".to_owned()));
+    assert!(programs("env --sp='npm i'").contains(&"npm".to_owned()));
+    // What was read before is still read, as a command that may not run:
+    // `env --u npm i` runs `i`, and 0.4.0-rc.1 read `npm i`.
+    let cmds = parse("env --u npm i");
+    assert!(cmds.iter().any(|c| c.program == "npm" && c.conditional), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.program == "i" && !c.conditional), "{cmds:?}");
+    // `--ch` is `--chdir` or `--chroot` for sudo: refused, read as before.
+    assert_eq!(programs("sudo --ch migrations rm 001.sql"), ["sudo", "migrations"]);
+    // A start no option has, and the options in full, are as they were.
+    assert_eq!(full_long_option("env", "--zz"), "--zz");
+    assert_eq!(full_long_option("env", "--chdir=a"), "--chdir=a");
+    assert_eq!(full_long_option("env", "--i"), "--i");
+    assert_eq!(full_long_option("env", "--ch=a=b"), "--chdir=a=b");
+    assert_eq!(full_long_option("nice", "--adj"), "--adj");
+}
