@@ -40,8 +40,14 @@ const REGISTRY_SUBCOMMANDS: &[&str] = &[
 /// registry or account subcommand, and is not a part of a file's name
 /// (`pnpm-lock.yaml`, `yarn.lock`, `node_modules/.pnpm`).
 pub(super) fn names_manager_itself(text: &str, banned_re: &BytesRegex) -> bool {
+    manager_mentions(text, banned_re).next().is_some()
+}
+
+/// Where `text` names a manager `banned_re` matches as a program (see
+/// [`names_manager_itself`]): byte ranges.
+fn manager_mentions<'t>(text: &'t str, banned_re: &'t BytesRegex) -> impl Iterator<Item = (usize, usize)> + 't {
     let bytes = text.as_bytes();
-    banned_re.find_iter(bytes).any(|m| {
+    banned_re.find_iter(bytes).filter(move |m| {
         let joined_after = matches!(bytes.get(m.end()), Some(b'-' | b'.' | b'/' | b'_'))
             && bytes.get(m.end() + 1).is_some_and(u8::is_ascii_alphanumeric);
         let joined_before = m.start() > 0 && matches!(bytes[m.start() - 1], b'-' | b'.' | b'/' | b'_' | b'@');
@@ -54,6 +60,28 @@ pub(super) fn names_manager_itself(text: &str, banned_re: &BytesRegex) -> bool {
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
         !REGISTRY_SUBCOMMANDS.contains(&next.to_ascii_lowercase().as_str())
+    })
+    .map(|m| (m.start(), m.end()))
+}
+
+/// Does an English negation govern a manager `banned_re` matches, in the
+/// same clause: before it ("Never use npm", "no `npm install`", "use pnpm,
+/// never yarn") or after it ("npm must not be used")? Not "Use `npx tsc`
+/// to typecheck; never commit type errors" or "Run `npm run check` - must
+/// exit 0 with no errors", where it governs something else.
+pub(super) fn manager_negated(text: &str, banned_re: &BytesRegex) -> bool {
+    static BEFORE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|not)\b"));
+    static AFTER: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)^[^;]*?\b(?:must\s+not|mustn't|should\s+not|shouldn't|is\s+not|isn't|are\s+not|aren't|may\s+not|cannot|can't|never|forbidden|banned|prohibited|not\s+allowed|disallowed)\b")
+    });
+    let boundary = |c: char| matches!(c, ';' | ',' | '(' | ')' | '\u{2014}' | '\u{2013}');
+    manager_mentions(text, banned_re).any(|(start, end)| {
+        let before = &text[..start];
+        let clause_before = &before[before.rfind(boundary).map_or(0, |at| at + 1)..];
+        let after = &text[end..];
+        let clause_after = &after[..after.find(boundary).unwrap_or(after.len())];
+        BEFORE.is_match(clause_before.as_bytes()) || AFTER.is_match(clause_after.as_bytes())
     })
 }
 
@@ -283,7 +311,9 @@ pub(super) fn manager_table(pm: &str) -> Option<ManagerRules> {
                 ("npm", "pnpm {{args}}"),
                 // `pnpm ci` does not exist.
                 ("npm ci", "pnpm install --frozen-lockfile"),
-                ("npx", "pnpm dlx {{args}}"),
+                // `npx tsc` runs the project's own binary, as `pnpm exec` does;
+                // `pnpm dlx` fetches a package of that name from the registry.
+                ("npx", "pnpm exec {{args}}"),
                 ("yarn", "pnpm {{args}}"),
                 ("*", "pnpm {{args}}"),
             ],
@@ -293,7 +323,9 @@ pub(super) fn manager_table(pm: &str) -> Option<ManagerRules> {
             vec![
                 ("npm", "yarn {{args}}"),
                 ("npm ci", "yarn install --immutable"),
-                ("npx", "yarn dlx {{args}}"),
+                // `yarn run` runs a dependency's binary in Yarn 1 and later;
+                // `yarn dlx` fetches from the registry and is Yarn 2+ only.
+                ("npx", "yarn run {{args}}"),
                 ("pnpm", "yarn {{args}}"),
                 ("*", "yarn {{args}}"),
             ],

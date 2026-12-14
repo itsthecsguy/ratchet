@@ -249,6 +249,10 @@ mod tests {
         let pnpm_only = &p.proposals[0].rule;
         assert_eq!(pnpm_only.from.quote, "Never run npm, npx or yarn.");
         assert_eq!(pnpm_only.action().unwrap().matcher.program, ["npm", "npx", "yarn"]);
+        // `npx tsc` runs the project's binary: `pnpm exec`, not `pnpm dlx`,
+        // which fetches a package of that name. npx writes no lockfile.
+        assert_eq!(pnpm_only.action().unwrap().suggest["npx"], "pnpm exec {{args}}");
+        assert!(!pnpm_only.message.contains("lockfile"), "{}", pnpm_only.message);
         let left: Vec<&str> = p.left_as_prose.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(left, ["Domain code must never read the system clock.", "Name classes after the domain, never the framework."]);
     }
@@ -2273,5 +2277,59 @@ mod tests {
         let p = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", "- Use npm.\n"), &tc);
         let ids: Vec<&str> = p.proposals.iter().map(|prop| prop.rule.id.as_str()).collect();
         assert_eq!(ids, ["npm-only"]);
+    }
+
+    /// A package-manager rule comes from a sentence whose negation is about
+    /// the other manager, not from any sentence that names it and says "no"
+    /// or "never" about something else.
+    #[test]
+    fn a_package_manager_rule_needs_a_negation_about_the_other_manager() {
+        for text in [
+            "Use `npx tsc --noEmit` to typecheck; never commit type errors.",
+            "Run `npm run type-check` - must exit 0 with no errors.",
+            "`npx prisma generate` を実行する（エラーがあってはいけない）。",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &pnpm());
+            assert!(!p.proposals.iter().any(|prop| prop.pack == "package-manager"), "{text}: {:?}", p.proposals);
+        }
+        for text in [
+            "Never use npm or yarn.",
+            "Use pnpm, never npm.",
+            "No `npm install`: this repo uses pnpm.",
+            "npm must not be used here.",
+            "npm は使わない。",
+            "npm と yarn は使わない。",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", &format!("- {text}\n")), &pnpm());
+            assert_eq!(p.proposals.first().map(|prop| prop.rule.id.as_str()), Some("pnpm-only"), "{text}: {:?}", p.left_as_prose);
+        }
+    }
+
+    /// "Do not modify `pnpm-lock.yaml` by hand" is a lockfile rule, and a
+    /// package-manager rule from another sentence does not count it as
+    /// covered.
+    #[test]
+    fn a_lockfile_ban_that_names_the_file_is_a_lockfile_rule() {
+        for doc in [
+            "- Use pnpm.\n- Do not modify `pnpm-lock.yaml` by hand.\n",
+            "- Do not modify `pnpm-lock.yaml` by hand.\n",
+            "- `pnpm-lock.yaml` を手で編集しない。\n",
+            "- Never edit package-lock.json or yarn.lock directly.\n",
+            "- Do not hand-edit `Cargo.lock` or `go.sum`.\n",
+        ] {
+            let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", doc), &pnpm());
+            let rule = p
+                .proposals
+                .iter()
+                .find(|prop| prop.rule.id == "no-lockfile-edits")
+                .unwrap_or_else(|| panic!("{doc}: {:?} / {:?}", p.proposals, p.left_as_prose));
+            assert_eq!(rule.rule.from.line, Some(if doc.starts_with("- Use") { 2 } else { 1 }), "{doc}");
+            assert!(p.left_as_prose.is_empty(), "{doc}: {:?}", p.left_as_prose);
+        }
+        // Not a lockfile rule: committing it, or a lock a process holds.
+        for text in ["Always commit `pnpm-lock.yaml`.", "Never delete the lock file in /tmp/ while the server runs."] {
+            let p = propose(&[sentence(1, text)], &pnpm());
+            assert!(!p.proposals.iter().any(|prop| prop.rule.id == "no-lockfile-edits"), "{text}: {:?}", p.proposals);
+        }
     }
 }

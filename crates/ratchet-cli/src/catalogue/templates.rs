@@ -14,7 +14,7 @@ use regex::bytes::Regex as BytesRegex;
 use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 
 use super::pm::{
-    is_pm_policy_sentence, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
+    is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
 use super::{any_ascii_ci, compile_re, strs, LeftAsProse, Proposal, Proposals};
 
@@ -552,7 +552,11 @@ impl<'a> Builder<'a> {
         }
         static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(pnpm|npm|npx|yarn|bun|bunx|uv|poetry|pip|pip3)\b"));
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid)\b"));
-        let hits = self.matching(&KEYWORD);
+        // Not a manager's name inside a file name (`pnpm-lock.yaml`) or
+        // before a registry subcommand (`npm publish`): those sentences are
+        // another template's.
+        let hits: Vec<usize> =
+            self.matching(&KEYWORD).into_iter().filter(|&i| names_manager_itself(&self.sentences[i].text, &KEYWORD)).collect();
         if hits.is_empty() {
             return;
         }
@@ -585,7 +589,10 @@ impl<'a> Builder<'a> {
             .copied()
             .find(|&i| {
                 let t = &self.sentences[i].text;
-                let negative = NEGATIVE.is_match(t.as_bytes()) || ja_has_unconditional_prohibition(t);
+                // The negation must be about the banned manager, not about
+                // something else in the sentence ("use `npx tsc`; never
+                // commit type errors").
+                let negative = manager_negated(t, banned_re) || ja_keyword_forbidden(t, banned_re, None);
                 negative && names_manager_itself(t, banned_re) && !pm_negated_in_sentence(t, &pm)
             })
             .or_else(|| {
@@ -602,7 +609,7 @@ impl<'a> Builder<'a> {
 
         let js = ["pnpm", "yarn", "bun", "npm"].contains(&pm.as_str());
         let message = if js {
-            format!("This repo uses {pm}; {{{{program}}}} would write a second lockfile.")
+            format!("This repo uses {pm}; run its commands and tools through {pm}, not {{{{program}}}}.")
         } else {
             format!("This repo uses {pm}; do not call {{{{program}}}} directly.")
         };
@@ -668,10 +675,13 @@ impl<'a> Builder<'a> {
     }
 
     pub(super) fn lockfile_edits(&mut self) {
-        if !self.any_eligible_contains(&[b"lock", "ロックファイル".as_bytes()]) {
+        if !self.any_eligible_contains(&[b"lock", b"shrinkwrap", b"go.sum", "ロックファイル".as_bytes()]) {
             return;
         }
-        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i:\block ?files?\b)|ロックファイル"));
+        // The word, or a lockfile's name: "Do not modify `pnpm-lock.yaml`".
+        static KEYWORD: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i:\block ?files?\b|(?:\b|`)(?:pnpm-lock\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?|Cargo\.lock|poetry\.lock|uv\.lock|Pipfile\.lock|composer\.lock|Gemfile\.lock|go\.sum)\b)|ロックファイル")
+        });
         static NEGATIVE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(never|don't|do not|must not|mustn't|no|avoid|forbid|ban)\b")
         });
