@@ -1821,7 +1821,7 @@ pub fn evaluate_behind_unknown(
 /// reason to stop. A rule with no program (a bare `pattern:`) is matched
 /// against the whole text of a command already. At most `BEHIND_WORDS`
 /// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command, and
-/// as much again for the readings `scripts_in` adds.
+/// as much again for each reading `scripts_in` adds.
 ///
 /// One finding per rule and command, at `ask` or `enforce` by the rule's
 /// `on_opaque`. A plan with no such rule costs one pass over its rules.
@@ -1852,12 +1852,13 @@ pub fn evaluate_behind_unknown_scripts(
             continue;
         }
         // The scripts among the words of this command (`scripts_in`), lexed
-        // once for every rule and only when a rule gets that far. The first
-        // reading of a word has the budget it had in 0.3.0; the others have
-        // a budget of their own, so they never take a later word's place.
+        // once for every rule and only when a rule gets that far. Each
+        // reading has a budget of its own: the first has the one it had in
+        // 0.3.0, and no reading takes another's place. The readings of one
+        // kind are parts of different words, so a line the lexer reads in
+        // full never uses one up.
         let mut scripts: Vec<[Option<ScriptRead>; READINGS]> = Vec::new();
-        let mut budget = BEHIND_SCRIPT_BYTES;
-        let mut other_budget = BEHIND_SCRIPT_BYTES;
+        let mut budgets = [BEHIND_SCRIPT_BYTES; READINGS];
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
@@ -1872,11 +1873,10 @@ pub fn evaluate_behind_unknown_scripts(
                             scripts.resize(i + 1, Default::default());
                         }
                         if scripts[i][k].is_none() {
-                            let left = if k == 0 { &mut budget } else { &mut other_budget };
-                            if script.len() > *left {
+                            if script.len() > budgets[k] {
                                 continue;
                             }
-                            *left -= script.len();
+                            budgets[k] -= script.len();
                             scripts[i][k] = Some(commands_of(script));
                         }
                         let Some(read) = &scripts[i][k] else { continue };
@@ -4352,6 +4352,11 @@ mod tests {
         let script = format!("{}; npm i", "b ".repeat(15_000));
         assert!(long.len() + script.len() <= BEHIND_SCRIPT_BYTES && 2 * long.len() + script.len() > BEHIND_SCRIPT_BYTES);
         assert_eq!(behind(cmd("mytool", &[&long, &script])).len(), 1);
+        // Each added reading has a budget of its own: long `name=!value`
+        // words ahead of an alias do not use up what reads the alias.
+        let padded = format!("k=!{}", "a ".repeat(16_383));
+        assert!(padded.len() + "alias.p=!npm i".len() < BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("git", &["-c", &padded, "-c", "alias.p=!npm i", "p"])).len(), 1);
     }
 
     /// Audit finding (paths-7): the `Grep` tool is judged as a read of its
