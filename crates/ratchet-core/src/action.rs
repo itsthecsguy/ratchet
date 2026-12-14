@@ -1997,6 +1997,18 @@ pub fn evaluate_command(plan: &Plan, commands: &[SimpleCommand]) -> Vec<Finding>
     findings
 }
 
+/// How many of one command's write targets are resolved through symlinks;
+/// the rest are judged as typed. Resolving costs a handful of `stat` calls
+/// each, and a hook that runs past its deadline fails open; 0.3.0 kept (and
+/// resolved) this many targets of a command and dropped the rest.
+pub const RESOLVED_WRITE_TARGETS: usize = 64;
+
+/// At most this many findings of one rule for one command. One is enough
+/// to stop the call; the bound keeps a command that names thousands of
+/// protected files from copying its text into each of thousands of
+/// findings.
+pub const MAX_WRITE_FINDINGS: usize = 64;
+
 /// Evaluates every supported unconditional `when: write` rule against the
 /// `write_targets` extracted from Bash `commands` by `ratchet-shell`.
 ///
@@ -2008,6 +2020,18 @@ pub fn evaluate_command_writes(
     plan: &Plan,
     commands: &[SimpleCommand],
     normalize_path: impl Fn(&str) -> Vec<String>,
+) -> Vec<Finding> {
+    evaluate_command_writes_with(plan, commands, &normalize_path, &normalize_path)
+}
+
+/// [`evaluate_command_writes`] with `normalize_path` asked about the first
+/// [`RESOLVED_WRITE_TARGETS`] targets of each command and `as_typed` (the
+/// repo-relative path, no file system) about the rest.
+pub fn evaluate_command_writes_with(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    normalize_path: impl Fn(&str) -> Vec<String>,
+    as_typed: impl Fn(&str) -> Vec<String>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     if commands.is_empty() || !commands.iter().any(|c| !c.write_targets.is_empty()) {
@@ -2027,31 +2051,37 @@ pub fn evaluate_command_writes(
     if write_rules.is_empty() {
         return findings;
     }
+    // How many findings each rule has in the command at hand.
+    let mut hits: Vec<usize> = vec![0; write_rules.len()];
     for cmd in commands {
-        // The rules that found something in this command.
-        let mut hit_rules: Vec<&str> = Vec::new();
+        hits.fill(0);
         let mut placed: Vec<String> = Vec::new();
-        for raw_target in &cmd.write_targets {
-            let tree = cmd.write_trees.contains(raw_target);
-            let mut seen_rules: Vec<&str> = Vec::new();
+        let trees: BTreeSet<&str> = cmd.write_trees.iter().map(String::as_str).collect();
+        for (n, raw_target) in cmd.write_targets.iter().enumerate() {
+            let tree = trees.contains(raw_target.as_str());
+            let mut seen_rules: Vec<usize> = Vec::new();
             // The target as it reads from each directory the command may
             // run in (`cd sub && rm x` removes `sub/x`), then as the
             // caller resolves it.
             placed.clear();
-            cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
+            if n < RESOLVED_WRITE_TARGETS {
+                cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
+            } else {
+                cmd.each_place(raw_target, |p| placed.extend(as_typed(p)));
+            }
             for rel_owned in &placed {
                 let rel = crate::action::normalize_path(rel_owned);
-                let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
                 let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };
-                for (rule, spec, matcher) in &write_rules {
-                    if seen_rules.contains(&rule.id.as_str()) {
+                for (i, (rule, spec, matcher)) in write_rules.iter().enumerate() {
+                    if hits[i] >= MAX_WRITE_FINDINGS || seen_rules.contains(&i) {
                         continue;
                     }
                     if !(matcher.matches(rel) || (tree && matcher.reaches(rule, spec, rel))) {
                         continue;
                     }
-                    seen_rules.push(rule.id.as_str());
-                    hit_rules.push(rule.id.as_str());
+                    seen_rules.push(i);
+                    hits[i] += 1;
+                    let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
                     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
                     vars.insert("file", rel.to_owned());
                     vars.insert("program", prog.to_owned());
@@ -2059,7 +2089,7 @@ pub fn evaluate_command_writes(
                     vars.insert("command", observed.clone());
                     let mut f = finding(rule, spec, &vars, Some(prog), None);
                     f.path = Some(rel.to_owned());
-                    f.observed = Some(observed.clone());
+                    f.observed = Some(observed);
                     findings.push(f);
                 }
             }
@@ -2068,11 +2098,11 @@ pub fn evaluate_command_writes(
         // not say. A rule that sets `on_opaque` is asked about it; the
         // others judged it from the starting directory above, as a guess.
         if cmd.write_targets.iter().any(|t| cmd.place_unknown_for(t)) {
-            for (rule, _, _) in &write_rules {
+            for (i, (rule, _, _)) in write_rules.iter().enumerate() {
                 let strict = rule.is_supported()
                     && rule.level > Level::Shadow
                     && rule.on_opaque != crate::types::OpaquePolicy::Allow;
-                if strict && !hit_rules.contains(&rule.id.as_str()) {
+                if strict && hits[i] == 0 {
                     findings.push(unknown_dir_finding(rule, cmd));
                 }
             }

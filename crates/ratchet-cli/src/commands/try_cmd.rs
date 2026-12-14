@@ -90,9 +90,13 @@ pub(crate) fn shell_line_findings(
         }
         targets
     };
-    findings.extend(action::evaluate_command_writes(plan, &lexed.commands, |raw| {
-        collect(paths::repo_relative_targets(root, cwd, raw))
-    }));
+    // As the hook: the first targets of a command resolved, the rest as typed.
+    findings.extend(action::evaluate_command_writes_with(
+        plan,
+        &lexed.commands,
+        |raw| collect(paths::repo_relative_targets(root, cwd, raw)),
+        |raw| paths::repo_relative(root, cwd, raw).into_iter().collect(),
+    ));
     if plan.has_read_rules() {
         let links = paths::LinkChecks::default();
         findings.extend(action::evaluate_command_reads(plan, &lexed.commands, |raw| {

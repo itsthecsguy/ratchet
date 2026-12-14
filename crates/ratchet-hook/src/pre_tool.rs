@@ -303,11 +303,18 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                     }
                 }
             };
-            let write_findings = action::evaluate_command_writes(ctx.plan, &commands, |raw| {
-                let targets = paths::repo_relative_targets(ctx.root, cwd, raw);
-                record_aliases(&targets);
-                targets
-            });
+            // Past the first `RESOLVED_WRITE_TARGETS` of a command, a
+            // target is judged as typed: no file system.
+            let write_findings = action::evaluate_command_writes_with(
+                ctx.plan,
+                &commands,
+                |raw| {
+                    let targets = paths::repo_relative_targets(ctx.root, cwd, raw);
+                    record_aliases(&targets);
+                    targets
+                },
+                |raw| paths::repo_relative(ctx.root, cwd, raw).into_iter().collect(),
+            );
             if !write_findings.is_empty() {
                 findings.extend(write_findings);
                 ratchet_core::types::sort_findings(&mut findings);
