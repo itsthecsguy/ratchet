@@ -669,6 +669,8 @@ checks:
 
         let without = temp_repo_with("no-capture", &CAPTURE_EXIT.replace(", capture_exit: true", ""));
         assert_eq!(codex_pre(&without, "Bash", json!({ "command": "cargo test" })), HookOutput::silent());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&without);
     }
 
     /// `PostToolUse` of a wrapped call: rules and records see the original
