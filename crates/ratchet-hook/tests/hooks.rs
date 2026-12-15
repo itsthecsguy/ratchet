@@ -14,12 +14,14 @@ use ratchet_core::types::{
 use ratchet_io::{paths, state};
 use serde_json::{json, Value};
 
+mod support;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 static INIT: Once = Once::new();
 
 fn scratch(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("ratchet-hook-{}-{n}-{name}", std::process::id()));
+    let dir = support::process_root().join(format!("{n}-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
@@ -28,7 +30,7 @@ fn scratch(name: &str) -> PathBuf {
 /// One state root for every in-process test; each repo has its own id
 /// below it.
 fn state_root() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("ratchet-hook-{}-state", std::process::id()));
+    let dir = support::process_root().join("state");
     INIT.call_once(|| {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("RATCHET_STATE_DIR", &dir);

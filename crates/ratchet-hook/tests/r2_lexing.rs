@@ -21,19 +21,21 @@ fn a_command_after_an_ansi_c_string_with_a_control_backslash_is_seen_by_the_huma
     assert!(human_only_denial("echo $'\\c\\\\' ; echo off # '").is_none());
 }
 
+mod support;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 static INIT: Once = Once::new();
 
 fn scratch(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("ratchet-r2-lexing-{}-{n}-{name}", std::process::id()));
+    let dir = support::process_root().join(format!("{n}-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
 }
 
 fn state_root() {
-    let dir = std::env::temp_dir().join(format!("ratchet-r2-lexing-{}-state", std::process::id()));
+    let dir = support::process_root().join("state");
     INIT.call_once(|| {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("RATCHET_STATE_DIR", &dir);

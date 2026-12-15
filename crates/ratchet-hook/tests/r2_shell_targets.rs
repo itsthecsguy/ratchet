@@ -11,19 +11,21 @@ use std::sync::Once;
 use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
+mod support;
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 static INIT: Once = Once::new();
 
 fn scratch(name: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("ratchet-r2-targets-{}-{n}-{name}", std::process::id()));
+    let dir = support::process_root().join(format!("{n}-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir.canonicalize().unwrap()
 }
 
 fn state_root() {
-    let dir = std::env::temp_dir().join(format!("ratchet-r2-targets-{}-state", std::process::id()));
+    let dir = support::process_root().join("state");
     INIT.call_once(|| {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var("RATCHET_STATE_DIR", &dir);
