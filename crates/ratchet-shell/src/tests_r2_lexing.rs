@@ -469,14 +469,14 @@ fn trims_are_worked_out_within_the_allowance() {
     left.bytes = 1000;
     let mut opaque = BTreeSet::new();
     let value = "a".repeat(128);
-    let env = vec![("F".to_owned(), value)];
+    let env = vec![Rc::new(("F".to_owned(), value))];
     let vars = Vars { set: &[], loops: &[], env: &env };
     assert!(bound_paths("${F%*aaaaaaaaaaaaaab}", &vars, &mut left, &mut opaque).is_empty());
     assert!(left.spent && opaque.contains(&Opaque::CarryLimit));
     // A trim within it is worked out, and charged.
     let mut left = Substitutions::new();
     let mut opaque = BTreeSet::new();
-    let env = vec![("F".to_owned(), "src/a.ts".to_owned())];
+    let env = vec![Rc::new(("F".to_owned(), "src/a.ts".to_owned()))];
     let vars = Vars { set: &[], loops: &[], env: &env };
     assert_eq!(bound_paths("${F%.ts}.js", &vars, &mut left, &mut opaque), ["src/a.js"]);
     assert!(opaque.is_empty() && left.bytes < SUBSTITUTION_BYTES - "src/a.js".len());
@@ -535,6 +535,117 @@ fn a_loop_variable_is_bound_in_the_shell_it_is_set_in() {
     assert_eq!(bound_targets("for f in .env; do :; done; ( unset f ); rm \"$f\"", "rm"), ["$f", ".env"]);
     // A nested script starts with the bindings where it starts.
     assert_eq!(bound_targets("for f in .env; do :; done; { sh -c 'rm x' && rm \"$f\"; }", "rm"), ["$f", ".env", "x"]);
+}
+
+/// The assignments each command named `program` carries, sorted.
+fn carried(line: &str, program: &str) -> Vec<Vec<String>> {
+    parse(line)
+        .into_iter()
+        .filter(|c| c.program == program)
+        .map(|c| {
+            let mut env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            env.sort();
+            env
+        })
+        .collect()
+}
+
+#[test]
+fn an_assignment_is_carried_in_the_shell_it_is_made_in() {
+    // A brace group shares its shell, at any depth: what it assigns, exports
+    // or unsets holds after it.
+    assert_eq!(carried("{ A=1; }; c", "c"), [["A=1"]]);
+    assert_eq!(carried("{ { A=1 B=2; }; }; c", "c"), [["A=1", "B=2"]]);
+    assert_eq!(carried("{ { export A=1; }; }; c", "c"), [["A=1"]]);
+    assert_eq!(carried("A=1; { { unset A; }; }; c", "c"), [Vec::<String>::new()]);
+    assert_eq!(carried("A=1; { { A=2; }; c; }; c", "c"), [["A=2"], ["A=2"]]);
+    // A subshell starts with what its shell carries; what it assigns or
+    // unsets stays in it.
+    assert_eq!(carried("( A=1 ); c", "c"), [Vec::<String>::new()]);
+    assert_eq!(carried("A=1; ( A=2; c ); c", "c"), [["A=2"], ["A=1"]]);
+    assert_eq!(carried("A=1; ( unset A; c ); c", "c"), [vec![], vec!["A=1".to_owned()]]);
+    assert_eq!(carried("{ A=1; ( B=2; { C=3; }; c ); c; }; c", "c"), [vec!["A=1", "B=2", "C=3"], vec!["A=1"], vec!["A=1"]]);
+    assert_eq!(carried("A=1; ( { A=2; }; c ); { c; }", "c"), [["A=2"], ["A=1"]]);
+    // A script started in the group starts with them too.
+    assert_eq!(carried("{ A=1; }; echo $(c)", "c"), [["A=1"]]);
+    assert_eq!(carried("{ { A=1; }; }; for f in $(c); do :; done", "c"), [["A=1"]]);
+    // A path through a plain assignment, made and used in groups.
+    assert_eq!(bound_targets("{ { F=.env; }; }; rm \"$F\"", "rm"), ["$F", ".env"]);
+    assert_eq!(bound_targets("F=.env; { { rm \"$F\"; }; }", "rm"), ["$F", ".env"]);
+    assert_eq!(bound_targets("( F=.env ); rm \"$F\"", "rm"), ["$F"]);
+    // The sixty-fifth name is not kept, in a brace group or a subshell.
+    let names: String = (0..65).map(|i| format!("A{i}=1; ")).collect();
+    for line in [format!("{{ {names}}}; c"), format!("( {names}c )")] {
+        assert!(lex(&line).opaque.contains(&Opaque::CarryLimit), "{line}");
+        assert_eq!(carried(&line, "c")[0].len(), MAX_SHELL_ENV, "{line}");
+    }
+    let names: String = (0..64).map(|i| format!("A{i}=1; ")).collect();
+    assert!(!lex(&format!("{{ {names}}}; c")).opaque.contains(&Opaque::CarryLimit));
+}
+
+/// `head` and then `body` as many times as a line has room for.
+fn filled(head: String, body: &str) -> String {
+    let mut line = head;
+    while line.len() + body.len() <= MAX_COMMAND_BYTES {
+        line.push_str(body);
+    }
+    line
+}
+
+#[test]
+fn assignments_inside_deep_groups_are_read_in_linear_time() {
+    // Each assignment, `unset` and `set -o pipefail` once went through
+    // every group around it, up to the subshell, and each group took a copy
+    // of the assignments and of the directories before it: the hook reached
+    // its deadline and let the `npm i` through.
+    let mut lines = vec![format!("npm i; {}{}", "{ ".repeat(15_000), "A=1; ".repeat(1300))];
+    for body in ["A=1;", "export A=1;", "A=1 B=2;", "unset A;", "A+=x;", "declare A=1;", "set -o pipefail;"] {
+        lines.push(filled(format!("npm i;A=1;{}", "{ ".repeat(16_000)), body));
+    }
+    let big = "a".repeat(30_000);
+    let many: String = (0..64).map(|i| format!("A{i}={}; ", "v".repeat(400))).collect();
+    for (head, body) in [
+        (format!("npm i;A={big};"), "{ "),
+        (format!("npm i;A={big};"), "( "),
+        (format!("npm i;A={big};"), "(B=1);"),
+        (format!("npm i;{many}"), "{ "),
+    ] {
+        lines.push(filled(head, body));
+    }
+    // Directories of a kilobyte each, where the shell may be and pushed.
+    let dir = |c: char| format!("/{}", c.to_string().repeat(1000));
+    let cds: String = "abc".chars().map(|c| format!("cd {}; ", dir(c))).collect();
+    let pushds: String = "defghijk".chars().map(|c| format!("pushd {}; ", dir(c))).collect();
+    lines.push(filled(format!("npm i; {cds}"), "{ "));
+    lines.push(filled(format!("npm i; {cds}{pushds}"), "{ "));
+    lines.push(filled(format!("npm i; {cds}{pushds}"), "{ pushd /x; };"));
+    for line in &lines {
+        let lexed = lex_in_time(line);
+        assert_eq!(lexed.commands.first().map(|c| c.program.as_str()), Some("npm"), "{}", &line[..40]);
+    }
+    // What is carried deep inside is still carried, and is gone past a
+    // subshell.
+    let line = format!("{}A=1; c; ( B=2; c ); c{}", "{ ".repeat(5000), "; }".repeat(5000));
+    assert_eq!(carried(&line, "c"), [vec!["A=1"], vec!["A=1", "B=2"], vec!["A=1"]]);
+}
+
+#[test]
+fn set_o_pipefail_holds_in_the_shell_it_is_set_in() {
+    let masked = |line: &str, program: &str| -> Vec<bool> {
+        parse(line).into_iter().filter(|c| c.program == program).map(|c| c.status_masked).collect()
+    };
+    assert_eq!(masked("{ { set -o pipefail; }; }; a | b", "a"), [false]);
+    assert_eq!(masked("set -o pipefail; { { a | b; }; }", "a"), [false]);
+    assert_eq!(masked("{ set -o pipefail; }; ( a | b )", "a"), [false]);
+    assert_eq!(masked("( set -o pipefail ); a | b", "a"), [true]);
+    assert_eq!(masked("( { set -o pipefail; }; a | b )", "a"), [false]);
+    assert_eq!(masked("( { set -o pipefail; } ); c | d", "c"), [true]);
+    assert_eq!(masked("set -o pipefail; { set +o pipefail; }; a | b", "a"), [true]);
+    // In a group that the line leaves open, and one that is a pipeline
+    // member.
+    assert_eq!(masked("a | { { set -o pipefail;", "a"), [false]);
+    assert_eq!(masked("a | { set -o pipefail; }", "a"), [false]);
+    assert_eq!(masked("{ { set -o pipefail; }; a | b", "a"), [false]);
 }
 
 #[test]

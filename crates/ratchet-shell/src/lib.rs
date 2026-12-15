@@ -1434,21 +1434,73 @@ impl Carry {
         }
     }
 
-    /// A copy of `env` to put on a command or hand to a nested script.
+    /// A copy of `env` (a command's assignments, or what a shell carries:
+    /// `ShellEnv`) to put on a command or hand to a nested script.
     /// Once the allowance is spent the copy is empty and the line is opaque:
     /// a rule that reads an assignment can no longer be answered.
-    fn copy(&mut self, env: &[(String, String)], opaque: &mut BTreeSet<Opaque>) -> Vec<(String, String)> {
+    fn copy<E>(&mut self, env: &[E], opaque: &mut BTreeSet<Opaque>) -> Vec<(String, String)>
+    where
+        E: std::borrow::Borrow<(String, String)>,
+    {
         if env.is_empty() {
             return Vec::new();
         }
-        let cost: usize = env.iter().map(|(k, v)| k.len() + v.len() + CARRY_ENTRY_COST).sum();
+        fn pair<E: std::borrow::Borrow<(String, String)>>(e: &E) -> &(String, String) {
+            e.borrow()
+        }
+        let cost: usize = env.iter().map(|e| pair(e).0.len() + pair(e).1.len() + CARRY_ENTRY_COST).sum();
         if cost > self.left {
             self.left = 0;
             opaque.insert(Opaque::CarryLimit);
             return Vec::new();
         }
         self.left -= cost;
-        env.to_vec()
+        env.iter().map(|e| pair(e).clone()).collect()
+    }
+}
+
+/// One assignment a shell carries (`A=1`, `export A=1`), shared rather
+/// than copied by the subshells that start from the shell.
+type Carried = Rc<(String, String)>;
+
+/// The assignments a shell carries to the commands it runs, at most
+/// `MAX_SHELL_ENV` of them. Held, as `LoopVars` are, by the scope that
+/// starts the shell (a frame's root or a subshell): a brace group uses
+/// the list of the shell it is in, and a subshell starts with a share of
+/// it. A change copies the list once if it is shared, by its pointers and
+/// not by what the values hold. So an assignment or `unset` costs
+/// O(`MAX_SHELL_ENV`) however deep the groups around it, and a group
+/// costs nothing to open.
+type ShellEnv = Rc<Vec<Carried>>;
+
+/// Sets `name` to `value` in what the shell of the innermost scope (up to a
+/// subshell) carries, as `set_env` sets it: past `MAX_SHELL_ENV` names it
+/// is not kept and the line is opaque. O(`MAX_SHELL_ENV`) and the length
+/// of the two, at any depth.
+fn carry_in(ctxs: &mut [Ctx], name: &str, value: &str, opaque: &mut BTreeSet<Opaque>) {
+    let Some(base) = ctxs.last().map(|c| c.base) else { return };
+    let Some(ctx) = ctxs.get_mut(base) else { return };
+    let at = ctx.carried.iter().position(|e| e.0 == name);
+    if at.is_none() && ctx.carried.len() >= MAX_SHELL_ENV {
+        opaque.insert(Opaque::CarryLimit);
+        return;
+    }
+    let entry = Rc::new((name.to_owned(), value.to_owned()));
+    let env = Rc::make_mut(&mut ctx.carried);
+    match at.and_then(|i| env.get_mut(i)) {
+        Some(slot) => *slot = entry,
+        None => env.push(entry),
+    }
+}
+
+/// Ends what the shell of the innermost scope carries of `names` (`unset`).
+/// O(`MAX_SHELL_ENV`) times the names, at any depth.
+fn uncarry_in(ctxs: &mut [Ctx], names: &[String]) {
+    let Some(base) = ctxs.last().map(|c| c.base) else { return };
+    let Some(ctx) = ctxs.get_mut(base) else { return };
+    let gone = |e: &Carried| names.iter().any(|u| *u == e.0);
+    if ctx.carried.iter().any(gone) {
+        Rc::make_mut(&mut ctx.carried).retain(|e| !gone(e));
     }
 }
 
@@ -1639,7 +1691,8 @@ struct Vars<'a> {
     /// at first; empty to read the line as 0.4.0-rc.1 read it.
     set: &'a [(String, Rc<Bound>)],
     loops: &'a [(String, Rc<Bound>)],
-    env: &'a [(String, String)],
+    /// What the shell carries (`ShellEnv`).
+    env: &'a [Carried],
 }
 
 impl<'a> Vars<'a> {
@@ -1654,7 +1707,8 @@ impl<'a> Vars<'a> {
         if let Some((_, bound)) = self.set.iter().chain(self.loops).find(|(k, _)| k == name) {
             return Some((&bound.values, bound.unknown));
         }
-        let (_, value) = self.env.iter().find(|(k, _)| k == name)?;
+        let entry: &'a Carried = self.env.iter().find(|e| e.0 == name)?;
+        let value: &'a String = &entry.1;
         if is_temp_path(value) {
             // Somewhere under the temporary directory, as a path the line
             // does not name.
@@ -2045,8 +2099,9 @@ impl Listed {
 
 /// One place the shell may be: a directory relative to where the line
 /// starts (`""` is that place; an absolute one is kept as written), or
-/// `None` where the line does not say.
-type Place = Option<String>;
+/// `None` where the line does not say. Shared, not copied, by the groups
+/// that start there.
+type Place = Option<Rc<str>>;
 
 /// A line is followed through this many places at once. Past that, where
 /// the shell is counts as unknown.
@@ -2079,14 +2134,14 @@ impl Move {
     fn from(&self, place: &Place) -> Place {
         match (self, place) {
             (Move::Unknown, _) => None,
-            (Move::To(dir), _) if dir.starts_with('/') => Some(dir.clone()),
+            (Move::To(dir), _) if dir.starts_with('/') => Some(Rc::from(dir.as_str())),
             (Move::To(_), None) => None,
             (Move::To(dir), Some(base)) => {
                 // Put in front, and nothing tidied: `a/..` may be a link,
                 // and what resolves the path reads it both ways.
                 let joined =
                     if base.is_empty() { dir.clone() } else { format!("{}/{dir}", base.trim_end_matches('/')) };
-                (joined.len() <= MAX_PLACE_BYTES).then_some(joined)
+                (joined.len() <= MAX_PLACE_BYTES).then(|| Rc::from(joined))
             }
         }
     }
@@ -2118,17 +2173,18 @@ struct DirState {
     /// `at` as it was before a `||` put `failed` back: what holds again if
     /// the command after the `||` leaves (`cd x || exit 1`).
     before_or: Option<Vec<Place>>,
-    /// Where `popd` returns to.
-    stack: Vec<Vec<Place>>,
+    /// Where `popd` returns to: shared with the groups inside, which copy
+    /// it, by its at most `MAX_DIR_STACK` entries, only to change it.
+    stack: Rc<Vec<Vec<Place>>>,
 }
 
 impl DirState {
     fn starting_at(at: Vec<Place>) -> DirState {
-        DirState { at, failed: Vec::new(), before_or: None, stack: Vec::new() }
+        DirState { at, failed: Vec::new(), before_or: None, stack: Rc::default() }
     }
 
     fn start() -> DirState {
-        DirState::starting_at(vec![Some(String::new())])
+        DirState::starting_at(vec![Some(Rc::from(""))])
     }
 
     /// A `cd`. `sure` when what follows in the and-or list runs only if it
@@ -2159,7 +2215,7 @@ impl DirState {
     /// `SimpleCommand::dirs` and `dir_unknown` for a command run here.
     fn places(&self) -> (Vec<String>, bool) {
         let unknown = self.at.iter().any(Option::is_none);
-        let mut dirs: Vec<String> = self.at.iter().flatten().cloned().collect();
+        let mut dirs: Vec<String> = self.at.iter().flatten().map(|p| p.to_string()).collect();
         // Where the line does not say, the starting directory is as good
         // a guess as any, and it is what was read before `cd` was followed.
         if unknown && !dirs.iter().any(String::is_empty) {
@@ -2258,11 +2314,13 @@ struct Ctx {
     /// The commands of the latest simple command (for `operator_after`).
     last: (usize, usize),
     /// `set -o pipefail` is in effect: a failing pipeline member fails the
-    /// pipeline, so non-last members are not masked.
+    /// pipeline, so non-last members are not masked. Set on the innermost
+    /// scope; a brace group hands it to the scope around it as it closes.
     pipefail: bool,
     /// Bare `VAR=value` assignments (and `export VAR=value`) carried forward
-    /// to subsequent commands in this shell scope.
-    shell_env: Vec<(String, String)>,
+    /// to subsequent commands in the shell this scope starts (`ShellEnv`):
+    /// kept only by a frame's root and a subshell, as `loop_vars` are.
+    carried: ShellEnv,
     /// Every command of this context may not run at all (the group is on
     /// the right of `||`, or is a function body).
     conditional: bool,
@@ -2370,7 +2428,7 @@ impl Ctx {
             masked_upto: at,
             last: (at, at),
             pipefail: false,
-            shell_env: Vec::new(),
+            carried: ShellEnv::default(),
             conditional: false,
             after_or: false,
             or_mark: None,
@@ -2564,7 +2622,7 @@ impl Frame {
         let mut root = Ctx::new(Group::Root, depth, start);
         root.conditional = conditional;
         root.pipefail = pipefail;
-        root.shell_env = shell_env;
+        root.carried = Rc::new(shell_env.into_iter().map(Rc::new).collect());
         root.dirs = dirs;
         Frame {
             toks,
@@ -2609,23 +2667,37 @@ impl Frame {
     /// The variables of the shell the frame is in (`ShellVars`), held by
     /// its base scope.
     fn shell_vars(&self) -> Option<&ShellVars> {
+        self.base_ctx().map(|c| &*c.loop_vars)
+    }
+
+    /// The scope that starts the shell the frame is in: its root or the
+    /// innermost subshell. It holds the shell's variables and what the
+    /// shell carries.
+    fn base_ctx(&self) -> Option<&Ctx> {
         let base = self.ctxs.last()?.base;
-        self.ctxs.get(base).map(|c| &*c.loop_vars)
+        self.ctxs.get(base)
     }
 
     /// The variables a path may name where the frame is: as 0.4.0-rc.1
     /// read them (the loop variables and the environment), or `with_set`
     /// also what the assignments and the like bind, looked at first.
     fn vars(&self, with_set: bool) -> Vars<'_> {
-        let shell = self.shell_vars();
+        let base = self.base_ctx();
+        let shell = base.map(|c| &*c.loop_vars);
         Vars {
             set: match shell {
                 Some(s) if with_set => &s.set,
                 _ => &[],
             },
             loops: shell.map_or(&[], |s| &s.loops),
-            env: self.ctxs.last().map_or(&[], |c| &c.shell_env),
+            env: base.map_or(&[], |c| c.carried.as_slice()),
         }
+    }
+
+    /// A share of what the shell carries where the frame is (`ShellEnv`),
+    /// for a subshell or a command that starts here. O(1).
+    fn carried(&self) -> ShellEnv {
+        self.base_ctx().map(|c| Rc::clone(&c.carried)).unwrap_or_default()
     }
 
     /// The assignments and the like bind something where the frame is: a
@@ -2637,8 +2709,7 @@ impl Frame {
     /// A share of the loop variables in scope, for a script that starts
     /// here. O(1).
     fn loop_vars(&self) -> LoopVars {
-        let base = self.ctxs.last().map_or(0, |c| c.base);
-        self.ctxs.get(base).map(|c| Rc::clone(&c.loop_vars)).unwrap_or_default()
+        self.base_ctx().map(|c| Rc::clone(&c.loop_vars)).unwrap_or_default()
     }
 
     fn top(&mut self) -> &mut Ctx {
@@ -2742,10 +2813,11 @@ impl Frame {
     fn open_group(&mut self, kind: Group, out: &mut [SimpleCommand]) {
         let fn_body = kind == Group::Brace && std::mem::take(&mut self.fn_pending);
         // A subshell starts a shell of its own, with a share of the loop
-        // variables; a brace group uses those of the shell it is in.
-        let (loop_vars, base) = match kind {
-            Group::Paren => (self.loop_vars(), self.ctxs.len().max(1)),
-            _ => (LoopVars::default(), self.ctxs.last().map_or(0, |c| c.base)),
+        // variables and of what the shell carries; a brace group uses those
+        // of the shell it is in. Either way nothing is copied.
+        let (loop_vars, carried, base) = match kind {
+            Group::Paren => (self.loop_vars(), self.carried(), self.ctxs.len().max(1)),
+            _ => (LoopVars::default(), ShellEnv::default(), self.ctxs.last().map_or(0, |c| c.base)),
         };
         let top = self.top();
         top.begin_member(out);
@@ -2761,7 +2833,7 @@ impl Frame {
         let depth = if kind == Group::Paren { top.depth.saturating_add(1) } else { top.depth };
         let mut ctx = Ctx::new(kind, depth, out.len());
         ctx.pipefail = top.pipefail;
-        ctx.shell_env = top.shell_env.clone();
+        ctx.carried = carried;
         ctx.loop_vars = loop_vars;
         ctx.base = base;
         ctx.conditional = top.conditional || top.after_or || fn_body;
@@ -2770,7 +2842,7 @@ impl Frame {
         if let Some(dirs) = top.dirs.as_deref_mut() {
             dirs.before_or = None;
             let mut inner = DirState::starting_at(dirs.at.clone());
-            inner.stack = dirs.stack.clone();
+            inner.stack = Rc::clone(&dirs.stack);
             ctx.dirs = Some(Box::new(inner));
         }
         self.ctxs.push(ctx);
@@ -2780,15 +2852,19 @@ impl Frame {
         if self.ctxs.len() > 1 && self.top().kind == kind {
             self.top().end_pipeline(out);
             self.top().flush_or(out);
-            let closed = self.ctxs.pop();
-            // `{ cd x; }` moves the shell it is in, or does not: the group
-            // may have been skipped (`a || { cd x; }`, a function body) or
-            // run as a pipeline member. `( cd x )` moves a copy.
-            if let Some(mut inner) = closed.filter(|c| c.kind == Group::Brace).and_then(|c| c.dirs) {
-                inner.list_ends();
-                let outer = self.top().dirs.get_or_insert_with(|| Box::new(DirState::start()));
-                for place in inner.at {
-                    add_place(&mut outer.at, place);
+            let Some(closed) = self.ctxs.pop() else { return };
+            if closed.kind == Group::Brace {
+                // `{ set -o pipefail; }` holds in the shell the group is in.
+                self.top().pipefail = closed.pipefail;
+                // `{ cd x; }` moves the shell it is in, or does not: the
+                // group may have been skipped (`a || { cd x; }`, a function
+                // body) or run as a pipeline member. `( cd x )` moves a copy.
+                if let Some(mut inner) = closed.dirs {
+                    inner.list_ends();
+                    let outer = self.top().dirs.get_or_insert_with(|| Box::new(DirState::start()));
+                    for place in inner.at {
+                        add_place(&mut outer.at, place);
+                    }
                 }
             }
         } else {
@@ -2827,6 +2903,11 @@ impl Frame {
                 while let Some(mut c) = self.ctxs.pop() {
                     c.end_pipeline(out);
                     c.flush_or(out);
+                    if c.kind == Group::Brace {
+                        if let Some(outer) = self.ctxs.last_mut() {
+                            outer.pipefail = c.pipefail;
+                        }
+                    }
                     if self.same_shell && c.kind != Group::Paren {
                         if let Some(mut dirs) = c.dirs.take() {
                             dirs.list_ends();
@@ -2958,10 +3039,10 @@ impl Frame {
     /// as commands that may not run (the loop or `case` is a compound).
     fn walk_swallowed_subs(&mut self, nested: &mut Vec<Nested>, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         let loop_vars = self.loop_vars();
+        let env = carry.copy(self.carried().as_slice(), opaque);
         let ctx = self.top();
         let depth = ctx.depth.saturating_add(1);
         let dirs = ctx.dirs.as_deref().map(|d| Box::new(DirState::starting_at(d.at.clone())));
-        let env = carry.copy(&ctx.shell_env, opaque);
         for script in std::mem::take(&mut self.swallowed_subs) {
             nested.push(Nested {
                 script,
@@ -3008,12 +3089,7 @@ impl Frame {
     fn assign(&mut self, name: &str, value: &str, appends: bool, carried: bool, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
         let bound = self.assigned_values(name, value, appends, carry, opaque);
         if carried {
-            for ctx in self.ctxs.iter_mut().rev() {
-                set_env(&mut ctx.shell_env, name.to_owned(), value.to_owned(), opaque);
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
+            carry_in(&mut self.ctxs, name, value, opaque);
             unbind_loop_var(&mut self.ctxs, name);
         }
         match bound {
@@ -3227,6 +3303,7 @@ impl Frame {
             _ => None,
         };
         let loop_vars = self.loop_vars();
+        let carried = self.carried();
         let ctx = self.top();
         // A fixed text the member before this one wrote into the pipe, and
         // the one this command writes for the next.
@@ -3261,7 +3338,7 @@ impl Frame {
             || !cur.reading_subs.is_empty()
             || !cur.write_targets.is_empty()
             || !cur.input_files.is_empty();
-        let base_env = if runs { carry.copy(&ctx.shell_env, opaque) } else { Vec::new() };
+        let base_env = if runs { carry.copy(carried.as_slice(), opaque) } else { Vec::new() };
         let subs = cur.subs.drain(..).map(|s| (s, false));
         for (script, reading) in subs.chain(cur.reading_subs.drain(..).map(|s| (s, true))) {
             nested.push(Nested {
@@ -3582,12 +3659,7 @@ impl Frame {
             bind_in(&mut self.ctxs, VarList::Set, k, bound, opaque);
         }
         if !unset_names.is_empty() {
-            for ctx in self.ctxs.iter_mut().rev() {
-                ctx.shell_env.retain(|(k, _)| !unset_names.iter().any(|u| u == k));
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
+            uncarry_in(&mut self.ctxs, &unset_names);
             for k in &unset_names {
                 unbind_loop_var(&mut self.ctxs, k);
                 unbind_in(&mut self.ctxs, VarList::Set, k);
@@ -3628,16 +3700,19 @@ impl Frame {
             match &command {
                 DirCommand::Cd(to) => dirs.go(if cdpath { &unknown } else { to }, sure),
                 DirCommand::Pushd(to) => {
-                    if dirs.stack.len() >= MAX_DIR_STACK {
-                        dirs.stack.remove(0);
+                    let at = dirs.at.clone();
+                    let stack = Rc::make_mut(&mut dirs.stack);
+                    if stack.len() >= MAX_DIR_STACK {
+                        stack.remove(0);
                     }
-                    dirs.stack.push(dirs.at.clone());
+                    stack.push(at);
                     dirs.go(if cdpath { &unknown } else { to }, sure);
                 }
                 // Back to where `pushd` left, unless that failed and
                 // pushed nothing.
                 DirCommand::Popd => {
-                    for place in dirs.stack.pop().unwrap_or_else(|| vec![None]) {
+                    let popped = if dirs.stack.is_empty() { None } else { Rc::make_mut(&mut dirs.stack).pop() };
+                    for place in popped.unwrap_or_else(|| vec![None]) {
                         add_place(&mut dirs.at, place);
                     }
                 }
@@ -3659,12 +3734,8 @@ impl Frame {
             value
         });
         if let Some(on) = pipefail {
-            for ctx in self.ctxs.iter_mut().rev() {
-                ctx.pipefail = on;
-                if ctx.kind == Group::Paren {
-                    break;
-                }
-            }
+            // Each brace group around hands it on as it closes: O(1) here.
+            self.top().pipefail = on;
         }
         let top = self.top();
         if keeps_failure {
@@ -4762,7 +4833,7 @@ fn launched_places(places: &Option<Vec<Place>>, scope: &Option<Box<DirState>>, c
     let base = match (places, scope) {
         (Some(places), _) => places.clone(),
         (None, Some(scope)) => scope.at.clone(),
-        (None, None) => vec![Some(String::new())],
+        (None, None) => vec![Some(Rc::from(""))],
     };
     let mut at = base.clone();
     for place in &base {

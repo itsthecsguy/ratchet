@@ -164,3 +164,54 @@ fn a_plain_command_on_a_line_that_is_costly_to_read_is_denied() {
     assert!(reason.contains("no-migration-edits"), "{reason}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `head` and then `body` as many times as a line of 64 KiB has room for.
+fn filled(head: String, body: &str) -> String {
+    let mut line = head;
+    while line.len() + body.len() <= 64 * 1024 {
+        line.push_str(body);
+    }
+    line
+}
+
+#[test]
+fn a_plain_command_before_assignments_in_deep_groups_is_denied() {
+    // Each assignment went through every group around it, and each group
+    // copied what the shell carried: past the deadline, the default policy
+    // let the `npm i` through.
+    let dir = repo("deep-assignments");
+    let deep = "{ ".repeat(15_000);
+    let deeper = format!("npm i; A=1; {}", "{ ".repeat(16_000));
+    let dir_of = |c: char| format!("/{}", c.to_string().repeat(1000));
+    let cds: String = "abc".chars().map(|c| format!("cd {}; ", dir_of(c))).collect();
+    let pushds: String = "defghijk".chars().map(|c| format!("pushd {}; ", dir_of(c))).collect();
+    let lines = [
+        ("assignments", format!("npm i; {deep}{}", "A=1; ".repeat(1300))),
+        ("exports", format!("npm i; {deep}{}", "export A=1; ".repeat(1300))),
+        ("two assignments a statement", format!("npm i; {deep}{}", "A=1 B=2; ".repeat(1300))),
+        ("unsets", format!("npm i; A=1; {deep}{}", "unset A; ".repeat(1300))),
+        // The same to the end of the line.
+        ("more assignments", filled(deeper.clone(), "A=1;")),
+        ("more exports", filled(deeper.clone(), "export A=1;")),
+        ("more statements of two assignments", filled(deeper.clone(), "A=1 B=2;")),
+        ("more unsets", filled(deeper.clone(), "unset A;")),
+        ("appends", filled(deeper.clone(), "A+=x;")),
+        ("set -o pipefail", filled(deeper, "set -o pipefail;")),
+        ("a long assignment, then groups", filled(format!("npm i; A={}; ", "a".repeat(30_000)), "{ ")),
+        ("a long assignment, then subshells", filled(format!("npm i; A={}; ", "a".repeat(30_000)), "( ")),
+        ("long directories, then groups", filled(format!("npm i; {cds}{pushds}"), "{ ")),
+    ];
+    // `handle` runs without the watchdog that answers at the deadline, so
+    // the deadline is checked here: the one a debug build is given
+    // (`RATCHET_DEADLINE_SCALE`, as `state_root` sets it).
+    let deadline = ratchet_hook::deadline_for(HookEventName::PreToolUse) * 20;
+    for (what, line) in &lines {
+        let started = std::time::Instant::now();
+        let out = bash(&dir, line);
+        let took = started.elapsed();
+        let reason = deny_reason(&out, what);
+        assert!(reason.contains("no-npm"), "{what}: {reason}");
+        assert!(took < deadline, "{what}: {took:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
