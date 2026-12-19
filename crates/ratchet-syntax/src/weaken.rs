@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn a_lower_max_blocks_is_a_weakening_and_a_higher_one_is_not() {
-        let enforced = EXAMPLE.replace("    level: warn\n    when: { changed", "    level: enforce\n    when: { changed");
+        let enforced = crate::checks::set_level(EXAMPLE, "tests-fresh", Level::Enforce, None).unwrap();
         let with = |n: &str| {
             enforced.replace(
                 "require: { commands: [\"pnpm test\"], accept_scoped: false }",
