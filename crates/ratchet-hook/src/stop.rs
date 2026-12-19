@@ -22,6 +22,20 @@ use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output
 /// `record_evidence` then lets the output decide instead of assuming a pass.
 pub(crate) const EXIT_STATUS_UNKNOWN: &str = "ratchet_exit_status_unknown";
 
+/// Keys the Codex adapter sets on the translated `tool_response` when the
+/// last line of a shell call's output is the `capture_exit` marker of that
+/// session, call and command: the status on it, and the marker's digest.
+/// `record_evidence` takes the status only while the plan has a
+/// `capture_exit` rule and only for a call this session's `PreToolUse`
+/// rewrote (`capture_key`); otherwise the call is decided as without it.
+pub(crate) const CAPTURED_EXIT_STATUS: &str = "ratchet_captured_exit_status";
+pub(crate) const CAPTURED_EXIT_MARKER: &str = "ratchet_captured_exit_marker";
+
+/// The `warned` key `capture_exit` records for a call it rewrote.
+pub(crate) fn capture_key(marker_digest: &str) -> String {
+    format!("capture-exit:{marker_digest}")
+}
+
 /// Source of a `PostToolUse` response payload.
 pub(crate) enum PostResponse<'a> {
     /// Claude path: unparsed `RawValue` JSON slice (deserialized lazily).
@@ -98,10 +112,12 @@ struct BashInterruptedOnly {
 /// freshness rule. `tool_response` is inspected lazily ONLY when
 /// `classify_test_run` matches (and `stdout`/`stderr` are read ONLY when
 /// `run.masked` is true).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_evidence(
     ctx: &Ctx<'_>,
     event: HookEventName,
     session_id: &str,
+    cwd: &str,
     tool_name: &str,
     tool_input: &HookToolInput,
     response: PostResponse<'_>,
@@ -128,7 +144,15 @@ pub(crate) fn record_evidence(
     if families.is_empty() {
         return Ok(HookOutput::silent());
     }
-    let commands = ratchet_shell::parse(&command);
+    // `cargo() { :; }; cargo test` runs a function, not the tests.
+    if freshness::redefines_family_program(&command, &families) {
+        return Ok(HookOutput::silent());
+    }
+    let mut commands = ratchet_shell::parse(&command);
+    // A run behind `cd` counts in full only where the line starts or at
+    // the repository root.
+    let start = if cwd.is_empty() { ctx.root } else { std::path::Path::new(cwd) };
+    ratchet_io::paths::settle_run_dirs(ctx.root, start, &mut commands);
     let Some(primary_run) = freshness::classify_test_run(&commands, &families) else {
         return Ok(HookOutput::silent());
     };
@@ -141,9 +165,19 @@ pub(crate) fn record_evidence(
     let exit_unknown = !failure
         && matches!(&response, PostResponse::Value(Some(val))
             if val.get(EXIT_STATUS_UNKNOWN).and_then(Value::as_bool) == Some(true));
+    // A status the `capture_exit` wrapper printed, and its marker's digest:
+    // a candidate until the session shows the call was rewritten.
+    let candidate = match &response {
+        PostResponse::Value(Some(val)) if !failure => val
+            .get(CAPTURED_EXIT_STATUS)
+            .and_then(Value::as_i64)
+            .zip(val.get(CAPTURED_EXIT_MARKER).and_then(Value::as_str).map(str::to_owned)),
+        _ => None,
+    };
 
     let needs_streams = !failure
         && (exit_unknown
+            || candidate.is_some()
             || primary_run.masked
             || ctx.plan.rules_of(Kind::Freshness).any(|r| {
                 r.freshness()
@@ -194,10 +228,26 @@ pub(crate) fn record_evidence(
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
-    let evidence = if exit_unknown {
-        freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
-    } else {
-        freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    let captured = candidate
+        .filter(|(_, digest)| {
+            ctx.plan
+                .rules_of(Kind::Freshness)
+                .filter(|rule| rule.level != Level::Shadow)
+                .filter_map(|rule| rule.freshness())
+                .any(|spec| spec.capture_exit)
+                && session.warned.contains(&capture_key(digest))
+        })
+        .map(|(status, _)| status);
+    let evidence = match captured {
+        Some(status) => {
+            // The marker line is the wrapper's, not the run's.
+            let streams = [crate::codex::split_last_line(&stdout).0, stderr.as_str()];
+            freshness::evidence_with_captured_exit(ctx.plan, &commands, success && status == 0, &streams, &changes, state::now_secs())
+        }
+        None if exit_unknown => {
+            freshness::evidence_with_unknown_exit(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+        }
+        None => freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs()),
     };
     if let Some(evidence) = evidence {
         state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
@@ -214,6 +264,7 @@ pub fn post_tool_use(ctx: &Ctx<'_>, input: &PostToolUseInput) -> anyhow::Result<
         ctx,
         HookEventName::PostToolUse,
         &input.session_id,
+        &input.cwd,
         &input.tool_name,
         &input.tool_input,
         PostResponse::Raw(input.tool_response.as_deref()),
@@ -231,6 +282,7 @@ pub fn post_tool_use_failure(
         ctx,
         HookEventName::PostToolUseFailure,
         &input.session_id,
+        &input.cwd,
         &input.tool_name,
         &input.tool_input,
         PostResponse::Raw(None),
@@ -238,7 +290,26 @@ pub fn post_tool_use_failure(
     )
 }
 
+/// User lines of one Stop, with the `warned` keys that mark them shown.
+/// The keys are written only when the lines are (not with a block, whose
+/// reason goes to the model), so a line held back by a block comes back.
+#[derive(Default)]
+struct Notices {
+    lines: Vec<String>,
+    keys: Vec<String>,
+}
+
+impl Notices {
+    fn show(self, ctx: &Ctx<'_>, session_id: &str) -> HookOutput {
+        for key in self.keys {
+            let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key });
+        }
+        user_output(ctx, session_id, self.lines)
+    }
+}
+
 /// One deferral line per session and reason; the event is recorded with it.
+#[allow(clippy::too_many_arguments)]
 fn defer_once(
     ctx: &Ctx<'_>,
     session_id: &str,
@@ -246,28 +317,25 @@ fn defer_once(
     reason_key: &str,
     what: &str,
     reason: &str,
-    lines: &mut Vec<String>,
+    ci: bool,
+    notices: &mut Notices,
 ) {
     let key = format!("deferral:{reason_key}");
     if session.warned.contains(&key) {
         return;
     }
-    if ctx.quiet {
-        // The line cannot be shown from here; a later sync handler shows
-        // (and records) it. The event is logged once all the same.
-        let logged = format!("deferral-logged:{reason_key}");
-        if !session.warned.contains(&logged)
-            && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
-        {
-            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
-        }
-        return;
-    }
-    if !session.warned.contains(&format!("deferral-logged:{reason_key}")) {
+    // The event is logged once, whether or not the line can be shown now.
+    let logged = format!("deferral-logged:{reason_key}");
+    if !session.warned.contains(&logged)
+        && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
+    {
         log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
     }
-    if state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key }).is_ok() {
-        lines.push(render::render_deferral_line(what, reason));
+    // An async handler cannot show the line; a later sync handler shows
+    // (and records) it.
+    if !ctx.quiet {
+        notices.lines.push(render::render_deferral_line(what, reason, ci));
+        notices.keys.push(key);
     }
 }
 
@@ -277,23 +345,34 @@ fn defer_once(
 /// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
 /// (plus `Warned` entries), and returns the block (exit 2, stderr), the
 /// user lines (`systemMessage`), or silence. More than
-/// `MAX_CHANGED_FILES_AT_STOP` changed files: deferred with one line.
+/// `MAX_CHANGED_FILES_AT_STOP` changed files of the session's own: artifact
+/// rules are skipped with one line; freshness rules are still decided.
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::Stop, ctx.harness, ctx.started());
     let session_id = &input.session_id;
     let mut session = state::load_session(ctx.state_dir, session_id)?;
     let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
-    let mut lines: Vec<String> = Vec::new();
+    let mut notices = Notices::default();
+
+    // Artifact rules are what `ratchet check --ci` evaluates later; a
+    // deferral line names CI only when the plan has some.
+    let ci_checks = ctx.plan.rules_of(Kind::Artifact).any(|r| r.level != Level::Shadow);
 
     // Re-baseline when the session base is no longer in HEAD's history
-    // (rebase, reset, branch switch): the agent is not blamed for that
-    // range, which pre-push and CI still check.
-    // TODO(slice): also re-baseline when the range contains a commit that
-    // is already on a remote-tracking ref (a pull).
+    // because the branch moved to other commits (rebase onto upstream,
+    // pull, branch switch): the agent is not blamed for that range. When
+    // HEAD's reflog shows the session rewrote its own commits instead
+    // (`git commit --amend`, `git reset --soft` and a new commit), its
+    // changes are still measured from the base, so the rewrite hides
+    // nothing. When the reflog cannot tell, the base moves, as in 0.3.0.
     let mut base = record.base.clone();
     if !base.is_empty() && !just_read_head {
         let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
-        if !head.is_empty() && base != head && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)? {
+        if !head.is_empty()
+            && base != head
+            && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)?
+            && !git::rewritten_from(ctx.root, &base, &head, ctx.deadline)?
+        {
             state::append_session(
                 ctx.state_dir,
                 session_id,
@@ -307,23 +386,41 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
                 "rebase",
                 "commits before the branch moved",
                 "the session base is no longer in the history",
-                &mut lines,
+                ci_checks,
+                &mut notices,
             );
         }
     }
 
     let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
-    if changes.files.len() > ratchet_core::types::MAX_CHANGED_FILES_AT_STOP {
+    // Freshness rules need only paths and change hashes, so they are
+    // decided over any number of files. Artifact rules read lines and run
+    // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
+    // session's own files (work older than the session only ever warns),
+    // and past the cap on those too they are skipped with one line.
+    let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    let session_files;
+    let artifact_changes = if changes.files.len() <= cap {
+        Some(&changes)
+    } else {
+        session_files = ratchet_core::types::ChangeSet {
+            base: changes.base.clone(),
+            head: changes.head.clone(),
+            files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+        };
+        (session_files.files.len() <= cap).then_some(&session_files)
+    };
+    if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
             ctx,
             session_id,
             &session,
             "too-many-files",
-            "the finish check",
-            &format!("more than {} changed files", ratchet_core::types::MAX_CHANGED_FILES_AT_STOP),
-            &mut lines,
+            "artifact rules",
+            &format!("more than {cap} changed files"),
+            ci_checks,
+            &mut notices,
         );
-        return Ok(user_output(ctx, session_id, lines));
     }
 
     let digest = freshness::scope_digest(&changes, &[], &[]);
@@ -336,12 +433,15 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
                 || last.rule_ids.iter().any(|id| ctx.plan.rule(id).is_some_and(|r| r.level != Level::Shadow))
         });
         if !open {
-            return Ok(user_output(ctx, session_id, lines));
+            return Ok(notices.show(ctx, session_id));
         }
     }
 
-    let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
-    findings.extend(evaluate_artifact_commands(ctx, session_id, &changes));
+    let mut findings = Vec::new();
+    if let Some(artifact_changes) = artifact_changes {
+        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
+        findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
+    }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
     ratchet_core::types::sort_findings(&mut findings);
 
@@ -396,6 +496,37 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // `max_blocks: N` lets a finish rule block again for the same content.
+    // An async handler cannot block, so it gets no limits.
+    let mut max_blocks: BTreeMap<String, u8> = BTreeMap::new();
+    if !ctx.quiet {
+        for finding in findings.iter().filter(|f| f.level == Level::Enforce && f.kind == Kind::Freshness) {
+            let limit = ctx.plan.rule(&finding.rule_id).and_then(|r| r.freshness()).map_or(1, |spec| spec.block_limit());
+            if limit > 1 {
+                max_blocks.insert(finding.rule_id.clone(), limit);
+            }
+        }
+    }
+
+    // The blocks of each `max_blocks` rule in the chain of continued Stops
+    // this one belongs to: the records back to the last Stop that was not
+    // continued by a block, that one included. Read only for a rule with
+    // the key, from the session already loaded (O(Stops in the session)).
+    let mut chain_blocks: BTreeMap<String, usize> = BTreeMap::new();
+    if input.stop_hook_active && !max_blocks.is_empty() {
+        for s in session.stops.iter().rev() {
+            if s.blocked {
+                for key in &s.block_keys {
+                    let id = key.rsplit_once('@').map_or(key.as_str(), |(id, _)| id);
+                    *chain_blocks.entry(id.to_owned()).or_insert(0) += 1;
+                }
+            }
+            if !s.continued {
+                break;
+            }
+        }
+    }
+
     let mut decision = decide_stop_with_retries(
         &findings,
         &StopContext {
@@ -406,6 +537,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             blocked_keys: &session.blocked_keys,
             warned: &session.warned,
             last_assistant_message: input.last_assistant_message.as_deref(),
+            max_blocks: &max_blocks,
+            chain_blocks: &chain_blocks,
         },
         &block_counts,
         &retry_keys,
@@ -432,6 +565,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             blocked,
             block_key: decision.block_key.clone(),
             block_keys: decision.block_keys.clone(),
+            continued: input.stop_hook_active,
         }),
     )?;
     if blocked {
@@ -454,8 +588,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             for id in &decision.newly_warned {
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.clone() });
             }
-            lines.extend(decision.user_lines);
-            Ok(user_output(ctx, session_id, lines))
+            notices.lines.extend(decision.user_lines);
+            Ok(notices.show(ctx, session_id))
         }
     }
 }

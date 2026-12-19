@@ -24,6 +24,8 @@ jobs:
     permissions:
       contents: read
       checks: read
+    outputs:
+      prerelease: ${{ steps.kind.outputs.prerelease }}
     steps:
       # A tag, never a branch of the same name. The whole history, so that
       # the tag can be placed on main.
@@ -80,6 +82,24 @@ jobs:
 
           print(f"Verified release tag '{tag}' matches Cargo.toml [workspace.package] version '{version}'.")
           PY
+
+      # A tag with a semver prerelease part (v0.4.0-rc.1) is published as a
+      # GitHub prerelease, which /releases/latest never names, so the
+      # installers and `ratchet update` stay on the last release. It leaves
+      # the Homebrew tap alone, and goes to crates.io only when the
+      # workflow is run by hand with its tag as crates_tag.
+      - name: Tell a prerelease tag from a release tag
+        id: kind
+        env:
+          RELEASE_TAG: ${{ inputs.crates_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "${RELEASE_TAG%%+*}" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+          echo "prerelease=${prerelease}" >> "$GITHUB_OUTPUT"
+          echo "${RELEASE_TAG}: prerelease=${prerelease}"
 
   build:
     name: Build (${{ matrix.target }})
@@ -147,7 +167,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [preflight, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
@@ -169,10 +189,12 @@ jobs:
 
       # Signed statements that these archives were built by this workflow
       # from this commit: `gh attestation verify <archive> --repo
-      # itsthecsguy/ratchet`. A release is not held back if the
-      # attestation service is down.
+      # itsthecsguy/ratchet`. If this step fails, so does the job, before
+      # the release is created and before the Homebrew tap and crates.io
+      # move: the workflow `ratchet ci init` writes installs nothing
+      # without an attestation, and one cannot be added to a published
+      # release. Re-run the failed job to try again.
       - name: Attest build provenance
-        continue-on-error: true
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -182,18 +204,28 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
+          case "${PRERELEASE}" in
+            true) set -- --prerelease --latest=false ;;
+            false) set -- ;;
+            *)
+              echo "ERROR: preflight did not say whether ${GITHUB_REF_NAME} is a prerelease (got '${PRERELEASE}')" >&2
+              exit 1
+              ;;
+          esac
           gh release create "${GITHUB_REF_NAME}" \
             artifacts/ratchet-*.tar.gz \
             artifacts/ratchet-*.zip \
             artifacts/SHA256SUMS.txt \
             --title "Ratchet ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --generate-notes \
+            "$@"
 
   homebrew:
     name: Update Homebrew Tap
-    needs: publish
-    if: github.event_name == 'push'
+    needs: [preflight, publish]
+    if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -234,7 +266,7 @@ jobs:
   crates:
     name: Publish to crates.io
     needs: [preflight, publish]
-    if: always() && needs.preflight.result == 'success' && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
+    if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

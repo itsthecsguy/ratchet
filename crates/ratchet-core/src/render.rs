@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, STOP_MAX_BYTES};
+use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, READ_TOOLS, SEARCH_TOOLS, STOP_MAX_BYTES};
 
 /// Longest rule id shown in a message (the parser rejects longer ids).
 const MAX_ID_BYTES: usize = 64;
@@ -264,7 +264,7 @@ fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, Str
     let is_read = obs.is_some_and(|o| {
         o.starts_with("read:")
             || (finding.path.is_some()
-                && READ_TOOLS.iter().any(|t| o.strip_prefix(t).is_some_and(|r| r.starts_with(' '))))
+                && READ_TOOLS.iter().chain(&SEARCH_TOOLS).any(|t| o.strip_prefix(t).is_some_and(|r| r.starts_with(' '))))
     });
     if is_read {
         let subject = finding
@@ -611,12 +611,16 @@ pub fn render_still_open_line(findings: &[Finding]) -> String {
     )
 }
 
-/// `ratchet: <what> deferred to pre-push and CI (<reason>).`
-pub fn render_deferral_line(what: &str, reason: &str) -> String {
+/// `ratchet: <what> skipped at finish (<reason>).`, plus
+/// ` CI will check artifact rules.` when `ci` (the plan has artifact rules,
+/// which `ratchet check --ci` evaluates). Nothing else runs them later, so
+/// nothing else is promised.
+pub fn render_deferral_line(what: &str, reason: &str, ci: bool) -> String {
     format!(
-        "ratchet: {} deferred to pre-push and CI ({}).",
+        "ratchet: {} skipped at finish ({}).{}",
         truncate_bytes(&sanitize(what), MAX_LINE_PART_BYTES),
-        truncate_bytes(&sanitize(reason), MAX_LINE_PART_BYTES)
+        truncate_bytes(&sanitize(reason), MAX_LINE_PART_BYTES),
+        if ci { " CI will check artifact rules." } else { "" }
     )
 }
 
@@ -876,9 +880,14 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
             "ratchet: tests-fresh not verified (the agent asked a question). It is checked again at the next finish."
         );
         assert_eq!(
-            render_deferral_line("eslint", "too slow for the finish check"),
-            "ratchet: eslint deferred to pre-push and CI (too slow for the finish check)."
+            render_deferral_line("artifact rules", "more than 200 changed files", true),
+            "ratchet: artifact rules skipped at finish (more than 200 changed files). CI will check artifact rules."
         );
+        assert_eq!(
+            render_deferral_line("commits before the branch moved", "the session base is no longer in the history", false),
+            "ratchet: commits before the branch moved skipped at finish (the session base is no longer in the history)."
+        );
+        assert!(!render_deferral_line("x", "y", true).contains("pre-push"));
         assert_eq!(render_label(2), "ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.");
         assert_eq!(render_label(1), "ratchet: 1 check not evaluated; CI will run it. Run ratchet doctor.");
         assert_eq!(

@@ -62,6 +62,7 @@ fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
             // the gate.
             list_narrowed(&b.changed, &h.changed, false)
                 || (!b.accept_scoped && h.accept_scoped)
+                || h.block_limit() < b.block_limit()
                 || h.commands.iter().any(|c| !b.commands.contains(c))
         }
         _ => false,
@@ -71,8 +72,8 @@ fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
 /// Compares the base plan with the head plan. Reports, for rules that are
 /// `enforce` at base: a lowered level, a deleted rule, a changed scope
 /// (paths removed or excludes added; for action rules, a narrower `match`;
-/// for freshness rules, fewer `when.changed` globs or a new
-/// `accept_scoped`), and removed fixtures. Sorted by rule id. `head: None`
+/// for freshness rules, fewer `when.changed` globs, a new `accept_scoped`
+/// or a lower `max_blocks`), and removed fixtures. Sorted by rule id. `head: None`
 /// means `checks.yaml` was deleted: every base `enforce` rule is reported
 /// as deleted.
 pub fn weakenings(base: &Plan, head: Option<&Plan>) -> Vec<Weakening> {
@@ -159,6 +160,22 @@ mod tests {
             brief(&weakenings(&base, Some(&plan(&declared)))),
             [("pnpm-only", "level lowered enforce -> shadow", true)]
         );
+    }
+
+    #[test]
+    fn a_lower_max_blocks_is_a_weakening_and_a_higher_one_is_not() {
+        let enforced = crate::checks::set_level(EXAMPLE, "tests-fresh", Level::Enforce, None).unwrap();
+        let with = |n: &str| {
+            enforced.replace(
+                "require: { commands: [\"pnpm test\"], accept_scoped: false }",
+                &format!("require: {{ commands: [\"pnpm test\"], accept_scoped: false{n} }}"),
+            )
+        };
+        let three = plan(&with(", max_blocks: 3"));
+        assert_eq!(brief(&weakenings(&three, Some(&plan(&with(""))))), [("tests-fresh", "scope narrowed", false)]);
+        assert_eq!(brief(&weakenings(&three, Some(&plan(&with(", max_blocks: 2"))))), [("tests-fresh", "scope narrowed", false)]);
+        assert!(weakenings(&plan(&with("")), Some(&three)).is_empty());
+        assert!(weakenings(&three, Some(&plan(&with(", max_blocks: 3, capture_exit: true")))).is_empty());
     }
 
     #[test]

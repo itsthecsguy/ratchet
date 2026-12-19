@@ -350,6 +350,10 @@ pub struct Toolchain {
     pub lockfile: Option<String>,
     /// The test-command family head, e.g. `pnpm test`.
     pub test_command: Option<String>,
+    /// The test runner that `test_command` runs, when package.json's
+    /// `test` script says (`jest`, `vitest`, `mocha`, `ava`, `node --test`):
+    /// a sentence that names it names the detected command.
+    pub test_runner: Option<String>,
     pub language: Language,
     /// Directories named `migrations` (repo-relative, sorted, at most 8).
     pub migration_dirs: Vec<String>,
@@ -366,6 +370,60 @@ pub const LOCKFILES: [(&str, &str); 8] = [
     ("poetry.lock", "poetry"),
     ("Cargo.lock", "cargo"),
 ];
+
+/// The JS package managers whose lockfiles `exists` finds, each once, in
+/// `LOCKFILES` order.
+fn js_lockfile_managers(exists: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (file, pm) in LOCKFILES {
+        if ["pnpm", "yarn", "bun", "npm"].contains(&pm) && !out.contains(&pm) && exists(file) {
+            out.push(pm);
+        }
+    }
+    out
+}
+
+/// Lockfiles of two JS package managers (a stale `package-lock.json` next
+/// to `bun.lockb`) say nothing about which one the repository uses: the
+/// `packageManager` field of package.json decides, and without one no
+/// manager is detected. `lockfile` then stays the first one found, so that
+/// a template can tell this from a repository with no lockfile
+/// ([`js_lockfiles_disagree`]).
+pub(crate) fn settle_js_lockfiles(
+    exists: &dyn Fn(&str) -> bool,
+    rel: &dyn Fn(&str) -> String,
+    package_json: Option<&serde_json::Value>,
+    package_manager: &mut Option<String>,
+    lockfile: &mut Option<String>,
+) {
+    let managers = js_lockfile_managers(exists);
+    if managers.len() < 2 {
+        return;
+    }
+    let field = package_json
+        .and_then(|v| v.get("packageManager"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.split('@').next())
+        .and_then(|name| ["pnpm", "yarn", "bun", "npm"].into_iter().find(|pm| *pm == name));
+    match field {
+        Some(pm) => {
+            *package_manager = Some(pm.to_string());
+            *lockfile = LOCKFILES.iter().find(|(f, m)| *m == pm && exists(f)).map(|(f, _)| rel(f));
+        }
+        None => *package_manager = None,
+    }
+}
+
+/// Does `tc` have a JS lockfile that is not its package manager's: two
+/// lockfiles of different managers and no `packageManager` field?
+pub fn js_lockfiles_disagree(tc: &Toolchain) -> bool {
+    let Some(lockfile) = tc.lockfile.as_deref() else { return false };
+    let name = lockfile.rsplit('/').next().unwrap_or(lockfile);
+    LOCKFILES
+        .iter()
+        .find(|(f, m)| *f == name && ["pnpm", "yarn", "bun", "npm"].contains(m))
+        .is_some_and(|(_, m)| tc.package_manager.as_deref() != Some(*m))
+}
 
 fn read_small(path: &Path) -> Option<String> {
     let meta = fs::metadata(path).ok()?;
@@ -400,7 +458,47 @@ struct DirProbe {
     package_manager: Option<String>,
     lockfile: Option<String>,
     test_command: Option<String>,
+    test_runner: Option<String>,
     language: Language,
+}
+
+/// The JavaScript test runners a `test` script can name, and a sentence
+/// with them: what [`test_script_runner`] gives.
+const SCRIPT_RUNNERS: [&str; 4] = ["jest", "vitest", "mocha", "ava"];
+
+/// The test runner a package.json `test` script runs: its first command's
+/// program after `VAR=value` words and the wrappers that run a package's
+/// binary (`npx`, `bunx`, `pnpm exec`, `yarn`, ...), when that is one of
+/// [`SCRIPT_RUNNERS`] or `node --test`. `jest --coverage` is `jest`,
+/// `pnpm exec vitest run` is `vitest`, `tsc && jest` is none.
+pub(crate) fn test_script_runner(script: &str) -> Option<String> {
+    let mut words = script.split_whitespace().skip_while(|w| {
+        w.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    });
+    let mut first = words.next()?;
+    loop {
+        let skip = match first {
+            "npx" | "bunx" | "yarn" => 0,
+            "pnpm" | "npm" | "bun" => match words.clone().next() {
+                Some("exec" | "dlx" | "x") => 1,
+                _ => return None,
+            },
+            _ => break,
+        };
+        for _ in 0..skip {
+            words.next();
+        }
+        // `yarn exec jest`, `yarn dlx jest`.
+        first = match words.next()? {
+            "exec" | "dlx" if first == "yarn" => words.next()?,
+            next => next,
+        };
+    }
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if program == "node" {
+        return words.any(|w| w == "--test").then(|| "node --test".to_string());
+    }
+    SCRIPT_RUNNERS.contains(&program).then(|| program.to_string())
 }
 
 fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
@@ -424,7 +522,9 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
     }
 
     let package_json = read_small(&dir.join("package.json")).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    if package_manager.is_none() {
+    settle_js_lockfiles(&exists, &rel, package_json.as_ref(), &mut package_manager, &mut lockfile);
+    let js_conflict = lockfile.is_some() && package_manager.is_none();
+    if package_manager.is_none() && !js_conflict {
         // `"packageManager": "pnpm@9.1.0"` is as good as a lockfile.
         if let Some(pm) = package_json
             .as_ref()
@@ -437,7 +537,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
             }
         }
     }
-    if package_manager.is_none() && exists("Cargo.toml") {
+    if package_manager.is_none() && !js_conflict && exists("Cargo.toml") {
         package_manager = Some("cargo".to_string());
     }
 
@@ -459,6 +559,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
     };
 
     let mut test_command = None;
+    let mut test_runner = None;
     if let Some(script) = package_json
         .as_ref()
         .and_then(|v| v.get("scripts"))
@@ -471,6 +572,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
                 .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
                 .unwrap_or("npm");
             test_command = Some(format!("{pm} test"));
+            test_runner = test_script_runner(script);
         }
     }
     if test_command.is_none() && exists("Cargo.toml") {
@@ -496,7 +598,7 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
         test_command = Some("make test".to_string());
     }
 
-    DirProbe { package_manager, lockfile, test_command, language }
+    DirProbe { package_manager, lockfile, test_command, test_runner, language }
 }
 
 /// Scans up to 2 levels of immediate subdirectories (sorted) to detect a
@@ -552,6 +654,7 @@ pub fn detect_toolchain_fast(root: &Path) -> Toolchain {
             }
             if probe.test_command.is_none() {
                 probe.test_command = sub.test_command;
+                probe.test_runner = sub.test_runner;
             }
         }
     }
@@ -560,6 +663,7 @@ pub fn detect_toolchain_fast(root: &Path) -> Toolchain {
         package_manager: probe.package_manager,
         lockfile: probe.lockfile,
         test_command: probe.test_command,
+        test_runner: probe.test_runner,
         language: probe.language,
         migration_dirs: Vec::new(),
     }
@@ -717,6 +821,43 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// The runner a `test` script runs, behind the wrappers that run a
+    /// package's binary; a script that starts with something else has none.
+    #[test]
+    fn test_script_runner_names_the_runner_the_script_runs() {
+        for (script, want) in [
+            ("jest", Some("jest")),
+            ("jest --coverage", Some("jest")),
+            ("vitest run", Some("vitest")),
+            ("npx jest", Some("jest")),
+            ("bunx vitest run", Some("vitest")),
+            ("pnpm exec vitest", Some("vitest")),
+            ("pnpm dlx vitest", Some("vitest")),
+            ("npm exec mocha", Some("mocha")),
+            ("yarn jest", Some("jest")),
+            ("yarn exec ava", Some("ava")),
+            ("NODE_ENV=test jest --ci", Some("jest")),
+            ("./node_modules/.bin/mocha test/", Some("mocha")),
+            ("node --test", Some("node --test")),
+            ("node --experimental-strip-types --test test/", Some("node --test")),
+            ("node test/run.js", None),
+            ("tsc && jest", None),
+            ("npm run lint && jest", None),
+            ("pnpm vitest", None),
+            ("cross-env NODE_ENV=test jest", None),
+            ("echo ok", None),
+            ("", None),
+        ] {
+            assert_eq!(test_script_runner(script).as_deref(), want, "{script:?}");
+        }
+        let root = tmp("runner");
+        write(&root, "package.json", r#"{"scripts":{"test":"npx jest --ci"}}"#);
+        write(&root, "package-lock.json", "{}");
+        let t = detect_toolchain(&root);
+        assert_eq!((t.test_command.as_deref(), t.test_runner.as_deref()), (Some("npm test"), Some("jest")));
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn detects_pnpm_and_test_script() {
         let root = tmp("pnpm");
@@ -850,5 +991,38 @@ mod tests {
         let found: Vec<String> = find_guidance(&root).into_iter().map(|f| f.path).collect();
         assert_eq!(found, ["a/1/zz/CLAUDE.md", "a/1/zz/deeper/AGENTS.md"]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Lockfiles of two JS package managers decide nothing: the
+    /// `packageManager` field of package.json does, and without one no
+    /// manager is detected (not the first by a fixed order).
+    #[test]
+    fn two_lockfiles_of_different_managers_name_no_manager_without_a_package_manager_field() {
+        let root = tmp("two-lockfiles");
+        write(&root, "package.json", "{\"name\":\"app\",\"scripts\":{\"test\":\"vitest\"}}");
+        write(&root, "bun.lockb", "");
+        write(&root, "package-lock.json", "{}");
+        let tc = detect_toolchain_fast(&root);
+        assert_eq!((tc.package_manager.as_deref(), tc.lockfile.as_deref()), (None, Some("bun.lockb")));
+        assert!(js_lockfiles_disagree(&tc));
+        // Not cargo either, in a repository with both.
+        write(&root, "Cargo.toml", "[package]\nname = \"a\"\n");
+        assert_eq!(detect_toolchain_fast(&root).package_manager, None);
+
+        write(&root, "package.json", "{\"name\":\"app\",\"packageManager\":\"npm@10.8.0\"}");
+        let tc = detect_toolchain_fast(&root);
+        assert_eq!((tc.package_manager.as_deref(), tc.lockfile.as_deref()), (Some("npm"), Some("package-lock.json")));
+        assert!(!js_lockfiles_disagree(&tc));
+
+        // Two lockfiles of one manager are one manager.
+        let root2 = tmp("two-bun-lockfiles");
+        write(&root2, "package.json", "{\"name\":\"app\"}");
+        write(&root2, "bun.lockb", "");
+        write(&root2, "bun.lock", "");
+        let tc = detect_toolchain_fast(&root2);
+        assert_eq!(tc.package_manager.as_deref(), Some("bun"));
+        assert!(!js_lockfiles_disagree(&tc));
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
     }
 }

@@ -30,3 +30,16 @@ pub mod windsurf;
 
 #[cfg(test)]
 mod testutil;
+
+/// Debug builds only: sleeps for the milliseconds in `var`, so the tests can
+/// make one step of a hook call slow (capped at 10 s). Compiled out of a
+/// release build.
+#[doc(hidden)]
+pub fn test_delay(var: &str) {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(var).ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = var;
+}

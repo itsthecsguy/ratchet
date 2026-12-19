@@ -539,3 +539,83 @@ fn deterministic_vs_prose_split_text_and_json() {
     assert_eq!(v["summary"]["enforceable_claims"], 1);
     assert_eq!(v["summary"]["prose_claims"], 2);
 }
+
+/// A rule that one other block contradicts.
+const NO_YARN_PUBLISH: &str = "```rule\nid: no-yarn-publish\nwhen: run\ndeny: yarn publish\nok: npm publish --dry-run\nbad: yarn publish\n```\n";
+
+/// One claim whose block would fail lint used to cancel every insertion
+/// in its file, and `--fix --rules` said there was nothing to do.
+#[test]
+fn fix_rules_writes_the_blocks_that_pass_and_names_the_one_it_skips() {
+    let dir = Dir::repo("fix-rules-skip");
+    dir.write(
+        "CLAUDE.md",
+        &format!("# App\n\n## Git\n\nNever commit with --no-verify.\n\n## Release\n\nNever run `npm publish`.\n\n## Yarn\n\n{NO_YARN_PUBLISH}"),
+    );
+    let json = dir.lint(&["--fix", "--rules", "--dry-run", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(v["rule_fixes"]["rules_inserted"], 1, "{}", json.stdout);
+    assert_eq!(v["rule_fixes"]["skipped"][0]["id"], "no-npm-publish", "{}", json.stdout);
+    assert_eq!(v["rule_fixes"]["skipped"][0]["file"], "CLAUDE.md", "{}", json.stdout);
+    assert_eq!(v["rule_fixes"]["skipped"][0]["line"], 9, "{}", json.stdout);
+    assert!(v["rule_fixes"]["skipped"][0]["reason"].as_str().unwrap().starts_with("error[E005]: "), "{}", json.stdout);
+
+    let out = dir.lint(&["--fix", "--rules"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.starts_with("Inserted 1 rule block across 1 file:\n  CLAUDE.md:5: inserted rule `no-verify`\n\n"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains(
+            "Skipped 1 rule block:\n  CLAUDE.md:9: rule `no-npm-publish`: error[E005]: `ok` example of `no-yarn-publish` is caught by `no-npm-publish`"
+        ),
+        "{}",
+        out.stdout
+    );
+    assert!(!out.stdout.contains("No automatic fixes"), "{}", out.stdout);
+    let md = std::fs::read_to_string(dir.path.join("CLAUDE.md")).unwrap();
+    assert!(md.contains("id: no-verify\n") && !md.contains("id: no-npm-publish"), "{md}");
+    assert_eq!(dir.lint(&[]).code, 0);
+}
+
+/// Each file was re-linted alone, so a block that conflicts with a rule of
+/// another file was written and the repository then failed lint.
+#[test]
+fn fix_rules_does_not_write_a_block_that_conflicts_with_another_file() {
+    let dir = Dir::repo("fix-rules-cross");
+    dir.write("CLAUDE.md", "# App\n\n## Git\n\nNever commit with --no-verify.\n\n## Release\n\nNever run `npm publish`.\n");
+    dir.write("AGENTS.md", &format!("# Agents\n\n## Yarn\n\n{NO_YARN_PUBLISH}"));
+    let out = dir.lint(&["--fix", "--rules"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("  CLAUDE.md:5: inserted rule `no-verify`\n"), "{}", out.stdout);
+    assert!(out.stdout.contains("  CLAUDE.md:9: rule `no-npm-publish`: error[E005]: "), "{}", out.stdout);
+    let after = dir.lint(&[]);
+    assert_eq!(after.code, 0, "{}", after.stdout);
+    assert!(!after.stdout.contains("error["), "{}", after.stdout);
+}
+
+/// Two skills with the same claim each got a `no-npm-publish` block, and
+/// lint then failed with E002, as did every command that loads the plan.
+#[test]
+fn fix_rules_gives_each_block_an_id_no_other_file_of_the_repository_has() {
+    let dir = Dir::repo("fix-rules-ids");
+    let skill = |name: &str, claim: &str| format!("---\nname: {name}\ndescription: Cut a {name}.\n---\n\n# {name}\n\n{claim}\n");
+    dir.write(".claude/skills/release/SKILL.md", &skill("release", "Never run `npm publish` by hand."));
+    dir.write(".claude/skills/deploy/SKILL.md", &skill("deploy", "Never run `npm publish` from this skill."));
+    dir.write(
+        "AGENTS.md",
+        "# Agents\n\n## no-verify\n\nNever commit with --no-verify.\n\n```rule\nwhen: run\ndeny: git commit --no-verify\nok: git commit -m x\nbad: git commit --no-verify\n```\n",
+    );
+    dir.write(".claude/skills/hooks/SKILL.md", &skill("hooks", "Never commit with --no-verify."));
+    // Naming one file still sees the ids of the others.
+    let named = dir.lint(&["--fix", "--rules", "--dry-run", ".claude/skills/hooks/SKILL.md"]);
+    assert!(named.stdout.contains("rule `no-verify-2`"), "{}", named.stdout);
+
+    let out = dir.lint(&["--fix", "--rules"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let read = |rel: &str| std::fs::read_to_string(dir.path.join(rel)).unwrap();
+    assert!(read(".claude/skills/deploy/SKILL.md").contains("id: no-npm-publish\n"), "{}", out.stdout);
+    assert!(read(".claude/skills/release/SKILL.md").contains("id: no-npm-publish-2\n"), "{}", out.stdout);
+    assert!(read(".claude/skills/hooks/SKILL.md").contains("id: no-verify-2\n"), "{}", out.stdout);
+    let after = dir.lint(&[]);
+    assert_eq!(after.code, 0, "{}", after.stdout);
+    assert!(!after.stdout.contains("E002"), "{}", after.stdout);
+}

@@ -122,7 +122,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     let left = proposed.left_as_prose;
     let mut from_starter_packs = false;
     if !repo_configured && kept.is_empty() {
-        kept = starter_pack_fallback(&tc);
+        kept = starter_pack_fallback(&tc, &left);
         from_starter_packs = !kept.is_empty();
     }
 

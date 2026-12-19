@@ -131,6 +131,27 @@ fn program_rule_sees_through_wrappers() {
     }
 }
 
+/// Review finding: `env` reads `NAME=value` from its argv, so a quoted one
+/// (`env 'FOO=1' npm i`, as an argv array is written back) is still an
+/// assignment and the program comes after it. An option with a `=` is not.
+#[test]
+fn env_takes_a_quoted_assignment_for_one() {
+    let r = pnpm_only();
+    for line in [
+        "env 'FOO=1' npm i",
+        "env \"FOO=1\" npm i",
+        "env 'A-B=1' npm i",
+        "env -i 'PATH=/usr/bin' bash -c 'npm i'",
+        "env 'FOO=1' 'BAR=x y' npm i",
+    ] {
+        assert!(hits(&r, line), "should match: {line}");
+        let commands = parse(line);
+        assert!(commands.iter().any(|c| c.program == "npm" && c.env.iter().any(|(n, _)| n == "FOO" || n == "A-B" || n == "PATH")), "{line}: {commands:?}");
+    }
+    assert!(hits(&r, "env --unset=FOO npm i"));
+    assert!(!hits(&r, "env 'FOO=1' pnpm i"));
+}
+
 #[test]
 fn git_hook_bypasses() {
     let r = no_skip_hooks();
@@ -254,7 +275,7 @@ fn pipe_propagates_through_script_wrappers() {
         spec: RuleSpec::Freshness(FreshnessSpec {
             changed: vec!["src/**".into()],
             commands: vec!["cargo test".into()],
-            accept_scoped: false,
+            ..FreshnessSpec::default()
         }),
         tests: Fixtures::None,
         demote_reason: None,

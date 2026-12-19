@@ -285,10 +285,11 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
 
     // 2. `ci init --print`, `ci init`, and `init --git-hook --ci`.
     let printed = repo.ok(&["ci", "init", "--print"]);
-    // The action is pinned to a commit, with its version beside it.
+    // The action is pinned to a commit, with its version beside it, and
+    // leaves no token in the workspace's git config.
     assert!(
         printed.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
-            && printed.contains("fetch-depth: 0"),
+            && printed.contains("fetch-depth: 0\n          persist-credentials: false\n"),
         "{printed}"
     );
     assert!(printed.contains("permissions:") && printed.contains("contents: read"), "{printed}");
@@ -300,6 +301,12 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     assert!(printed.contains(&format!("RATCHET_VERSION: {tag}\n")), "{printed}");
     assert!(printed.contains("ratchet/$RATCHET_VERSION/scripts/install.sh") && !printed.contains("/main/"), "{printed}");
+    // `gh` has a token, so the build provenance is verified, and the step
+    // fails when it cannot be; the pinned release is installed whatever
+    // `ratchet` the runner has.
+    assert!(printed.contains("GH_TOKEN: ${{ github.token }}") && printed.contains("attestations: read"), "{printed}");
+    assert!(printed.contains("RATCHET_REQUIRE_ATTESTATION: \"1\""), "{printed}");
+    assert!(printed.contains("RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"") && !printed.contains("command -v ratchet"), "{printed}");
     assert!(printed.contains("if: github.event_name == 'pull_request'\n        run: ratchet check --ci"), "{printed}");
     assert!(!repo.dir.join(".github/workflows/ratchet.yml").exists());
 
@@ -499,6 +506,32 @@ fn lint_root_checks_a_workspace_file_that_is_in_no_repository() {
     let (code, bad) = lint(&["--root", "nope"]);
     assert_eq!(code, 2, "{bad}");
     assert!(bad.contains("--root nope: not a directory"), "{bad}");
+}
+
+/// A test sentence that names the runner package.json's `test` script
+/// runs (`jest`, `npx jest`, `pnpm vitest`) gets tests-fresh with the
+/// detected command from `init`, beside the guide's other rule, and from
+/// `lint --fix --rules` when it is a claim (W102 reads "Always ...").
+#[test]
+fn a_test_sentence_that_names_the_runner_of_the_test_script_gets_tests_fresh() {
+    for (name, sentence, script, lockfile, cmd) in [
+        ("runner-npxjest", "Always run the tests (`npx jest`) before you finish.", "jest", "package-lock.json", "npm test"),
+        ("runner-jest", "Always run the tests (`jest`) before you finish.", "jest", "package-lock.json", "npm test"),
+        ("runner-pnpm-vitest", "Run the test suite with `pnpm vitest` before you finish.", "vitest", "pnpm-lock.yaml", "pnpm test"),
+    ] {
+        let repo = Repo::new(name);
+        repo.write("package.json", &format!("{{\"name\":\"p\",\"scripts\":{{\"test\":\"{script}\"}}}}"));
+        repo.write(lockfile, "");
+        repo.write("AGENTS.md", &format!("# P\n\n## Testing\n\n{sentence}\n\n## Release\n\nNever run `make deploy`.\n"));
+        repo.commit("init");
+        let init = repo.ok(&["init", "--dry-run", "--no-hooks"]);
+        assert!(init.contains("tests-fresh") && init.contains("AGENTS.md:5") && init.contains("no-make-deploy"), "{name}: {init}");
+        assert!(init.contains(&format!("`{cmd}`")), "{name}: {init}");
+        if sentence.starts_with("Always") {
+            let fix = repo.ok(&["lint", "--fix", "--rules", "--dry-run"]);
+            assert!(fix.contains(&format!("require: {cmd}")), "{name}: {fix}");
+        }
+    }
 }
 
 #[test]

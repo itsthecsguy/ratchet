@@ -8,7 +8,8 @@
 # installed and signed in, its build provenance attestation is verified too:
 # built by this repository's release workflow, from the tag. An archive that
 # fails that check is not installed. $env:RATCHET_SKIP_ATTESTATION = "1"
-# installs on the checksum alone.
+# installs on the checksum alone. $env:RATCHET_REQUIRE_ATTESTATION = "1"
+# installs nothing unless `gh` verified the attestation.
 
 $ErrorActionPreference = "Stop"
 
@@ -51,6 +52,11 @@ if ($env:RATCHET_VERSION -and $env:RATCHET_VERSION.Trim()) {
     $Version = ($cleanUri -split '/')[-1]
     if (-not $Version.StartsWith("v")) {
         throw "ratchet install: could not parse latest release tag from $finalUri (set `$env:RATCHET_VERSION = 'v0.1.4')"
+    }
+    # /releases/latest never names a prerelease; one there was published as
+    # a release by mistake, and is installed only when asked for by name.
+    if ((($Version -split '\+', 2)[0]).Contains('-')) {
+        throw "ratchet install: the latest release resolves to $Version, a prerelease; a prerelease is installed only when asked for: `$env:RATCHET_VERSION = '$Version'"
     }
 }
 
@@ -121,6 +127,9 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 $NotChecked = "this ``gh`` has no ``attestation verify`` (update ``gh``)"
             } else {
+                # $LASTEXITCODE still holds the --help probe's 0: a gh that
+                # did not run must not pass for one that verified.
+                $global:LASTEXITCODE = -1
                 $GhOut = (& gh attestation verify $ArchivePath --repo $Repo --hostname github.com --signer-workflow "$Repo/.github/workflows/release.yml" --source-ref "refs/tags/$Version" 2>&1 | Out-String)
                 $GhCode = $LASTEXITCODE
             }
@@ -136,6 +145,9 @@ try {
         }
     }
     if ($NotChecked) {
+        if ($env:RATCHET_REQUIRE_ATTESTATION -and $env:RATCHET_REQUIRE_ATTESTATION.Trim()) {
+            throw "ratchet install: the build provenance of $Archive was not checked: $NotChecked.`nNothing was installed: RATCHET_REQUIRE_ATTESTATION is set, so an archive is installed only once ``gh`` has verified it. In GitHub Actions, give the step the job's token (GH_TOKEN: `${{ github.token }}) and ``attestations: read``."
+        }
         Write-Host "Verified: SHA-256. Build provenance not checked: $NotChecked."
     } else {
         Write-Host "Verified: SHA-256, and the build provenance attestation (release workflow of $Repo at $Version)."

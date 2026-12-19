@@ -628,6 +628,35 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }
 
+// Linux only: the link targets are longer than macOS lets a path be.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_through_more_links_than_a_hook_call_resolves_is_denied_by_the_hook_and_try() {
+    let repo = Repo::new("link-budget", READ_AND_WRITE);
+    repo.ok(&["sync", "--harness", "claude"]);
+    repo.write(".env", "SECRET=1\n");
+    // A directory 150 levels deep, and a chain of 30 links, each of which
+    // goes down it and back up five times before it names the next one:
+    // the kernel follows the chain to `.env`, one hook call stops before.
+    const DEPTH: usize = 150;
+    const LINKS: usize = 30;
+    std::fs::create_dir_all(repo.dir.join(vec!["a"; DEPTH].join("/"))).unwrap();
+    let rounds = format!("{}{}", "a/".repeat(DEPTH), "../".repeat(DEPTH)).repeat(5);
+    for i in 0..LINKS {
+        let next = if i + 1 == LINKS { String::from(".env") } else { format!("l{}", i + 1) };
+        symlink(format!("{rounds}{next}"), repo.dir.join(format!("l{i}"))).unwrap();
+    }
+    for (tool, flag) in [("Write", "--write"), ("Read", "--read")] {
+        let input = json!({ "file_path": repo.dir.join("l0").to_str().unwrap(), "content": "x" });
+        let hook = repo.call_as_claude(tool, input);
+        assert!(hook.is_deny() && hook.text().contains("more symbolic links than one hook call resolves"), "{tool}: {hook:?}");
+        let out = repo.command(&["try", flag, "l0"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "try {flag} l0: {stdout}");
+        assert!(stdout.contains("more symbolic links than one hook call resolves"), "try {flag} l0: {stdout}");
+    }
+}
+
 // ---- 0.1.2: shell write targets, read rules, unreadable lines ---------------
 
 const READ_AND_WRITE: &str = "# Rules\n\n## no-env-edits\nNever edit env files.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n\n## no-env-reads\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: **/.env*\nok: src/app.ts\nbad: .env\n```\n";
@@ -822,11 +851,11 @@ fn what_a_read_rule_does_not_follow_is_pinned() {
         let out = repo.bash(command);
         assert!(out.is_allow(), "`{command}` is a documented limit: {out:?}");
     }
-    // Symlinks are resolved for the first 256 file arguments of a line;
-    // past that an argument is judged as typed, so a link there is missed
-    // and a plain name is not.
+    // Symlinks are resolved for every file argument of a line, within the
+    // budget of one hook call: a link named after 300 others is no longer
+    // missed (0.3.0 and the first 0.4.0 build judged the 257th and later as typed).
     let filler = (0..300).map(|i| format!("f{i}")).collect::<Vec<_>>().join(" ");
-    assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_allow());
+    assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_deny());
     assert!(repo.bash(&format!("cat {filler} .env")).is_deny());
     assert!(repo.bash(&format!("cat src/alias.txt {filler}")).is_deny());
 }
@@ -1225,4 +1254,56 @@ fn approve_keeps_a_commands_own_flags_and_reads_ratchets_only_after_a_quoted_com
     // A command no rule blocks is stored as written, with a note.
     let said = repo.ok(&["approve", "ls", "-la"]);
     assert!(said.contains("no rule blocks") && said.contains("ls -la"), "{said}");
+}
+
+#[test]
+fn try_reports_the_human_only_denials_the_hook_gives() {
+    let repo = Repo::new("try-guard", FINISH_ONLY);
+    repo.ok(&["sync", "--harness", "claude"]);
+    for (line, why) in [
+        ("ratchet off", "Only the human can disable"),
+        ("ratchet approve", "Only the human can approve"),
+        ("npx ratchet wrong tests-fresh", "Only the human can disable"),
+        ("ratchet sync --bin /bin/true", "which program the hooks call"),
+        ("ratchet update --version v0.1.0", "which program the hooks call"),
+        ("ratchet hook Stop", "Only the harness runs `ratchet hook`"),
+        ("$(echo ratchet) off", "Only the human can disable"),
+        ("ratchet --color never off", "Only the human can disable"),
+        ("ratchet --color never hook Stop", "Only the harness runs `ratchet hook`"),
+        ("ratchet --color never update --version v0.1.0", "which program the hooks call"),
+        ("uv run ratchet hook Stop", "Only the harness runs `ratchet hook`"),
+        ("mise exec -- ratchet off", "Only the human can disable"),
+        ("ratchet hook Stop --help", "Only the harness runs `ratchet hook`"),
+    ] {
+        let hook = repo.bash(line);
+        assert!(hook.is_deny() && hook.text().contains(why), "hook on `{line}`: {hook:?}");
+        let out = repo.command(&["try", line]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "try `{line}`: {stdout}");
+        assert!(stdout.contains("human-only") && stdout.contains(why), "try `{line}`: {stdout}");
+        assert!(stdout.contains("deny (dry-run"), "try `{line}`: {stdout}");
+
+        let out = repo.command(&["try", "--json", line]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "try --json `{line}`");
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["decision"], "deny", "{doc}");
+        assert_eq!(doc["findings"][0]["rule_id"], "human-only", "{doc}");
+        assert_eq!(doc["findings"][0]["level"], "enforce", "{doc}");
+        assert!(doc["findings"][0]["message"].as_str().unwrap().contains(why), "{doc}");
+    }
+    // What the guard lets through, `try` lets through too.
+    for line in [
+        "ratchet status",
+        "ratchet update --check",
+        "echo ratchet off",
+        "ratchet --color never update --check",
+        "ratchet hook --help",
+        "uv run pytest",
+    ] {
+        assert!(repo.bash(line).is_allow(), "hook on `{line}`");
+        let out = repo.command(&["try", line]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "try `{line}`: {stdout}");
+        assert!(stdout.contains("allow"), "try `{line}`: {stdout}");
+    }
 }

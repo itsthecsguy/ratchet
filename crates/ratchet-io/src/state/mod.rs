@@ -118,7 +118,7 @@ mod tests {
         append_session(
             &dir,
             id,
-            &SessionEntry::Stop(StopRecord { ts: 7, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec![] }),
+            &SessionEntry::Stop(StopRecord { ts: 7, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec![], continued: false }),
         )
         .unwrap();
         let state = load_session(&dir, id).unwrap();
