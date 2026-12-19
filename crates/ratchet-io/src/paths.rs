@@ -947,7 +947,7 @@ mod tests {
         std::fs::write(dir.join(".env"), "x").unwrap();
         std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
         let checks = Resolver::new(&dir);
-        // 0.4.0-rc.1 followed the links of a line's first 256 reads only.
+        // The first 0.4.0 build followed the links of a line's first 256 reads only.
         for i in 0..1000 {
             assert_eq!(checks.targets(&dir, &format!("src/f{i}")), [format!("src/f{i}")]);
         }

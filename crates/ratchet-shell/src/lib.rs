@@ -1412,7 +1412,7 @@ const CARRY_ENTRY_COST: usize = 48;
 struct Carry {
     left: usize,
     /// What is left for the paths the line's variables name, read as
-    /// 0.4.0-rc.1 read them (the loop variables and the environment).
+    /// the first 0.4.0 build read them (the loop variables and the environment).
     substitutions: Substitutions,
     /// The same allowance again, apart, for the paths named through what
     /// the assignments and the like bind (`ShellVars::set`) and for the
@@ -1570,10 +1570,10 @@ struct Bound {
 type Bindings = Vec<(String, Rc<Bound>)>;
 
 /// The variables of a shell that a path may name through, apart from its
-/// environment: its loop variables (`for f in a b`) as 0.4.0-rc.1 bound
+/// environment: its loop variables (`for f in a b`) as the first 0.4.0 build bound
 /// them, and apart from them what the assignments, `declare`, `read` and
 /// their kind bind since (`set`). Kept apart so that a path is still
-/// judged as 0.4.0-rc.1 judged it, within an allowance of its own, and as
+/// judged as the first 0.4.0 build judged it, within an allowance of its own, and as
 /// these say as well.
 #[derive(Clone, Debug, Default)]
 struct ShellVars {
@@ -1688,7 +1688,7 @@ fn unbind_loop_var(ctxs: &mut [Ctx], name: &str) {
 /// the loop variables of the shell, then its environment.
 struct Vars<'a> {
     /// What the assignments and the like bind (`ShellVars::set`), looked
-    /// at first; empty to read the line as 0.4.0-rc.1 read it.
+    /// at first; empty to read the line as the first 0.4.0 build read it.
     set: &'a [(String, Rc<Bound>)],
     loops: &'a [(String, Rc<Bound>)],
     /// What the shell carries (`ShellEnv`).
@@ -2678,7 +2678,7 @@ impl Frame {
         self.ctxs.get(base)
     }
 
-    /// The variables a path may name where the frame is: as 0.4.0-rc.1
+    /// The variables a path may name where the frame is: as the first 0.4.0 build
     /// read them (the loop variables and the environment), or `with_set`
     /// also what the assignments and the like bind, looked at first.
     fn vars(&self, with_set: bool) -> Vars<'_> {
@@ -3061,7 +3061,7 @@ impl Frame {
 
     /// `path` and the paths it names through the variables the line binds.
     fn with_bound(&self, path: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
-        // As 0.4.0-rc.1 read it, then with what the assignments and the
+        // As the first 0.4.0 build read it, then with what the assignments and the
         // like bind, each within an allowance of its own.
         let found = if path.contains('$') && !self.ctxs.is_empty() {
             let mut found = bound_paths(&path, &self.vars(false), &mut carry.substitutions, opaque);
@@ -3082,7 +3082,7 @@ impl Frame {
 
     /// `name=value` (or `name+=value`) in this shell, up to a subshell. A
     /// bare assignment or `export` (`carried`) is carried to the commands
-    /// after it and ends a loop's binding of `name`, as in 0.4.0-rc.1,
+    /// after it and ends a loop's binding of `name`, as in the first 0.4.0 build,
     /// which read `declare` and its kind not at all. For all of them, a
     /// path a later command names through `name` is also judged as
     /// `assigned_values` says.
@@ -3108,7 +3108,7 @@ impl Frame {
     /// say it all: the value with the variables the line binds put in now,
     /// as the shell does (`D=a; F=$D/x; D=b`: `F` is `a/x`), after what
     /// `name` held for `+=`. The value as typed is kept among them and read
-    /// where the path is, as 0.4.0-rc.1 read it (`b/x`, and `+=` as `=`),
+    /// where the path is, as the first 0.4.0 build read it (`b/x`, and `+=` as `=`),
     /// so that no path read before is missed. Unknown, which makes such a
     /// path opaque, when the value holds a command's output or a variable
     /// that does, when `+=` adds to a value the line does not set, or past
@@ -3445,7 +3445,7 @@ impl Frame {
             let redirected = write_targets.len();
             extract_command_write_targets(&program, &args, &mut write_targets, &mut write_trees);
             // `rm "$f"` in `for f in a b`: the paths `$f` names too.
-            // As 0.4.0-rc.1 read them, then with what the assignments and
+            // As the first 0.4.0 build read them, then with what the assignments and
             // the like bind, each within a budget of its own.
             if !self.ctxs.is_empty() {
                 let ignored = is_ignored_write_target;
@@ -3636,7 +3636,7 @@ impl Frame {
             }
         }
         // A name set to what the line does not spell out may also still
-        // hold what it held, as 0.4.0-rc.1 read it (`F=.env; read F`):
+        // hold what it held, as the first 0.4.0 build read it (`F=.env; read F`):
         // those values are kept, and the binding is unknown. O(the names
         // and their values, up to MAX_ASSIGNED_VALUES each: a loop's list
         // has no such limit, and the first reading still has it all).
@@ -5447,7 +5447,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     let reading = launcher_reading(program, l, args, true);
     // Where an earlier reading of the words puts the command elsewhere, it
     // is kept as one that may not run: the one that does not take an
-    // abbreviated long option for the option it starts (0.4.0-rc.1), and
+    // abbreviated long option for the option it starts (the first 0.4.0 build), and
     // the one with the table 0.3.0 had for this launcher.
     let plain = GETOPT_LONG
         .iter()

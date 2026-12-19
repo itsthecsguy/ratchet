@@ -1,4 +1,4 @@
-//! Fixes made to 0.4.0-rc.1 after its review: what a rule that sets
+//! Fixes made to the first 0.4.0 build after its review: what a rule that sets
 //! `on_opaque` reads behind a program, and the switches of `git clean` and
 //! `git rm` by any unique start.
 

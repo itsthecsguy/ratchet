@@ -1,5 +1,5 @@
 //! What a command writes or reads, and what a variable holds: the fixes
-//! made to 0.4.0-rc.1 after its review.
+//! made to the first 0.4.0 build after its review.
 
 use super::*;
 
@@ -88,7 +88,7 @@ fn env_and_sudo_take_a_long_option_by_a_unique_start() {
     assert!(programs("sudo --us root npm i").contains(&"npm".to_owned()));
     assert!(programs("env --sp='npm i'").contains(&"npm".to_owned()));
     // What was read before is still read, as a command that may not run:
-    // `env --u npm i` runs `i`, and 0.4.0-rc.1 read `npm i`.
+    // `env --u npm i` runs `i`, and the first 0.4.0 build read `npm i`.
     let cmds = parse("env --u npm i");
     assert!(cmds.iter().any(|c| c.program == "npm" && c.conditional), "{cmds:?}");
     assert!(cmds.iter().any(|c| c.program == "i" && !c.conditional), "{cmds:?}");
@@ -159,7 +159,7 @@ fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
         assert!(writes(line, "echo", ".env"), "{line}");
         assert!(!dynamic(line), "{line}");
     }
-    // The environment of the commands after it is as 0.4.0-rc.1 read it.
+    // The environment of the commands after it is as the first 0.4.0 build read it.
     assert!(parse("declare -x HUSKY=0; git commit")[1].env.is_empty());
     assert!(writes("F=migrations/x; declare F=src/y; rm \"$F\"", "rm", "migrations/x"));
     // A value the line does not spell out: judged as typed, and opaque.
@@ -183,7 +183,7 @@ fn a_variable_takes_the_value_the_shell_gives_it_where_it_is_assigned() {
     ] {
         assert!(dynamic(line), "{line}: {:?}", lex(line));
     }
-    // What it held before is still judged, as 0.4.0-rc.1 judged it.
+    // What it held before is still judged, as the first 0.4.0 build judged it.
     for line in [
         "F=.env; read F; echo x > \"$F\"",
         "F=.env; read -t 0 F; echo x > \"$F\"",
@@ -303,7 +303,7 @@ fn apply_patch_reads_a_fixed_patch_piped_into_it() {
 }
 
 /// What the assignments and the like bind is judged apart from what
-/// 0.4.0-rc.1 bound, with a budget and a limit of its own: a path it found
+/// the first 0.4.0 build bound, with a budget and a limit of its own: a path it found
 /// is still found, however many of them the line has.
 #[test]
 fn a_path_read_as_before_is_found_whatever_the_assignments_bind() {

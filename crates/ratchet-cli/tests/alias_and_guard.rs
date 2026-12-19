@@ -853,7 +853,7 @@ fn what_a_read_rule_does_not_follow_is_pinned() {
     }
     // Symlinks are resolved for every file argument of a line, within the
     // budget of one hook call: a link named after 300 others is no longer
-    // missed (0.3.0 and 0.4.0-rc.1 judged the 257th and later as typed).
+    // missed (0.3.0 and the first 0.4.0 build judged the 257th and later as typed).
     let filler = (0..300).map(|i| format!("f{i}")).collect::<Vec<_>>().join(" ");
     assert!(repo.bash(&format!("cat {filler} src/alias.txt")).is_deny());
     assert!(repo.bash(&format!("cat {filler} .env")).is_deny());

@@ -1558,7 +1558,7 @@ fn a_call_that_reaches_its_share_of_the_deadline_while_resolving_paths_is_denied
     // they may take (40% of 2 s at run_entry's scale of 20). A line that
     // needs a few hundred filesystem calls then stops at its first look at
     // the clock and is answered as a whole, before the deadline, where it
-    // would have been let through. 0.4.0-rc.1 resolved every path and
+    // would have been let through. The first 0.4.0 build resolved every path and
     // allowed it.
     let dir = repo("resolve-late", &ENFORCE);
     let state = scratch("resolve-late-state");

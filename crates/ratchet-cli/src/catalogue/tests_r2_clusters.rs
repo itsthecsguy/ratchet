@@ -1,5 +1,5 @@
 //! A rule `ratchet init` writes for a banned cluster of short switches
-//! covers their long spellings too (fixes made to 0.4.0-rc.1 after its
+//! covers their long spellings too (fixes made to the first 0.4.0 build after its
 //! review).
 
 use super::spellings;

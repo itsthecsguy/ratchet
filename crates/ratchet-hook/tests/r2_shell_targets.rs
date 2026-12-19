@@ -1,4 +1,4 @@
-//! `PreToolUse` on shell lines, for the fixes made to 0.4.0-rc.1 after its
+//! `PreToolUse` on shell lines, for the fixes made to the first 0.4.0 build after its
 //! review: what a command reads or writes through a variable, and what a
 //! rule that sets `on_opaque` reads behind a program. Driven with JSON
 //! payloads against temporary git repos.
