@@ -126,7 +126,14 @@ fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
 fn call_workdir(tool_input: &Value, cwd: &str) -> Option<String> {
     let dir = non_empty_str(tool_input, "workdir").or_else(|| non_empty_str(tool_input, "working_directory"))?;
     let same = !cwd.is_empty() && (dir == cwd || dir.trim_end_matches('/') == cwd.trim_end_matches('/'));
-    (!same && dir != ".").then_some(dir)
+    if same || dir == "." {
+        return None;
+    }
+    // This is a literal path, not a shell operand. A synthetic `cd` would
+    // lose Windows drive paths and names containing glob characters.
+    let path = std::path::Path::new(cwd).join(dir);
+    let path = if path.is_absolute() { path } else { std::env::current_dir().ok()?.join(path) };
+    path.into_os_string().into_string().ok()
 }
 
 /// `NAME=value` with a name the shell takes for one and a value of bytes it
@@ -431,14 +438,15 @@ impl HookTranslator for CodexTranslator {
                 if SHELL_TOOLS.contains(&tool_name.as_str()) {
                     let (line, legacy) = shell_command_forms(&tool_input)?;
                     let bg = tool_input.get("run_in_background").and_then(Value::as_bool);
-                    // A call that names its own working directory runs from
-                    // there: it is read again as if `cd <workdir> &&` came
-                    // first, so a relative path is judged where it lands.
-                    let in_workdir = call_workdir(&tool_input, &meta.cwd).map(|dir| format!("cd {} && ", quote_word(&dir)));
-                    let readings: Vec<String> = in_workdir
-                        .iter()
-                        .flat_map(|cd| std::iter::once(&line).chain(legacy.as_ref()).map(move |l| format!("{cd}{l}")))
-                        .collect();
+                    // The first event selects the repository and its plan.
+                    // Check both command forms again from the call's own cwd.
+                    let mut readings = Vec::new();
+                    if let Some(cwd) = call_workdir(&tool_input, &meta.cwd) {
+                        let here = EventMeta { cwd, ..meta.clone() };
+                        for command in std::iter::once(&line).chain(legacy.as_ref()) {
+                            readings.push(here.clone().pre_tool(NormalizedTool::bash(command.clone(), bg)));
+                        }
+                    }
                     let mut first = meta.clone().pre_tool(NormalizedTool::bash(line, bg));
                     // Only a `Bash` call with a command string can be
                     // rewritten (`capture_exit`); its input is kept for that.
@@ -449,7 +457,10 @@ impl HookTranslator for CodexTranslator {
                     // each from the working directory) is checked; a deny of
                     // any stands.
                     let mut batch = vec![first];
-                    batch.extend(legacy.into_iter().chain(readings).map(|l| meta.clone().pre_tool(NormalizedTool::bash(l, bg))));
+                    if let Some(joined) = legacy {
+                        batch.push(meta.pre_tool(NormalizedTool::bash(joined, bg)));
+                    }
+                    batch.extend(readings);
                     return Some(if batch.len() == 1 {
                         Translation::single(batch.swap_remove(0))
                     } else {
@@ -863,6 +874,8 @@ checks:
             ("shell_command", json!({ "command": "rm 001.sql", "workdir": migrations })),
             ("Bash", json!({ "command": "rm 001.sql", "workdir": migrations })),
             ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "db/migrations" })),
+            // A workdir is a literal path, even with shell metacharacters.
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "db/migrations/[pending]" })),
             ("shell", json!({ "command": ["rm", "001.sql"], "working_directory": migrations })),
             ("shell", json!({ "command": ["apply_patch", patch], "workdir": db })),
             ("exec_command", json!({ "cmd": heredoc, "workdir": db })),
@@ -877,6 +890,7 @@ checks:
         let src = dir.join("src").display().to_string();
         for (tool, input) in [
             ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": src })),
+            ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "src/[pending]" })),
             ("exec_command", json!({ "cmd": "rm 001.sql" })),
             ("shell", json!({ "command": ["rm", "001.sql"], "workdir": dir.display().to_string() })),
             ("exec_command", json!({ "cmd": "rm 001.sql", "workdir": "" })),
