@@ -18,7 +18,8 @@ fn workspace_root() -> PathBuf {
 }
 
 fn release_yml() -> String {
-    fs::read_to_string(workspace_root().join(".github/workflows/release.yml")).unwrap()
+    // Git may check out the workflow with CRLF on Windows.
+    fs::read_to_string(workspace_root().join(".github/workflows/release.yml")).unwrap().replace("\r\n", "\n")
 }
 
 /// One job of a workflow, from `  <name>:` to the next job.

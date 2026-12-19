@@ -1031,17 +1031,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join(".env"), "x").unwrap();
         std::os::unix::fs::symlink("../.env", dir.join("src/alias.txt")).unwrap();
-        let resolver = Resolver::with_budget(&dir, 64);
+        // The first walk includes the temp directory and, on macOS,
+        // canonicalizes each component. Budget for exactly that walk.
+        let probe = Resolver::new(&dir);
+        assert_eq!(probe.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
+        let budget = probe.spent();
+        let resolver = Resolver::with_budget(&dir, budget);
         assert_eq!(resolver.targets(&dir, "src/alias.txt"), ["src/alias.txt", ".env"]);
-        let mut i = 0;
-        while !resolver.gave_up() {
-            assert_eq!(resolver.targets(&dir, &format!("n{i}")), [format!("n{i}")]);
-            i += 1;
-            assert!(i < 1000);
-        }
-        // From here on the link is not followed: the caller is told.
-        assert_eq!(resolver.targets(&dir, "src/other-alias.txt"), ["src/other-alias.txt"]);
-        assert_eq!(resolver.spent(), 64);
+        assert!(!resolver.gave_up());
+        assert_eq!(resolver.targets(&dir, "new.txt"), ["new.txt"]);
+        assert!(resolver.gave_up());
+        // Even the previously resolved link is now judged as typed.
+        assert_eq!(resolver.targets(&dir, "src/alias.txt"), ["src/alias.txt"]);
+        assert_eq!(resolver.spent(), budget);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

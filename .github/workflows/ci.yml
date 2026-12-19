@@ -155,7 +155,13 @@ jobs:
           $env:RATCHET_REQUIRE_ATTESTATION = "1"
           Remove-Item Env:GH_TOKEN
           $refused = $false
-          try { & .\scripts\install.ps1 *>&1 | Out-String | Write-Host } catch { $refused = $true; Write-Host $_ }
+          try { & .\scripts\install.ps1 *>&1 | Out-String | Write-Host } catch {
+            if ($_.Exception.Message -notmatch 'Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set') { throw }
+            $refused = $true
+            Write-Host $_
+            # The runner propagates the exit code of the expected failed gh call.
+            $global:LASTEXITCODE = 0
+          }
           if (-not $refused) { throw "an archive gh did not verify was installed" }
           if (Test-Path (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe")) { throw "ratchet.exe was installed" }
 
