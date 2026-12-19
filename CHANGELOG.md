@@ -4,7 +4,7 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-18
+## [0.4.0] - 2026-12-19
 
 Security, accuracy and two features from pull requests. A review of 0.3.0 found 64 problems, each reproduced against the released binary: ways a rule could be stepped around, false positives, gaps in the release pipeline, and slow paths. This release fixes 55 of them and makes three more lines count as ones Ratchet cannot read (so `on_opaque: deny` stops them); six are left for later. A second review, of the fixes themselves, found more of the same kinds, and they are fixed here as well. A test run in Codex CLI can now report its exit status, and a finish rule can block more than once. Hook latency is unchanged.
 
