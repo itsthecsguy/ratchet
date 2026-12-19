@@ -15,9 +15,20 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 
 /// The workflow installs the release this binary came from (`RATCHET_VERSION`
 /// and the installer of the same tag), so a later release cannot change what
-/// CI runs. `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests. The checkout action is pinned to a commit for the
-/// same reason the installer is pinned to a tag.
+/// CI runs. It installs into the job's own temporary directory every run, so
+/// a `ratchet` the runner already has is not what runs. The installer has
+/// `gh` verify the archive's build provenance: `gh` needs a token for that,
+/// and `RATCHET_REQUIRE_ATTESTATION` fails the step when the check could not
+/// be made, where the installer would otherwise go on with the checksum
+/// alone. The token is the Install step's alone, since the later steps read
+/// the files of the pull request. The installer is downloaded to a file and
+/// then run, so a failed download fails the step (`bash -e` has no
+/// pipefail). `check --ci` compares against a pull request's base, so it only
+/// runs for pull requests; it reads the history the checkout fetched
+/// (`fetch-depth: 0`) and never fetches, so the checkout keeps the job's
+/// token out of the workspace's git config (`persist-credentials: false`).
+/// The checkout action is pinned to a commit for the same reason the
+/// installer is pinned to a tag.
 const CI_WORKFLOW_YAML: &str = concat!(
     "\
 name: Ratchet
@@ -28,6 +39,7 @@ on:
 
 permissions:
   contents: read
+  attestations: read
 
 jobs:
   ratchet:
@@ -37,17 +49,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
+      # A fresh install into this job's temporary directory, whatever
+      # `ratchet` the runner has. `gh` verifies the build provenance of the
+      # archive with the job's token, and the step fails if it cannot.
       - name: Install ratchet
         env:
           RATCHET_VERSION: v",
     env!("CARGO_PKG_VERSION"),
     "
+          RATCHET_REQUIRE_ATTESTATION: \"1\"
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if ! command -v ratchet >/dev/null 2>&1; then
-            curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" | sh
-            echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"
-          fi
+          export RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"
+          curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
+          sh \"$RUNNER_TEMP/install-ratchet.sh\"
+          echo \"$RATCHET_INSTALL_DIR\" >> \"$GITHUB_PATH\"
+          \"$RATCHET_INSTALL_DIR/ratchet\" --version
 
       - name: Lint guidance files
         run: ratchet lint --format github
@@ -211,14 +230,15 @@ pub(crate) fn lint_cmd(
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
     let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
-    let mid_report = if !dry_run && safe_result.fixes_applied > 0 {
+    let (mid_input, mid_report) = if !dry_run && safe_result.fixes_applied > 0 {
         let refreshed = crate::lint::collect(&base)?;
-        crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict)
+        let report = crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict);
+        (refreshed, report)
     } else {
-        report
+        (input, report)
     };
     let rule_result = if rules {
-        crate::lint::apply_rule_fixes(&mid_report, dry_run)?
+        crate::lint::apply_rule_fixes(&mid_input, &mid_report, dry_run)?
     } else {
         crate::lint::LintFixResult::default()
     };
@@ -243,6 +263,7 @@ pub(crate) fn lint_cmd(
                 "rules_inserted": rule_result.fixes_applied,
                 "details": rule_result.details,
                 "blocks": rule_result.blocks,
+                "skipped": rule_result.skipped,
             });
         }
         crate::style::out_json(&doc)?;
@@ -285,6 +306,22 @@ pub(crate) fn lint_cmd(
                 for detail in &rule_result.details {
                     outln!("  {detail}");
                 }
+            }
+            printed_any = true;
+        }
+        if !rule_result.skipped.is_empty() {
+            if printed_any {
+                outln!();
+            }
+            // A block that would fail lint is not written; the claim
+            // stays a warning, and this says why.
+            outln!(
+                "{} {}:",
+                if dry_run { "Would skip" } else { "Skipped" },
+                plural(rule_result.skipped.len(), "rule block", "rule blocks"),
+            );
+            for s in &rule_result.skipped {
+                outln!("  {}:{}: rule `{}`: {}", s.file, s.line, s.id, s.reason);
             }
             printed_any = true;
         }

@@ -419,6 +419,7 @@ mod tests {
                     package_manager: Some(pm.into()),
                     lockfile: Some(lock.into()),
                     test_command: Some(test_cmd.into()),
+                    test_runner: None,
                     language,
                     migration_dirs: vec![],
                 };
@@ -473,6 +474,7 @@ mod tests {
             package_manager: Some("cargo".into()),
             lockfile: None,
             test_command: Some("cargo test".into()),
+            test_runner: None,
             language: Language::Rust,
             migration_dirs: vec![],
         }
@@ -586,6 +588,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: None,
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };
@@ -596,7 +599,7 @@ mod tests {
         let fix = |command: &str| action::evaluate_command(&plan, &lex(command)).first().and_then(|f| f.fix.clone());
         assert_eq!(fix("npm ci").as_deref(), Some("pnpm install --frozen-lockfile"));
         assert_eq!(fix("npm install zod").as_deref(), Some("pnpm install zod"));
-        assert_eq!(fix("npx tsc").as_deref(), Some("pnpm dlx tsc"));
+        assert_eq!(fix("npx tsc").as_deref(), Some("pnpm exec tsc"));
         for command in ["npm --version", "npx --version", "npm -v", "npm install --help"] {
             assert_eq!(fix(command), None, "{command}");
             assert!(!action::rule_matches_commands(&rule, &lex(command)), "{command}");

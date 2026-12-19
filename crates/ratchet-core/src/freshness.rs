@@ -210,6 +210,8 @@ fn classify_flag(program: &str, name: &str) -> FlagClass {
         }
         // cargo: `-F` is `--features`.
         "-F" if program == "cargo" => FlagClass::NeutralValue,
+        // libtest: `cargo test -- --ignored` runs only the ignored tests.
+        "--ignored" if program == "cargo" => FlagClass::ScopeBare,
         _ if SCOPE_VALUE_FLAGS.contains(&name) => FlagClass::ScopeValue,
         _ if SCOPE_BARE_FLAGS.contains(&name) => FlagClass::ScopeBare,
         _ if NEUTRAL_VALUE_FLAGS.contains(&name) => FlagClass::NeutralValue,
@@ -280,8 +282,19 @@ fn take_required(required: &mut [RequiredFlag<'_>], args: &[String], i: usize) -
     0
 }
 
+/// A flag after which the runner builds or lists the tests and runs none:
+/// `cargo test --no-run`, `cargo test -- --list`, `pytest --collect-only`,
+/// `jest --listTests`, `go test -list`. Read before and after `--`, since
+/// a package manager hands the words after it to the runner.
+fn runs_no_tests(program: &str, arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    matches!(name, "--no-run" | "--list" | "--collect-only" | "--co" | "--listTests")
+        || (program == "go" && name == "-list")
+}
+
 /// Whether `command` belongs to `family`; `Some(scoped)` when it does.
-/// A command that only asks for help or the version is not a run.
+/// A command that only asks for help or the version is not a run, and
+/// neither is one that only builds or lists the tests (`runs_no_tests`).
 fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
     let mut words = family.split_whitespace();
     let program = program_of(words.next()?);
@@ -289,6 +302,9 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
         return None;
     }
     if command.args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
+        return None;
+    }
+    if command.args.iter().any(|a| runs_no_tests(program, a)) {
         return None;
     }
     let mut all_words: Vec<&str> = words.collect();
@@ -350,6 +366,19 @@ fn consume_flag(program: &str, args: &[String], i: usize, scoped: &mut bool) -> 
         Some((name, _)) => (name, true),
         None => (arg, false),
     };
+    // `cargo test --manifest-path other/Cargo.toml` tests another package
+    // (or another project): the whole suite only when it names the
+    // manifest where the run starts.
+    if program == "cargo" && name == "--manifest-path" {
+        let (value, taken) = match arg.split_once('=') {
+            Some((_, value)) => (Some(value), 1),
+            None => (args.get(i + 1).map(String::as_str), 2),
+        };
+        if !matches!(value, Some("Cargo.toml" | "./Cargo.toml")) {
+            *scoped = true;
+        }
+        return taken.min(args.len() - i);
+    }
     let class = classify_flag(program, name);
     if matches!(class, FlagClass::ScopeValue | FlagClass::ScopeBare) {
         *scoped = true;
@@ -424,15 +453,30 @@ fn contains_program_word(cmd: &str, prog: &str) -> bool {
 /// When several commands match, the strongest evidence wins: an unmasked
 /// full run before an unmasked scoped run before a masked one; ties go to
 /// the first in source order.
+///
+/// A line that sets a trap (`trap 'exit 0' EXIT; cargo test`) masks its
+/// runs: the trap's action runs when the shell exits, errs or gets a
+/// signal, and can set the status the line ends with, so the status does
+/// not prove a run passed and its output decides (`sets_trap`).
 pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun> {
     let mut best: Option<TestRun> = None;
+    // `git stash` earlier on the line: the run tests the code without the
+    // changes, until `git stash pop` (or `apply`) brings them back.
+    let mut stashed = false;
     for (index, command) in commands.iter().enumerate() {
+        match stash_effect(command) {
+            Some(on) => stashed = on,
+            None if stashed => continue,
+            None => {}
+        }
         for family in families {
             let Some(scoped) = match_family(command, family) else { continue };
             let run = TestRun {
                 family: family.split_whitespace().collect::<Vec<_>>().join(" "),
                 command: command.text.clone(),
-                scoped,
+                // A `cd` earlier on the line moved the run elsewhere (the
+                // caller clears `dirs` when that is the repository root).
+                scoped: scoped || !command.dirs.is_empty(),
                 masked: command.status_masked || command.conditional,
                 piped: command.piped && command.status_masked,
                 may_not_run: command.conditional,
@@ -445,7 +489,99 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
             break;
         }
     }
+    if let Some(run) = best.as_mut() {
+        if commands.iter().any(sets_trap) {
+            run.masked = true;
+        }
+    }
     best
+}
+
+/// A `trap` that gives some signal or condition (`EXIT`, `ERR`, `DEBUG`,
+/// `CHLD`, ...) an action to run. Printing (`trap -p`, `trap -l`), resetting
+/// (`trap - EXIT`, a first operand that is a number) and ignoring
+/// (`trap '' INT`) set none.
+fn sets_trap(command: &SimpleCommand) -> bool {
+    if command.program != "trap" {
+        return false;
+    }
+    let mut operands = command.args.as_slice();
+    match operands.first().map(String::as_str) {
+        Some("--") => operands = &operands[1..],
+        Some(option) if option.len() > 1 && option.starts_with('-') => return false,
+        _ => {}
+    }
+    let [action, _signal, ..] = operands else { return false };
+    !action.is_empty() && action != "-" && action.parse::<u32>().is_err()
+}
+
+/// `Some(true)` for a `git stash` that sets the changes aside (`push`,
+/// `save`, or no subcommand), `Some(false)` for one that brings them back
+/// (`pop`, `apply`), `None` for any other command.
+fn stash_effect(command: &SimpleCommand) -> Option<bool> {
+    if command.program != "git" {
+        return None;
+    }
+    let mut args = command.args.iter().map(String::as_str);
+    // Global options before the subcommand; these take a value.
+    let sub = loop {
+        let arg = args.next()?;
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" => {
+                args.next();
+            }
+            _ if arg.starts_with('-') => {}
+            _ => break arg,
+        }
+    };
+    if sub != "stash" {
+        return None;
+    }
+    match args.next() {
+        None | Some("push" | "save") => Some(true),
+        // `git stash -u`, `git stash -m msg`: `push` with options.
+        Some(option) if option.starts_with('-') => Some(true),
+        Some("pop" | "apply") => Some(false),
+        Some(_) => None,
+    }
+}
+
+/// True when `line` defines a function or an alias named after the program
+/// of one of `families` (`cargo() { :; }; cargo test`): the run on that
+/// line may not be the program at all, so it is no evidence.
+pub fn redefines_family_program(line: &str, families: &[String]) -> bool {
+    families.iter().any(|family| {
+        let Some(first) = family.split_whitespace().next() else { return false };
+        let prog = program_of(first);
+        !prog.is_empty() && contains_program_word(line, prog) && redefines(line, prog)
+    })
+}
+
+fn redefines(line: &str, prog: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(prog) {
+        let idx = start + rel;
+        let end = idx + prog.len();
+        let before_ok = idx == 0 || !is_program_word_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_program_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            let after = line[end..].trim_start();
+            let before = line[..idx].trim_end();
+            let function = after.strip_prefix('(').is_some_and(|rest| rest.trim_start().starts_with(')'))
+                || (before.ends_with("function")
+                    && before.len().checked_sub("function".len() + 1).is_none_or(|i| !is_program_word_byte(before.as_bytes()[i])));
+            let alias = line[end..].starts_with('=') && contains_program_word(before, "alias");
+            if function || alias {
+                return true;
+            }
+        }
+        start = idx + 1;
+        while start < bytes.len() && !line.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
 }
 
 fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
@@ -525,7 +661,7 @@ pub fn evidence_with_output(
     changes: &ChangeSet,
     ts: u64,
 ) -> Option<TestEvidence> {
-    evidence_inner(plan, commands, success, streams, changes, ts, false)
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Reported)
 }
 
 /// `evidence_with_output` for a call whose exit status the harness did not
@@ -543,7 +679,35 @@ pub fn evidence_with_unknown_exit(
     changes: &ChangeSet,
     ts: u64,
 ) -> Option<TestEvidence> {
-    evidence_inner(plan, commands, success, streams, changes, ts, true)
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Unknown)
+}
+
+/// `evidence_with_output` for a call whose exit status Ratchet read itself
+/// (`capture_exit`: the wrapper prints it on the last line of the output).
+/// The command could print that line too, so a status of 0 does not
+/// outweigh the output: a failure summary in it is a failed run, masked or
+/// not. A masked run (a trap on the line among them) is decided by its
+/// output, as without the status.
+pub fn evidence_with_captured_exit(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    streams: &[&str],
+    changes: &ChangeSet,
+    ts: u64,
+) -> Option<TestEvidence> {
+    evidence_inner(plan, commands, success, streams, changes, ts, ExitSeen::Captured)
+}
+
+/// How the exit status of a call was learned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitSeen {
+    /// The harness reported it.
+    Reported,
+    /// Nobody reported it.
+    Unknown,
+    /// The `capture_exit` wrapper printed it.
+    Captured,
 }
 
 fn evidence_inner(
@@ -553,8 +717,9 @@ fn evidence_inner(
     streams: &[&str],
     changes: &ChangeSet,
     ts: u64,
-    exit_unknown: bool,
+    exit: ExitSeen,
 ) -> Option<TestEvidence> {
+    let exit_unknown = exit == ExitSeen::Unknown;
     let mut evidence: Option<TestEvidence> = None;
     // Every masked run was inferred as a pass / some masked run was not.
     let mut inferred = false;
@@ -576,6 +741,12 @@ fn evidence_inner(
                 OutputVerdict::Fail => failed = true,
                 OutputVerdict::Unknown => unproven = true,
             }
+        } else if exit == ExitSeen::Captured
+            && success
+            && !streams.is_empty()
+            && recognise(streams, run.capture) == OutputVerdict::Fail
+        {
+            failed = true;
         }
         match &mut evidence {
             Some(e) => {
@@ -678,7 +849,7 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
                     )
                 } else if masked {
                     format!(
-                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
+                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&`, a `trap` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
                     )
                 } else {
                     format!("the last run was `{ran}`, which ran only part of the suite. Run `{full}`.")
@@ -867,6 +1038,7 @@ mod tests {
                 changed: vec!["services/**/*.ts".into()],
                 commands: vec!["pnpm test".into()],
                 accept_scoped,
+                ..FreshnessSpec::default()
             }),
             tests: Fixtures::None,
             demote_reason: None,
@@ -962,6 +1134,72 @@ mod tests {
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
             assert!(run.scoped, "{line}");
+        }
+    }
+
+    /// Audit finding: these each recorded a full passing run of the
+    /// current changes, and none of them tested those changes.
+    #[test]
+    fn runs_that_test_nothing_or_other_code_are_not_full_runs() {
+        let cargo = ["cargo test"];
+        // Build or list only: not a run at all.
+        for line in [
+            "cargo test --no-run",
+            "cargo test --no-run && echo ok",
+            "cargo test -- --list",
+            "cargo test --workspace -- --list --format terse",
+        ] {
+            assert_eq!(classify(line, &cargo), None, "{line}");
+        }
+        assert_eq!(classify("pytest --collect-only -q", &["pytest"]), None);
+        assert_eq!(classify("pnpm test -- --listTests", &["pnpm test"]), None);
+        assert_eq!(classify("go test -list . ./...", &["go test"]), None);
+        // A later full run on the line still counts.
+        assert!(classify("cargo test --no-run && cargo test", &cargo).is_some_and(|r| !r.scoped));
+
+        // Narrowed: the ignored tests only, another manifest.
+        for line in [
+            "cargo test -- --ignored",
+            "cargo test --manifest-path other/Cargo.toml",
+            "cargo test --manifest-path=/tmp/other/Cargo.toml",
+        ] {
+            assert!(classify(line, &cargo).is_some_and(|r| r.scoped), "{line}");
+        }
+        for line in ["cargo test --manifest-path Cargo.toml", "cargo test --manifest-path=./Cargo.toml -- --include-ignored"] {
+            assert!(classify(line, &cargo).is_some_and(|r| !r.scoped), "{line}");
+        }
+
+        // A stash before the run tests the code without the changes, up to
+        // the `pop` that brings them back.
+        for line in [
+            "git stash -q && cargo test && git stash pop -q",
+            "git stash push -m wip && cargo test",
+            "git -C . stash -u && cargo test",
+        ] {
+            assert_eq!(classify(line, &cargo), None, "{line}");
+        }
+        assert!(classify("git stash pop && cargo test", &cargo).is_some_and(|r| !r.scoped));
+        assert!(classify("git stash list && cargo test", &cargo).is_some_and(|r| !r.scoped));
+        let run = classify("git stash && cargo test -p a && git stash pop && cargo test", &cargo).unwrap();
+        assert!(!run.scoped && run.command == "cargo test");
+
+        // A `cd` that the caller did not settle at the root narrows the run.
+        let mut moved = lex("cargo test");
+        moved[0].dirs = vec!["crates/x".into()];
+        assert!(classify_test_run(&moved, &families(&cargo)).unwrap().scoped);
+
+        // A function or alias named after the program: no evidence.
+        let fam = families(&cargo);
+        for line in [
+            "cargo() { :; }; cargo test",
+            "cargo () { true; }\ncargo test",
+            "function cargo { :; }; cargo test",
+            "alias cargo=true\ncargo test",
+        ] {
+            assert!(redefines_family_program(line, &fam), "{line}");
+        }
+        for line in ["cargo test", "mycargo() { :; }; cargo test", "echo function; cargo test", "cargo test -- --exact 'parse()'"] {
+            assert!(!redefines_family_program(line, &fam), "{line}");
         }
     }
 
@@ -1078,6 +1316,65 @@ mod tests {
 
     const NODE_PASS: &str = "ℹ tests 9\nℹ suites 0\nℹ pass 9\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71\n";
 
+    /// Review finding: a trap on the line can set the status the line ends
+    /// with (`trap 'exit 0' EXIT; cargo test`), so its runs are masked and
+    /// their output decides. Printing, resetting or ignoring a signal sets
+    /// no action and masks nothing.
+    #[test]
+    fn a_trap_on_the_line_masks_its_test_runs() {
+        for line in [
+            "trap cleanup EXIT ; pnpm test",
+            "trap -- f ERR ; pnpm test",
+            "trap f 0 ; pnpm test",
+            "trap f CHLD ; pnpm test",
+            "pnpm test && trap f DEBUG",
+        ] {
+            let run = classify(line, &["pnpm test"]).unwrap();
+            assert!(run.masked && !run.may_not_run && !run.piped, "{line}");
+        }
+        for line in ["trap -p ; pnpm test", "trap -l ; pnpm test", "trap - EXIT ; pnpm test", "trap 0 EXIT ; pnpm test", "trap EXIT ; pnpm test"] {
+            assert!(!classify(line, &["pnpm test"]).unwrap().masked, "{line}");
+        }
+        let mut ignored = lex("trap x INT ; pnpm test");
+        ignored[0].args[0].clear();
+        assert!(!classify_test_run(&ignored, &families(&["pnpm test"])).unwrap().masked);
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let trapped = evidence_for(&p, &lex("trap f EXIT ; pnpm test"), true, &current, 1).unwrap();
+        assert!(trapped.masked && !trapped.proves(false));
+        let found = evaluate_freshness(&p, &current, &[trapped]);
+        assert!(found[0].message.contains("a `trap`"), "{}", found[0].message);
+    }
+
+    /// Review finding: under `capture_exit` the command can print the
+    /// status line itself, or set the status with a trap, and a failing run
+    /// was recorded as a pass. A captured 0 does not outweigh a failure
+    /// summary, and a masked run is decided by its output as without it.
+    #[test]
+    fn a_captured_status_of_zero_does_not_outweigh_a_failure_summary() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let failing = "ℹ pass 8\nℹ fail 1\n";
+        let captured = |line: &str, ok: bool, out: &str| {
+            evidence_with_captured_exit(&p, &lex(line), ok, &[out, ""], &current, 1).unwrap()
+        };
+        let run = captured("pnpm test", true, failing);
+        assert!(!run.success && !run.masked && !run.exit_unknown, "{run:?}");
+        // The status decides when the output shows no failure.
+        for out in [NODE_PASS, "done\n", ""] {
+            let run = captured("pnpm test", true, out);
+            assert!(run.success && run.proves(false) && !run.inferred_from_output, "{out:?}");
+        }
+        assert!(!captured("pnpm test", false, NODE_PASS).success);
+        // A trap masks the run: only a passing summary proves it.
+        assert!(!captured("trap f EXIT ; pnpm test", true, "done\n").proves(false));
+        assert!(!captured("trap f EXIT ; pnpm test", true, failing).success);
+        let inferred = captured("trap f EXIT ; pnpm test", true, NODE_PASS);
+        assert!(inferred.proves(false) && inferred.inferred_from_output);
+        // A status the harness reported is taken as before.
+        assert!(evidence_with_output(&p, &lex("pnpm test"), true, &[failing], &current, 1).unwrap().success);
+    }
+
     /// A harness that reports no exit status (Codex, output text only) used
     /// to count every finished test command as a pass, failing ones included.
     #[test]
@@ -1165,6 +1462,7 @@ mod tests {
                 changed: vec!["services/**".into()],
                 commands: vec!["cargo test".into()],
                 accept_scoped: false,
+                ..FreshnessSpec::default()
             });
             r
         }]);
@@ -1256,6 +1554,7 @@ mod tests {
             changed: vec!["**/*.py".into()],
             commands: vec!["pytest".into(), "pnpm run test".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let handlers = evidence_handlers(&plan(vec![rule("tests-fresh", Level::Warn, false), second]));
         let got: Vec<(HookEventName, Option<&str>)> =
@@ -1330,6 +1629,7 @@ mod tests {
             changed: vec!["**/*.go".into()],
             commands: vec!["go test ./...".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let go_plan = plan(vec![go_rule]);
         for hit in ["go test ./...", "/usr/local/go/bin/go test", "cd pkg && go test", "sh -c 'go test'"] {
@@ -1345,6 +1645,7 @@ mod tests {
             changed: vec!["**/*.py".into()],
             commands: vec!["/usr/local/bin/pytest".into()],
             accept_scoped: false,
+            ..FreshnessSpec::default()
         });
         let py_plan = plan(vec![py_rule]);
         assert!(could_match_any_freshness_command(&py_plan, "pytest -q"));

@@ -1374,7 +1374,7 @@ fn write_targets_of_git_and_other_programs_that_name_their_files() {
     let trees = |line: &str| parse(line)[0].write_trees.clone();
     let none: [&str; 0] = [];
     // git: the paths a subcommand names.
-    assert_eq!(targets("git rm -r --cached db/migrations"), ["db/migrations"]);
+    assert_eq!(targets("git rm -r db/migrations"), ["db/migrations"]);
     assert_eq!(trees("git rm db/migrations"), ["db/migrations"]);
     assert_eq!(targets("git -C db rm migrations/001.sql"), ["db/migrations/001.sql"]);
     assert_eq!(targets("git -C db -C migrations rm 001.sql"), ["db/migrations/001.sql"]);
@@ -1442,4 +1442,47 @@ fn write_targets_of_git_and_other_programs_that_name_their_files() {
     assert_eq!(trees("find src -name '*.orig' -delete"), none);
     assert_eq!(trees("find build -type f"), none);
     assert_eq!(trees("find build -type f -exec cat {} +"), none);
+}
+
+/// Codex models run `apply_patch` from the shell too: the files the patch
+/// names are writes, whether the patch is a here-document or an argument.
+#[test]
+fn apply_patch_run_from_the_shell_writes_the_files_its_patch_names() {
+    let patch = "*** Begin Patch\n*** Update File: db/migrations/001.sql\n@@\n-create table t(id int);\n+drop table t;\n*** Add File: src/new.rs\n+fn a() {}\n*** Update File: src/old.rs\n*** Move to: src/moved.rs\n*** End Patch\n";
+    let names = ["db/migrations/001.sql", "src/new.rs", "src/old.rs", "src/moved.rs"];
+    assert_eq!(apply_patch_paths(patch), names);
+
+    let heredoc = format!("apply_patch <<'EOF'\n{patch}EOF\n");
+    assert_eq!(find(&parse(&heredoc), "apply_patch").write_targets, names);
+    let wrapped = format!("bash -lc {}", single_quoted(&heredoc));
+    assert_eq!(find(&parse(&wrapped), "apply_patch").write_targets, names);
+    let argument = format!("apply_patch {}", single_quoted(patch));
+    assert_eq!(find(&parse(&argument), "apply_patch").write_targets, names);
+    assert_eq!(find(&parse(&format!("applypatch {}", single_quoted(patch))), "applypatch").write_targets, names);
+    // The directory a `cd` moved to is where the paths are read from.
+    let moved = parse(&format!("cd svc && apply_patch <<'EOF'\n{patch}EOF\n"));
+    let cmd = find(&moved, "apply_patch");
+    assert_eq!(cmd.write_targets, names);
+    assert_eq!(cmd.dirs, ["svc"]);
+
+    // Text that is not a patch names nothing; neither does another program.
+    assert!(find(&parse("apply_patch --help"), "apply_patch").write_targets.is_empty());
+    assert!(find(&parse(&format!("cat {}", single_quoted(patch))), "cat").write_targets.is_empty());
+
+    // Every file of a long patch is recorded: a protected file named
+    // after a thousand others is still a target, and the line is not cut.
+    let mut many = String::from("*** Begin Patch\n");
+    for i in 0..1000 {
+        many.push_str(&format!("*** Add File: f{i}.txt\n+x\n"));
+    }
+    many.push_str("*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch\n");
+    let lexed = lex(&format!("apply_patch {}", single_quoted(&many)));
+    assert!(!lexed.opaque.contains(&Opaque::TooMany), "{:?}", lexed.opaque);
+    let targets = &find(&lexed.commands, "apply_patch").write_targets;
+    assert_eq!(targets.len(), 1001);
+    assert_eq!(targets.last().map(String::as_str), Some(".env"));
+}
+
+fn single_quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }

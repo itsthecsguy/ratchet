@@ -44,7 +44,7 @@ use contradictions::{
     prose_paragraphs_from_prose, ToolchainStances,
 };
 use facts::Cached;
-use frontmatter::{check_dead_globs, parse_frontmatter};
+use frontmatter::{check_dead_globs, check_quoted_excepts, parse_frontmatter};
 use prose::{
     broken_link_asks, broken_links_asked, check_unchecked_claims_with_prose, link_targets, stale_reference_asks, stale_references_asked,
     LinkTarget,
@@ -254,6 +254,9 @@ pub struct LintReport {
     pub summary: Summary,
     /// Positions `(file, line, col)` of W102 diagnostics classified as enforceable.
     pub enforceable_w102: BTreeSet<(String, u32, u32)>,
+    /// Positions of W102 claims a template matches whose rule fails its own
+    /// examples: not enforceable, but `--fix --rules` names the block it skips.
+    pub failing_rule_w102: BTreeSet<(String, u32, u32)>,
     /// Baseline entries no warning matched any more.
     pub unused_baseline: Vec<baseline::Entry>,
     /// Claims the baseline holds back that lint can turn into a rule.
@@ -496,6 +499,7 @@ fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
             package_manager: None,
             lockfile: None,
             test_command: None,
+            test_runner: None,
             language: Language::Unknown,
             migration_dirs: Vec::new(),
         };
@@ -539,12 +543,14 @@ fn infer_toolchain(root: Option<&Path>, facts: &Cached<'_>) -> Toolchain {
             }
         }
     }
-    Toolchain { package_manager, lockfile, test_command, language, migration_dirs: Vec::new() }
+    // The facts know a script's name, not what it runs.
+    Toolchain { package_manager, lockfile, test_command, test_runner: None, language, migration_dirs: Vec::new() }
 }
 
 struct PerFileResult {
     diagnostics: Vec<Diagnostic>,
     enforceable_w102: BTreeSet<(String, u32, u32)>,
+    failing_rule_w102: BTreeSet<(String, u32, u32)>,
     rules: usize,
     examples: usize,
     always_loaded_tokens: usize,
@@ -613,6 +619,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     diagnostics.extend(file.frontmatter.errors.iter().cloned());
     diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
+    diagnostics.extend(check_quoted_excepts(file));
 
     // Compute visible_prose ONCE per file and pass it to every prose-based check.
     let visible = visible_prose(&file.file);
@@ -643,8 +650,8 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         .iter()
         .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")) || p.text.contains("マイグレーション"));
     let tc = cached.toolchain(file.root.as_deref(), needs_migrations);
-    let (w102_diags, enforceable_w102) = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
-    diagnostics.extend(w102_diags);
+    let claims = check_unchecked_claims_with_prose(file, &prose_lines, sidecar, &tc);
+    diagnostics.extend(claims.diagnostics);
     // W103 and W105 need git's word on the paths that are missing. They
     // are collected here and asked about for the whole repository at once.
     let link_targets = link_targets(file, &prose_lines);
@@ -674,7 +681,8 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
 
     PerFileResult {
         diagnostics,
-        enforceable_w102,
+        enforceable_w102: claims.enforceable,
+        failing_rule_w102: claims.failing_rule,
         rules,
         examples,
         always_loaded_tokens,
@@ -690,6 +698,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
 pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintReport {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut enforceable_w102: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let mut failing_rule_w102: BTreeSet<(String, u32, u32)> = BTreeSet::new();
     let mut summary = Summary { files: input.files.len(), ..Summary::default() };
     let cached = Cached::new(facts);
 
@@ -733,6 +742,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         summary.examples += res.examples;
         diagnostics.extend(res.diagnostics.iter().cloned());
         enforceable_w102.extend(res.enforceable_w102.iter().cloned());
+        failing_rule_w102.extend(res.failing_rule_w102.iter().cloned());
         let ptr = file as *const LintFile as usize;
         stances_by_ptr.insert(ptr, &res.stances);
         paras_by_ptr.insert(ptr, &res.paragraphs);
@@ -778,7 +788,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
             _ => {}
         }
     }
-    let mut report = LintReport { diagnostics, summary, enforceable_w102, ..LintReport::default() };
+    let mut report = LintReport { diagnostics, summary, enforceable_w102, failing_rule_w102, ..LintReport::default() };
     let applied = baseline::apply(&mut report, input, &input.baselines, input.whole_repo, strict);
     report.unused_baseline = applied.unused;
     report.baselined_enforceable = applied.enforceable;
@@ -1254,6 +1264,50 @@ mod tests {
         assert_eq!(report.diagnostics[0].headline(), "CLAUDE.md:4:1: warning[W101]: rule `tests-before-done` has no examples");
     }
 
+    // ----- W103: files the reader is told to make --------------------------
+
+    #[test]
+    fn a_path_is_where_a_file_is_put_only_after_a_verb_of_its_own_clause() {
+        use super::prose::PutSense;
+        let puts = |line: &str, token: &str| {
+            let at = line.find(&format!("`{token}`")).unwrap();
+            PutSense::of(line).puts_there(at, token)
+        };
+        assert!(puts("2. Write the final report to `reports/week-42.md`.", "reports/week-42.md"));
+        assert!(puts("Save the chart as `reports/chart.png`.", "reports/chart.png"));
+        assert!(puts("Store the raw numbers in `reports/raw.json`.", "reports/raw.json"));
+        assert!(puts("Copy `templates/base.md` to `docs/week-42.md`.", "docs/week-42.md"));
+        assert!(puts("Move it into `archive/2024/`.", "archive/2024/"));
+        // The source of a copy, a directory something is written in, a
+        // verb of another sentence or cell, or one in code: still checked.
+        assert!(!puts("Copy `templates/base.md` to `docs/week-42.md`.", "templates/base.md"));
+        assert!(!puts("Write unit tests in `tests/unit/`.", "tests/unit/"));
+        assert!(!puts("We store the numbers. They go to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("| store | goes to `reports/gone.md` |", "reports/gone.md"));
+        assert!(!puts("Run `write` to `reports/gone.md`.", "reports/gone.md"));
+        assert!(!puts("Read the settings at `conf/app.toml`.", "conf/app.toml"));
+        // The preposition belongs to another word than the verb.
+        assert!(!puts("Write the summary as described in `docs/gone.md`.", "docs/gone.md"));
+        assert!(!puts("Generate the client according to `api/gone.yaml`.", "api/gone.yaml"));
+        assert!(!puts("Then move on to `steps/gone.md`.", "steps/gone.md"));
+    }
+
+    #[test]
+    fn a_list_under_a_create_the_following_files_lead_in_is_files_to_make() {
+        use super::prose::listed_to_create;
+        let text = "# A\n\nCreate the following files:\n\n- `src/a.rs` with\n  the API\n- `src/b.rs`\n\nThen run `scripts/x.sh`.\n- `src/c.rs`\n\n**Add these new files:**\n\n1. `src/d.rs`\n\n## Next\n\n- `src/e.rs`\n\nUpdate the following files:\n\n- `src/f.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [5, 6, 7, 14], "{:?}", file.prose);
+
+        // A lead-in that is a step of a list holds only the items nested
+        // under it; lead-ins that only mention the files hold nothing.
+        let text = "# A\n\n1. Create the following files:\n   - `src/a.rs`\n     the API\n2. Run `scripts/gone.sh`.\n\nMake sure the following files exist:\n\n- `src/b.rs`\n\nAdd tests for the following files:\n\n- `src/c.rs`\n\nCreate the following files in `src/`:\n\n- `src/d.rs`\n";
+        let file = skill::parse_skill_file("AGENTS.md", text);
+        let listed: Vec<u32> = listed_to_create(&file.prose).into_iter().collect();
+        assert_eq!(listed, [4, 5], "{:?}", file.prose);
+    }
+
     // ----- W102 -----------------------------------------------------------
 
     #[test]
@@ -1662,6 +1716,20 @@ mod tests {
     // ----- Output ---------------------------------------------------------
 
     const MIXED: &str = "# Project\n\n## pnpm-only\nUse pnpm.\n\n```rule\nwhen: run\ndeny: npm *\nok:   pnpm add ms\nbad:  yarnpkg add ms\n```\n\n## Other\nNever commit with --no-verify. See `scripts/release.sh`.\n";
+
+    /// W102 calls a claim enforceable only when `--fix --rules` would write
+    /// its block: a rule whose own examples fail (E003) would be skipped,
+    /// so its claim gets the plain hint and is not counted as enforceable.
+    #[test]
+    fn a_claim_whose_rule_fails_its_own_examples_is_not_called_enforceable() {
+        let report = one_file("# Project\n\nNever run `./deploy.sh prod`.\n\nNever run `npm publish`.\n");
+        let w102: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W102).collect();
+        assert_eq!(w102.len(), 2, "{report:?}");
+        let deploy = w102.iter().find(|d| d.message.contains("deploy.sh")).unwrap();
+        assert!(!deploy.hint.as_deref().unwrap_or_default().contains("enforceable") && !report.is_enforceable_w102(deploy), "{deploy:?}");
+        let publish = w102.iter().find(|d| d.message.contains("npm publish")).unwrap();
+        assert!(publish.hint.as_deref().is_some_and(|h| h.starts_with("enforceable as `no-npm-publish`")) && report.is_enforceable_w102(publish), "{publish:?}");
+    }
 
     #[test]
     fn text_output() {
@@ -2214,6 +2282,33 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` and see [guide](docs/GUIDE.md#intro) and 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The claim W102 does not call enforceable because its rule fails its
+    /// own examples is still tried by `--fix --rules`, which names the block
+    /// it skips and why.
+    #[test]
+    fn fix_rules_names_the_block_of_a_claim_whose_rule_fails_its_own_examples() {
+        let dir = std::env::temp_dir().join(format!("ratchet-lint-fix-failing-rule-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = std::process::Command::new("git").arg("-C").arg(&dir).args(["init", "-q", "-b", "main"]).status().unwrap();
+        assert!(init.success(), "git init failed");
+        let path = dir.join("CLAUDE.md");
+        let text = "# Project\n\n## Deploy\n\nNever run `./deploy.sh prod`.\n\n## Publish\n\nNever run `npm publish`.\n";
+        std::fs::write(&path, text).unwrap();
+        let lf = LintFile::new(path.to_str().unwrap(), text, Some(dir.clone()), Some("CLAUDE.md".to_owned()));
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
+        assert_eq!((report.summary.enforceable_claims, report.summary.prose_claims), (1, 1), "{report:?}");
+        let dry = apply_rule_fixes(&fix_input, &report, true).unwrap();
+        assert_eq!(dry.fixes_applied, 1, "{dry:?}");
+        assert!(
+            dry.skipped.iter().any(|s| s.line == 5 && s.id == "no---deploy-sh-prod" && s.reason.contains("E003")),
+            "{dry:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn apply_rule_fixes_inserts_valid_blocks_and_clears_enforceable_w102() {
         let dir = std::env::temp_dir().join(format!("ratchet-lint-fix-rules-{}", std::process::id()));
@@ -2258,18 +2353,19 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("CLAUDE.md".to_owned()),
         );
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 4, "{report:?}");
 
         // Dry run reports deduplicated insertions without modifying disk.
-        let dry = apply_rule_fixes(&report, true).unwrap();
+        let dry = apply_rule_fixes(&fix_input, &report, true).unwrap();
         assert_eq!(dry.files_modified, 1, "{dry:?}");
         // `no-force-push` is deduplicated across sections -> 3 distinct rules inserted.
         assert_eq!(dry.fixes_applied, 3, "{dry:?}");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         // Real run writes valid inline ```rule blocks atomically.
-        let real = apply_rule_fixes(&report, false).unwrap();
+        let real = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(real, dry);
         let after = std::fs::read_to_string(&claude_path).unwrap();
         assert!(after.contains("```rule\n"), "{after}");
@@ -2301,9 +2397,10 @@ Never hallucinate architecture details.
             Some(dir.clone()),
             Some("AGENTS.md".to_owned()),
         );
-        let s_rep = lint(&input(vec![s_lf]), &DiskFacts, false);
+        let s_input = input(vec![s_lf]);
+        let s_rep = lint(&s_input, &DiskFacts, false);
         assert_eq!(s_rep.summary.enforceable_claims, 2, "{s_rep:?}");
-        let s_fix = apply_rule_fixes(&s_rep, false).unwrap();
+        let s_fix = apply_rule_fixes(&s_input, &s_rep, false).unwrap();
         assert_eq!((s_fix.files_modified, s_fix.fixes_applied), (1, 2), "{s_fix:?}");
         let s_after = std::fs::read_to_string(&single_path).unwrap();
         let s_lf2 = LintFile::new(
@@ -2343,12 +2440,17 @@ Never commit with --no-verify.
 ";
         std::fs::write(&claude_path, original).unwrap();
         let lf = LintFile::new(claude_path.to_str().unwrap(), original, None, None);
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
         assert_eq!(report.summary.enforceable_claims, 1);
 
-        let res = apply_rule_fixes(&report, false).unwrap();
+        let res = apply_rule_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(res.files_modified, 0, "{res:?}");
         assert_eq!(res.fixes_applied, 0, "{res:?}");
+        // The block is named, with why it was not written.
+        assert_eq!(res.skipped.len(), 1, "{res:?}");
+        assert_eq!((res.skipped[0].line, res.skipped[0].id.as_str()), (12, "no-verify"), "{res:?}");
+        assert_eq!(res.skipped[0].reason, "the file already has lint errors: fix them first");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2716,6 +2818,46 @@ after: src/**
         // Dead rule block scope in populated repo.
         let dead_rule = one_file("## legacy\n\n```rule\nwhen: commit\npattern: foo\nin: legacy/**\nok: bar\nbad: foo\n```\n");
         assert_eq!(at(&dead_rule, &[Code::W108]), ["6:5 W108"]);
+    }
+
+    /// `deny`, `in` and `after` read `"**/SKILL.md"` without its quotes;
+    /// `except` keeps them, so the exception excepts nothing. It says so.
+    #[test]
+    fn w108_a_quoted_except_glob_excepts_nothing() {
+        let text = "## no-skill-edits\n\n```rule\nwhen: write\ndeny: \"**/SKILL.md\"\nexcept: src/**, \"docs/**\"\nok: README.md\nbad: skills/a/SKILL.md\n```\n";
+        for report in [one_file(text), run_lint(&input(vec![outside("CLAUDE.md", text)]))] {
+            let found: Vec<String> = report.diagnostics.iter().filter(|d| d.code == Code::W108).map(Diagnostic::headline).collect();
+            assert_eq!(
+                found,
+                ["CLAUDE.md:6:17: warning[W108]: rule `no-skill-edits` `except` glob `\"docs/**\"` matches no path: its quotes are part of the glob"]
+            );
+        }
+        assert_eq!(at(&one_file(&text.replace("\"docs/**\"", "docs/**")), &[Code::W108]), none());
+    }
+
+    /// `deny`, `in` and `after` read `/docs/**` and `docs/` from the
+    /// repository root; `except` keeps them as written, and says so.
+    #[test]
+    fn w108_an_except_glob_with_a_slash_at_either_end_excepts_nothing() {
+        let text = "## no-skill-edits\n\n```rule\nwhen: write\ndeny: /skills/\nexcept: src/**, /docs/**, notes/\nok: README.md\nbad: skills/a/SKILL.md\n```\n";
+        for report in [one_file(text), run_lint(&input(vec![outside("CLAUDE.md", text)]))] {
+            let found: Vec<(String, Option<String>)> =
+                report.diagnostics.iter().filter(|d| d.code == Code::W108).map(|d| (d.headline(), d.hint.clone())).collect();
+            assert_eq!(
+                found,
+                [
+                    (
+                        String::from("CLAUDE.md:6:17: warning[W108]: rule `no-skill-edits` `except` glob `/docs/**` matches no path: paths are matched from the repository root, with no `/` at either end"),
+                        Some(String::from("write it as `docs/**` if the rule should let those paths through"))
+                    ),
+                    (
+                        String::from("CLAUDE.md:6:27: warning[W108]: rule `no-skill-edits` `except` glob `notes/` matches no path: paths are matched from the repository root, with no `/` at either end"),
+                        Some(String::from("write it as `notes/**` if the rule should let those paths through"))
+                    ),
+                ]
+            );
+        }
+        assert_eq!(at(&one_file(&text.replace("/docs/**, notes/", "docs/**, notes/**")), &[Code::W108]), none());
     }
 
     #[test]

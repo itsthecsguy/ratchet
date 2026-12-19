@@ -11,7 +11,7 @@ use crate::pattern::{self, Pattern};
 use crate::render;
 use crate::types::{
     ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
-    READ_TOOLS, WRITE_TOOLS,
+    READ_TOOLS, SEARCH_TOOLS, WRITE_TOOLS,
 };
 
 /// A tool gets one handler per pattern up to this many, then a single
@@ -60,7 +60,7 @@ pub const WRAPPER_PROGRAMS: &[&str] = &[
 const VALUE_OPTIONS: &[(&str, &[&str])] = &[
     ("cargo", &["--color", "--config", "-C", "-Z"]),
     ("docker", &["--config", "--context", "--host", "--log-level", "-H", "-c", "-l"]),
-    ("git", &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
+    ("git", &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
     ("kubectl", &["--cluster", "--context", "--kubeconfig", "--namespace", "--user", "-n", "-s"]),
     ("npm", &["--prefix", "--registry", "--userconfig", "--workspace", "-w"]),
     ("pnpm", &["--dir", "--filter", "-C", "-F"]),
@@ -139,6 +139,7 @@ const GIT_GLOBAL_BOOL_FLAGS: &[&str] = &[
 const GIT_GLOBAL_VALUE_FLAGS: &[&str] = &[
     "-C",
     "-c",
+    "--attr-source",
     "--git-dir",
     "--work-tree",
     "--namespace",
@@ -237,6 +238,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "mFCct",
             attached: "uS",
             long: &[
+                "--attr-source",
                 "--author",
                 "--cleanup",
                 "--config-env",
@@ -261,6 +263,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
             required: "Cco",
             attached: "",
             long: &[
+                "--attr-source",
                 "--config-env",
                 "--exec",
                 "--exec-path",
@@ -277,7 +280,7 @@ fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
         ("git", _) => ValueOptions {
             required: "Cc",
             attached: "",
-            long: &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
         },
         _ => NO_VALUE_OPTIONS,
     }
@@ -333,21 +336,210 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
 /// - for `rm`, combined short flags (e.g. `-rf`) also match split short flags
 ///   (`-r -f`) and GNU long equivalents (`--recursive`, `--force`);
+/// - for a subcommand in `SWITCHES` (`git clean`, `git rm`), a flag made of
+///   its switches (`-fd`) also matches each of them in any order, apart and
+///   in other clusters (`-df`, `-f -d`, `-fdx`), and by its long name
+///   (`--force -d`);
 /// - the word after an option that takes a value is that value, not a flag
 ///   (`git commit -m -n`, `git commit --message -n`);
 /// - anything else must be equal.
 ///
-/// Which options take a value is known for `git commit` and `git push`;
-/// other commands are read as plain clusters.
+/// Which options take a value is known for `git commit` and `git push`
+/// (and, for the switches, `git clean` and `git rm`); other commands are
+/// read as plain clusters.
 fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
     if cmd.program == "rm" {
         return rm_flag_present(flag, cmd);
     }
-    flag_present_raw(flag, cmd)
+    flag_present_raw(flag, cmd) || switches_present(flag, cmd)
+}
+
+/// A subcommand whose short options are switches that may be written
+/// together or apart: `git clean -fdx` is `git clean -f -d -x`. Taken from
+/// the subcommand's own `-h`.
+struct Switches {
+    program: &'static str,
+    subcommand: &'static str,
+    /// The letters that are switches. A letter of an option that takes a
+    /// value is not here.
+    letters: &'static str,
+    /// The long name of a switch.
+    long: &'static [(char, &'static str)],
+    /// Every long option of the subcommand, so that a start of a long name
+    /// (`--fo` for `--force`) is known to be one git takes for it: git
+    /// takes any start that no other option has.
+    long_options: &'static [&'static str],
+    /// The options that take a value, so that a value is not read as
+    /// switches (`git clean -fed` excludes `d`).
+    values: ValueOptions,
+}
+
+/// Subcommands that read `-fd` as `-f -d`. A rule flag is split into its
+/// letters only for these, so `go test -race` stays one flag.
+const SWITCHES: &[Switches] = &[
+    Switches {
+        program: "git",
+        subcommand: "clean",
+        letters: "dfinqxX",
+        long: &[('f', "--force"), ('i', "--interactive"), ('n', "--dry-run"), ('q', "--quiet")],
+        long_options: &["--dry-run", "--exclude", "--force", "--interactive", "--quiet"],
+        values: ValueOptions {
+            required: "Cce",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exclude", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+        },
+    },
+    Switches {
+        program: "git",
+        subcommand: "rm",
+        letters: "fnqr",
+        long: &[('f', "--force"), ('n', "--dry-run"), ('q', "--quiet")],
+        long_options: &[
+            "--cached",
+            "--dry-run",
+            "--force",
+            "--ignore-unmatch",
+            "--pathspec-file-nul",
+            "--pathspec-from-file",
+            "--quiet",
+            "--sparse",
+        ],
+        values: ValueOptions {
+            required: "Cc",
+            attached: "",
+            long: &["--attr-source", "--config-env", "--exec-path", "--git-dir", "--namespace", "--pathspec-from-file", "--super-prefix", "--work-tree"],
+        },
+    },
+];
+
+/// True when `flag` names switches of the command's subcommand (`-fd`,
+/// `-f`, `--force` for `git clean`) and each one is present in some
+/// spelling. False for any other flag or subcommand.
+fn switches_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    if !SWITCHES.iter().any(|s| s.program == cmd.program) {
+        return false;
+    }
+    let Some(sub) = subcommand(cmd) else { return false };
+    let Some(switches) = SWITCHES.iter().find(|s| s.program == cmd.program && s.subcommand == sub) else {
+        return false;
+    };
+    if flag.starts_with("--") {
+        return switches
+            .long
+            .iter()
+            .find(|(_, name)| *name == flag)
+            .is_some_and(|(letter, _)| switch_present(*letter, cmd, switches));
+    }
+    let Some(letters) = flag.strip_prefix('-') else { return false };
+    !letters.is_empty()
+        && letters.chars().all(|c| switches.letters.contains(c))
+        && letters.chars().all(|c| switch_present(c, cmd, switches))
+}
+
+/// One switch, as `-x`, inside a cluster or by its long name, also
+/// abbreviated to any start no other long option of the subcommand has
+/// (`git clean --fo`). `-f` of `git clean` is also given by setting
+/// `clean.requireForce` to false on the line (`clean_force_off`).
+fn switch_present(letter: char, cmd: &SimpleCommand, switches: &Switches) -> bool {
+    if !letter.is_ascii() {
+        return false;
+    }
+    let buf = [b'-', letter as u8];
+    let short = std::str::from_utf8(&buf).unwrap_or("");
+    flag_in(short, cmd, &switches.values)
+        || switches.long.iter().any(|(c, name)| {
+            // Never longer than the five characters `flag_in` takes, so
+            // that a start read before is still read.
+            *c == letter && flag_in_abbreviated(name, cmd, &switches.values, unique_start(name, switches.long_options).min(5))
+        })
+        || (letter == 'f' && switches.subcommand == "clean" && clean_force_off(cmd))
+}
+
+/// The length of the shortest start of the long option `name` that no
+/// other of `options` has (`--f` for `--force` among `git clean`'s), and
+/// never less than `--` and a letter. O(options × length).
+fn unique_start(name: &str, options: &[&str]) -> usize {
+    let mut len = 3.min(name.len());
+    for other in options.iter().filter(|o| **o != name) {
+        let shared = name.bytes().zip(other.bytes()).take_while(|(a, b)| a == b).count();
+        len = len.max(shared + 1);
+    }
+    len.min(name.len())
+}
+
+/// True when the line tells git not to ask `git clean` for `-f`: the last
+/// value it gives `clean.requireForce` is false (`-c
+/// clean.requireForce=false` before the subcommand, `--config-env`, or in
+/// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` or
+/// `GIT_CONFIG_PARAMETERS`). Then `git clean -d` deletes what `git clean
+/// -fd` deletes. Read in the order git reads them: the environment's, then
+/// the words'. O(assignments and arguments).
+fn clean_force_off(cmd: &SimpleCommand) -> bool {
+    let is_key = |k: &str| k.eq_ignore_ascii_case("clean.requireForce");
+    let env = |name: &str| cmd.env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let mut off: Option<bool> = None;
+    let mut set = |entry: &str| match entry.split_once('=') {
+        Some((k, v)) if is_key(k) => off = Some(is_git_false(v)),
+        None if is_key(entry) => off = Some(false),
+        _ => {}
+    };
+    if let Some(count) = env("GIT_CONFIG_COUNT").and_then(|c| c.parse::<usize>().ok()) {
+        for n in 0..count.min(cmd.env.len()) {
+            if let Some(key) = env(&format!("GIT_CONFIG_KEY_{n}")) {
+                set(&format!("{key}={}", env(&format!("GIT_CONFIG_VALUE_{n}")).unwrap_or("")));
+            }
+        }
+    }
+    for entry in env("GIT_CONFIG_PARAMETERS").map(git_config_parameters).unwrap_or_default() {
+        set(&entry);
+    }
+    let end = subcommand_index(cmd).unwrap_or(cmd.args.len());
+    let mut i = 0;
+    while i < end {
+        let arg = cmd.args[i].as_str();
+        match arg {
+            "-c" => {
+                i += 1;
+                cmd.args.get(i).into_iter().for_each(|e| set(e));
+            }
+            "--config-env" => {
+                i += 1;
+                if let Some((k, var)) = cmd.args.get(i).and_then(|s| s.split_once('=')) {
+                    set(&format!("{k}={}", env(var).unwrap_or("")));
+                }
+            }
+            _ => {
+                if let Some((k, var)) = arg.strip_prefix("--config-env=").and_then(|s| s.split_once('=')) {
+                    set(&format!("{k}={}", env(var).unwrap_or("")));
+                }
+            }
+        }
+        i += 1;
+    }
+    off == Some(true)
+}
+
+/// A value git reads as false: `false`, `no`, `off` (in any case), empty,
+/// or a number that is 0 (`0`, `00`, `0k`).
+fn is_git_false(value: &str) -> bool {
+    let number = value.trim_start_matches(['+', '-']).trim_end_matches(['k', 'K', 'm', 'M', 'g', 'G']);
+    value.is_empty()
+        || ["false", "no", "off"].iter().any(|f| value.eq_ignore_ascii_case(f))
+        || (!number.is_empty() && number.bytes().all(|b| b == b'0'))
 }
 
 fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
-    let opts = value_options(&cmd.program, subcommand(cmd));
+    flag_in(flag, cmd, &value_options(&cmd.program, subcommand(cmd)))
+}
+
+/// `flag_present_raw`, with `opts` saying which options take a value.
+fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
+    flag_in_abbreviated(flag, cmd, opts, 5)
+}
+
+/// `flag_in`, where a long flag also matches a start of it at least
+/// `shortest` bytes long (`--no-verif` for `--no-verify` at 5).
+fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, shortest: usize) -> bool {
     let short = match flag.as_bytes() {
         [b'-', c] if *c != b'-' => Some(*c as char),
         _ => None,
@@ -367,7 +559,7 @@ fn flag_present_raw(flag: &str, cmd: &SimpleCommand) -> bool {
         if arg.starts_with("--") {
             if long {
                 let name = arg.split('=').next().unwrap_or(arg);
-                if name == flag || (name.len() >= 5 && flag.starts_with(name)) {
+                if name == flag || (name.len() >= shortest && flag.starts_with(name)) {
                     return true;
                 }
             }
@@ -1530,6 +1722,49 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
     }
 }
 
+/// The highest level of the plan's `when: write` and `when: read` path
+/// rules (with `content_pattern` ones when `with_content`), if above shadow.
+fn path_rule_level(plan: &Plan, with_content: bool) -> Option<Level> {
+    plan.rules_of(Kind::Action)
+        .filter(|rule| {
+            rule.action().is_some_and(|spec| {
+                (spec.matcher.is_path_write() && (with_content || spec.matcher.content_pattern.is_none()))
+                    || spec.matcher.is_path_read()
+            })
+        })
+        .map(|rule| rule.level)
+        .max()
+        .filter(|level| *level > Level::Shadow)
+}
+
+/// The finding for a shell line whose paths could not all be resolved
+/// through their symbolic links within one hook call's budget: past it,
+/// paths were judged as typed only, and one of them may be a link to a
+/// file a rule protects. It reads as an opaque command, at the highest
+/// level of the plan's `when: write` and `when: read` path rules (the rules
+/// that were asked), so the default policy denies it under an enforced
+/// rule. `None` when none of those rules is above shadow.
+pub fn unresolved_paths_finding(plan: &Plan, command: &str) -> Option<Finding> {
+    let level = path_rule_level(plan, false)?;
+    Some(opaque_finding(
+        level,
+        command,
+        "it names more paths through symbolic links than one hook call resolves; split it into shorter commands",
+    ))
+}
+
+/// `unresolved_paths_finding` for the one path of a file tool's call (a
+/// write or a read) that leads through more symbolic links than one hook
+/// call resolves. Its content rules were not asked either, so they count.
+pub fn unresolved_path_finding(plan: &Plan, path: &str) -> Option<Finding> {
+    let level = path_rule_level(plan, true)?;
+    let mut finding = opaque_finding(level, path, "");
+    finding.message = String::from(
+        "The path leads through more symbolic links than one hook call resolves, so the file it reaches is not known.",
+    );
+    Some(finding)
+}
+
 /// Programs that are given words and do not run them. A rule's program
 /// after one of these is a word, not a command: `which npm`, `ls
 /// node_modules/.bin/npm`, `grep npm package.json`.
@@ -1585,7 +1820,127 @@ fn only_takes_words(cmd: &SimpleCommand) -> bool {
             _ => false,
         };
     }
+    // `kubectl annotate` and `kubectl label` set text on a resource.
+    if program == "kubectl" {
+        return subcommand(cmd).is_some_and(|sub| matches!(sub, "annotate" | "label"));
+    }
     program == "git" && subcommand(cmd).is_some_and(|sub| GIT_WORD_SUBCOMMANDS.contains(&sub))
+}
+
+/// The words of `cmd` that are data a program sends and does not run: the
+/// values of curl's `-d`, `--data*`, `-F`, `--form*` and `--json`, and of
+/// `gh api`'s `-f`, `-F`, `--field` and `--raw-field` (`-f title='npm ci
+/// fails'`). Their text is not read as a script, as the text of `git
+/// commit -m` is not. Empty for any other program; O(arguments) for these.
+fn data_words(cmd: &SimpleCommand) -> Vec<usize> {
+    let (short, long): (&str, &[&str]) = match cmd.program.as_str() {
+        "curl" => (
+            "dF",
+            &["--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--form", "--form-string", "--json"],
+        ),
+        "gh" if cmd.args.first().is_some_and(|a| a == "api") => ("fF", &["--field", "--raw-field"]),
+        _ => return Vec::new(),
+    };
+    // curl's options that take a value, so that a value is not read as
+    // options; gh's take theirs after `=` or as the next word.
+    let takes = if cmd.program == "curl" { "AbcCdDeEFHKmoPQrtTuUwxXyYz" } else { "fFHpqtX" };
+    let mut data = Vec::new();
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let arg = cmd.args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            break;
+        }
+        if let Some(name) = arg.strip_prefix("--") {
+            match name.split_once('=') {
+                Some((name, _)) if long.iter().any(|l| l[2..] == *name) => data.push(i - 1),
+                None if long.contains(&arg) => {
+                    data.push(i);
+                    i += 1;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if arg.len() < 2 || !arg.starts_with('-') {
+            continue;
+        }
+        // A cluster of short options; the first that takes a value ends it.
+        for (at, c) in arg[1..].char_indices() {
+            if takes.contains(c) {
+                let attached = at + c.len_utf8() + 1 < arg.len();
+                let at_word = if attached { i - 1 } else { i };
+                if short.contains(c) {
+                    data.push(at_word);
+                }
+                if !attached {
+                    i += 1;
+                }
+                break;
+            }
+        }
+    }
+    data
+}
+
+/// What git takes as config from its environment and not from its words:
+/// the values of `GIT_CONFIG_VALUE_<n>`, the `name=value` entries of
+/// `GIT_CONFIG_PARAMETERS`, and `name=value` for each `--config-env
+/// name=VAR` before the subcommand whose `VAR` the line sets. Read as `git
+/// -c name=value` is by a strict rule (`scripts_in`). O(assignments and
+/// arguments).
+fn git_env_config(cmd: &SimpleCommand) -> Vec<String> {
+    let mut words = Vec::new();
+    for (k, v) in &cmd.env {
+        if k.starts_with("GIT_CONFIG_VALUE_") {
+            words.push(v.clone());
+        } else if k == "GIT_CONFIG_PARAMETERS" {
+            words.extend(git_config_parameters(v));
+        }
+    }
+    let end = subcommand_index(cmd).unwrap_or(cmd.args.len());
+    let mut i = 0;
+    while i < end {
+        let arg = cmd.args[i].as_str();
+        let spec = match arg.strip_prefix("--config-env") {
+            Some("") => {
+                i += 1;
+                cmd.args.get(i).map(String::as_str)
+            }
+            Some(rest) => rest.strip_prefix('='),
+            None => None,
+        };
+        if let Some((name, var)) = spec.and_then(|s| s.split_once('=')) {
+            if let Some((_, value)) = cmd.env.iter().rev().find(|(k, _)| k == var) {
+                words.push(format!("{name}={value}"));
+            }
+        }
+        i += 1;
+    }
+    words
+}
+
+/// The entries of `GIT_CONFIG_PARAMETERS`: words quoted the way git quotes
+/// them (`'alias.p=!npm i'`, `'alias.p'='!npm i'`), unquoted. O(length).
+fn git_config_parameters(value: &str) -> Vec<String> {
+    let mut entries = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut chars = value.chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                quoted = !quoted;
+                cur.get_or_insert_with(String::new);
+            }
+            '\\' if !quoted => cur.get_or_insert_with(String::new).extend(chars.next()),
+            c if c.is_whitespace() && !quoted => entries.extend(cur.take()),
+            c => cur.get_or_insert_with(String::new).push(c),
+        }
+    }
+    entries.extend(cur);
+    entries
 }
 
 /// How many words of one command are read as the possible start of another.
@@ -1653,6 +2008,36 @@ fn script_in(word: &str) -> Option<&str> {
     text.contains(char::is_whitespace).then_some(text)
 }
 
+/// How many readings of one word `scripts_in` gives.
+const READINGS: usize = 4;
+
+/// The parts of `word` that may be scripts of their own. The first is the
+/// reading `script_in` gives; the others are read beside it, never in its
+/// place:
+///
+/// - the value of a name that is not an option, when it has a blank in it
+///   (`alias.p=!npm i`, as `git -c` and `git config` take an alias;
+///   `X='npm i'`);
+/// - text that starts with `!`, without the `!`, blank or not: git runs an
+///   alias written so (`alias.p='!npm i'`, `alias.n='!npm'`) through the
+///   shell.
+fn scripts_in(word: &str) -> [Option<&str>; READINGS] {
+    fn bang(text: &str) -> Option<&str> {
+        text.strip_prefix('!').filter(|rest| !rest.trim().is_empty())
+    }
+    let (own, named) = match word.split_once('=') {
+        Some((option, value)) if option.starts_with('-') => (value, None),
+        Some((name, value)) if !name.is_empty() => (word, Some(value)),
+        _ => (word, None),
+    };
+    [
+        script_in(word),
+        named.filter(|value| value.contains(char::is_whitespace)),
+        bang(own),
+        named.and_then(bang),
+    ]
+}
+
 /// What a rule with `on_opaque: ask` or `deny` may be missing behind a
 /// program Ratchet does not read through: `mytool run npm install`, for a
 /// rule that denies `npm *`.
@@ -1683,8 +2068,9 @@ pub fn evaluate_behind_unknown(
 ///
 /// - its words, from one of them on, are a command the rule matches, or
 /// - one of its words is text with a blank in it (for an option written
-///   with `=`, its value), and a command of that text read as a script
-///   (`commands_of`, the lexer) is one the rule matches. The words of such
+///   with `=`, its value; see `scripts_in` for the other readings: the
+///   value of `name=value`, a git `!` alias), and a command of that text
+///   read as a script (`commands_of`, the lexer) is one the rule matches. The words of such
 ///   a command are not read a second time: a sentence that names the
 ///   program (`--note 'we moved from npm to pnpm'`) is not a command.
 ///   Where the lexer could not read the text in full (`ScriptRead::complete`
@@ -1699,7 +2085,8 @@ pub fn evaluate_behind_unknown(
 /// plan: one strict rule does not make every other rule's program name a
 /// reason to stop. A rule with no program (a bare `pattern:`) is matched
 /// against the whole text of a command already. At most `BEHIND_WORDS`
-/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command.
+/// words and `BEHIND_SCRIPT_BYTES` of quoted text are read per command, and
+/// as much again for each reading `scripts_in` adds.
 ///
 /// One finding per rule and command, at `ask` or `enforce` by the rule's
 /// `on_opaque`. A plan with no such rule costs one pass over its rules.
@@ -1729,10 +2116,18 @@ pub fn evaluate_behind_unknown_scripts(
         if only_takes_words(cmd) || reads_through(&cmd.program) {
             continue;
         }
-        // The scripts among the words of this command, lexed once for
-        // every rule and only when a rule gets that far.
-        let mut scripts: Vec<Option<ScriptRead>> = Vec::new();
-        let mut budget = BEHIND_SCRIPT_BYTES;
+        // The scripts among the words of this command (`scripts_in`), lexed
+        // once for every rule and only when a rule gets that far. Each
+        // reading has a budget of its own: the first has the one it had in
+        // 0.3.0, and no reading takes another's place. The readings of one
+        // kind are parts of different words, so a line the lexer reads in
+        // full never uses one up.
+        let mut scripts: Vec<[Option<ScriptRead>; READINGS]> = Vec::new();
+        let mut budgets = [BEHIND_SCRIPT_BYTES; READINGS];
+        // Data a program sends is not a script; what git takes as config
+        // from its environment is read as its `-c` words are.
+        let data = data_words(cmd);
+        let config = if cmd.program == "git" { git_env_config(cmd) } else { Vec::new() };
         for (rule, spec, matcher) in &strict {
             // The rule reads this command itself.
             if spec.matcher.program.contains(&cmd.program) {
@@ -1740,25 +2135,29 @@ pub fn evaluate_behind_unknown_scripts(
             }
             let mut found = command_in_words(cmd, spec, matcher, program_of);
             if found.is_none() {
-                for (i, word) in cmd.args.iter().enumerate().take(BEHIND_WORDS) {
-                    let Some(script) = script_in(word) else { continue };
-                    if scripts.len() <= i {
-                        scripts.resize(i + 1, None);
-                    }
-                    if scripts[i].is_none() {
-                        if script.len() > budget {
-                            continue;
+                let words = cmd.args.iter().enumerate().take(BEHIND_WORDS).filter(|(i, _)| !data.contains(i));
+                let words = words.chain(config.iter().enumerate().map(|(j, w)| (cmd.args.len() + j, w)));
+                'words: for (i, word) in words {
+                    for (k, script) in scripts_in(word).into_iter().enumerate() {
+                        let Some(script) = script else { continue };
+                        if scripts.len() <= i {
+                            scripts.resize(i + 1, Default::default());
                         }
-                        budget -= script.len();
-                        scripts[i] = Some(commands_of(script));
-                    }
-                    let Some(read) = &scripts[i] else { continue };
-                    found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
-                    if found.is_none() && !read.complete {
-                        found = command_in_script_words(script, spec, matcher, program_of);
-                    }
-                    if found.is_some() {
-                        break;
+                        if scripts[i][k].is_none() {
+                            if script.len() > budgets[k] {
+                                continue;
+                            }
+                            budgets[k] -= script.len();
+                            scripts[i][k] = Some(commands_of(script));
+                        }
+                        let Some(read) = &scripts[i][k] else { continue };
+                        found = read.commands.iter().find(|inner| matcher.matches(inner)).cloned();
+                        if found.is_none() && !read.complete {
+                            found = command_in_script_words(script, spec, matcher, program_of);
+                        }
+                        if found.is_some() {
+                            break 'words;
+                        }
                     }
                 }
             }
@@ -1869,12 +2268,29 @@ pub fn evaluate_command(plan: &Plan, commands: &[SimpleCommand]) -> Vec<Finding>
     findings
 }
 
+/// How many write targets of a command 0.3.0 kept (and resolved through
+/// symlinks); it dropped the rest. Every target is now kept and resolved,
+/// within the budget of the caller's resolver. `ratchet-shell` still
+/// counts to this many where 0.3.0 did: a redirect after a group whose last
+/// command has this many targets goes on a command of its own, and a path
+/// named through a variable past it makes the line opaque.
+pub const RESOLVED_WRITE_TARGETS: usize = 64;
+
+/// At most this many findings of one rule for one command. One is enough
+/// to stop the call; the bound keeps a command that names thousands of
+/// protected files from copying its text into each of thousands of
+/// findings.
+pub const MAX_WRITE_FINDINGS: usize = 64;
+
 /// Evaluates every supported unconditional `when: write` rule against the
 /// `write_targets` extracted from Bash `commands` by `ratchet-shell`.
 ///
 /// `normalize_path` turns each raw shell target into its repo-relative paths:
-/// as typed and as resolved through symlinks (`paths::repo_relative_targets`),
-/// empty if outside the repo. A rule reports one finding per target.
+/// as typed and as resolved through symlinks (`paths::Resolver::targets`),
+/// empty if outside the repo. It is asked about every target of every
+/// command; what bounds the work is the caller's resolver, which judges
+/// paths as typed once its budget is spent. A rule reports one finding per
+/// target, at most [`MAX_WRITE_FINDINGS`] for one command.
 /// Zero-alloc on commands that have no `write_targets`.
 pub fn evaluate_command_writes(
     plan: &Plan,
@@ -1899,13 +2315,15 @@ pub fn evaluate_command_writes(
     if write_rules.is_empty() {
         return findings;
     }
+    // How many findings each rule has in the command at hand.
+    let mut hits: Vec<usize> = vec![0; write_rules.len()];
     for cmd in commands {
-        // The rules that found something in this command.
-        let mut hit_rules: Vec<&str> = Vec::new();
+        hits.fill(0);
         let mut placed: Vec<String> = Vec::new();
+        let trees: BTreeSet<&str> = cmd.write_trees.iter().map(String::as_str).collect();
         for raw_target in &cmd.write_targets {
-            let tree = cmd.write_trees.contains(raw_target);
-            let mut seen_rules: Vec<&str> = Vec::new();
+            let tree = trees.contains(raw_target.as_str());
+            let mut seen_rules: Vec<usize> = Vec::new();
             // The target as it reads from each directory the command may
             // run in (`cd sub && rm x` removes `sub/x`), then as the
             // caller resolves it.
@@ -1913,17 +2331,17 @@ pub fn evaluate_command_writes(
             cmd.each_place(raw_target, |p| placed.extend(normalize_path(p)));
             for rel_owned in &placed {
                 let rel = crate::action::normalize_path(rel_owned);
-                let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
                 let prog = if cmd.program.is_empty() { "Bash" } else { cmd.program.as_str() };
-                for (rule, spec, matcher) in &write_rules {
-                    if seen_rules.contains(&rule.id.as_str()) {
+                for (i, (rule, spec, matcher)) in write_rules.iter().enumerate() {
+                    if hits[i] >= MAX_WRITE_FINDINGS || seen_rules.contains(&i) {
                         continue;
                     }
                     if !(matcher.matches(rel) || (tree && matcher.reaches(rule, spec, rel))) {
                         continue;
                     }
-                    seen_rules.push(rule.id.as_str());
-                    hit_rules.push(rule.id.as_str());
+                    seen_rules.push(i);
+                    hits[i] += 1;
+                    let observed = if cmd.text.is_empty() { format!("> {rel}") } else { cmd.text.clone() };
                     let mut vars: BTreeMap<&str, String> = BTreeMap::new();
                     vars.insert("file", rel.to_owned());
                     vars.insert("program", prog.to_owned());
@@ -1931,7 +2349,7 @@ pub fn evaluate_command_writes(
                     vars.insert("command", observed.clone());
                     let mut f = finding(rule, spec, &vars, Some(prog), None);
                     f.path = Some(rel.to_owned());
-                    f.observed = Some(observed.clone());
+                    f.observed = Some(observed);
                     findings.push(f);
                 }
             }
@@ -1940,11 +2358,11 @@ pub fn evaluate_command_writes(
         // not say. A rule that sets `on_opaque` is asked about it; the
         // others judged it from the starting directory above, as a guess.
         if cmd.write_targets.iter().any(|t| cmd.place_unknown_for(t)) {
-            for (rule, _, _) in &write_rules {
+            for (i, (rule, _, _)) in write_rules.iter().enumerate() {
                 let strict = rule.is_supported()
                     && rule.level > Level::Shadow
                     && rule.on_opaque != crate::types::OpaquePolicy::Allow;
-                if strict && !hit_rules.contains(&rule.id.as_str()) {
+                if strict && hits[i] == 0 {
                     findings.push(unknown_dir_finding(rule, cmd));
                 }
             }
@@ -2238,6 +2656,8 @@ const MAX_READ_TARGETS: usize = 32_768;
 /// a script or a filter is not a file, and neither is the value of a flag
 /// unless that flag names a file to read (`grep -f patterns.txt`). For `cp`,
 /// `scp` and `rsync` the destination is left out; for `dd` only `if=` counts.
+/// Then `SimpleCommand::bound_reads`: the files those arguments name
+/// through the line's variables.
 pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     let program = cmd.program.as_str();
     let mut out: Vec<String> = cmd.input_files.clone();
@@ -2299,6 +2719,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
                 push(p);
             }
         }
+        for p in &cmd.bound_reads {
+            push(p);
+        }
         return out;
     }
     if !SHELL_READERS.contains(&program) {
@@ -2309,6 +2732,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
             if let Some(path) = arg.strip_prefix("if=") {
                 push(path);
             }
+        }
+        for p in &cmd.bound_reads {
+            push(p);
         }
         return out;
     }
@@ -2396,6 +2822,9 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
     for f in files.into_iter().chain(plain) {
         push(f);
     }
+    for p in &cmd.bound_reads {
+        push(p);
+    }
     out
 }
 
@@ -2460,10 +2889,11 @@ pub fn evaluate_command_reads(
 }
 
 /// Evaluates every supported action path-read rule (`when: read`) against one
-/// read-tool call (`tool` in `READ_TOOLS`, `rel_path` repo-relative).
+/// read-tool call (`tool` in `READ_TOOLS` or `SEARCH_TOOLS`, `rel_path`
+/// repo-relative).
 pub fn evaluate_read(plan: &Plan, tool: &str, rel_path: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
-    if !READ_TOOLS.contains(&tool) {
+    if !READ_TOOLS.contains(&tool) && !SEARCH_TOOLS.contains(&tool) {
         return findings;
     }
     let rel_path = normalize_path(rel_path);
@@ -2629,8 +3059,12 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
                 continue;
             }
             // Unfiltered for the same reason: a read through a symlink
-            // names the link, not the protected file.
+            // names the link, not the protected file. A search names the
+            // file it reads in its `path`.
             add(Some("Read"), None, shadow);
+            for tool in SEARCH_TOOLS {
+                add(Some(tool), None, shadow);
+            }
             // `cat .env` is a read too: the shell hook has to run at every
             // level, so that a shadow rule records it.
             add(Some("Bash"), None, shadow);
@@ -2769,6 +3203,8 @@ mod tests {
         assert_eq!(subcommand(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])), Some("commit"));
         assert_eq!(subcommand(&cmd("git", &["-C", "sub", "--no-pager", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--git-dir=.git", "status"])), Some("status"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source", "HEAD", "push", "--force"])), Some("push"));
+        assert_eq!(subcommand(&cmd("git", &["--attr-source=HEAD", "push"])), Some("push"));
         assert_eq!(subcommand(&cmd("git", &["--version"])), None);
         assert_eq!(subcommand(&cmd("git", &["-c"])), None);
         assert_eq!(subcommand(&cmd("cargo", &["+nightly", "build"])), Some("build"));
@@ -2889,7 +3325,9 @@ mod tests {
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--namespace", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--exec-path", "-f", "push", "origin", "main"])]));
         assert!(!rule_matches_commands(&r, &[cmd("git", &["--super-prefix", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--attr-source", "-f", "push", "origin", "main"])]));
         assert!(rule_matches_commands(&r, &[cmd("git", &["-C", "repo", "push", "-f", "origin", "main"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
         let nv = no_verify();
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--git-dir", "-n", "commit", "-m", "x"])]));
         assert!(!rule_matches_commands(&nv, &[cmd("git", &["--work-tree", "-n", "commit", "-m", "x"])]));
@@ -3990,6 +4428,8 @@ mod tests {
             &["--literal-pathspecs", "push", "origin", "main"],
             &["-pC", "repo", "push", "origin", "main"],
             &["-C", "repo", "--no-pager", "--git-dir=.git", "--work-tree=.", "--bare", "push", "origin", "main"],
+            &["--attr-source", "HEAD", "push", "origin", "main"],
+            &["--attr-source=HEAD", "push", "origin", "main"],
         ] {
             assert!(rule_matches_commands(&deny_push, &[cmd("git", args)]), "subcommand should match: {args:?}");
         }
@@ -3999,6 +4439,7 @@ mod tests {
             &["--git-dir", "push", "status"],
             &["--work-tree", "push", "log"],
             &["-pC", "push", "status"],
+            &["--attr-source", "push", "status"],
         ] {
             assert!(!rule_matches_commands(&deny_push, &[cmd("git", args)]), "should not match: {args:?}");
         }
@@ -4015,6 +4456,8 @@ mod tests {
             &pat_push,
             &[cmd("git", &["--no-pager", "--git-dir=/tmp/g", "--work-tree=/tmp/w", "push", "origin", "main"])]
         ));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source", "HEAD", "push", "--force"])]));
+        assert!(rule_matches_commands(&pat_push, &[cmd("git", &["--attr-source=HEAD", "push", "--force"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "commit", "-m", "never git push"])]));
         assert!(!rule_matches_commands(&pat_push, &[cmd("git", &["-C", "repo", "status"])]));
 
@@ -4093,6 +4536,154 @@ mod tests {
         assert!(!rule_matches_commands(&find_exec, &[cmd("find", &[".", "-e", "-x", "-c"])]));
     }
 
+    /// Audit finding (accuracy-1): a rule on `git clean -fd` matched only
+    /// that spelling, so `-df`, `-fdx` and `-f -d` ran.
+    #[test]
+    fn a_cluster_of_switches_matches_them_in_any_spelling() {
+        let flags = |sub: &str, f: &[&str]| {
+            let m = ActionMatch { program: strs(&["git"]), subcommand: strs(&[sub]), flags: strs(f), ..ActionMatch::default() };
+            rule("no-clean", Level::Enforce, m)
+        };
+        let clean_fd = flags("clean", &["-fd"]);
+        for args in [
+            &["clean", "-fd"][..],
+            &["clean", "-df"],
+            &["clean", "-fdx"],
+            &["clean", "-xdf"],
+            &["clean", "-dxf"],
+            &["clean", "-f", "-d"],
+            &["clean", "-d", "-f"],
+            &["clean", "-d", "-x", "-f", "build"],
+            &["clean", "--force", "-d"],
+            &["clean", "-d", "--forc"],
+            &["clean", "-d", "-e", "keep", "-f"],
+            &["clean", "-d", "--exclude=-f", "-f"],
+            // Another switch beside them does not make it a different command.
+            &["clean", "-fdn"],
+        ] {
+            assert!(rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should match git clean -fd: {args:?}");
+        }
+        assert!(rule_matches_commands(&clean_fd, &[cmd("git", &["-C", "repo", "clean", "-d", "-f"])]));
+        for args in [
+            &["clean", "-f"][..],
+            &["clean", "-d"],
+            &["clean", "-dn"],
+            &["clean", "-x", "-f"],
+            &["clean", "--force"],
+            // After `--` come paths.
+            &["clean", "-f", "--", "-d"],
+            // The value of `-e` is a pattern, not switches.
+            &["clean", "-fed"],
+            &["clean", "-f", "-e", "-d"],
+            &["clean", "-f", "--exclude", "-d"],
+        ] {
+            assert!(!rule_matches_commands(&clean_fd, &[cmd("git", args)]), "should NOT match git clean -fd: {args:?}");
+        }
+        // Each letter counts, and the case of a letter is its own switch.
+        let clean_fdx = flags("clean", &["-fdx"]);
+        assert!(rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-x", "-df"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_fdx, &[cmd("git", &["clean", "-fdX"])]));
+        // One switch and its long name are one flag.
+        let clean_f = flags("clean", &["-f"]);
+        assert!(rule_matches_commands(&clean_f, &[cmd("git", &["clean", "--force"])]));
+        let clean_force = flags("clean", &["--force"]);
+        assert!(rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-fd"])]));
+        assert!(!rule_matches_commands(&clean_force, &[cmd("git", &["clean", "-d"])]));
+        // A cluster with an option that takes a value is matched as written.
+        let clean_fe = flags("clean", &["-fe"]);
+        assert!(rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-fe"])]));
+        assert!(!rule_matches_commands(&clean_fe, &[cmd("git", &["clean", "-f", "-e", "x"])]));
+
+        let rm_rf = flags("rm", &["-rf"]);
+        for args in [&["rm", "-fr", "dir"][..], &["rm", "-r", "-f", "dir"], &["rm", "--force", "-r", "dir"], &["rm", "-rfq", "dir"]] {
+            assert!(rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should match git rm -rf: {args:?}");
+        }
+        for args in [&["rm", "-r", "dir"][..], &["rm", "--cached", "-r", "dir"], &["rm", "-f", "--pathspec-from-file", "-r"]] {
+            assert!(!rule_matches_commands(&rm_rf, &[cmd("git", args)]), "should NOT match git rm -rf: {args:?}");
+        }
+
+        // A subcommand not known to take switches only is matched as written.
+        let branch_df = flags("branch", &["-df"]);
+        assert!(rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-df", "x"])]));
+        assert!(!rule_matches_commands(&branch_df, &[cmd("git", &["branch", "-d", "-f", "x"])]));
+        // Single-dash long options of other programs are not split.
+        let race = ActionMatch { program: strs(&["go"]), flags: strs(&["-race"]), ..ActionMatch::default() };
+        let race = rule("race", Level::Enforce, race);
+        assert!(rule_matches_commands(&race, &[cmd("go", &["test", "-race", "./..."])]));
+        assert!(!rule_matches_commands(&race, &[cmd("go", &["test", "-run", "X", "-tags", "y", "-cover"])]));
+    }
+
+    /// Audit finding (unwrap-12): a git shell alias behind `git -c` or
+    /// `git config` was lexed as the program `alias.p=!npm`.
+    #[test]
+    fn a_strict_rule_reads_the_value_of_a_name_and_a_bang_alias() {
+        assert_eq!(scripts_in("alias.p=!npm i"), [Some("alias.p=!npm i"), Some("!npm i"), None, Some("npm i")]);
+        assert_eq!(scripts_in("!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("!npm"), [None, None, Some("npm"), None]);
+        assert_eq!(scripts_in("--run=!npm i"), [Some("!npm i"), None, Some("npm i"), None]);
+        assert_eq!(scripts_in("X=npm i"), [Some("X=npm i"), Some("npm i"), None, None]);
+        assert_eq!(scripts_in("--registry=npm"), [None; READINGS]);
+        assert_eq!(scripts_in("core.editor=vim"), [None; READINGS]);
+        assert_eq!(scripts_in("!"), [None; READINGS]);
+        assert_eq!(scripts_in("=npm i"), [Some("=npm i"), None, None, None]);
+
+        // A stand-in for the lexer: `;` ends a command, blanks part words.
+        let lex = |script: &str| ScriptRead {
+            commands: script
+                .split(';')
+                .filter_map(|part| {
+                    let mut words = part.split_whitespace();
+                    let program = words.next()?.to_owned();
+                    Some(SimpleCommand { program, args: words.map(str::to_owned).collect(), ..SimpleCommand::default() })
+                })
+                .collect(),
+            complete: true,
+        };
+        let mut strict = rule("no-npm", Level::Enforce, programs(&["npm"]));
+        strict.on_opaque = crate::types::OpaquePolicy::Deny;
+        let p = plan(vec![strict]);
+        let behind = |c: SimpleCommand| evaluate_behind_unknown_scripts(&p, &[c], &|_| false, &|w| w.to_owned(), &lex);
+        assert_eq!(behind(cmd("git", &["-c", "alias.p=!npm i", "p"])).len(), 1);
+        assert_eq!(behind(cmd("git", &["config", "alias.n", "!npm"])).len(), 1);
+        assert!(behind(cmd("git", &["-c", "alias.p=!pnpm i", "p"])).is_empty());
+        // The readings added here have a budget of their own: the script
+        // that 0.3.0 read after a long `name=value` word is still read.
+        let long = format!("k={}", "a ".repeat(15_000));
+        let script = format!("{}; npm i", "b ".repeat(15_000));
+        assert!(long.len() + script.len() <= BEHIND_SCRIPT_BYTES && 2 * long.len() + script.len() > BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("mytool", &[&long, &script])).len(), 1);
+        // Each added reading has a budget of its own: long `name=!value`
+        // words ahead of an alias do not use up what reads the alias.
+        let padded = format!("k=!{}", "a ".repeat(16_383));
+        assert!(padded.len() + "alias.p=!npm i".len() < BEHIND_SCRIPT_BYTES);
+        assert_eq!(behind(cmd("git", &["-c", &padded, "-c", "alias.p=!npm i", "p"])).len(), 1);
+    }
+
+    /// Audit finding (paths-7): the `Grep` tool is judged as a read of its
+    /// `path`, and a read rule registers a `Grep` handler.
+    #[test]
+    fn a_read_rule_judges_the_grep_tool_and_registers_its_handler() {
+        let r = rule("no-env", Level::Enforce, ActionMatch { read: strs(&[".env", "secrets/**"]), ..ActionMatch::default() });
+        let p = plan(vec![r]);
+        let fs = evaluate_read(&p, "Grep", ".env");
+        assert_eq!(fs.len(), 1);
+        assert_eq!((fs[0].path.as_deref(), fs[0].observed.as_deref()), (Some(".env"), Some("Grep .env")));
+        assert!(render::render_deny_all(&[&fs[0]]).starts_with("ratchet: blocked read of `.env`"));
+        assert!(evaluate_read(&p, "Grep", "src").is_empty());
+        assert!(evaluate_read(&p, "Glob", ".env").is_empty());
+        let hs = pre_tool_use_handlers(&p);
+        for tool in ["Read", "Grep", "Bash"] {
+            assert!(
+                hs.iter().any(|h| h.matcher.as_deref() == Some(tool) && h.if_filter.is_none() && !h.is_async),
+                "{tool}: {hs:?}"
+            );
+        }
+        // A plan with no read rule starts no hook for a search.
+        let bash_only = plan(vec![rule("no-npm", Level::Enforce, programs(&["npm"]))]);
+        assert!(!pre_tool_use_handlers(&bash_only).iter().any(|h| h.matcher.as_deref() == Some("Grep")));
+    }
+
     #[test]
     fn powershell_get_content_read_targets() {
         assert_eq!(shell_read_targets(&cmd("Get-Content", &[".env"])), [".env"]);
@@ -4112,3 +4703,7 @@ mod tests {
         assert_eq!(fs[0].path.as_deref(), Some(".env"));
     }
 }
+
+#[cfg(test)]
+#[path = "action_r2_tests.rs"]
+mod r2_tests;

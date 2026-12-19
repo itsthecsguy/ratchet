@@ -412,6 +412,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
         "ない" => {
             stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
                 && !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !descriptive(&format!("{before}ない"))
                 // 「使わないわけにはいかない」: must use.
                 && !before.ends_with("わけにはいか")
@@ -420,6 +422,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
         }
         "ません" => {
             !OBLIGATIONS.iter().any(|o| before.ends_with(o))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !descriptive(&format!("{before}ません"))
                 && forbids_before(after, false, soft)
         }
@@ -431,6 +435,8 @@ fn forbids(before: &str, p: &str, after: &str, soft: bool) -> bool {
             let instruction = (plain_ending(rest) || rest.ends_with("こと") || rest.ends_with("ように"))
                 && !NON_VOLITIONAL_DICT.iter().any(|v| rest.ends_with(v));
             stem.is_some_and(|c| NEGATIVE_STEMS.contains(c))
+                && !before.ends_with("禁止し")
+                && !before.ends_with("禁止せ")
                 && !NOT_NEGATIVE_ZU.iter().any(|w| word.ends_with(w))
                 && instruction
                 && forbids_before(after, true, soft)
@@ -553,7 +559,12 @@ pub fn prohibited_verbs(text: &str, stems: &[String], soft: bool) -> Vec<usize> 
 /// the text before it, less the particle or 「こと」 that 「禁止」「避ける」
 /// 「NG」 and 「認めない」 take (「編集は禁止」「編集するのも禁止」「編集が禁止されている」
 /// 「スキップすることは認めない」「飛ばす → NG」 → 「編集」「編集する」「スキップする」「飛ばす」).
+/// An `at` that is past the end of `text` or not on a character boundary
+/// gives `""` (nothing is forbidden) instead of panicking.
 pub fn forbidden_head(text: &str, at: usize) -> &str {
+    if !text.is_char_boundary(at) {
+        return "";
+    }
     let mut before = text[..at].trim_end();
     if text[at..].starts_with("NG") {
         for arrow in ["→", "->", "=>", ":", "："] {
@@ -656,7 +667,12 @@ fn conjunct_stems(before: &str, stems: &[String]) -> Vec<(usize, usize)> {
 /// no unmatched parenthesis boundary, and no comma that closes a clause
 /// (「し、」「て、」「が、」「ば、」) between them? 「ロックファイルは、手で編集しない」
 /// is one clause; 「ロックファイルでインストールし、Wrangler は更新しない」 is two.
+/// An offset past the end of `text` or not on a character boundary gives
+/// `false` instead of panicking.
 pub fn same_clause(text: &str, from: usize, to: usize) -> bool {
+    if !text.is_char_boundary(from) || !text.is_char_boundary(to) {
+        return false;
+    }
     let (from, to) = (from.min(to), from.max(to));
     let span = &text[from..to];
     // An aside opens or closes between them:
@@ -717,6 +733,43 @@ pub fn has_preceding_conditional(before: &str) -> bool {
     let trimmed = before.trim_end_matches(['。', ';', '；', ' ', '\t']);
     let sent_before = trimmed.rsplit(['。', ';', '；']).next().unwrap_or(trimmed);
     PRECEDING_CONDITIONALS.iter().any(|c| sent_before.contains(c))
+}
+
+/// Clause endings after which a clause that names its own topic (は/を/が)
+/// starts over: the contrastive 「が」「けど」「けれど(も)」 and the listing 「し」
+/// after a predicate (「よいし、」「だし、」). Not 「て、」 or the verb stem
+/// 「確認し、」, which carry the condition on: 「失敗したら、ログを確認して、
+/// `X` は実行しない」 is one conditional instruction.
+const CONTRAST_ENDS: &[&str] = &["が", "けど", "けれど", "けれども", "いし", "だし", "るし", "たし"];
+
+/// Is the instruction at byte `at` of `text` governed by a condition before
+/// it in the same sentence ([`has_preceding_conditional`])? A condition in a
+/// clause that ends at a contrastive comma does not govern a later clause
+/// that names its own topic: in 「必要なら `git push` してもよいが、
+/// `git push --force` は禁止。」 the ban is unconditional, while 「必要なら、
+/// `git push --force` は禁止」 stays conditional. An offset past the end or
+/// off a character boundary is moved back to the nearest boundary.
+pub fn conditional_governs(text: &str, at: usize) -> bool {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let before = &text[..at];
+    let rest = &text[at..];
+    let end = at + rest.find(['。', ';', '；', '！', '？']).unwrap_or(rest.len());
+    let start = before.rfind(['。', ';', '；']).map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    for (c, comma) in before[start..].char_indices().rev().filter(|&(_, ch)| matches!(ch, '、' | '，' | ',')) {
+        let c = start + c;
+        let head = before[..c].trim_end();
+        if !CONTRAST_ENDS.iter().any(|e| head.ends_with(e)) {
+            continue;
+        }
+        let after = c + comma.len_utf8();
+        if text[after..end].contains(['は', 'を', 'が']) {
+            return has_preceding_conditional(&text[after..at]);
+        }
+    }
+    has_preceding_conditional(before)
 }
 
 /// True when `text` is a Japanese non-instruction (a question, quote, past
@@ -969,6 +1022,23 @@ mod tests {
         assert!(!has_preceding_conditional("前の文で失敗した場合は無視。常に "));
         assert!(!has_preceding_conditional("常に "));
 
+        // A condition before a contrastive comma does not reach a clause
+        // with its own topic after it.
+        let both = "必要なら `git push` してもよいが、`git push --force` は禁止。";
+        assert!(!conditional_governs(both, both.find("`git push --force`").unwrap()));
+        assert!(conditional_governs(both, both.find("`git push`").unwrap()));
+        for governed in [
+            "必要なら `git push --force` してもよい。",
+            "必要なら、`git push --force` は禁止。",
+            "失敗したら、ログを確認して、`git push --force` は実行しない。",
+            "必要ならインストールしてもよいが、使わない。",
+        ] {
+            let at = governed.rfind("使わない").or_else(|| governed.find("`git push --force`")).unwrap();
+            assert!(conditional_governs(governed, at), "{governed}");
+        }
+        assert!(!conditional_governs("ビルドしてもよいし、`git push --force` は禁止。", "ビルドしてもよいし、".len()));
+        assert!(!conditional_governs("前の文で失敗した場合は無視。常に `X` は禁止。", "前の文で失敗した場合は無視。常に ".len()));
+
         assert!(is_non_instruction("npm を使う必要はない。"));
         assert!(is_non_instruction("この規則は禁止ではない。"));
         assert!(is_non_instruction("以前は禁止だった。"));
@@ -1035,5 +1105,10 @@ mod tests {
         assert!(same_clause(comma_in_aside, 0, comma_in_aside.find("しない").unwrap()));
         let period_in_aside = "ロックファイル（自動生成。手編集不可）は編集しない";
         assert!(same_clause(period_in_aside, 0, period_in_aside.find("しない").unwrap()));
+        assert_eq!(forbidden_head("編集は禁止", 1), "");
+        assert_eq!(forbidden_head("編集は禁止", 100), "");
+        assert!(!same_clause("編集は禁止", 1, 6));
+        assert!(!same_clause("編集は禁止", 0, 1));
+        assert!(!same_clause("編集は禁止", 0, 100));
     }
 }

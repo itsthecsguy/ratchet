@@ -222,3 +222,82 @@ fn a_repository_that_is_a_skill_is_linted_without_a_path() {
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(!stdout.contains("W103") && !stderr.contains("linting the"), "{stdout}{stderr}");
 }
+
+/// `src/main.rs:42`, `docs/setup.md#install` and
+/// `tests/test_x.py::test_y` name a file with a line, an anchor or a test
+/// in it. The span was skipped whole, so a stale one was never reported.
+#[test]
+fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
+    let dir = Dir::repo("suffix");
+    dir.write("src/main.rs", "fn main() {}\n");
+    dir.write("docs/a.md", "# A\n");
+    dir.write("tests/t.py", "def test_y(): pass\n");
+    dir.write(
+        "AGENTS.md",
+        "# A\n\n## Map\n\n\
+         - Entry: `src/gone.rs:42`.\n\
+         - Setup: `docs/gone.md#install`.\n\
+         - Test: `tests/test_gone.py::test_x`.\n\
+         - Plain: `src/gone.rs`.\n\
+         - Here: `src/main.rs:42`, `src/main.rs:10:5`, `src/main.rs:10-20`, `src/main.rs#L10-L20`, `docs/a.md#top`, `tests/t.py::test_y[1-2]`.\n\
+         - The `parse` function is in `src/main.rs:1`.\n\
+         - Not paths: `localhost:3000`, `std::io::Read`, `owner/repo#12`, `HEAD:src/gone.rs`.\n",
+    );
+    let (_, stdout, stderr) = lint(&dir.path, &["AGENTS.md"]);
+    let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
+    assert_eq!(
+        w103,
+        [
+            "AGENTS.md:5:11: warning[W103]: `src/gone.rs` does not exist",
+            "AGENTS.md:6:11: warning[W103]: `docs/gone.md` does not exist",
+            "AGENTS.md:7:10: warning[W103]: `tests/test_gone.py` does not exist",
+            "AGENTS.md:8:11: warning[W103]: `src/gone.rs` does not exist",
+        ],
+        "{stdout}{stderr}"
+    );
+}
+
+/// Report-writing and scaffolding skills name the files they tell the
+/// reader to make: "Write the final report to `reports/week-42.md`",
+/// "Copy `a` to `b`", a list under "Create the following files:". Only the
+/// three words before a path were read, so these were reported as stale.
+#[test]
+fn a_file_the_reader_is_told_to_write_copy_or_create_is_not_stale() {
+    let dir = Dir::repo("told-to-create");
+    dir.write(".claude/skills/weekly/templates/base.md", "# Base\n");
+    dir.write("docs/index.md", "# Docs\n");
+    dir.write("reports/.gitkeep", "");
+    dir.write("src/old.rs", "\n");
+    dir.write("tests/existing.test.ts", "\n");
+    dir.write("scripts/ok.sh", "\n");
+    dir.write(
+        ".claude/skills/weekly/SKILL.md",
+        "---\nname: weekly\ndescription: Write the weekly status report.\n---\n\n# Weekly report\n\n\
+         1. Copy `templates/base.md` to `docs/week-42.md`.\n\
+         2. Write the final report to `reports/week-42.md`.\n\
+         3. Save the chart as `reports/chart.png`.\n\
+         4. Rename `src/old.rs` to `src/new.rs`.\n\
+         5. Store the raw numbers in `reports/raw.json`.\n\
+         6. Results are saved to `reports/weekly.md`.\n\n\
+         Create the following files:\n\n\
+         - `src/billing.rs` with the public API\n\
+         - `tests/billing.test.ts` with one failing test\n\n\
+         Then check these:\n\n\
+         - Copy `templates/gone.md` to `docs/week-43.md`.\n\
+         - Run `scripts/gone.sh`.\n\
+         - We store the numbers. They go to `reports/gone.md`.\n\
+         - Write unit tests in `tests/unit/`.\n",
+    );
+    let (_, stdout, stderr) = lint(&dir.path, &["."]);
+    let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
+    assert_eq!(
+        w103,
+        [
+            ".claude/skills/weekly/SKILL.md:22:9: warning[W103]: `templates/gone.md` does not exist",
+            ".claude/skills/weekly/SKILL.md:23:8: warning[W103]: `scripts/gone.sh` does not exist",
+            ".claude/skills/weekly/SKILL.md:24:37: warning[W103]: `reports/gone.md` does not exist",
+            ".claude/skills/weekly/SKILL.md:25:24: warning[W103]: `tests/unit/` does not exist",
+        ],
+        "{stdout}{stderr}"
+    );
+}

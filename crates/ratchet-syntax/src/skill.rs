@@ -18,7 +18,7 @@ use ratchet_core::skill::{
     RULE_TOOL_KEYS, RULE_WRITE_KEYS, SCENARIO_INFO, SCENARIO_KEYS,
 };
 use ratchet_core::types::{
-    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, Expect, Fixtures, FreshnessSpec, Kind, Level, LineCheck,
+    ActionMatch, ActionSpec, ArtifactCheck, CommandCheck, Expect, Fixtures, FreshnessSpec, Kind, MAX_BLOCKS_RANGE, Level, LineCheck,
     OpaquePolicy, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 
@@ -473,7 +473,7 @@ fn block_pos(block: &Block) -> Pos {
 }
 
 /// Keys that may appear once in a rule block.
-const RULE_SINGLE_KEYS: [&str; 14] = [
+const RULE_SINGLE_KEYS: [&str; 16] = [
     "id",
     "when",
     "level",
@@ -488,6 +488,8 @@ const RULE_SINGLE_KEYS: [&str; 14] = [
     "command",
     "timeout",
     "scoped",
+    "capture_exit",
+    "max_blocks",
 ];
 /// Keys that may appear once in a scenario block.
 const SCENARIO_SINGLE_KEYS: [&str; 3] = ["name", "task", "timeout"];
@@ -607,9 +609,63 @@ fn list_items<'a>(block: &'a Block, key: &'a str) -> Vec<(String, Pos)> {
     out
 }
 
+/// The glob inside one pair of matching quotes, as YAML or a shell would
+/// have it: `"**/SKILL.md"` is `**/SKILL.md`. `None` (the item is read as
+/// written) when it is not quoted so, when nothing is inside, or when
+/// what is inside is not a glob that compiles.
+fn unquoted_glob(item: &str) -> Option<&str> {
+    let inner = ['"', '\''].iter().find_map(|q| item.strip_prefix(*q)?.strip_suffix(*q))?.trim();
+    let usable = !inner.is_empty() && !inner.contains(['"', '\'']) && checks::glob_problem(inner).is_none();
+    usable.then_some(inner)
+}
+
+/// A path glob read from the repository root, as a rule's paths are: one
+/// leading `/` is the root (`/migrations/**` is `migrations/**`, and `/` is
+/// `**`), and a trailing `/` names a directory with everything in it
+/// (`migrations/` is `migrations/**`). The paths a rule is matched against
+/// have neither, so a glob written either way matched none of them.
+fn rooted_glob(glob: &str) -> Option<String> {
+    let rest = glob.strip_prefix('/').unwrap_or(glob);
+    let dir = rest.trim_end_matches('/');
+    if dir.len() == glob.len() {
+        return None;
+    }
+    Some(if dir.is_empty() {
+        String::from("**")
+    } else if dir.len() < rest.len() {
+        format!("{dir}/**")
+    } else {
+        dir.to_owned()
+    })
+}
+
+/// The globs of a comma-list key. Values are verbatim, but quotes around a
+/// whole `deny`, `in` or `after` glob are dropped: each of those lists
+/// only makes a rule catch more, and a quoted glob matches no path at all.
+/// `except` keeps its quotes: dropped, an exception that has matched
+/// nothing would start letting paths through.
 fn glob_items(file: &str, block: &Block, key: &'static str, errors: &mut Vec<Diagnostic>) -> Vec<String> {
+    glob_items_as(file, block, key, false, errors)
+}
+
+/// `glob_items` for a list of path globs that only make a rule catch more
+/// (`deny` of a write or read rule, `in`, `after`), each read from the
+/// repository root (`rooted_glob`): written with a leading or a trailing
+/// `/`, it matched no path, and read so the rule only catches more. Not
+/// `except`, for the reason its quotes stay (lint reports such a glob).
+fn path_glob_items(file: &str, block: &Block, key: &'static str, errors: &mut Vec<Diagnostic>) -> Vec<String> {
+    debug_assert!(key != "except");
+    glob_items_as(file, block, key, true, errors)
+}
+
+fn glob_items_as(file: &str, block: &Block, key: &'static str, rooted: bool, errors: &mut Vec<Diagnostic>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (item, pos) in list_items(block, key) {
+        let item = match unquoted_glob(&item) {
+            Some(glob) if key != "except" => glob.to_owned(),
+            _ => item,
+        };
+        let item = if rooted { rooted_glob(&item).unwrap_or(item) } else { item };
         if let Some(why) = checks::glob_problem(&item) {
             errors.push(e001(file, pos, format!("`{key}`: glob `{}` is not valid: {why}", clip(&item, 60))));
         } else if !out.contains(&item) {
@@ -762,7 +818,7 @@ fn run_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<D
 
 fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
     let had = !list_items(block, "deny").is_empty();
-    let write = glob_items(file, block, "deny", errors);
+    let write = path_glob_items(file, block, "deny", errors);
     if !had {
         errors.push(e001(file, block_pos(block), "a `when: write` rule needs `deny:` with path globs").with_hint("e.g. `deny: **/pnpm-lock.yaml`"));
     }
@@ -773,7 +829,7 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
             None => content_pattern = Some(entry.value.clone()),
         }
     }
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let tests = if examples.is_empty() {
         Fixtures::None
     } else {
@@ -790,11 +846,11 @@ fn write_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec
 
 fn read_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
     let had = !list_items(block, "deny").is_empty();
-    let read = glob_items(file, block, "deny", errors);
+    let read = path_glob_items(file, block, "deny", errors);
     if !had {
         errors.push(e001(file, block_pos(block), "a `when: read` rule needs `deny:` with path globs").with_hint("e.g. `deny: .env, secrets/**`"));
     }
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let tests = if examples.is_empty() {
         Fixtures::None
     } else {
@@ -852,7 +908,7 @@ fn parse_timeout_secs(file: &str, block: &Block, errors: &mut Vec<Diagnostic>) -
 }
 
 fn commit_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<Diagnostic>) -> Option<Shape> {
-    let scope = Scope { paths: glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
+    let scope = Scope { paths: path_glob_items(file, block, "in", errors), exclude: glob_items(file, block, "except", errors) };
     let has_pattern = block.first("pattern").is_some();
     let has_command = block.first("command").is_some();
     if has_pattern && has_command {
@@ -898,11 +954,13 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
         return None;
     }
     if let Some(cmd_entry) = block.first("command") {
-        if let Some(s) = block.first("scoped") {
-            errors.push(e001(file, s.pos, "`scoped` only applies to `require:` rules"));
+        for key in ["scoped", "capture_exit", "max_blocks"] {
+            if let Some(s) = block.first(key) {
+                errors.push(e001(file, s.pos, format!("`{key}` only applies to `require:` rules")));
+            }
         }
         let timeout_secs = parse_timeout_secs(file, block, errors);
-        let paths = glob_items(file, block, "after", errors);
+        let paths = path_glob_items(file, block, "after", errors);
         let check = ArtifactCheck::Command(CommandCheck { command: cmd_entry.value.clone(), timeout_secs });
         return Some(Shape {
             kind: Kind::Artifact,
@@ -917,18 +975,39 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     if commands.is_empty() {
         errors.push(e001(file, block_pos(block), "a `when: finish` rule needs `require:` or `command:`").with_hint("e.g. `require: pnpm test`"));
     }
-    let mut changed = glob_items(file, block, "after", errors);
+    let mut changed = path_glob_items(file, block, "after", errors);
     if changed.is_empty() {
         changed.push(String::from("**"));
     }
-    let accept_scoped = match block.first("scoped") {
+    let yes_no = |key: &str, errors: &mut Vec<Diagnostic>| match block.first(key) {
         None => false,
         Some(entry) => match entry.value.as_str() {
             "yes" | "true" => true,
             "no" | "false" => false,
             other => {
-                errors.push(e001(file, entry.value_pos, format!("`scoped` must be `yes` or `no`, found `{}`", clip(other, 40))));
+                errors.push(e001(file, entry.value_pos, format!("`{key}` must be `yes` or `no`, found `{}`", clip(other, 40))));
                 false
+            }
+        },
+    };
+    let accept_scoped = yes_no("scoped", errors);
+    let capture_exit = yes_no("capture_exit", errors);
+    let max_blocks = match block.first("max_blocks") {
+        None => None,
+        Some(entry) => match entry.value.parse::<u8>() {
+            Ok(n) if MAX_BLOCKS_RANGE.contains(&n) => Some(n),
+            _ => {
+                errors.push(e001(
+                    file,
+                    entry.value_pos,
+                    format!(
+                        "`max_blocks` must be a whole number from {} to {}, found `{}`",
+                        MAX_BLOCKS_RANGE.start(),
+                        MAX_BLOCKS_RANGE.end(),
+                        clip(&entry.value, 40)
+                    ),
+                ));
+                None
             }
         },
     };
@@ -945,7 +1024,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     let scope = Scope { paths: changed.clone(), exclude: Vec::new() };
     Some(Shape {
         kind: Kind::Freshness,
-        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped }),
+        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped, capture_exit, max_blocks }),
         scope,
         tests,
     })
@@ -1857,6 +1936,12 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             if spec.accept_scoped {
                 push_kv(&mut out, "scoped", "yes");
             }
+            if spec.capture_exit {
+                push_kv(&mut out, "capture_exit", "yes");
+            }
+            if let Some(n) = spec.max_blocks.filter(|&n| n != 1) {
+                push_kv(&mut out, "max_blocks", &n.to_string());
+            }
         }
     }
 
@@ -2247,6 +2332,8 @@ mod tests {
                 changed: vec!["src/**".into()],
                 commands: vec!["pnpm test".into()],
                 accept_scoped: true,
+                capture_exit: true,
+                max_blocks: Some(3),
             }),
             tests: Fixtures::Trace(vec![
                 TraceFixture {
@@ -2271,6 +2358,7 @@ mod tests {
         let rendered = render_rule_block(&finish_rule, Some("tests-fresh"));
         assert!(rendered.contains("when: finish\n"), "{rendered}");
         assert!(rendered.contains("scoped: yes\n"), "{rendered}");
+        assert!(rendered.contains("capture_exit: yes\nmax_blocks: 3\n"), "{rendered}");
         let doc = format!("## tests-fresh\nRun tests.\n\n{rendered}");
         let compiled = compile_file(&parse_skill_file("CLAUDE.md", &doc));
         assert!(compiled.diagnostics.is_empty(), "{:?}", compiled.diagnostics);

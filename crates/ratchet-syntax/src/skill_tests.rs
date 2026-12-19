@@ -73,7 +73,7 @@ fn the_documented_example_compiles() {
     assert_eq!(fresh.rule.kind, Kind::Freshness);
     assert_eq!(
         fresh.rule.freshness().unwrap(),
-        &FreshnessSpec { changed: strings(&["src/**", "test/**"]), commands: strings(&["pnpm test"]), accept_scoped: false }
+        &FreshnessSpec { changed: strings(&["src/**", "test/**"]), commands: strings(&["pnpm test"]), ..FreshnessSpec::default() }
     );
     assert_eq!(fresh.rule.scope.paths, ["src/**", "test/**"]);
     assert_eq!(fresh.rule.message, "Run the full suite after your last edit.", "the quote is the default message");
@@ -430,6 +430,83 @@ fn unknown_and_repeated_keys() {
     assert_eq!(errors(&block("when: later\nrequire: x\nzzz: 1")).len(), 2);
 }
 
+/// GUIDE.md once wrote `deny: "**/SKILL.md", skills/**`: the quotes were
+/// part of the glob, which matched no path, while `skills/**` caught the
+/// natural `bad:` example and lint stayed clean.
+#[test]
+fn a_quoted_glob_in_deny_in_or_after_is_the_glob_without_its_quotes() {
+    let r = rule(&block("when: write\ndeny: \"**/SKILL.md\", skills/**\nok: src/b.ts\nbad: skills/a/SKILL.md"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["**/SKILL.md", "skills/**"]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+    let r = rule(&block("when: read\ndeny: '.env', 'secrets/**'"));
+    assert_eq!(r.rule.action().unwrap().matcher.read, strings(&[".env", "secrets/**"]));
+    let r = rule(&block("when: tool\ndeny: \"mcp__prod__*\""));
+    assert_eq!(r.rule.action().unwrap().matcher.tool, strings(&["mcp__prod__*"]));
+    let r = rule(&block("when: finish\nrequire: pnpm test\nafter: \"src/**\""));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**"]));
+
+    // An `except` glob keeps its quotes: without them an exception that
+    // matched nothing would start letting writes through.
+    let r = rule(&block("when: write\ndeny: **/SKILL.md\nexcept: \"docs/**\""));
+    assert_eq!(r.rule.scope.exclude, strings(&["\"docs/**\""]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+
+    // Only one matching pair around something: what is left verbatim is
+    // what 0.3.0 read.
+    for (deny, kept) in [("\"\"", "\"\""), ("'a/**\"", "'a/**\""), ("\"a\"b\"", "\"a\"b\""), ("\" \"", "\" \"")] {
+        let r = rule(&block(&format!("when: write\ndeny: {deny}")));
+        assert_eq!(r.rule.action().unwrap().matcher.write, strings(&[kept]), "{deny}");
+    }
+}
+
+/// Paths are matched from the repository root, with no `/` at either end:
+/// `deny: /migrations/**` and `deny: migrations/` matched nothing, and lint
+/// said nothing about it.
+#[test]
+fn a_path_glob_with_a_leading_or_a_trailing_slash_is_read_from_the_repository_root() {
+    let r = rule(&block("when: write\ndeny: /migrations/**, migrations/, /db/, \"/.env\"\nok: src/b.ts\nbad: migrations/001.sql"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["migrations/**", "db/**", ".env"]));
+    for path in ["migrations/001.sql", "db/schema.sql", ".env"] {
+        assert!(ratchet_core::action::rule_matches_write(&r.rule, path), "{path}");
+    }
+    let r = rule(&block("when: read\ndeny: /secrets/, /\nin: /src/"));
+    assert_eq!(r.rule.action().unwrap().matcher.read, strings(&["secrets/**", "**"]));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**"]));
+    let r = rule(&block("when: finish\nrequire: pnpm test\nafter: /src/**, test//"));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**", "test/**"]));
+    let r = rule(&block("when: commit\npattern: TODO\nin: /src/**/"));
+    assert_eq!(r.rule.scope.paths, strings(&["src/**/**"]));
+    // A glob that has neither, and one with a `/` inside, as written.
+    let r = rule(&block("when: write\ndeny: **/.env*, a/b/*.sql"));
+    assert_eq!(r.rule.action().unwrap().matcher.write, strings(&["**/.env*", "a/b/*.sql"]));
+    // `except` is not read so: an exception that has matched nothing would
+    // start letting writes through (lint reports it). A tool name is not a
+    // path.
+    let r = rule(&block("when: write\ndeny: **/SKILL.md\nexcept: /docs/**"));
+    assert_eq!(r.rule.scope.exclude, strings(&["/docs/**"]));
+    assert!(ratchet_core::action::rule_matches_write(&r.rule, "docs/SKILL.md"));
+    let r = rule(&block("when: tool\ndeny: mcp__prod__*/"));
+    assert_eq!(r.rule.action().unwrap().matcher.tool, strings(&["mcp__prod__*/"]));
+}
+
+#[test]
+fn reading_a_glob_from_the_root_is_no_weakening_and_writing_it_so_is_none_either() {
+    let plan = |deny: &str| {
+        let c = compile(&format!("# m\n\n```rule\nid: m\nwhen: write\nlevel: enforce\ndeny: {deny}\nok: src/a.ts\nbad: migrations/001.sql\n```\n"));
+        assert!(c.diagnostics.is_empty(), "{:#?}", c.diagnostics);
+        ratchet_core::types::Plan {
+            version: 1,
+            rules: c.rules.into_iter().map(|r| r.rule).collect(),
+            source_hash: String::new(),
+            replaces_personal: false,
+        }
+    };
+    for (base, head) in [("/migrations/**", "migrations/**"), ("migrations/", "migrations/**"), ("migrations/**", "/migrations/**")] {
+        assert!(crate::weaken::weakenings(&plan(base), Some(&plan(head))).is_empty(), "{base} -> {head}");
+    }
+    assert!(!crate::weaken::weakenings(&plan("/migrations/**, /db/**"), Some(&plan("migrations/**"))).is_empty());
+}
+
 #[test]
 fn write_commit_and_finish_rules() {
     let r = rule(&block("when: write\ndeny: **/pnpm-lock.yaml, dist/**/*.{js,map}\nok: package.json\nbad: a/pnpm-lock.yaml"));
@@ -455,12 +532,16 @@ fn write_commit_and_finish_rules() {
         assert_eq!(r.rule.tests, Fixtures::Snippets { invalid: strings(&["console.log(, x"]), valid: strings(&["log('x')"]) });
     }
     assert_eq!(rule(&block("when: commit\npattern: x")).rule.scope, Scope::default());
+    assert_eq!(
+        rule(&block("when: commit\npattern: x\nin: 'src/**', \"lib/**\"\nexcept: \"src/vendor/**\"")).rule.scope,
+        Scope { paths: strings(&["src/**", "lib/**"]), exclude: strings(&["\"src/vendor/**\""]) }
+    );
     assert_eq!(errors(&block("when: commit\nin: src/**")), [(3, 1, "a `when: commit` rule needs `pattern:` or `command:`".into())]);
 
     let r = rule(&block("when: finish\nrequire: pnpm test\nrequire: npm test, really\nscoped: yes\nok:  edit src/a.js -> run pnpm test -> stop\nbad: run pnpm test -> edit src/a.js\nbad: edit a -> fail pnpm test"));
     assert_eq!(
         r.rule.freshness().unwrap(),
-        &FreshnessSpec { changed: strings(&["**"]), commands: strings(&["pnpm test", "npm test, really"]), accept_scoped: true }
+        &FreshnessSpec { changed: strings(&["**"]), commands: strings(&["pnpm test", "npm test, really"]), accept_scoped: true, ..FreshnessSpec::default() }
     );
     assert_eq!(r.rule.scope.paths, ["**"]);
     let Fixtures::Trace(traces) = &r.rule.tests else { panic!("{:?}", r.rule.tests) };
@@ -478,6 +559,48 @@ fn write_commit_and_finish_rules() {
         errors(&block("when: finish\nrequire: t\nbad: edit a -> jump")),
         [(6, 6, "trace step `jump` is not `edit <path>`, `run <command>`, `fail <command>` or `stop`".into())]
     );
+}
+
+#[test]
+fn finish_rules_take_capture_exit_and_max_blocks() {
+    let r = rule(&block("when: finish\nrequire: cargo test\ncapture_exit: yes\nmax_blocks: 3"));
+    let spec = r.rule.freshness().unwrap();
+    assert!(spec.capture_exit);
+    assert_eq!((spec.max_blocks, spec.block_limit()), (Some(3), 3));
+    // Defaults: off, and one block.
+    let r = rule(&block("when: finish\nrequire: cargo test\ncapture_exit: no"));
+    let spec = r.rule.freshness().unwrap();
+    assert_eq!((spec.capture_exit, spec.max_blocks, spec.block_limit()), (false, None, 1));
+    for n in ["1", "5"] {
+        let r = rule(&block(&format!("when: finish\nrequire: t\nmax_blocks: {n}")));
+        assert_eq!(r.rule.freshness().unwrap().max_blocks, n.parse().ok());
+    }
+    // Out of range, not a number, not yes or no: lint errors at the value.
+    for value in ["0", "6", "-1", "two", "300"] {
+        assert_eq!(
+            errors(&block(&format!("when: finish\nrequire: t\nmax_blocks: {value}"))),
+            [(6, 13, format!("`max_blocks` must be a whole number from 1 to 5, found `{value}`"))],
+            "{value}"
+        );
+    }
+    assert_eq!(
+        errors(&block("when: finish\nrequire: t\ncapture_exit: sometimes")),
+        [(6, 15, "`capture_exit` must be `yes` or `no`, found `sometimes`".into())]
+    );
+    // Only for `require:` rules, and only once.
+    assert_eq!(
+        errors(&block("when: finish\ncommand: make lint\ncapture_exit: yes\nmax_blocks: 2")),
+        [
+            (6, 1, "`capture_exit` only applies to `require:` rules".into()),
+            (7, 1, "`max_blocks` only applies to `require:` rules".into())
+        ]
+    );
+    assert_eq!(
+        errors(&block("when: finish\nrequire: t\nmax_blocks: 2\nmax_blocks: 3")),
+        [(7, 1, "key `max_blocks` may appear only once".into())]
+    );
+    // Not keys of other rules.
+    assert!(errors(&block("when: run\ndeny: npm\nmax_blocks: 2"))[0].2.starts_with("unknown key `max_blocks`"));
 }
 
 #[test]

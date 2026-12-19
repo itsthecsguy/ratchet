@@ -71,6 +71,13 @@ pub struct SimpleCommand {
     /// such a directory applies to it (`action::evaluate_command_writes`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub write_trees: Vec<String>,
+    /// The files a command reads through a variable the line binds,
+    /// extracted by `ratchet-shell`: each value a file argument (as
+    /// `action::shell_read_targets` takes them from `args`) names when the
+    /// variables are put in (`cat "$F"` after `F=.env` reads `.env`).
+    /// `shell_read_targets` lists them after the arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bound_reads: Vec<String>,
     /// Where the command may run, when a `cd` earlier in the line moved
     /// the shell: directories relative to where the line starts (`""` is
     /// that place; an absolute one is kept as written). Empty when the
@@ -132,7 +139,8 @@ pub enum ToolCall {
     /// by the harness (usually absolute); the hook makes it repo-relative
     /// before matching.
     Write { tool: String, file_path: String },
-    /// `Read`, `View`, `read_file`, `view_file` (`tool_input.file_path` or `path`).
+    /// `Read`, `View`, `read_file`, `view_file` (`tool_input.file_path` or
+    /// `path`), and `Grep` with a `path` (`SEARCH_TOOLS`).
     Read { tool: String, file_path: String },
     /// Non-built-in / MCP tool call matched by `when: tool` rules.
     Tool { tool: String },
@@ -150,6 +158,13 @@ pub const CLAUDE_SHELL_TOOLS: [&str; 2] = ["Bash", POWERSHELL_TOOL];
 pub const WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
 /// Tools treated as reads of a path.
 pub const READ_TOOLS: [&str; 4] = ["Read", "View", "read_file", "view_file"];
+/// Claude Code's content search. A call that names a `path` reads it: the
+/// file itself, or the files beneath a directory (a recursive search, which
+/// a read rule does not follow). A call with no `path` searches the working
+/// directory and stays a tool call. Not in `READ_TOOLS`, which the other
+/// harnesses' adapters map their own tools to. (`Glob` lists names and
+/// reads nothing.)
+pub const SEARCH_TOOLS: [&str; 1] = ["Grep"];
 
 /// Minimal typed view of `tool_input` on `PreToolUse`, `PostToolUse`, and
 /// `PostToolUseFailure` payloads. Serde skips large fields such as `Write`
@@ -185,6 +200,10 @@ impl ToolCall {
                 Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path },
                 None => ToolCall::Other { tool: tool_name.to_owned() },
             },
+            t if SEARCH_TOOLS.contains(&t) => match field("path") {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path },
+                None => ToolCall::Tool { tool: t.to_owned() },
+            },
             "" => ToolCall::Other { tool: String::new() },
             other => ToolCall::Tool { tool: other.to_owned() },
         }
@@ -206,6 +225,10 @@ impl ToolCall {
             t if READ_TOOLS.contains(&t) => match tool_input.file_path.as_ref().or(tool_input.path.as_ref()) {
                 Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path: file_path.clone() },
                 None => ToolCall::Other { tool: tool_name.to_owned() },
+            },
+            t if SEARCH_TOOLS.contains(&t) => match &tool_input.path {
+                Some(file_path) => ToolCall::Read { tool: t.to_owned(), file_path: file_path.clone() },
+                None => ToolCall::Tool { tool: t.to_owned() },
             },
             "" => ToolCall::Other { tool: String::new() },
             other => ToolCall::Tool { tool: other.to_owned() },

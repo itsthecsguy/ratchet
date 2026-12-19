@@ -296,6 +296,83 @@ pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<St
     Ok(id)
 }
 
+/// True when this worktree's own HEAD moved from `base` to `head` by
+/// `git commit`, `git commit --amend` and `git reset` alone (a checkout
+/// that stays on the same commit is passed over), and every commit `head`
+/// has that `base` lacks was made by one of those commits: the session
+/// rewrote its own commits (an amend, `git reset --soft` and a new
+/// commit), and its changes are still measured from `base`.
+///
+/// It is read from HEAD's reflog, not from commit dates or remote-tracking
+/// refs, which a command can set. False when the reflog cannot tell: a
+/// checkout of another commit (a switch to another branch), a rebase, a
+/// pull, a merge, a cherry-pick, an entry without a message, a break in the
+/// chain, `base` not found in the last 256 entries (or 64 KiB) of the log,
+/// no log at all, a commit that was not made here (one a reset moved to),
+/// more than 64 new commits, or git failing. One file read and one `git`
+/// child (only when the reflog shows such a rewrite).
+pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool> {
+    const MAX_COMMITS: usize = 64;
+    check_rev(base)?;
+    check_rev(head)?;
+    let Some(made_here) = reflog_rewrite(root, base, head) else { return Ok(false) };
+    let limit = (MAX_COMMITS + 1).to_string();
+    let out = run(root, &["rev-list", "-n", &limit, head, "--not", base], deadline)?;
+    if !out.ok() {
+        return Ok(false);
+    }
+    let text = out.text();
+    let new: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    Ok(!new.is_empty() && new.len() <= MAX_COMMITS && new.iter().all(|id| made_here.contains(*id)))
+}
+
+/// How much of HEAD's reflog `rewritten_from` reads, from the end.
+const REFLOG_TAIL_BYTES: u64 = 64 * 1024;
+const REFLOG_MAX_ENTRIES: usize = 256;
+
+/// Walks HEAD's reflog back from `head` to the last entry that left
+/// `base`, and returns the commits the `commit` entries on the way made.
+/// `None` when an entry on the way is anything but `commit`,
+/// `commit (amend)`, `reset` or a checkout of the same commit, when an
+/// entry does not lead to the next, and when `base` is not reached.
+fn reflog_rewrite(root: &Path, base: &str, head: &str) -> Option<std::collections::BTreeSet<String>> {
+    let log = git_dir(root)?.join("logs").join("HEAD");
+    let text = read_tail(&log, REFLOG_TAIL_BYTES)?;
+    let mut made_here = std::collections::BTreeSet::new();
+    let mut expect = head;
+    for line in text.lines().rev().take(REFLOG_MAX_ENTRIES) {
+        let (ids, message) = line.split_once('\t')?;
+        let mut words = ids.split(' ');
+        let (old, new) = (words.next()?, words.next()?);
+        if !is_hex_id(old) || new != expect {
+            return None;
+        }
+        if message.starts_with("commit: ") || message.starts_with("commit (amend): ") {
+            made_here.insert(new.to_owned());
+        } else if !(message.starts_with("reset: moving to ") || (message.starts_with("checkout: moving from ") && old == new)) {
+            return None;
+        }
+        if old == base {
+            return Some(made_here);
+        }
+        expect = old;
+    }
+    None
+}
+
+/// The last `max` bytes of a file, from its first whole line.
+fn read_tail(path: &Path, max: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(len - start).ok()?);
+    file.take(max).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(if start == 0 { text.into_owned() } else { text.split_once('\n')?.1.to_owned() })
+}
+
 const DIFF_ARGS: [&str; 8] = [
     "diff",
     "-U0",
@@ -2164,5 +2241,52 @@ index 587be6b..0000000
         let past = Instant::now() - Duration::from_millis(1);
         assert!(merge_base(&dir, "a", "b", past).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// HEAD's reflog decides whether the session rewrote its own commits:
+    /// only `commit`, `commit (amend)`, `reset` and a checkout that stays on
+    /// its commit, in an unbroken chain back to the last entry that left the
+    /// base, within the read bound.
+    #[test]
+    fn a_rewrite_is_read_from_the_reflog_within_its_bound() {
+        let root = temp_dir("reflog-rewrite");
+        let id = |c: char| c.to_string().repeat(40);
+        let (z, b, a1, a2, o) = (id('0'), id('b'), id('1'), id('2'), id('e'));
+        let entry = |old: &str, new: &str, message: &str| format!("{old} {new} t <t@example.com> 1700000000 +0000\t{message}\n");
+        let log = |lines: &[String]| {
+            write(&root, ".git/logs/HEAD", &lines.concat());
+        };
+        let before = entry(&z, &b, "commit (initial): base");
+
+        log(&[before.clone(), entry(&b, &a1, "commit (amend): base"), entry(&a1, &a2, "commit (amend): base")]);
+        assert_eq!(reflog_rewrite(&root, &b, &a2).map(|s| s.into_iter().collect::<Vec<_>>()), Some(vec![a1.clone(), a2.clone()]));
+        // A reset back and a new commit, and a checkout of the same commit.
+        log(&[before.clone(), entry(&b, &z, "reset: moving to HEAD~1"), entry(&z, &z, "checkout: moving from main to wip"), entry(&z, &a1, "commit: again")]);
+        assert_eq!(reflog_rewrite(&root, &b, &a1).map(|s| s.len()), Some(1));
+        // A switch to another commit, a rebase, a pull, a cherry-pick, an
+        // entry without a message, and a chain that does not lead to `head`.
+        for step in ["checkout: moving from main to other", "rebase (finish): returning to refs/heads/main", "pull: Fast-forward", "cherry-pick: x", "commit (merge): x"] {
+            log(&[before.clone(), entry(&b, &o, step)]);
+            assert_eq!(reflog_rewrite(&root, &b, &o), None, "{step}");
+        }
+        log(&[before.clone(), format!("{b} {o} t <t@example.com> 1700000000 +0000\n")]);
+        assert_eq!(reflog_rewrite(&root, &b, &o), None);
+        log(&[before.clone(), entry(&b, &a1, "commit: x")]);
+        assert_eq!(reflog_rewrite(&root, &b, &a2), None);
+        assert_eq!(reflog_rewrite(&root, &o, &a1), None, "the base is not reached");
+        // Past the entry bound, and past the byte bound with a cut first line.
+        let mut many = vec![before.clone(), entry(&b, &a1, "commit: x")];
+        many.extend((0..REFLOG_MAX_ENTRIES).map(|_| entry(&a1, &a1, "reset: moving to HEAD")));
+        log(&many);
+        assert_eq!(reflog_rewrite(&root, &b, &a1), None);
+        many.truncate(REFLOG_MAX_ENTRIES);
+        log(&many);
+        assert_eq!(reflog_rewrite(&root, &b, &a1).map(|s| s.len()), Some(1));
+        let long = "m".repeat(usize::try_from(REFLOG_TAIL_BYTES).unwrap());
+        log(&[before.clone(), entry(&b, &a1, &format!("commit: {long}")), entry(&a1, &a2, "commit (amend): x")]);
+        assert_eq!(reflog_rewrite(&root, &b, &a2), None, "the entry that left the base is cut off");
+        std::fs::remove_file(root.join(".git/logs/HEAD")).unwrap();
+        assert_eq!(reflog_rewrite(&root, &b, &a1), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

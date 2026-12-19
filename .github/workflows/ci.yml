@@ -126,6 +126,16 @@ jobs:
           fi
           test ! -e "$RATCHET_INSTALL_DIR/ratchet"
 
+      - name: scripts/install.sh installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-required"
+          if env -u GH_TOKEN RATCHET_REQUIRE_ATTESTATION=1 sh scripts/install.sh; then
+            echo "an archive gh did not verify was installed" >&2
+            exit 1
+          fi
+          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
+
       - name: scripts/install.ps1 installs a verified release (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -136,6 +146,24 @@ jobs:
           if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
           & (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "the installed ratchet does not run" }
+
+      - name: scripts/install.ps1 installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-required"
+          $env:RATCHET_REQUIRE_ATTESTATION = "1"
+          Remove-Item Env:GH_TOKEN
+          $refused = $false
+          try { & .\scripts\install.ps1 *>&1 | Out-String | Write-Host } catch {
+            if ($_.Exception.Message -notmatch 'Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set') { throw }
+            $refused = $true
+            Write-Host $_
+            # The runner propagates the exit code of the expected failed gh call.
+            $global:LASTEXITCODE = 0
+          }
+          if (-not $refused) { throw "an archive gh did not verify was installed" }
+          if (Test-Path (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe")) { throw "ratchet.exe was installed" }
 
       - name: scripts/install.ps1 runs under Windows PowerShell 5.1 too (Windows)
         if: runner.os == 'Windows'

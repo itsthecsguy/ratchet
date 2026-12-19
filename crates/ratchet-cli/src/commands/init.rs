@@ -419,7 +419,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
     // Zero-friction fallback on fresh repos with no matching prose rules.
     let mut from_starter_packs = false;
     if !repo_configured && kept.is_empty() {
-        kept = starter_pack_fallback(&tc);
+        kept = starter_pack_fallback(&tc, &left);
         from_starter_packs = !kept.is_empty();
     }
 
@@ -617,6 +617,7 @@ mod tests {
             package_manager: Some("pnpm".into()),
             lockfile: Some("pnpm-lock.yaml".into()),
             test_command: Some("pnpm test".into()),
+            test_runner: None,
             language: Language::Node,
             migration_dirs: vec![],
         };

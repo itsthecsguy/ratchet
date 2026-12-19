@@ -73,6 +73,21 @@ fn effective_deadline(event: HookEventName) -> Duration {
     deadline_for(event) * deadline_scale()
 }
 
+/// The share of the `PreToolUse` deadline that resolving a call's paths
+/// through symbolic links may run into, as a fraction (numerator,
+/// denominator) of `effective_deadline`.
+const RESOLVE_SHARE: (u32, u32) = (2, 5);
+
+/// When a `PreToolUse` call that started at `started` stops resolving its
+/// paths through symbolic links (`paths::Resolver::until`): 40 ms into the
+/// 100 ms deadline. A call that gets that far is answered as a whole at the
+/// level of its strongest write or read rule, with time left to match the
+/// rest of its paths as typed and write the answer, rather than reaching the
+/// deadline, where it would be let through. One environment lookup.
+pub(crate) fn resolve_paths_until(started: Instant) -> Instant {
+    started + effective_deadline(HookEventName::PreToolUse) * RESOLVE_SHARE.0 / RESOLVE_SHARE.1
+}
+
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
 /// `0` or `off` disables recording; a positive integer overrides the threshold
 /// in milliseconds (capped at 60 s).
@@ -122,6 +137,21 @@ impl FailTarget {
             self.surface,
             reason,
             self.call.as_deref(),
+        );
+    }
+
+    /// The watchdog answered for the repository's strictness (a deny or a
+    /// block, unevaluated) after `elapsed`: a slow hook, not a fail-open.
+    fn record_late_answer(&self, event: HookEventName, elapsed: Duration) {
+        let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let budget_ms = effective_deadline(event).as_millis();
+        state::record_slow_hook(
+            &self.state_dir,
+            &self.session_id,
+            self.surface,
+            None,
+            ms,
+            &format!("{ms} ms (budget {budget_ms} ms): internal deadline exceeded, answered unevaluated"),
         );
     }
 }
@@ -322,7 +352,7 @@ fn active_repo(hint_cwd: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => std::env::current_dir().ok()?,
     };
-    let root = paths::repo_root(&cwd)?;
+    let root = paths::hook_repo_root(&cwd)?;
     let state_dir = paths::state_dir(&root);
     (!state::disabled(&state_dir)).then_some((root, state_dir))
 }
@@ -331,13 +361,24 @@ fn active_repo(hint_cwd: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
 /// `current_dir`); nothing is asked when there is no repo, no Ratchet
 /// config, or Ratchet is disabled. Compiles the plan on a cache miss.
 pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
-    let Some((root, state_dir)) = active_repo(hint_cwd) else { return Strictness::default() };
-    let Ok(loaded) = plan::load_effective_session(&root, &state_dir, None, || {}) else {
-        return Strictness::default();
-    };
-    match loaded.session_plan {
-        plan::SessionPlan::Ready { plan, .. } => Strictness::of(&plan),
-        _ => Strictness::default(),
+    let Some((mut root, mut state_dir)) = active_repo(hint_cwd) else { return Strictness::default() };
+    loop {
+        let Ok(loaded) = plan::load_effective_session(&root, &state_dir, None, || {}) else {
+            return Strictness::default();
+        };
+        match loaded.session_plan {
+            plan::SessionPlan::Ready { plan, .. } => return Strictness::of(&plan),
+            // No plan here: the enclosing repository's, as for the call.
+            plan::SessionPlan::Missing => {
+                let Some(outer) = paths::enclosing_hook_root(&root) else { return Strictness::default() };
+                state_dir = paths::state_dir(&outer);
+                if state::disabled(&state_dir) {
+                    return Strictness::default();
+                }
+                root = outer;
+            }
+            plan::SessionPlan::Invalid(_) => return Strictness::default(),
+        }
     }
 }
 
@@ -408,12 +449,6 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
     watchdog::arm_with_exit(
         remaining,
         Box::new(move || {
-            // `try_lock`: never wait on a main thread that is stuck.
-            if let Ok(guard) = WATCHDOG_TARGET.try_lock() {
-                if let Some(target) = guard.as_ref() {
-                    target.record("internal deadline exceeded");
-                }
-            }
             let (ev, h) = WATCHDOG_CONTEXT.try_lock().map(|g| *g).unwrap_or((event, harness));
             // What the main thread stored, when it got as far as loading the
             // plan; otherwise the plan is loaded here, within a bound.
@@ -424,9 +459,25 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
             if strict == Strictness::default() {
                 strict = strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR);
             }
-            let Some(mut out) = strict.unevaluated(ev, h, "internal deadline exceeded") else {
+            let answer = strict.unevaluated(ev, h, "internal deadline exceeded");
+            // The main thread may have answered while the plan loaded: then
+            // its answer stands, and nothing failed open.
+            if !watchdog::claim_for_watchdog() {
+                return 0;
+            }
+            // `try_lock`: never wait on a main thread that is stuck.
+            let target = WATCHDOG_TARGET.try_lock().ok().and_then(|guard| guard.clone());
+            let Some(mut out) = answer else {
+                if let Some(target) = &target {
+                    target.record("internal deadline exceeded");
+                }
                 return 0;
             };
+            // Denied (or blocked) unevaluated, as the repository asks: the
+            // call did not fail open, so the breaker does not count it.
+            if let Some(target) = &target {
+                target.record_late_answer(ev, started.elapsed());
+            }
             if h == Harness::Copilot {
                 out.exit_code = 0;
             }
@@ -469,7 +520,10 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         if PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
             std::process::exit(0);
         }
-        watchdog::disarm();
+        // The other side has the answer: it writes it and ends the process.
+        if !watchdog::claim_for_this_thread() {
+            watchdog::wait_for_watchdog();
+        }
         let msg = info
             .payload()
             .downcast_ref::<&str>()
@@ -525,7 +579,11 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         }))
         .unwrap_or_default()
     });
-    watchdog::disarm();
+    // Past the deadline the watchdog may have answered already; then that
+    // answer stands and this one is not written.
+    if !watchdog::disarm() {
+        watchdog::wait_for_watchdog();
+    }
     let code = if output.exit_code == 2 { 2 } else { 0 };
     write_and_flush(&output);
     std::process::exit(code);
@@ -909,40 +967,53 @@ fn prepare_session_run(
 ) -> anyhow::Result<PrepareOutcome> {
     let cwd_str = parsed.cwd();
     let cwd = if cwd_str.is_empty() { std::env::current_dir()? } else { PathBuf::from(cwd_str) };
-    let Some(root) = paths::repo_root(&cwd) else {
+    let Some(mut root) = paths::hook_repo_root(&cwd) else {
         return Ok(PrepareOutcome::Early(HookOutput::silent()));
     };
-    let state_dir = paths::state_dir(&root);
     let session_id = parsed.session_id();
-    if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
-        return Ok(PrepareOutcome::Early(HookOutput::silent()));
-    }
     let call = match parsed {
         HookEvent::PreToolUse(i) => i.tool_use_id.clone(),
         HookEvent::PostToolUse(i) => i.tool_use_id.clone(),
         HookEvent::PostToolUseFailure(i) => i.tool_use_id.clone(),
         _ => None,
     };
-    let fail_target = FailTarget {
-        state_dir: state_dir.clone(),
-        session_id: session_id.to_owned(),
-        surface: event.as_str(),
-        call,
-    };
-    if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
-        *slot = Some(fail_target.clone());
-    }
-    *target = Some(fail_target);
-
+    let mut preloaded_cache = preloaded_cache;
     // A checks.yaml that does not validate is the user's to fix, not an
     // internal error: one event and one user line per session, no breaker
     // count. A single bad check is skipped and the others keep working.
     let mut config_line = None;
     let mut replaced_line = None;
     let mut locked_line = None;
-    let loaded = plan::load_effective_session(&root, &state_dir, preloaded_cache, || {
-        arm_watchdog_if_needed(arm_watchdog, event, options.harness, started);
-    })?;
+    let (state_dir, loaded) = loop {
+        let state_dir = paths::state_dir(&root);
+        if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
+            return Ok(PrepareOutcome::Early(HookOutput::silent()));
+        }
+        let fail_target = FailTarget {
+            state_dir: state_dir.clone(),
+            session_id: session_id.to_owned(),
+            surface: event.as_str(),
+            call: call.clone(),
+        };
+        if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
+            *slot = Some(fail_target.clone());
+        }
+        *target = Some(fail_target);
+        let loaded = plan::load_effective_session(&root, &state_dir, preloaded_cache.take(), || {
+            arm_watchdog_if_needed(arm_watchdog, event, options.harness, started);
+        })?;
+        // A repository with no plan inside one that has a plan (a nested
+        // clone or submodule, or a `.git` made to look like one) does not
+        // switch the enclosing repository's rules off: its plan judges the
+        // call, and paths are made relative to its root.
+        if matches!(loaded.session_plan, plan::SessionPlan::Missing) {
+            if let Some(outer) = paths::enclosing_hook_root(&root) {
+                root = outer;
+                continue;
+            }
+        }
+        break (state_dir, loaded);
+    };
     let has_waivers = loaded.has_waivers;
     let cached_stamp = loaded.hook_stamp;
     // Hooks this binary has not yet compared with what it writes (see
@@ -1186,6 +1257,7 @@ pub(crate) fn dispatch_parsed<'a>(
                 &ctx,
                 HookEventName::PostToolUse,
                 &input.session_id,
+                &input.cwd,
                 &input.tool_name,
                 &input.tool_input,
                 post_response,
@@ -1201,9 +1273,11 @@ pub(crate) fn dispatch_parsed<'a>(
     result
 }
 
-/// Evaluates a multi-file `PreToolUse` batch (Codex `apply_patch`) against a
-/// single loaded plan, denying on the first matching enforce/ask rule or
-/// collecting deduplicated warn lines across all target files.
+/// Evaluates a multi-file `PreToolUse` batch (Codex `apply_patch`, or the
+/// readings of one shell call) against a single loaded plan, denying on the
+/// first matching enforce/ask rule or collecting deduplicated warn lines
+/// across all items. When every item passes in silence, an item's rewrite
+/// (`capture_exit`) is the answer.
 fn dispatch_parsed_batch(
     batch: &[TranslatedEvent],
     options: &Options,
@@ -1230,6 +1304,7 @@ fn dispatch_parsed_batch(
     };
 
     let mut warnings: Vec<String> = Vec::new();
+    let mut rewritten: Option<HookOutput> = None;
     for item in batch {
         let HookEvent::PreToolUse(input) = &item.event else {
             continue;
@@ -1274,7 +1349,11 @@ fn dispatch_parsed_batch(
                     warnings.push(msg);
                 }
             }
-            PreToolDecision::Allow => {}
+            PreToolDecision::Allow => {
+                if rewritten.is_none() && carries_updated_input(&out) {
+                    rewritten = Some(out);
+                }
+            }
         }
     }
     record_slow_hook_if_needed(
@@ -1284,7 +1363,17 @@ fn dispatch_parsed_batch(
         started,
         Duration::ZERO,
     );
-    Ok(HookOutput::system_message(&warnings))
+    match rewritten {
+        Some(out) if warnings.is_empty() => Ok(out),
+        _ => Ok(HookOutput::system_message(&warnings)),
+    }
+}
+
+/// An allow that rewrites the call's input (`capture_exit`).
+fn carries_updated_input(out: &HookOutput) -> bool {
+    !out.stdout.is_empty()
+        && serde_json::from_str::<serde_json::Value>(&out.stdout)
+            .is_ok_and(|v| v.pointer("/hookSpecificOutput/updatedInput").is_some())
 }
 
 fn dispatch(
@@ -1302,7 +1391,7 @@ fn dispatch(
     let mut preloaded: Option<(PathBuf, plan::PlanCache)> = None;
     let mut parsed = if event == HookEventName::PostToolUse {
         let hint_cwd = peek_cwd(stdin).or_else(|| std::env::current_dir().ok());
-        if let Some(hint_root) = hint_cwd.as_deref().and_then(paths::repo_root) {
+        if let Some(hint_root) = hint_cwd.as_deref().and_then(paths::hook_repo_root) {
             let hint_state = paths::state_dir(&hint_root);
             if let Some(cache) = plan::read_cache(&hint_root, &hint_state) {
                 preloaded = Some((hint_root, cache));
@@ -1313,7 +1402,9 @@ fn dispatch(
                 plan::CachedPlan::Ready { plan, .. } => {
                     freshness::could_match_any_freshness_command(plan, cmd)
                 }
-                plan::CachedPlan::Missing | plan::CachedPlan::Invalid { .. } => false,
+                plan::CachedPlan::Invalid { .. } => false,
+                // The enclosing repository's plan may judge the call.
+                plan::CachedPlan::Missing => true,
             },
             // Cache miss or unknown repo: keep `tool_response` conservatively.
             None => true,
@@ -1339,7 +1430,7 @@ fn dispatch(
     let preloaded_cache = if let Some((hint_root, cache)) = preloaded {
         let cwd_str = parsed.cwd();
         let cwd = if cwd_str.is_empty() { std::env::current_dir()? } else { PathBuf::from(cwd_str) };
-        let Some(root) = paths::repo_root(&cwd) else { return Ok(HookOutput::silent()) };
+        let Some(root) = paths::hook_repo_root(&cwd) else { return Ok(HookOutput::silent()) };
         if hint_root == root {
             Some(cache)
         } else {
