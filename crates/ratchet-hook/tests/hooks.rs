@@ -41,18 +41,16 @@ fn state_root() -> PathBuf {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = Command::new("git")
+        .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success(), "git {args:?} failed");
+    assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
 }
 
 fn write(dir: &Path, rel: &str, content: &str) {
@@ -697,13 +695,15 @@ fn a_rewrite_is_read_from_the_reflog_not_from_dates_or_remote_refs() {
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "local"]);
         start(&dir, session);
-        let other = scratch(&format!("{name}-other"));
-        std::fs::remove_dir(&other).unwrap();
-        let other_path = other.to_str().unwrap();
-        git(&dir, &["worktree", "add", "-q", "-b", "other", other_path, "HEAD~1"]);
+        // Give Git a relative sibling path so it never has to parse the
+        // verbatim path prefix returned by canonicalize() on Windows.
+        let sibling = format!("{name}-other");
+        let other = dir.with_file_name(&sibling);
+        let other_path = format!("../{sibling}");
+        git(&dir, &["worktree", "add", "-q", "-b", "other", &other_path, "HEAD~1"]);
         write(&other, "src/a.ts", "export const a = 3;\n");
         git(&other, &["commit", "-qam", "their work"]);
-        git(&dir, &["worktree", "remove", other_path]);
+        git(&dir, &["worktree", "remove", &other_path]);
         if reset {
             git(&dir, &["reset", "-q", "--hard", "other"]);
             write(&dir, "README.md", "mine\n");
