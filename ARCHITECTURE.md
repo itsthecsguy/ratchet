@@ -204,7 +204,7 @@ pub fn post_tool_use_failure(ctx: &Ctx<'_>, input: &PostToolUseFailureInput) -> 
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 ```
 
-`ratchet-cli`: `main.rs` holds the clap `Command` enum (`setup`, `init`, `sync`, `audit`, `add`, `propose`, `try`, `promote`, `demote`, `wrong`, `status`, `log`, `doctor`, `git-hook`, `ci`, `off`, `on`, `uninstall`, `lint`, `test`, `check`, `hook`); `commands.rs::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
+`ratchet-cli`: `main.rs` holds the clap `Command` enum (`setup`, `init`, `sync`, `audit`, `add`, `propose`, `try`, `promote`, `demote`, `wrong`, `status`, `show`, `log`, `doctor`, `git-hook`, `ci`, `off`, `on`, `uninstall`, `lint`, `test`, `check`, `completions`, `hook`); `commands.rs::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
 
 ## Data flow
 

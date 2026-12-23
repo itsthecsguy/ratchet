@@ -26,6 +26,11 @@ Cases:
                                 each naming files that exist and one that does not
   check --ci 300 skills         `ratchet check --ci` there, for a branch that
                                 changes one file
+  hook 2000 skills, check --ci 2000 skills
+                                the same two paths where the number of files,
+                                not the work of one call, sets the time
+  lint 400 rules                `ratchet lint` on one file of 400 rules, which
+                                are all compared with one another
 
 Python 3.8 or later, standard library only. Nothing is written outside a
 temporary directory.
@@ -81,10 +86,24 @@ def pattern_repo(work):
     return repo
 
 
-def skills_repo(work):
-    repo = os.path.join(work, "skills")
+def rules_repo(work, count):
+    repo = os.path.join(work, "rules")
+    os.makedirs(repo)
+    with open(os.path.join(repo, "AGENTS.md"), "w") as f:
+        f.write("# Rules\n")
+        for i in range(count):
+            f.write(
+                f"\n## no-call-{i}\n\nNever call number {i}.\n\n```rule\nwhen: commit\nlevel: warn\nin: src/**\n"
+                f"pattern: forbidden{i}\\(\nok: log(x)\nbad: forbidden{i}(1)\n```\n"
+            )
+    init_repo(repo)
+    return repo
+
+
+def skills_repo(work, count):
+    repo = os.path.join(work, f"skills{count}")
     os.makedirs(os.path.join(repo, "src"))
-    for i in range(300):
+    for i in range(count):
         with open(os.path.join(repo, "src", f"mod{i}.ts"), "w") as f:
             f.write(f"export const n{i} = {i};\n")
         d = os.path.join(repo, ".claude", "skills", f"skill-{i}")
@@ -93,7 +112,7 @@ def skills_repo(work):
             f.write(
                 f"---\nname: skill-{i}\ndescription: Notes on module {i}.\n---\n# Module {i}\n\n"
                 f"The code is in `src/mod{i}.ts`. Its tests were in `src/mod{i}.test.ts`.\n"
-                f"Never edit `src/mod{(i + 1) % 300}.ts` from here.\n"
+                f"Never edit `src/mod{(i + 1) % count}.ts` from here.\n"
             )
     with open(os.path.join(repo, "AGENTS.md"), "w") as f:
         f.write(
@@ -152,7 +171,9 @@ def main():
         ts = copy_example(work, "ts-service")
         orders = copy_example(work, "orders-service")
         patterns = pattern_repo(work)
-        skills = skills_repo(work)
+        skills = skills_repo(work, 300)
+        many = skills_repo(work, 2000)
+        rules = rules_repo(work, 400)
         slow = max(20, opts.runs // 20)
         # (name, arguments, repository, standard input, runs, text the output must have)
         cases = [
@@ -162,6 +183,9 @@ def main():
             ("lint example", ["lint"], orders, None, opts.runs // 4, "0 stale references"),
             ("lint 300 skills", ["lint"], skills, None, slow, "300 stale references"),
             ("check --ci 300 skills", ["check", "--ci", "--base", "main"], skills, None, slow, "0 undeclared weakenings"),
+            ("hook 2000 skills", ["hook", "PreToolUse"], many, payload(many, "npm install zod"), opts.runs // 2, '"deny"'),
+            ("check --ci 2000 skills", ["check", "--ci", "--base", "main"], many, None, slow // 2, "0 undeclared weakenings"),
+            ("lint 400 rules", ["lint"], rules, None, slow // 2, "400 rules"),
         ]
         envs = []
         for i, _ in enumerate(binaries):

@@ -383,7 +383,7 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// The candidate closest to `name`, when it is close enough to be a typo.
-fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> Option<&'a String> {
+pub(crate) fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> Option<&'a String> {
     let limit = ((name.chars().count() + 1) / 3).clamp(1, 3);
     let lower = name.to_lowercase();
     candidates.map(|c| (distance(&lower, &c.to_lowercase()), c)).filter(|(d, _)| *d <= limit).min().map(|(_, c)| c)

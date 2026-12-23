@@ -1454,7 +1454,7 @@ impl<'a> Builder<'a> {
             return;
         }
         static TEST_SUBJECT: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(?:tests?|test\s+suites?)\b(?:\s+(?:must|should|need\s+to|have\s+to))?\s+(?:pass|passes|passing|be\s+passing|be\s+green|be\s+run|succeed)\b")
+            compile_re(r"(?i)\b(?:tests?|test\s+suites?)\b(?:\s+(?:must|should|need\s+to|have\s+to))?\s+(?:pass|passes|passing|be\s+passing|be\s+green|be\s+run|succeed)\b|\bkeep\s+(?:all\s+)?(?:the\s+|our\s+)?(?:unit\s+)?(?:tests|test\s+suite)\s+(?:green|passing)\b")
         });
         static NEG_BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\b")
@@ -2639,6 +2639,185 @@ impl<'a> Builder<'a> {
             } else if let Some(reason) = last_defer {
                 self.defer(&[i], reason);
             }
+        }
+    }
+
+    /// What stands after a ban that opens its sentence: `true` when it says
+    /// the ban holds only sometimes ("unless ...", "without a review",
+    /// "while the server runs"). What follows a break (`;`, `:`, `(`, a dash)
+    /// gives a reason as often as not, and there only the words that take
+    /// something back count ("(except in tests)").
+    fn takes_back(tail: &str) -> bool {
+        static EXCEPT: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:unless|except|excepting|excluding|without|until|only|other than|apart from|but)\b")
+        });
+        static WHEN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:if|when|whenever|while|before|after|during|once|as part of|in the same|for|from|in|on|with|yourself)\b")
+        });
+        let clause = tail.split([';', ':', '(', '\u{2014}', '\u{2013}']).next().unwrap_or(tail);
+        let clause = clause.split(" - ").next().unwrap_or(clause);
+        EXCEPT.is_match(tail.as_bytes()) || WHEN.is_match(clause.as_bytes())
+    }
+
+    /// "Do not edit files in `src/generated/`": a write rule on the
+    /// directory or file. Only a ban that opens its sentence, with nothing
+    /// that limits it, and only a path that says by itself whether it is a
+    /// directory: a wrong rule here blocks every edit under it.
+    pub(super) fn never_edit(&mut self) {
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:manually\s+|directly\s+)?",
+                r"(?:hand[\s-]?edit|edit|modify|touch)\s+",
+                r"(?:(?:any|the|all|files?|anything|code|contents?|(?:auto-?)?generated)\s+)*",
+                r"(?P<within>(?:in|under|inside|within|of)\s+(?:the\s+)?)?",
+                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)",
+                r"(?P<noun>\s+(?:directory|directories|folders?|dir))?",
+                r"(?:\s+(?:files?|by\s+hand|manually|directly))*",
+                r"(?P<tail>(?:\s*(?:[.,;:(!]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            ))
+        });
+        static PATH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^(?:\./)?[\w@][\w.@-]*(?:/[\w.@-]+)*(?:/|/\*\*?|/\*\*/\*)?$"));
+        // Not a path of this repository.
+        const PLACEHOLDERS: &[&str] = &["path", "foo", "bar", "example", "examples", "your", "node_modules"];
+        for i in 0..self.sentences.len() {
+            // A template that knows what the path is (a lockfile, migrations,
+            // `.env`) has been here. In a nested file a path may be relative
+            // to its directory or to the root.
+            let nested = self.sentences[i].source.contains('/') && !self.sentences[i].source.starts_with('.');
+            if !self.eligible(i) || self.covered.contains(&i) || nested {
+                continue;
+            }
+            let text = self.sentences[i].text.replace(['*', '_'], "\0");
+            // Emphasis goes; the `*` and `_` of a path stay.
+            let text: String = text.split('`').enumerate().map(|(n, part)| if n % 2 == 1 { format!("`{part}`") } else { part.replace('\0', "") }).collect();
+            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
+            let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
+            if Self::takes_back(&group("tail").unwrap_or_default()) {
+                self.defer(&[i], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
+                continue;
+            }
+            let directory = found.name("within").is_some() || found.name("noun").is_some();
+            // The original text again: `\0` stands for `*` or `_`.
+            let written = &self.sentences[i].text;
+            let named = group("paths").unwrap_or_default();
+            let globs: Option<Vec<(String, bool)>> = named
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(|masked| {
+                    let path = written.split('`').skip(1).step_by(2).find(|p| p.replace(['*', '_'], "\0") == masked)?;
+                    let clean = path.strip_prefix("./").unwrap_or(path);
+                    let first = clean.split('/').next().unwrap_or_default();
+                    if !PATH.is_match(path.as_bytes()) || clean.split('/').any(|c| c == "..") || PLACEHOLDERS.contains(&first) {
+                        return None;
+                    }
+                    let bare = clean.trim_end_matches("/*").trim_end_matches("/**").trim_end_matches('/');
+                    let last = bare.rsplit('/').next().unwrap_or_default();
+                    if bare.len() < clean.len() {
+                        Some((bare.to_string(), true))
+                    } else if last.trim_start_matches('.').contains('.') {
+                        // `src/api/client.ts`; a bare `client.ts` may be any of them.
+                        bare.contains('/').then(|| (bare.to_string(), false))
+                    } else {
+                        directory.then(|| (bare.to_string(), true))
+                    }
+                })
+                .collect();
+            let Some(globs) = globs else { continue };
+            self.cover(&[i]);
+            let slug: String = globs[0].0.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+            let mut id = format!("no-edit-{}", slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-"));
+            id.truncate(40);
+            let source = self.sentences[i].source.clone();
+            let inside = |(path, dir): &(String, bool)| if *dir { format!("{path}/x") } else { path.clone() };
+            self.push(
+                "generated-files",
+                id.trim_end_matches('-'),
+                Kind::Action,
+                i,
+                Scope::default(),
+                "This repo's guidance says not to edit {{file}}.".to_string(),
+                Some(format!("Leave {{{{file}}}} as it is and change what it is made from (see {source}).")),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch {
+                        write: globs.iter().map(|(path, dir)| if *dir { format!("{path}/**") } else { path.clone() }).collect(),
+                        ..ActionMatch::default()
+                    },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: globs.iter().map(inside).collect(),
+                    no_match: globs.iter().map(|g| format!("{}-other/x", g.0)).collect(),
+                },
+            );
+        }
+    }
+
+    /// "Never push directly to `main`": `git push` with that branch as its
+    /// target. A `git push` that names no branch is not seen: which branch
+    /// it pushes is not on the line.
+    pub(super) fn never_push_to(&mut self) {
+        const BRANCH: &str = r"[`]?(?:main|master|trunk|develop|production|release)[`]?";
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(&format!(
+                concat!(
+                    r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:commit\s+(?:or|and)\s+)?(?:directly\s+)?",
+                    r"(?:`?git\s+push`?|push)\s+(?:(?:commits?|changes|code|anything|work)\s+)?(?:directly\s+|straight\s+)?(?:to|on|onto)\s+(?:the\s+)?",
+                    r"(?P<branches>{b}(?:(?:\s*/\s*|,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+){b})*)",
+                    r"(?:\s+(?:branch|branches|directly))*",
+                    r"(?P<tail>(?:\s*(?:[.,;:(!]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+                ),
+                b = BRANCH
+            ))
+        });
+        static NAME: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:main|master|trunk|develop|production|release)\b"));
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) || self.covered.contains(&i) {
+                continue;
+            }
+            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
+            if Self::takes_back(&String::from_utf8_lossy(&found["tail"])) {
+                self.defer(&[i], "the ban on pushing holds only sometimes: a rule would block the pushes the sentence allows");
+                continue;
+            }
+            let mut branches: Vec<String> =
+                NAME.find_iter(&found["branches"]).map(|m| String::from_utf8_lossy(m.as_bytes()).to_ascii_lowercase()).collect();
+            branches.dedup();
+            self.cover(&[i]);
+            let first = branches[0].clone();
+            let id = format!("no-push-to-{first}");
+            let list = branches.join(", ");
+            self.push(
+                "git-hygiene",
+                &id,
+                Kind::Action,
+                i,
+                Scope::default(),
+                format!("This repo's guidance says not to push to {list}."),
+                Some("Push a branch of your own (`git push -u origin <branch>`) and open a pull request.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch {
+                        program: strs(&["git"]),
+                        subcommand: strs(&["push"]),
+                        pattern: Some(format!(r"\spush\s(?:.*\s)?\+?(?:\S+:)?(?:refs/heads/)?(?:{})(?:\s|$)", branches.join("|"))),
+                        ..ActionMatch::default()
+                    },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: branches
+                        .iter()
+                        .flat_map(|b| [format!("git push origin {b}"), format!("git push -u origin HEAD:{b}"), format!("git push origin +refs/heads/{b}")])
+                        .collect(),
+                    no_match: vec![
+                        format!("git push origin fix/{first}"),
+                        format!("git push origin {first}-fix"),
+                        format!("git push origin {first}:backup"),
+                        format!("git pull origin {first}"),
+                    ],
+                },
+            );
         }
     }
 

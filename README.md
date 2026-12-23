@@ -205,8 +205,10 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 | `ratchet approve ["CMD"] [--write <PATH> \| --read <PATH> \| --tool <NAME>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command, file write/read, or tool call once without turning the rule off; the agent cannot run it. With no arguments it approves the last blocked call. Quote the command to put Ratchet's flags after it (`ratchet approve "git push origin main" --uses 2`); unquoted, every word after the first is the command. |
 | `ratchet update [--check] [--version <TAG>] [--force] [--skip-attestation] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). Where `gh` is installed and signed in, the archive's build provenance attestation is verified too, and an archive that fails is not installed; `--skip-attestation` leaves that step out. |
 | `ratchet status` / `ratchet audit` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction rate (overall & direct retries), historical violations, events, and hook health. |
+| `ratchet show <id> [--json]` | One rule whole: the file and line it is defined at, what it matches, what it says, its examples, and its latest hits on this machine. |
 | `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
 | `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks (also exposed via `.pre-commit-hooks.yaml` for `pre-commit` & `prek`), GitHub Actions workflow, and anti-weakening PR verification. |
+| `ratchet completions bash\|zsh\|fish\|powershell\|elvish` | Print a shell completion script (`source <(ratchet completions bash)`; zsh: `ratchet completions zsh > "${fpath[1]}/_ratchet"`). |
 
 ---
 

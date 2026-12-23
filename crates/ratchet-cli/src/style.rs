@@ -358,6 +358,16 @@ pub(crate) fn out_document(text: &str) {
     write_stdout(&mut stdout, &text);
 }
 
+/// Writes a shell script of Ratchet's own as it is: it quotes nothing of
+/// the repository, and a changed byte would break it.
+pub(crate) fn out_script(bytes: &[u8]) {
+    let mut stdout = std::io::stdout().lock();
+    resume_commands(&mut stdout);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        write_stdout(&mut stdout, text);
+    }
+}
+
 /// `value` as an indented JSON document on stdout, with a final line feed.
 pub(crate) fn out_json<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<()> {
     let mut text = serde_json::to_string_pretty(value)?;

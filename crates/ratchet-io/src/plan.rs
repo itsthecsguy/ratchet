@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -566,12 +567,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
         })
         .collect();
     let checks = read_checks(root)?;
-    let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
-    let set = skills::load_skill_set(&found.files, &|rel| {
-        let text = skills::read_guidance(root, rel)?;
-        hashes.borrow_mut().insert(rel.to_owned(), sha_hex(text.as_bytes()));
-        Some(text)
-    });
+    let (set, hashes) = compile_files(root, &found.files);
     let user_hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let user_set = skills::load_skill_set(&user.files, &|source| {
         let text = user_guidance::read_with(source, user.home.as_deref())?;
@@ -585,8 +581,54 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
         user_home: user.home.clone(),
         checks,
         set,
-        hashes: hashes.into_inner(),
+        hashes,
         user: UserSet { set: user_set, hashes: user_hashes.into_inner() },
+    })
+}
+
+/// Below this many guidance files one thread compiles them.
+const PARALLEL_FILES: usize = 128;
+/// The most threads that compile guidance files, or `stat` inputs, at a time.
+const MAX_THREADS: usize = 4;
+
+/// How many parts to share work out in: one for each processor, up to
+/// `MAX_THREADS`.
+fn thread_count() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from).min(MAX_THREADS)
+}
+
+/// Reads, hashes and compiles the guidance files `files` of the working
+/// tree. A long list is shared out between threads in runs of consecutive
+/// files that are put together in order, so the result is that of one
+/// thread. A hook compiles the plan inside its deadline.
+fn compile_files(root: &Path, files: &[String]) -> (SkillSet, BTreeMap<String, String>) {
+    let part = |files: &[String]| {
+        let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+        let set = skills::load_skill_set(files, &|rel| {
+            let text = skills::read_guidance(root, rel)?;
+            hashes.borrow_mut().insert(rel.to_owned(), sha_hex(text.as_bytes()));
+            Some(text)
+        });
+        (set, hashes.into_inner())
+    };
+    let threads = if files.len() < PARALLEL_FILES { 1 } else { thread_count() };
+    let mut parts = files.chunks(files.len().div_ceil(threads).max(1));
+    let first = parts.next().unwrap_or_default();
+    std::thread::scope(|scope| {
+        let others: Vec<_> = parts
+            .map(|files| (files, std::thread::Builder::new().spawn_scoped(scope, move || part(files)).ok()))
+            .collect();
+        let (mut set, mut hashes) = part(first);
+        for (files, thread) in others {
+            // A thread that could not be started leaves its files to this one.
+            let (more, more_hashes) = thread.and_then(|t| t.join().ok()).unwrap_or_else(|| part(files));
+            set.files.extend(more.files);
+            set.rules.extend(more.rules);
+            set.scenarios.extend(more.scenarios);
+            set.diagnostics.extend(more.diagnostics);
+            hashes.extend(more_hashes);
+        }
+        (set, hashes)
     })
 }
 
@@ -752,7 +794,7 @@ pub enum SessionPlan {
 /// Result of [`load_effective_session`]: the effective [`SessionPlan`] with
 /// per-machine overrides applied, plus the precomputed `hook_stamp` (when
 /// available from cache) and whether any waivers are currently recorded.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LoadedSessionPlan {
     pub session_plan: SessionPlan,
     /// Precomputed structural hook stamp of the un-overridden cached plan
@@ -766,6 +808,33 @@ pub struct LoadedSessionPlan {
     /// True under the model-test sandbox switch (`force_level`): its hooks
     /// are written by `sync_for_sandbox` and must stay as they are.
     pub sandboxed: bool,
+    /// A plan compiled by this call, written to the state directory when
+    /// this is dropped.
+    pub unwritten: Option<UnwrittenCache>,
+}
+
+/// A rebuilt plan cache on its way to the state directory. It is written
+/// when it is dropped, whichever way the call ends, so that the harness
+/// whose hooks were compared in the same call (`checked`) goes into the one
+/// write and not into a second pass over every input.
+#[derive(Debug)]
+pub struct UnwrittenCache {
+    state_dir: PathBuf,
+    cache: PlanCache,
+}
+
+impl UnwrittenCache {
+    /// Records `harness` in `PlanCache::hooks_checked`.
+    pub fn checked(&mut self, harness: &str) {
+        self.cache.hooks_checked.insert(harness.to_owned());
+    }
+}
+
+impl Drop for UnwrittenCache {
+    fn drop(&mut self) {
+        // Best effort: a cache that cannot be written is rebuilt.
+        let _ = write_cache(&self.state_dir, &self.cache);
+    }
 }
 
 /// Loads the effective session plan, reusing a `preloaded` warm [`PlanCache`]
@@ -777,6 +846,7 @@ pub fn load_effective_session(
     preloaded: Option<PlanCache>,
     on_miss: impl FnOnce(),
 ) -> Result<LoadedSessionPlan> {
+    let mut unwritten = None;
     let cached = match preloaded.or_else(|| read_cache(root, state_dir)) {
         Some(cache) => cache,
         None => {
@@ -784,9 +854,9 @@ pub fn load_effective_session(
             let cache = build_cache(root)?;
             // A hook that has nothing to say creates no state: the cache
             // is written only into a state directory that exists (`ratchet
-            // sync` makes it, see `warm_cache`). Best effort.
+            // sync` makes it, see `warm_cache`).
             if state_dir.is_dir() {
-                let _ = write_cache(state_dir, &cache);
+                unwritten = Some(UnwrittenCache { state_dir: state_dir.to_owned(), cache: cache.clone() });
             }
             cache
         }
@@ -801,6 +871,7 @@ pub fn load_effective_session(
                 has_waivers: false,
                 hooks_checked: BTreeSet::new(),
                 sandboxed: false,
+                unwritten,
             });
         }
         CachedPlan::Invalid { why } => {
@@ -810,6 +881,7 @@ pub fn load_effective_session(
                 has_waivers: false,
                 hooks_checked: BTreeSet::new(),
                 sandboxed: false,
+                unwritten,
             });
         }
         CachedPlan::Ready { plan, skipped, replaced, locked_overrides } => {
@@ -838,6 +910,7 @@ pub fn load_effective_session(
         has_waivers,
         hooks_checked,
         sandboxed: overrides.force_level.is_some(),
+        unwritten,
     })
 }
 
@@ -896,13 +969,14 @@ pub fn load_plan_at(
     deadline: Instant,
 ) -> Result<Option<Loaded>> {
     let checks_bytes = git::show_file(root, rev, paths::CHECKS_FILE, deadline)?;
-    let files = skills::discover_at(root, rev, deadline)?;
+    let listed = skills::discover_blobs_at(root, rev, deadline)?;
     // One `git cat-file --batch` for the files, not a child for each. A
     // file that could not be read is not "a file without rules", so a
     // failure here is the failure of the whole.
     let blobs = RefCell::new(
-        git::show_files(root, rev, &files, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
+        git::show_blobs(root, rev, &listed, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
     );
+    let files: Vec<String> = listed.into_iter().map(|f| f.path).collect();
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let set = skills::load_skill_set(&files, &|rel| {
         let bytes = blobs.borrow_mut().remove(rel)?;
@@ -984,7 +1058,45 @@ pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 ///
 /// v6: `InputStamp::Listing` for the directories of the nested search. A v5
 /// cache does not watch them, so it would miss a guidance file added in one.
-pub const PLAN_CACHE_VERSION: u32 = 6;
+///
+/// v7: an input is an array (`cached_input_wire`), not an object.
+pub const PLAN_CACHE_VERSION: u32 = 7;
+
+/// `CacheInput` as `[path, kind, a, b]`. There are two inputs for each
+/// skill, and reading them is most of what it takes to read the cache.
+mod cached_input_wire {
+    use super::{CacheInput, InputStamp};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Added to the kind of a personal input.
+    const USER: u8 = 8;
+
+    impl Serialize for CacheInput {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            let (kind, a, b) = match self.stamp {
+                InputStamp::Absent => (0, 0, 0),
+                InputStamp::File { mtime_ns, size } => (1, mtime_ns, size),
+                InputStamp::Dir { mtime_ns } => (2, mtime_ns, 0),
+                InputStamp::Listing { mtime_ns, digest } => (3, mtime_ns, digest),
+            };
+            (&self.path, kind + if self.user { USER } else { 0 }, a, b).serialize(s)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for CacheInput {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<CacheInput, D::Error> {
+            let (path, kind, a, b) = <(String, u8, u64, u64)>::deserialize(d)?;
+            let stamp = match kind % USER {
+                0 => InputStamp::Absent,
+                1 => InputStamp::File { mtime_ns: a, size: b },
+                2 => InputStamp::Dir { mtime_ns: a },
+                3 => InputStamp::Listing { mtime_ns: a, digest: b },
+                _ => return Err(serde::de::Error::custom("unknown kind of input")),
+            };
+            Ok(CacheInput { path, user: kind >= USER, stamp })
+        }
+    }
+}
 
 /// Slim serde representation of `Plan` inside `PlanCache` that omits
 /// `Rule::tests` (`Fixtures` is always `Fixtures::None` in the hook cache)
@@ -1136,7 +1248,7 @@ mod cached_plan_wire {
 }
 
 /// What a cached input looked like when the cache was built.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputStamp {
     /// A regular file: checks.yaml, a guidance file, a `from.source`.
     /// `mtime_ns` is nanoseconds since the Unix epoch.
@@ -1153,15 +1265,14 @@ pub enum InputStamp {
     Listing { mtime_ns: u64, digest: u64 },
 }
 
-/// One input of the compiled plan.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One input of the compiled plan. On disk: `cached_input_wire`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheInput {
     /// Repo-relative path; for `user`, the personal path (`~/...` or
     /// absolute).
     pub path: String,
     /// The opt-in list or a file it names. Carried as a field, not read
     /// from the path: a repository may hold a directory named `~`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub user: bool,
     pub stamp: InputStamp,
 }
@@ -1320,9 +1431,13 @@ fn read_cache_with(
     {
         return None;
     }
+    // Most inputs need one `stat` and a comparison, in any order.
+    if !unchanged(root, &cache.inputs) {
+        return None;
+    }
     let mut restamped = false;
     let mut relist_left = skills::MAX_RELISTED_ENTRIES;
-    for input in &mut cache.inputs {
+    for input in cache.inputs.iter_mut().filter(|input| !plain(input)) {
         if input.user {
             if user_guidance::stamp_with(&input.path, user_home) != input.stamp {
                 return None;
@@ -1352,6 +1467,50 @@ fn read_cache_with(
         let _ = write_cache(state_dir, &cache);
     }
     Some(cache)
+}
+
+/// A repository input that is as it was exactly when its `stat` says so:
+/// not a personal file, and not a `Listing`, which may be read again.
+fn plain(input: &CacheInput) -> bool {
+    !input.user && !matches!(input.stamp, InputStamp::Listing { .. })
+}
+
+/// Below this many inputs starting threads costs more than it saves.
+const PARALLEL_INPUTS: usize = 512;
+
+/// Whether every `plain` input still has its recorded stamp. A repository
+/// of a thousand skills has over two thousand inputs, and one `stat` after
+/// the other they are most of the time of a warm hook call, so a long list
+/// is shared out between threads. The answer is that of the loop.
+fn unchanged(root: &Path, inputs: &[CacheInput]) -> bool {
+    let same = |input: &CacheInput| !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp);
+    if inputs.len() < PARALLEL_INPUTS {
+        return inputs.iter().all(same);
+    }
+    let threads = thread_count();
+    let changed = AtomicBool::new(false);
+    let look = |part: &[CacheInput]| {
+        for input in part {
+            if changed.load(Ordering::Relaxed) {
+                return;
+            }
+            if !same(input) {
+                changed.store(true, Ordering::Relaxed);
+            }
+        }
+    };
+    let mut parts = inputs.chunks(inputs.len().div_ceil(threads));
+    let own = parts.next().unwrap_or_default();
+    std::thread::scope(|scope| {
+        for part in parts {
+            // A thread that cannot be started leaves its part to this one.
+            if std::thread::Builder::new().spawn_scoped(scope, || look(part)).is_err() {
+                look(part);
+            }
+        }
+        look(own);
+    });
+    !changed.into_inner()
 }
 
 /// How a repository input compares with its recorded stamp.
@@ -2003,6 +2162,106 @@ bad: yarn add ms
         std::fs::remove_dir_all(root.join("skills")).unwrap();
         assert!(matches!(load_session_plan(&root, &state_dir).unwrap(), SessionPlan::Missing));
         assert!(matches!(read_cache(&root, &state_dir).unwrap().result, CachedPlan::Missing));
+    }
+
+    /// Enough skills for `unchanged` to share the inputs out: a change in
+    /// any part of the list is seen, and an untouched list is served.
+    #[test]
+    fn a_change_anywhere_in_a_long_list_of_inputs_is_seen() {
+        let root = temp_dir("plan-many-inputs");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        write(&root, "CLAUDE.md", PNPM);
+        let skill = |i: usize| format!(".claude/skills/s{i:03}/SKILL.md");
+        for i in 0..400 {
+            write(&root, &skill(i), "# A skill\n");
+        }
+        warm_cache(&root, &state_dir).unwrap();
+        let inputs = read_cache(&root, &state_dir).expect("fresh").inputs;
+        assert!(inputs.len() > PARALLEL_INPUTS, "{}", inputs.len());
+        for i in [0, 133, 266, 399] {
+            write(&root, &skill(i), "# A skill, edited\n");
+            assert!(read_cache(&root, &state_dir).is_none(), "skill {i} edited");
+            warm_cache(&root, &state_dir).unwrap();
+            assert!(read_cache(&root, &state_dir).is_some());
+        }
+        std::fs::remove_file(root.join(skill(200))).unwrap();
+        assert!(read_cache(&root, &state_dir).is_none(), "a skill removed");
+        // A path out of the repository is refused wherever it stands.
+        let mut cache = build_cache(&root).unwrap();
+        cache.inputs.insert(300, CacheInput { path: "../x".into(), user: false, stamp: InputStamp::Absent });
+        write_cache(&state_dir, &cache).unwrap();
+        assert!(read_cache(&root, &state_dir).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Every kind of input is read back as it was written.
+    #[test]
+    fn inputs_survive_the_cache_file() {
+        let stamps = [
+            InputStamp::Absent,
+            InputStamp::File { mtime_ns: u64::MAX, size: 7 },
+            InputStamp::Dir { mtime_ns: 1 },
+            InputStamp::Listing { mtime_ns: 2, digest: u64::MAX },
+        ];
+        for stamp in stamps {
+            for user in [false, true] {
+                let input = CacheInput { path: "a \"b\"\n\u{3042}.md".into(), user, stamp: stamp.clone() };
+                let json = serde_json::to_string(&input).unwrap();
+                assert_eq!(serde_json::from_str::<CacheInput>(&json).unwrap(), input, "{json}");
+            }
+        }
+        assert!(serde_json::from_str::<CacheInput>("[\"a\",4,0,0]").is_err());
+        assert!(serde_json::from_str::<CacheInput>("{\"path\":\"a\",\"stamp\":\"Absent\"}").is_err());
+    }
+
+    /// Files compiled in parts give what they give one after the other:
+    /// order, the first of two definitions of an id, and the hash.
+    #[test]
+    fn many_files_compile_to_the_same_plan_as_one_by_one() {
+        let root = temp_dir("plan-parallel");
+        let mut files = Vec::new();
+        for i in 0..300 {
+            let rel = format!(".claude/skills/s{i:03}/SKILL.md");
+            let block = |id: &str| format!("## {id}\n\nNever.\n\n```rule\nwhen: run\nlevel: warn\ndeny: t{i} *\nok: ls\nbad: t{i} x\n```\n");
+            let text = match i % 10 {
+                0 => block(&format!("r{i}")),
+                5 => block("same-id"),
+                7 => "```rule\nwhen: nonsense\n```\n".to_owned(),
+                _ => "# Prose\n".to_owned(),
+            };
+            write(&root, &rel, &text);
+            files.push(rel);
+        }
+        let hashes = RefCell::new(BTreeMap::new());
+        let one = skills::load_skill_set(&files, &|rel| {
+            let text = skills::read_guidance(&root, rel)?;
+            hashes.borrow_mut().insert(rel.to_owned(), sha_hex(text.as_bytes()));
+            Some(text)
+        });
+        assert!(files.len() > PARALLEL_FILES);
+        assert_eq!(compile_files(&root, &files), (one, hashes.into_inner()));
+        assert_eq!(compile_files(&root, &[]), (SkillSet::default(), BTreeMap::new()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A plan compiled by a call is written once, with the harness whose
+    /// hooks the call compared.
+    #[test]
+    fn a_compiled_plan_is_written_when_the_call_lets_go_of_it() {
+        let root = temp_dir("plan-unwritten");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        write(&root, "CLAUDE.md", PNPM);
+        let mut loaded = load_effective_session(&root, &state_dir, None, || {}).unwrap();
+        let mut unwritten = loaded.unwritten.take().expect("compiled by this call");
+        assert!(!cache_path(&state_dir).exists());
+        unwritten.checked("claude");
+        drop(unwritten);
+        let written = read_cache(&root, &state_dir).expect("written");
+        assert!(written.hooks_checked.contains("claude"));
+        assert!(load_effective_session(&root, &state_dir, None, || {}).unwrap().unwritten.is_none(), "served from the cache");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

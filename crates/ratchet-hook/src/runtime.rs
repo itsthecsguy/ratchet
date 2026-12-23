@@ -984,7 +984,7 @@ fn prepare_session_run(
     let mut config_line = None;
     let mut replaced_line = None;
     let mut locked_line = None;
-    let (state_dir, loaded) = loop {
+    let (state_dir, mut loaded) = loop {
         let state_dir = paths::state_dir(&root);
         if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
             return Ok(PrepareOutcome::Early(HookOutput::silent()));
@@ -1015,6 +1015,7 @@ fn prepare_session_run(
         break (state_dir, loaded);
     };
     let has_waivers = loaded.has_waivers;
+    let mut unwritten = loaded.unwritten.take();
     let cached_stamp = loaded.hook_stamp;
     // Hooks this binary has not yet compared with what it writes (see
     // `PlanCache::hooks_checked`); never under the model-test sandbox.
@@ -1124,6 +1125,7 @@ fn prepare_session_run(
     if let Some(installed) = options.stamp.as_deref().filter(|s| !s.is_empty()) {
         let expected = cached_stamp.unwrap_or_else(|| settings::hook_stamp(&plan));
         if installed != expected {
+            drop(unwritten.take());
             stale_line = handle_stale_stamp(
                 &root,
                 &state_dir,
@@ -1149,12 +1151,24 @@ fn prepare_session_run(
             let binary = paths::hook_binary_path();
             let updated =
                 ratchet_io::harness::refresh_local_hooks(adapter, &root, &plan, &binary, &state_dir, &expected);
-            plan::mark_hooks_checked(&root, &state_dir, options.harness.as_str());
+            // Hooks written just now may have moved an input of the plan
+            // (their directory), so the cache is looked at again. Otherwise
+            // a plan compiled by this call is written once, with the mark.
+            match unwritten.take() {
+                Some(mut cache) if !updated => cache.checked(options.harness.as_str()),
+                other => {
+                    drop(other);
+                    plan::mark_hooks_checked(&root, &state_dir, options.harness.as_str());
+                }
+            }
             if updated && !options.quiet {
                 stale_line = Some(UPGRADED_MSG.to_owned());
             }
         }
     }
+
+    // Before anything slow: a call that overruns leaves the plan behind.
+    drop(unwritten);
 
     // Children get four fifths of the internal deadline, so they are killed
     // before the watchdog ends the process.

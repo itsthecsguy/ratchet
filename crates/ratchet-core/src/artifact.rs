@@ -128,13 +128,31 @@ pub fn pattern_targets_comments(pattern: &str) -> bool {
 /// targets comment syntax/directives. Used by `ratchet test` for `valid` /
 /// `invalid` snippets.
 pub fn line_rule_matches(rule: &Rule, text: &str) -> bool {
-    let Some(ArtifactCheck::Line(check)) = rule.artifact() else { return false };
-    let Ok(re) = Regex::new(&check.pattern) else { return false };
-    let skip_comments = !pattern_targets_comments(&check.pattern);
-    text.lines().any(|line| {
-        let line = line.trim_end_matches('\r');
-        (!skip_comments || !is_comment_line(line)) && re.is_match(line)
-    })
+    LineMatcher::new(rule).is_some_and(|m| m.matches(text))
+}
+
+/// `line_rule_matches` for many texts: the pattern is compiled once.
+pub struct LineMatcher {
+    re: Regex,
+    skip_comments: bool,
+}
+
+impl LineMatcher {
+    /// `None` for a rule that is not an artifact LINE rule, or whose
+    /// pattern does not compile: it matches nothing.
+    pub fn new(rule: &Rule) -> Option<LineMatcher> {
+        let Some(ArtifactCheck::Line(check)) = rule.artifact() else { return None };
+        let re = Regex::new(&check.pattern).ok()?;
+        Some(LineMatcher { re, skip_comments: !pattern_targets_comments(&check.pattern) })
+    }
+
+    /// True when a line of `text` matches.
+    pub fn matches(&self, text: &str) -> bool {
+        text.lines().any(|line| {
+            let line = line.trim_end_matches('\r');
+            (!self.skip_comments || !is_comment_line(line)) && self.re.is_match(line)
+        })
+    }
 }
 
 /// The paths of one changed file that violate a diff predicate.

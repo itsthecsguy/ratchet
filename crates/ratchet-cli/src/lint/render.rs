@@ -151,6 +151,20 @@ fn render_text_inner(report: &LintReport, show_all_prose: bool, previewed: bool)
     out
 }
 
+/// The last line of a `--strict` run whose only findings are the judgment
+/// claims the text output leaves out: without it the run would fail and
+/// show no reason. Empty in every other case.
+pub fn render_strict_note(report: &LintReport, show_all_prose: bool) -> String {
+    if report.diagnostics.is_empty() || shown(report, show_all_prose).next().is_some() {
+        return String::new();
+    }
+    format!(
+        "{} --strict counts {}: pass --all to list, then mark advice with `<!-- ratchet: advice -->` or record today's with `ratchet baseline`.\n",
+        style::warn("Failed:"),
+        count(report.diagnostics.len(), "omitted claim as a warning", "omitted claims as warnings"),
+    )
+}
+
 /// The `--json` output (pretty, trailing newline): `{"version": 1,
 /// "diagnostics": [{"file", "line", "col", "code", "severity", "message",
 /// "hint", "rule", ("enforceable" for W102)}], "summary": Summary}`.

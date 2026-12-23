@@ -36,7 +36,8 @@ use crate::detect::{Language, Toolchain, LOCKFILES};
 pub use collect::collect;
 pub use facts::{DiskFacts, Makefile, RepoFacts};
 pub use fix::{apply_rule_fixes, apply_safe_fixes, LintFixResult};
-pub use render::{default_hint, exit_status, gh_escape, render_json, render_text_after_preview, render_text_with_options};
+pub(crate) use prose::nearest;
+pub use render::{default_hint, exit_status, gh_escape, render_json, render_strict_note, render_text_after_preview, render_text_with_options};
 
 use collect::tree_names;
 use contradictions::{
@@ -289,6 +290,7 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
         );
     }
     let report = lint(&input, &DiskFacts, options.strict);
+    let strict_note = if options.strict { render_strict_note(&report, options.show_all_prose) } else { String::new() };
     match options.format {
         // A document is for a program: it is not guarded as a report is,
         // and `out_document` escapes what a log would act on.
@@ -297,10 +299,12 @@ pub fn run_with_options(options: &LintRunOptions) -> Result<i32> {
         Format::Text => {
             crate::style::guard_report_in_actions();
             crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            crate::style::out_str(&strict_note);
         }
         Format::Github => {
             crate::style::guard_workflow_commands();
             crate::style::out_str(&render_text_with_options(&report, options.show_all_prose));
+            crate::style::out_str(&strict_note);
             for command in render::render_github_annotations(&report, options.show_all_prose).lines() {
                 crate::style::annotation(command);
             }

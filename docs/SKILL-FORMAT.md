@@ -291,8 +291,8 @@ This is the existing rule: fail open in session, fail closed in CI.
 Budget: PreToolUse p50 at most 5 ms. A hook never parses markdown or YAML when the cache is fresh.
 
 - **File.** `<state_dir>/plan.cache.json` (`plan_io::PlanCache`), JSON through the existing `serde_json` (no new dependency). The state directory is per repository and per machine and is never committed.
-- **Content.** `v` (cache format, 6), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins, replaced }` with quote lines already filled (`replaced`: one line per user-wide rule that a repository rule replaced, left out when empty). Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read. `hooks_checked` (left out when empty) is not part of the plan: see the last point.
-- **Inputs and key.** Each input is a path with a stamp, repo-relative unless it carries `user: true`:
+- **Content.** `v` (cache format, 7), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `user_list` and `user_home` (below), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins, replaced }` with quote lines already filled (`replaced`: one line per user-wide rule that a repository rule replaced, left out when empty). Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read. `hooks_checked` (left out when empty) is not part of the plan: see the last point.
+- **Inputs and key.** Each input is a path with a stamp, written as a short array (`[path, kind, ...]`) because a repository can have thousands, repo-relative unless it carries `user: true`:
   - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, `.ratchet/ignore` (`absent` when there is none), every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
   - `dir { mtime_ns }` for every directory that discovery listed (the three skill roots and their subdirectories), so a `SKILL.md` that appears or disappears is seen;
   - `absent` for a root file or skill root that does not exist, so its appearing is seen;
@@ -413,6 +413,8 @@ Measured across public skill repositories: about nine in ten W102s are instructi
 - a prohibitive or obligatory ending: `〜しない`, `〜しないこと`, `〜すること`, `〜するな`, `〜しません`, `〜しないでおく`;
 - a negative continuative before an instruction: `〜せず、〜する`;
 - a bold instruction (`**〜する。**`, `**〜する**: ...`), or one of the above in a parenthesized aside (`〜する（〜は使わない）`).
+
+A line with no kana is not taken for Japanese prose: it may be Chinese, where `不可` stands before a verb and `一切` means "everything". There `不可` counts only at the end of a clause (`変更不可。`), and `一切` never.
 
 Not: a descriptive negative (`できない`, `いない`, `かもしれない`, `されない`, `分からない`), the negative of a verb the reader does not choose to do (`動作しない`, `変わらない`, `要らない`), a negation over the whole sentence (`必ずしも〜とは限らない`, `常に〜わけではない`), a guess, hearsay or the past (`〜だろう`, `〜らしい`, `〜していた`), a negated or longer word (`禁止ではない`, `不可欠`), a marker in quotes, named (`禁止 と書く`) or in a condition or reason clause that ends before the instruction (`必ず通る経路なら省く`, `禁止されていても、`), a hedged sentence (`なるべく`, `推奨`, `基本的に`), a question, or a short label (`禁止:`, `**必須**`). Plain instructions in the dictionary form (`〜する`) are not absolutes, as in English, but `ratchet init` reads them as rules, as it does a restriction (`パッケージマネージャは npm だけ`), `NG` (`〜 → NG`), and a prohibition in an aside (`…を使用（コミット禁止）`).
 

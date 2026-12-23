@@ -1266,6 +1266,55 @@ pub fn show_files(
     Ok(found)
 }
 
+/// How many bytes of contents one `git cat-file --batch` of `show_blobs` is
+/// asked for: well under `MAX_CHILD_OUTPUT`, with room for the header lines.
+const SHOW_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+/// How many blobs, whatever their size.
+const SHOW_BLOB_COUNT: usize = 8192;
+
+/// The contents of `files` (from `list_tree` of `rev`), by path. Each is
+/// asked for by its object id, which the listing already gave: for
+/// `<rev>:<path>` git walks the tree from the root for every request, and
+/// in a directory of thousands of skills that time grows with the square of
+/// their number. A group git does not answer for in full is read with
+/// `show_files`, which says what is wrong.
+pub fn show_blobs(
+    root: &Path,
+    rev: &str,
+    files: &[TreeFile],
+    deadline: Instant,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut rest = files;
+    while !rest.is_empty() {
+        let mut bytes = 0u64;
+        let fits = rest
+            .iter()
+            .take(SHOW_BLOB_COUNT)
+            .take_while(|f| {
+                bytes = bytes.saturating_add(f.size);
+                bytes <= SHOW_BLOB_BYTES
+            })
+            .count();
+        let (group, after) = rest.split_at(fits.max(1));
+        rest = after;
+        let input: Vec<u8> = group.iter().flat_map(|f| [f.oid.as_bytes(), b"\n"].concat()).collect();
+        let blobs = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
+            .ok()
+            .filter(Output::ok)
+            .and_then(|out| parse_cat_file_batch(&out.stdout, group.len()))
+            .and_then(|blobs| blobs.into_iter().collect::<Option<Vec<Vec<u8>>>>());
+        match blobs {
+            Some(blobs) => found.extend(group.iter().map(|f| f.path.clone()).zip(blobs)),
+            None => {
+                let paths: Vec<String> = group.iter().map(|f| f.path.clone()).collect();
+                found.extend(show_files(root, rev, &paths, deadline)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The answers of `git cat-file --batch` to `want` requests, in order:
 /// `<object> SP <type> SP <size> LF <contents> LF` for an object, and one
 /// line that does not have that form (`<request> SP missing`) for a request
@@ -1291,7 +1340,8 @@ fn parse_cat_file_batch(out: &[u8], want: usize) -> Option<Vec<Option<Vec<u8>>>>
                 answers.push((kind == "blob").then(|| after[..size].to_vec()));
                 rest = &after[size + 1..];
             }
-            // A request is `<rev>:<path>`, which no object id is.
+            // `<rev>:<path> missing`, or `<object> missing`: two words, so
+            // neither is a header.
             None if line.ends_with(b" missing") => {
                 answers.push(None);
                 rest = after;
@@ -1307,6 +1357,8 @@ fn parse_cat_file_batch(out: &[u8], want: usize) -> Option<Vec<Option<Vec<u8>>>>
 pub struct TreeFile {
     /// Repo-relative path with `/` separators.
     pub path: String,
+    /// The object id of the blob.
+    pub oid: String,
     /// Blob size in bytes (for a symlink, the length of its target).
     pub size: u64,
     /// Mode 120000: the blob is a link target, not file content.
@@ -1332,11 +1384,11 @@ pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> R
             continue;
         };
         let mut fields = meta.split_ascii_whitespace();
-        let (Some(mode), Some("blob"), Some(_), Some(size)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+        let (Some(mode), Some("blob"), Some(oid), Some(size)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
             continue;
         };
         let Ok(size) = size.parse::<u64>() else { continue };
-        files.push(TreeFile { path: path.to_owned(), size, symlink: mode == "120000" });
+        files.push(TreeFile { path: path.to_owned(), oid: oid.to_owned(), size, symlink: mode == "120000" });
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -1945,6 +1997,17 @@ index 587be6b..0000000
         assert_eq!(all.get("bytes.bin").map(Vec::as_slice), Some(&[0u8, 10, 255, 10, 10, 0][..]));
         assert!(!all.contains_key("sub") && !all.contains_key("absent.md"));
         assert_eq!(all.len(), paths.len() - 4);
+
+        // By object id: the same bytes for every blob of the tree.
+        let tree = list_tree(&dir, &c1, &[], far()).unwrap();
+        assert_eq!(tree.len(), all.len());
+        assert_eq!(show_blobs(&dir, &c1, &tree, far()).unwrap(), all);
+        assert!(show_blobs(&dir, &c1, &[], far()).unwrap().is_empty());
+        // An id git does not have: that group is read by path instead.
+        let mut wrong = tree;
+        wrong[0].oid = "0".repeat(40);
+        assert_eq!(show_blobs(&dir, &c1, &wrong, far()).unwrap(), all);
+        assert!(show_blobs(&dir, "no-such-rev", &wrong, far()).is_err());
     }
 
     #[test]

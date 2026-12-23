@@ -10,7 +10,7 @@ use ratchet_core::{artifact, freshness};
 use ratchet_io::paths;
 use ratchet_syntax::skill;
 
-use crate::commands::example_hit;
+use crate::commands::{example_hit, Example, ExampleMatcher};
 
 use super::{block_pos, clip, diag, groups, rule_line, LintInput};
 
@@ -333,7 +333,7 @@ fn shape(rule: &Rule) -> Option<Shape> {
 /// one of them has none.
 fn scopes_meet(a: &Rule, b: &Rule) -> bool {
     let set = |r: &Rule| r.scope.paths.iter().cloned().collect::<BTreeSet<String>>();
-    a.scope.paths.is_empty() || b.scope.paths.is_empty() || set(a) == set(b)
+    a.scope.paths.is_empty() || b.scope.paths.is_empty() || a.scope.paths == b.scope.paths || set(a) == set(b)
 }
 
 /// English prose verbs that open advice sentences in `fix:` rather than shell commands.
@@ -400,15 +400,15 @@ fn block_entry_pos(file: &SkillFile, rule: &BlockRule, key: &str) -> Pos {
 pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for group in groups(input) {
-        // (rule, where it is defined, its shape)
-        let mut catchers: Vec<(&Rule, String, Shape)> = Vec::new();
+        // (rule, where it is defined, its shape, what it matches with)
+        let mut catchers: Vec<(&Rule, String, Shape, ExampleMatcher)> = Vec::new();
         // (rule, diag_file, default_pos, fix_pos, require_pos, place)
         let mut all_rules: Vec<(&Rule, &str, Pos, Pos, Pos, String)> = Vec::new();
 
         for rule in group.sidecar {
             let place = paths::CHECKS_FILE.to_owned();
             if let Some(shape) = shape(rule) {
-                catchers.push((rule, place.clone(), shape));
+                catchers.push((rule, place.clone(), shape, ExampleMatcher::new(rule)));
             }
             all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), Pos::new(1, 1), place));
         }
@@ -416,7 +416,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
             for rule in &file.compiled.rules {
                 let place = format!("{}:{}", file.file.path, rule_line(rule));
                 if let Some(shape) = shape(&rule.rule) {
-                    catchers.push((&rule.rule, place.clone(), shape));
+                    catchers.push((&rule.rule, place.clone(), shape, ExampleMatcher::new(&rule.rule)));
                 }
                 let bpos = block_pos(&file.file, rule);
                 let fix_pos = block_entry_pos(&file.file, rule, "fix");
@@ -433,7 +433,8 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                 let here = format!("{}:{}", file.file.path, rule_line(rule));
                 for probe in probes(rule).into_iter().filter(|p| !p.bad) {
                     let Some(text) = &probe.text else { continue };
-                    for (other, place, other_shape) in &catchers {
+                    let example = Example::new(text);
+                    for (other, place, other_shape, matcher) in &catchers {
                         // The rule itself is E004's business; a second
                         // definition of the same id is E002's.
                         if *other_shape != own || other.id == id || *place == here {
@@ -442,7 +443,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                         if own == Shape::Line && !scopes_meet(&rule.rule, other) {
                             continue;
                         }
-                        if example_hit(other, text) == Some(true) {
+                        if matcher.hits(&example) {
                             let pos = if probe.pos.col == 1 && probe.pos.line == rule_line(rule) { block_pos(&file.file, rule) } else { probe.pos };
                             out.push(
                                 diag(
@@ -465,11 +466,12 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
             let id = rule.id.as_str();
             if shape(rule) == Some(Shape::Command) {
                 if let Some(fix_cmd) = rule.fix.as_deref().and_then(concrete_fix_command) {
-                    for (other, place, other_shape) in &catchers {
+                    let example = Example::new(fix_cmd);
+                    for (other, place, other_shape, matcher) in &catchers {
                         if *other_shape != Shape::Command || other.id == id || place == here {
                             continue;
                         }
-                        if example_hit(other, fix_cmd) == Some(true) {
+                        if matcher.hits(&example) {
                             out.push(
                                 Diagnostic::new(
                                     Code::E005,
@@ -490,11 +492,12 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    for (other, place, other_shape) in &catchers {
+                    let example = Example::new(trimmed);
+                    for (other, place, other_shape, matcher) in &catchers {
                         if *other_shape != Shape::Command || other.id == id || place == here {
                             continue;
                         }
-                        if example_hit(other, trimmed) == Some(true) {
+                        if matcher.hits(&example) {
                             out.push(
                                 Diagnostic::new(
                                     Code::E005,

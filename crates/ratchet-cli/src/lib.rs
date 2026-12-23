@@ -403,6 +403,14 @@ enum Command {
         #[arg(long, value_name = "DURATION")]
         since: Option<String>,
     },
+    /// Show one check whole: where it is defined, what it matches, its examples and its hits.
+    Show {
+        /// Check id (`ratchet status --all` lists them).
+        id: String,
+        /// Print the check as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect recent events from events.jsonl.
     Log {
         /// Filter events to one rule id.
@@ -470,6 +478,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print a shell completion script (bash, zsh, fish, powershell, elvish).
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Hook entry (reads the hook JSON on stdin; `--harness <name>` for non-Claude harnesses).
     #[command(hide = true)]
     Hook {
@@ -477,6 +490,20 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         rest: Vec<String>,
     },
+}
+
+/// The completion script of `shell`: Ratchet's own text, made from the
+/// command-line definition. The hidden `hook` entry is for harnesses, and
+/// is left out.
+pub(crate) fn completion_script(shell: clap_complete::Shell) -> Vec<u8> {
+    use clap::CommandFactory;
+    let full = Cli::command();
+    let mut cmd = clap::Command::new("ratchet").version(env!("CARGO_PKG_VERSION"));
+    cmd = cmd.args(full.get_arguments().cloned());
+    cmd = cmd.subcommands(full.get_subcommands().filter(|c| !c.is_hide_set()).cloned());
+    let mut out = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "ratchet", &mut out);
+    out
 }
 
 pub fn main_entry() {
@@ -588,6 +615,25 @@ mod tests {
         assert!(help.contains("1. ratchet lint "), "{help}");
         assert!(help.contains("git-hook") && help.contains("ci"), "{help}");
         assert!(!help.contains("  hook "), "hook subcommand must be hidden:\n{help}");
+    }
+
+    #[test]
+    fn completion_scripts_name_every_visible_command_and_not_the_hook() {
+        use clap::{CommandFactory, ValueEnum};
+        for shell in clap_complete::Shell::value_variants() {
+            let script = String::from_utf8(completion_script(*shell)).unwrap();
+            for sub in Cli::command().get_subcommands().filter(|c| !c.is_hide_set()) {
+                assert!(script.contains(sub.get_name()), "{shell}: {}", sub.get_name());
+            }
+            assert!(!script.contains("ratchet__hook") && !script.contains("Hook entry"), "{shell}");
+        }
+    }
+
+    #[test]
+    fn a_mistyped_command_or_option_is_answered_with_the_nearest_one() {
+        let text = |args: &[&str]| parse(args).err().unwrap().render().to_string();
+        assert!(text(&["lnit"]).contains("'lint'"), "{}", text(&["lnit"]));
+        assert!(text(&["lint", "--strct"]).contains("'--strict'"), "{}", text(&["lint", "--strct"]));
     }
 
     #[test]
@@ -765,6 +811,11 @@ mod tests {
             }
             _ => panic!("not log"),
         }
+        match parse(&["show", "pnpm-only", "--json"]).unwrap().command {
+            Command::Show { id, json } => assert!(id == "pnpm-only" && json),
+            _ => panic!("not show"),
+        }
+        assert!(parse(&["show"]).is_err());
         let colored = parse(&["--color", "always", "status"]).unwrap();
         assert_eq!(colored.color, style::ColorChoice::Always);
         let uncolored = parse(&["status", "--color", "never"]).unwrap();
