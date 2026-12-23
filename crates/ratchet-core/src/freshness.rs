@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
+use crate::action;
 use crate::artifact::ScopeMatcher;
 use crate::render::{render_template, sanitize};
 use crate::testoutput::{recognise, Capture, OutputVerdict};
 use crate::types::{
-    sort_findings, ChangeSet, FileChange, FileStatus, Finding, HandlerSpec, HookEventName, Kind, Plan, Rule,
+    sort_findings, ActionMatch, ChangeSet, FileChange, FileStatus, Finding, FreshnessSpec, HandlerSpec, HookEventName, Kind, Plan, Rule,
     Operator, SimpleCommand, TestEvidence, TraceFixture, TraceStep,
 };
 
@@ -802,87 +803,215 @@ fn stale_files(in_scope: &[&FileChange]) -> String {
 /// the message is the plan's scoped form: "the last run was `<cmd>`, which
 /// ran only part of the suite. Run `<family>`." Sorted with `sort_findings`.
 pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding> {
+    let mut out: Vec<Finding> =
+        plan.rules_of(Kind::Freshness).filter_map(|rule| stale_finding(rule, changes, evidence)).collect();
+    sort_findings(&mut out);
+    out
+}
+
+/// The finding of one freshness rule, or `None` when it holds.
+fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) -> Option<Finding> {
+    let spec = rule.freshness()?;
+    let scope = ScopeMatcher::new(&spec.changed, &[]);
+    let in_scope: Vec<&FileChange> = changes.files.iter().filter(|f| scope.matches(&f.path)).collect();
+    if in_scope.is_empty() || in_scope.iter().all(|f| f.pre_session) {
+        return None;
+    }
+    let digest = digest_of(in_scope.iter().copied());
+    let current = |e: &&TestEvidence| e.digests.get(&rule.id) == Some(&digest);
+    if evidence.iter().filter(current).any(|e| e.proves(spec.accept_scoped)) {
+        return None;
+    }
+
+    let files = stale_files(&in_scope);
+    let family = spec.commands.first().cloned().unwrap_or_default();
+    let latest = evidence.iter().rev().find(|e| e.digests.contains_key(&rule.id));
+    // The agent did run the tests on this content, and either they failed
+    // or the form proves nothing: say which, rather than claiming files
+    // changed after the last passing run.
+    let failed_current = latest.filter(current).filter(|e| !e.success);
+    let unproven = latest.filter(current).filter(|e| e.success && !e.proves(spec.accept_scoped));
+    let (message, fix) = match (failed_current, unproven) {
+        (Some(run), _) => {
+            let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
+            let ran = sanitize(&run.command).replace('`', "'");
+            let full = sanitize(&full).replace('`', "'");
+            let message = format!(
+                "the last `{ran}` run failed. Fix the failing tests and re-run `{full}` until it passes."
+            );
+            (message, None)
+        }
+        (None, Some(run)) => {
+            let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
+            let ran = sanitize(&run.command).replace('`', "'");
+            let full = sanitize(&full).replace('`', "'");
+            let masked = run.masked && !run.inferred_from_output;
+            let message = if masked && run.piped {
+                format!(
+                    "the last `{ran}` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `{full}` on its own, or keep the whole summary line with its failure count (`{full} 2>&1 | tail -20`)."
+                )
+            } else if masked && run.exit_unknown {
+                format!(
+                    "the harness reported no exit status for the last `{ran}` run, and its output did not show a complete passing summary, so the run proves nothing. Re-run `{full}` so that its summary line with the failure count is in the output."
+                )
+            } else if masked {
+                format!(
+                    "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&`, a `trap` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
+                )
+            } else {
+                format!("the last run was `{ran}`, which ran only part of the suite. Run `{full}`.")
+            };
+            (message, None)
+        }
+        (None, None) => {
+            let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+            vars.insert("stale_files", files.clone());
+            vars.insert("command", family);
+            if let Some(first) = in_scope.first() {
+                vars.insert("file", first.path.clone());
+            }
+            (
+                render_template(&rule.message, &vars),
+                rule.fix.as_deref().map(|fix| render_template(fix, &vars)),
+            )
+        }
+    };
+    Some(Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Freshness,
+        level: rule.level,
+        message,
+        fix,
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: Some(files),
+        heuristic: false,
+    })
+}
+
+/// One `before` item: `PROGRAM [WORD]... [FLAG]...`, as `git push --force`
+/// or `gh pr create`.
+struct BeforeItem {
+    /// The program, its first word and the flags.
+    first: ActionMatch,
+    /// The words after the first, which follow it in this order.
+    rest: Vec<String>,
+}
+
+impl BeforeItem {
+    fn new(item: &str) -> Self {
+        let mut words = item.split_whitespace().filter(|w| *w != "*");
+        let mut first =
+            ActionMatch { program: words.next().map(str::to_owned).into_iter().collect(), ..ActionMatch::default() };
+        let mut rest = Vec::new();
+        for word in words {
+            if word.starts_with('-') {
+                first.flags.push(word.to_owned());
+            } else if first.subcommand.is_empty() {
+                first.subcommand.push(word.to_owned());
+            } else {
+                rest.push(word.to_owned());
+            }
+        }
+        BeforeItem { first, rest }
+    }
+
+    fn matches(&self, cmd: &SimpleCommand) -> bool {
+        if !action::match_holds(&self.first, cmd) {
+            return false;
+        }
+        if self.rest.is_empty() {
+            return true;
+        }
+        let Some(at) = cmd.args.iter().position(|a| Some(a) == self.first.subcommand.first()) else { return false };
+        // `gh pr -R owner/repo create`: the one option of `gh` that takes a
+        // value between its words.
+        let mut args = cmd.args[at + 1..].iter();
+        self.rest.iter().all(|want| {
+            while let Some(arg) = args.next() {
+                if arg == "-R" || arg == "--repo" {
+                    args.next();
+                } else if !arg.starts_with('-') {
+                    return arg == want;
+                }
+            }
+            false
+        })
+    }
+}
+
+/// The commands of a line that a freshness rule has to come `before`: the
+/// rule and the command's index, for the first such command of each rule.
+/// A command the line itself runs only after a full passing run
+/// (`cargo test && git commit`) is left out, and so is one that `here` says
+/// acts on another repository. Empty, and cheap, for a plan without a
+/// `before`.
+pub fn gated_commands<'a>(
+    plan: &'a Plan,
+    commands: &[SimpleCommand],
+    here: &dyn Fn(&SimpleCommand) -> bool,
+) -> Vec<(&'a Rule, usize)> {
     let mut out = Vec::new();
     for rule in plan.rules_of(Kind::Freshness) {
-        let Some(spec) = rule.freshness() else { continue };
-        let scope = ScopeMatcher::new(&spec.changed, &[]);
-        let in_scope: Vec<&FileChange> = changes.files.iter().filter(|f| scope.matches(&f.path)).collect();
-        if in_scope.is_empty() || in_scope.iter().all(|f| f.pre_session) {
-            continue;
-        }
-        let digest = digest_of(in_scope.iter().copied());
-        let current = |e: &&TestEvidence| e.digests.get(&rule.id) == Some(&digest);
-        if evidence.iter().filter(current).any(|e| e.proves(spec.accept_scoped)) {
-            continue;
-        }
-
-        let files = stale_files(&in_scope);
-        let family = spec.commands.first().cloned().unwrap_or_default();
-        let latest = evidence.iter().rev().find(|e| e.digests.contains_key(&rule.id));
-        // The agent did run the tests on this content, and either they failed
-        // or the form proves nothing: say which, rather than claiming files
-        // changed after the last passing run.
-        let failed_current = latest.filter(current).filter(|e| !e.success);
-        let unproven = latest.filter(current).filter(|e| e.success && !e.proves(spec.accept_scoped));
-        let (message, fix) = match (failed_current, unproven) {
-            (Some(run), _) => {
-                let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
-                let ran = sanitize(&run.command).replace('`', "'");
-                let full = sanitize(&full).replace('`', "'");
-                let message = format!(
-                    "the last `{ran}` run failed. Fix the failing tests and re-run `{full}` until it passes."
-                );
-                (message, None)
-            }
-            (None, Some(run)) => {
-                let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
-                let ran = sanitize(&run.command).replace('`', "'");
-                let full = sanitize(&full).replace('`', "'");
-                let masked = run.masked && !run.inferred_from_output;
-                let message = if masked && run.piped {
-                    format!(
-                        "the last `{ran}` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `{full}` on its own, or keep the whole summary line with its failure count (`{full} 2>&1 | tail -20`)."
-                    )
-                } else if masked && run.exit_unknown {
-                    format!(
-                        "the harness reported no exit status for the last `{ran}` run, and its output did not show a complete passing summary, so the run proves nothing. Re-run `{full}` so that its summary line with the failure count is in the output."
-                    )
-                } else if masked {
-                    format!(
-                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&`, a `trap` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
-                    )
-                } else {
-                    format!("the last run was `{ran}`, which ran only part of the suite. Run `{full}`.")
-                };
-                (message, None)
-            }
-            (None, None) => {
-                let mut vars: BTreeMap<&str, String> = BTreeMap::new();
-                vars.insert("stale_files", files.clone());
-                vars.insert("command", family);
-                if let Some(first) = in_scope.first() {
-                    vars.insert("file", first.path.clone());
-                }
-                (
-                    render_template(&rule.message, &vars),
-                    rule.fix.as_deref().map(|fix| render_template(fix, &vars)),
-                )
-            }
-        };
-        out.push(Finding {
-            rule_id: rule.id.clone(),
-            kind: Kind::Freshness,
-            level: rule.level,
-            message,
-            fix,
-            source: rule.from.source.clone(),
-            source_line: rule.from.line,
-            quote: rule.from.quote.clone(),
-            path: None,
-            line: None,
-            observed: Some(files),
-            heuristic: false,
+        let Some(spec) = rule.freshness().filter(|s| !s.before.is_empty()) else { continue };
+        let items: Vec<BeforeItem> = spec.before.iter().map(|item| BeforeItem::new(item)).collect();
+        let gated = (0..commands.len()).find(|&i| {
+            items.iter().any(|item| item.matches(&commands[i]))
+                && !proven_on_the_line(commands, i, spec)
+                && here(&commands[i])
         });
+        if let Some(index) = gated {
+            out.push((rule, index));
+        }
+    }
+    out
+}
+
+/// True when `commands[index]` is reached only after a full run of one of
+/// the rule's test commands exited 0, all of it joined by `&&`.
+fn proven_on_the_line(commands: &[SimpleCommand], index: usize, spec: &FreshnessSpec) -> bool {
+    let depth = commands[index].depth;
+    // The commands joined to this one by `&&`, on its own level.
+    let mut from = index;
+    for i in (0..index).rev() {
+        let c = &commands[i];
+        if c.depth < depth || (c.depth == depth && (c.operator_after != Some(Operator::And) || c.piped)) {
+            break;
+        }
+        from = i;
+    }
+    let joined = &commands[from..index];
+    if joined.iter().any(|c| sets_trap(c) || stash_effect(c).is_some()) {
+        return false;
+    }
+    joined.iter().any(|c| {
+        // A command inside a launcher (`timeout 60 cargo test`) has the
+        // launcher's operator; one inside a script has its own.
+        let plain = !c.piped && !c.conditional && c.dirs.is_empty() && matches!(c.operator_after, None | Some(Operator::And));
+        plain && spec.commands.iter().any(|f| match_family(c, f).is_some_and(|scoped| !scoped || spec.accept_scoped))
+    })
+}
+
+/// Findings of the rules `gated_commands` named, one per rule that has no
+/// fresh passing run: about the command (`observed`), not the finish.
+pub fn evaluate_gated(
+    gated: &[(&Rule, usize)],
+    commands: &[SimpleCommand],
+    changes: &ChangeSet,
+    evidence: &[TestEvidence],
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (rule, index) in gated {
+        let Some(mut found) = stale_finding(rule, changes, evidence) else { continue };
+        let family = rule.freshness().and_then(|s| s.commands.first()).cloned().unwrap_or_default();
+        if found.fix.is_none() {
+            found.fix = Some(format!("run `{}` until it passes, then this command again.", sanitize(&family).replace('`', "'")));
+        }
+        found.observed = Some(commands[*index].text.clone());
+        out.push(found);
     }
     sort_findings(&mut out);
     out
@@ -892,7 +1021,8 @@ pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvid
 /// set (each `edit` changes the file's `change_hash`; each `run` is lexed by
 /// the caller-provided `lex` function). Returns true when the final `stop`
 /// reports a finding (so `Expect::Fail` is expected). A trace without a
-/// `stop` step is evaluated at its end. Used by `ratchet test`.
+/// `stop` step is evaluated at its end. A `run` that the rule's `before`
+/// stops is a finding too, whatever comes after it. Used by `ratchet test`.
 pub fn trace_fails(
     rule: &Rule,
     fixture: &TraceFixture,
@@ -926,6 +1056,10 @@ pub fn trace_fails(
             }
             TraceStep::Run { command, exit } => {
                 let commands = lex(command);
+                let gated = gated_commands(&plan, &commands, &|_| true);
+                if !evaluate_gated(&gated, &commands, &snapshot(&edits), &evidence).is_empty() {
+                    return true;
+                }
                 if let Some(e) = evidence_for(&plan, &commands, *exit == 0, &snapshot(&edits), ts as u64) {
                     evidence.push(e);
                 }
@@ -1530,6 +1664,57 @@ mod tests {
         assert!(fails(vec![edit(), run("pnpm test", 0), edit(), TraceStep::Stop]));
         assert!(!fails(vec![TraceStep::Edit { path: "README.md".into() }, TraceStep::Stop]));
         assert!(fails(vec![edit()]));
+    }
+
+    #[test]
+    fn a_before_rule_stops_the_command_until_the_tests_pass() {
+        let mut r = rule("tests-fresh", Level::Enforce, false);
+        let RuleSpec::Freshness(spec) = &mut r.spec else { unreachable!() };
+        spec.before = vec!["git commit".into(), "git push --force".into(), "gh pr create".into()];
+        let p = plan(vec![r.clone()]);
+        // (line, the command that is held)
+        for (line, held) in [
+            ("git commit -m x", Some("git commit -m x")),
+            ("git add . && git commit -m x", Some("git commit -m x")),
+            ("git push", None),
+            ("git push origin x --force", Some("git push origin x --force")),
+            ("gh pr create --fill", Some("gh pr create --fill")),
+            ("gh pr -R o/r create", Some("gh pr -R o/r create")),
+            ("gh pr view create", None),
+            ("gh pr list", None),
+            ("gh issue create", None),
+            // The line runs the tests itself, and stops when they fail.
+            ("pnpm test && git commit -m x", None),
+            ("pnpm test && git add . && git commit -m x", None),
+            ("pnpm test ; git commit -m x", Some("git commit -m x")),
+            ("pnpm test || git commit -m x", Some("git commit -m x")),
+            ("pnpm test | tail && git commit -m x", Some("git commit -m x")),
+            ("pnpm test && git status ; git commit -m x", Some("git commit -m x")),
+            ("git commit -m x && pnpm test", Some("git commit -m x")),
+            // Part of the suite.
+            ("pnpm test a.test.ts && git commit -m x", Some("git commit -m x")),
+        ] {
+            let commands = lex(line);
+            let gated = gated_commands(&p, &commands, &|_| true);
+            assert_eq!(gated.first().map(|(_, i)| commands[*i].text.as_str()), held, "{line}");
+        }
+        let commit = lex("git commit -m x");
+        assert!(gated_commands(&p, &commit, &|_| false).is_empty());
+        let gated = gated_commands(&p, &commit, &|_| true);
+        let now = changes(vec![file("services/api/src/a.ts", "1")]);
+        let found = evaluate_gated(&gated, &commit, &now, &[]);
+        assert_eq!(found[0].observed.as_deref(), Some("git commit -m x"));
+        assert_eq!(found[0].fix.as_deref(), Some("run `pnpm test` until it passes, then this command again."));
+        let passed = evidence_for(&p, &lex("pnpm test"), true, &now, 1).unwrap();
+        assert!(evaluate_gated(&gated, &commit, &now, &[passed]).is_empty());
+        assert!(evaluate_gated(&gated, &commit, &changes(vec![file("README.md", "1")]), &[]).is_empty());
+
+        let edit = || TraceStep::Edit { path: "services/api/src/a.ts".into() };
+        let run = |command: &str| TraceStep::Run { command: command.into(), exit: 0 };
+        let fails = |trace: Vec<TraceStep>| trace_fails(&r, &TraceFixture { trace, expect: Expect::Pass }, &lex);
+        assert!(!fails(vec![edit(), run("pnpm test"), run("git commit -m x"), TraceStep::Stop]));
+        assert!(fails(vec![edit(), run("git commit -m x"), run("pnpm test"), TraceStep::Stop]));
+        assert!(fails(vec![edit(), run("pnpm test"), edit(), run("git commit -m x")]));
     }
 
     #[test]

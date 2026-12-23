@@ -57,15 +57,15 @@ pub const RULE_COMMON_KEYS: [&str; 12] = [
     "locked",
 ];
 /// Extra keys per `when:` value.
-pub const RULE_RUN_KEYS: [&str; 3] = ["deny", "pattern", "use"];
+pub const RULE_RUN_KEYS: [&str; 5] = ["deny", "pattern", "unless", "on_branch", "use"];
 pub const RULE_WRITE_KEYS: [&str; 4] = ["deny", "in", "except", "pattern"];
 pub const RULE_READ_KEYS: [&str; 3] = ["deny", "in", "except"];
 pub const RULE_TOOL_KEYS: [&str; 2] = ["deny", "pattern"];
 pub const RULE_COMMIT_KEYS: [&str; 5] = ["pattern", "command", "timeout", "in", "except"];
-pub const RULE_FINISH_KEYS: [&str; 7] = ["require", "command", "timeout", "after", "scoped", "capture_exit", "max_blocks"];
+pub const RULE_FINISH_KEYS: [&str; 8] = ["require", "command", "timeout", "after", "before", "scoped", "capture_exit", "max_blocks"];
 /// Keys whose value is split at top-level commas (commas inside `{}` do
 /// not split). Every other value is taken verbatim.
-pub const COMMA_LIST_KEYS: [&str; 5] = ["deny", "after", "in", "except", "rule"];
+pub const COMMA_LIST_KEYS: [&str; 8] = ["deny", "after", "before", "in", "except", "rule", "unless", "on_branch"];
 /// Keys valid in a scenario block.
 pub const SCENARIO_KEYS: [&str; 5] = ["name", "rule", "task", "setup", "timeout"];
 

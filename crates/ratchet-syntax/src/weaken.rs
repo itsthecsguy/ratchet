@@ -55,6 +55,8 @@ fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
                 || list_narrowed(&b.flags, &h.flags, true)
                 || list_narrowed(&b.write, &h.write, false)
                 || (b.pattern.is_none() && h.pattern.is_some())
+                || h.unless.iter().any(|flag| !b.unless.contains(flag))
+                || list_narrowed(&b.on_branch, &h.on_branch, true)
         }
         (RuleSpec::Freshness(b), RuleSpec::Freshness(h)) => {
             // `commands` is an OR list: any command at head that base did
@@ -63,6 +65,7 @@ fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
             list_narrowed(&b.changed, &h.changed, false)
                 || (!b.accept_scoped && h.accept_scoped)
                 || h.block_limit() < b.block_limit()
+                || list_narrowed(&b.before, &h.before, false)
                 || h.commands.iter().any(|c| !b.commands.contains(c))
         }
         _ => false,
@@ -73,7 +76,7 @@ fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
 /// `enforce` at base: a lowered level, a deleted rule, a changed scope
 /// (paths removed or excludes added; for action rules, a narrower `match`;
 /// for freshness rules, fewer `when.changed` globs, a new `accept_scoped`
-/// or a lower `max_blocks`), and removed fixtures. Sorted by rule id. `head: None`
+/// a lower `max_blocks` or a dropped `before`), and removed fixtures. Sorted by rule id. `head: None`
 /// means `checks.yaml` was deleted: every base `enforce` rule is reported
 /// as deleted.
 pub fn weakenings(base: &Plan, head: Option<&Plan>) -> Vec<Weakening> {
@@ -176,6 +179,27 @@ mod tests {
         assert_eq!(brief(&weakenings(&three, Some(&plan(&with(", max_blocks: 2"))))), [("tests-fresh", "scope narrowed", false)]);
         assert!(weakenings(&plan(&with("")), Some(&three)).is_empty());
         assert!(weakenings(&three, Some(&plan(&with(", max_blocks: 3, capture_exit: true")))).is_empty());
+    }
+
+    #[test]
+    fn a_new_exception_a_new_branch_limit_and_a_dropped_before_weaken() {
+        let enforced = crate::checks::set_level(EXAMPLE, "tests-fresh", Level::Enforce, None).unwrap();
+        let run = |extra: &str| plan(&EXAMPLE.replace("program: [npm, npx, yarn] }", &format!("program: [npm, npx, yarn]{extra} }}")));
+        let finish = |extra: &str| plan(&enforced.replace("accept_scoped: false }", &format!("accept_scoped: false{extra} }}")));
+        let narrowed = |id: &'static str| vec![(id, "scope narrowed", false)];
+        for (base, head, want) in [
+            (run(""), run(", unless: [-g]"), narrowed("pnpm-only")),
+            (run(", unless: [-g]"), run(""), vec![]),
+            (run(""), run(", on_branch: [main]"), narrowed("pnpm-only")),
+            (run(", on_branch: [main, dev]"), run(", on_branch: [main]"), narrowed("pnpm-only")),
+            (run(", on_branch: [main]"), run(", on_branch: [main, dev]"), vec![]),
+            (run(", on_branch: [main]"), run(""), vec![]),
+            (finish(", before: [git commit, git push]"), finish(", before: [git push]"), narrowed("tests-fresh")),
+            (finish(", before: [git push]"), finish(""), narrowed("tests-fresh")),
+            (finish(""), finish(", before: [git push]"), vec![]),
+        ] {
+            assert_eq!(brief(&weakenings(&base, Some(&head))), want);
+        }
     }
 
     #[test]

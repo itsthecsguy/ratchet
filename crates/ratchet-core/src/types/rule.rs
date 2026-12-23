@@ -179,6 +179,15 @@ pub struct ActionMatch {
     pub tool: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_pattern: Option<String>,
+    /// Command rules: a command that carries one of these flags is not
+    /// matched. "Always sign off commits" is `git commit` unless `-s`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<String>,
+    /// Command rules: branch patterns. The rule applies only to a command
+    /// that acts on such a branch (`crate::branch`); an example is matched
+    /// as if it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_branch: Vec<String>,
 }
 
 impl ActionMatch {
@@ -275,6 +284,11 @@ pub struct FreshnessSpec {
     /// unchanged scoped content in a session (1 to 5); `None` is 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_blocks: Option<u8>,
+    /// `require.before`: commands (`git commit`, `git push`) the rule also
+    /// stops while it has no fresh passing run: `PROGRAM [WORD]...
+    /// [FLAG]...` each, as `gh pr create`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 /// Values `max_blocks` may take.
@@ -519,6 +533,11 @@ impl Plan {
         self.rules_of(Kind::Action)
             .filter_map(Rule::action)
             .any(|s| s.matcher.is_path_write() && s.matcher.content_pattern.is_some())
+    }
+
+    /// True when a freshness rule names commands it must come `before`.
+    pub fn has_before_rules(&self) -> bool {
+        self.rules_of(Kind::Freshness).filter_map(Rule::freshness).any(|s| !s.before.is_empty())
     }
 
     /// True when any supported action rule targets path reads (`when: read`).

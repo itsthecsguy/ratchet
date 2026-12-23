@@ -1,10 +1,12 @@
 //! `ratchet try`: dry-run a shell command, file write/read, or tool call.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
-use ratchet_core::types::{Finding, Kind, Level, OpaquePolicy, Plan};
-use ratchet_core::{action, freshness};
+use ratchet_core::types::{Finding, Kind, Level, OpaquePolicy, Plan, SimpleCommand};
+use ratchet_core::{action, branch, freshness};
+use ratchet_io::branch::Checkouts;
 use ratchet_io::{paths, state};
 
 use crate::commands::shared::{find_root, load, origin_label, personal_badge, plural};
@@ -113,6 +115,7 @@ pub(crate) fn shell_line_findings(
             action::ScriptRead { complete: !lexed.is_opaque(), commands: lexed.commands }
         },
     ));
+    branch::retain_on_branch(plan, &mut findings, &lexed.commands, &Checkouts::new(cwd, branch_deadline()));
     if lexed.is_opaque() {
         let opaque_level = match plan.effective_opaque_policy() {
             OpaquePolicy::Allow => None,
@@ -126,6 +129,36 @@ pub(crate) fn shell_line_findings(
     }
     ratchet_core::types::sort_findings(&mut findings);
     (findings, lexed, path_aliases.into_inner())
+}
+
+/// For the one repository format where the branch is asked of `git`.
+fn branch_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+/// A command of the line that a finish rule holds back (`before:`) while the
+/// session has changes its tests have not passed on. Outside a session that
+/// cannot be judged, so it is told, not decided.
+pub(crate) struct Held {
+    pub(crate) rule_id: String,
+    pub(crate) level: Level,
+    /// The command, as an approval names it.
+    pub(crate) command: String,
+    /// The test command it waits for.
+    family: String,
+}
+
+pub(crate) fn held_commands(plan: &Plan, root: &Path, cwd: &Path, commands: &[SimpleCommand]) -> Vec<Held> {
+    let checkouts = Checkouts::new(cwd, branch_deadline());
+    freshness::gated_commands(plan, commands, &|cmd| checkouts.may_act_in(root, cmd))
+        .into_iter()
+        .map(|(rule, index)| Held {
+            rule_id: rule.id.clone(),
+            level: rule.level,
+            command: commands[index].text.clone(),
+            family: rule.freshness().and_then(|spec| spec.commands.first()).cloned().unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// `ratchet try` on a line the hook's human-only guard blocks: the deny the
@@ -189,6 +222,7 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     let overrides = state::load_overrides(&state_dir);
     let compiled = action::CompiledActionSet::new(&loaded.plan);
 
+    let mut held: Vec<Held> = Vec::new();
     let (mode, input_str, findings, freshness_matches, path_aliases) = if let Some(raw_path) = opts.write {
         let (targets, gave_up) = cli_path_targets(&root, &cwd, raw_path);
         let rel = targets[0].clone();
@@ -232,6 +266,8 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     } else {
         let cmd_str = join_try_command(opts.command);
         let (findings, lexed, path_aliases) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &cmd_str);
+
+        held = held_commands(&loaded.plan, &root, &cwd, &lexed.commands);
 
         let mut fresh = Vec::new();
         // As the hook records evidence: a run behind `cd` elsewhere is
@@ -370,6 +406,17 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
             "decision": decision,
             "findings": findings_json,
             "freshness": freshness_json,
+            "held": held
+                .iter()
+                .map(|h| {
+                    serde_json::json!({
+                        "rule_id": h.rule_id,
+                        "level": if overrides.wrong.contains(&h.rule_id) { Level::Shadow } else { h.level }.as_str(),
+                        "command": h.command,
+                        "until": h.family,
+                    })
+                })
+                .collect::<Vec<_>>(),
         });
         crate::style::out_json(&doc)?;
     } else {
@@ -437,6 +484,17 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
                 "{} recognized as {classification} for {rule_id} (`{}`)",
                 style::green("freshness:"),
                 run.family
+            );
+        }
+        for h in &held {
+            let level = if overrides.wrong.contains(&h.rule_id) { Level::Shadow } else { h.level };
+            outln!(
+                "{} {} ({}): in a session, `{}` waits until `{}` has passed on the session's changes",
+                style::green("before:"),
+                h.rule_id,
+                level.as_str(),
+                ratchet_core::render::sanitize(&h.command),
+                ratchet_core::render::sanitize(&h.family),
             );
         }
     }

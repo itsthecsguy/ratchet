@@ -223,6 +223,10 @@ pub(crate) fn render_screen(
                 let h = backtest_report.and_then(|bt| bt.hits_for(&r.id));
                 match h {
                     Some(hits) => format!("{}   ", style::styled_pad(&plural(hits.count, "hit", "hits"), 10, style::yellow)),
+                    // History does not say which branch was checked out.
+                    None if !ratchet_core::branch::branches_of(r).is_empty() => {
+                        format!("{}   ", style::styled_pad("not known", 10, style::dim))
+                    }
                     None => format!("{}   ", style::styled_pad("0 hits", 10, style::dim)),
                 }
             } else {

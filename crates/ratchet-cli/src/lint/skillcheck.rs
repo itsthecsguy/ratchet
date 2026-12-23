@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use ratchet_core::action;
+use ratchet_core::branch::branches_of;
 use ratchet_core::skill::{Code, Diagnostic, Pos, RuleOrigin, SkillFile, SKILL_FILE_NAME};
 use ratchet_core::types::{Level, Rule, RuleSpec};
 
@@ -178,9 +179,11 @@ fn may_instruct(lower: &str) -> bool {
 /// positions.
 type Denied<'a> = (&'a str, Vec<(Pos, String)>);
 
-/// A rule that denies commands outright: `when: run` at `level: enforce`.
+/// A rule that denies commands outright: `when: run` at `level: enforce`,
+/// on every branch.
 fn denies_commands(rule: &Rule) -> bool {
     rule.level == Level::Enforce
+        && branches_of(rule).is_empty()
         && matches!(&rule.spec, RuleSpec::Action(spec) if !spec.matcher.is_path_write() && !spec.matcher.is_path_read() && !spec.matcher.is_tool_match())
 }
 

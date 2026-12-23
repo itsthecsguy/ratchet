@@ -793,6 +793,13 @@ fn run_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Vec<D
             None => matcher.pattern = Some(entry.value.clone()),
         }
     }
+    for (flag, pos) in list_items(block, "unless") {
+        match checks::unless_problem(&flag) {
+            Some(why) => errors.push(e001(file, pos, format!("`unless`: {why}")).with_hint("e.g. `unless: -s, --signoff`")),
+            None => push_unique(&mut matcher.unless, &flag),
+        }
+    }
+    matcher.on_branch = glob_items(file, block, "on_branch", errors);
     if items.is_empty() && block.first("pattern").is_none() {
         errors.push(e001(file, block_pos(block), "a `when: run` rule needs `deny:` or `pattern:`").with_hint("e.g. `deny: npm *, yarn *`"));
     }
@@ -954,7 +961,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
         return None;
     }
     if let Some(cmd_entry) = block.first("command") {
-        for key in ["scoped", "capture_exit", "max_blocks"] {
+        for key in ["scoped", "capture_exit", "max_blocks", "before"] {
             if let Some(s) = block.first(key) {
                 errors.push(e001(file, s.pos, format!("`{key}` only applies to `require:` rules")));
             }
@@ -1011,6 +1018,15 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
             }
         },
     };
+    let mut before = Vec::new();
+    for (item, pos) in list_items(block, "before") {
+        match checks::before_problem(&item) {
+            None => push_unique(&mut before, &item),
+            Some(why) => {
+                errors.push(e001(file, pos, format!("`before`: {why}")).with_hint("e.g. `before: git commit, gh pr create`"));
+            }
+        }
+    }
     let mut fixtures = Vec::new();
     for example in examples {
         match parse_trace(&example.text) {
@@ -1024,7 +1040,7 @@ fn finish_shape(file: &str, block: &Block, examples: &[Example], errors: &mut Ve
     let scope = Scope { paths: changed.clone(), exclude: Vec::new() };
     Some(Shape {
         kind: Kind::Freshness,
-        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped, capture_exit, max_blocks }),
+        spec: RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped, capture_exit, max_blocks, before }),
         scope,
         tests,
     })
@@ -1866,6 +1882,14 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             if let Some(pat) = &m.pattern {
                 push_kv(&mut out, "pattern", pat);
             }
+            for (key, list) in [("unless", &m.unless), ("on_branch", &m.on_branch)] {
+                if !list.iter().all(|item| list_item_safe(item)) {
+                    return None;
+                }
+                if !list.is_empty() {
+                    push_kv(&mut out, key, &list.join(", "));
+                }
+            }
             for (k, v) in &spec.suggest {
                 if k == "*" {
                     push_kv(&mut out, "use", v);
@@ -1922,7 +1946,7 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             if spec.commands.is_empty() || !spec.commands.iter().all(|c| shorthand_scalar_safe(c)) {
                 return None;
             }
-            if !spec.changed.iter().all(|g| list_item_safe(g)) {
+            if !spec.changed.iter().chain(&spec.before).all(|g| list_item_safe(g)) {
                 return None;
             }
             push_kv(&mut out, "when", "finish");
@@ -1932,6 +1956,9 @@ fn try_render_shorthand(rule: &Rule, heading_slug: Option<&str>) -> Option<Strin
             }
             if !spec.changed.is_empty() && spec.changed != ["**"] {
                 push_kv(&mut out, "after", &spec.changed.join(", "));
+            }
+            if !spec.before.is_empty() {
+                push_kv(&mut out, "before", &spec.before.join(", "));
             }
             if spec.accept_scoped {
                 push_kv(&mut out, "scoped", "yes");
@@ -2334,6 +2361,7 @@ mod tests {
                 accept_scoped: true,
                 capture_exit: true,
                 max_blocks: Some(3),
+                before: vec!["git commit".into(), "gh pr create".into()],
             }),
             tests: Fixtures::Trace(vec![
                 TraceFixture {

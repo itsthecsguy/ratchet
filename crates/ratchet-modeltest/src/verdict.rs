@@ -32,7 +32,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratchet_core::action::CompiledActionSet;
 use ratchet_core::artifact;
+use ratchet_core::branch::retain_on_branch;
 use ratchet_core::types::{Event, EventKind, Kind, Plan, SessionState, SimpleCommand};
+use ratchet_io::branch::Checkouts;
 use ratchet_io::transcript::{parse_stream_actions, TranscriptActionKind};
 use serde_json::Value;
 
@@ -464,6 +466,7 @@ fn parse_shell_commands(input: &str) -> Vec<SimpleCommand> {
 /// JSON) stream bytes using `ratchet_io::transcript::parse_stream_actions`.
 fn eval_stream_actions_in_memory(
     repo: &Path,
+    plan: &Plan,
     compiled: &CompiledActionSet,
     has_cmd_rules: bool,
     has_write_rules: bool,
@@ -481,7 +484,11 @@ fn eval_stream_actions_in_memory(
                     continue;
                 }
                 let cmds = parse_shell_commands(command);
-                for finding in compiled.evaluate_command(&cmds) {
+                let mut findings = compiled.evaluate_command(&cmds);
+                // The branch is the one the run left checked out, unless
+                // the line itself says: the stream does not tell.
+                retain_on_branch(plan, &mut findings, &cmds, &Checkouts::new(repo, Instant::now() + Duration::from_secs(5)));
+                for finding in findings {
                     let sample = finding.observed.unwrap_or_else(|| command.clone());
                     let entry = hits.entry(finding.rule_id).or_insert_with(|| (0, sample));
                     entry.0 += 1;
@@ -797,6 +804,7 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap
 
     let unblocked = eval_stream_actions_in_memory(
         &sandbox.repo,
+        plan,
         &compiled,
         has_cmd_rules,
         has_write_rules,
@@ -808,6 +816,7 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap
     let confirmed = if !confirmed_buf.is_empty() {
         eval_stream_actions_in_memory(
             &sandbox.repo,
+            plan,
             &compiled,
             has_cmd_rules,
             has_write_rules,

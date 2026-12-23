@@ -97,6 +97,10 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         .collect();
     hit_rules.sort_unstable_by(|(ra, ha), (rb, hb)| hb.count.cmp(&ha.count).then_with(|| ra.id.cmp(&rb.id)));
 
+    // A transcript does not say which branch was checked out.
+    let not_judged: Vec<&str> =
+        rules.iter().filter(|r| !ratchet_core::branch::branches_of(r).is_empty()).map(|r| r.id.as_str()).collect();
+
     let state_dir = paths::state_dir(&root);
     let recovery = if no_sessions {
         RecoverySummary::default()
@@ -131,6 +135,7 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
             "sessions_scanned": report.sessions_scanned,
             "actions_scanned": report.actions_scanned,
             "total_hits": report.total_hits(),
+            "rules_not_judged": not_judged,
             "recovery": {
                 "sessions": recovery.sessions,
                 "blocks_evaluated": recovery.blocks_evaluated(),
@@ -170,6 +175,12 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         if let Some(line) = recovery.format_line(0) {
             outln!("{line}");
         }
+    }
+    if !not_judged.is_empty() {
+        outln!(
+            "Not judged: {} (`on_branch`), since the history does not say which branch was checked out.",
+            not_judged.join(", "),
+        );
     }
     if report.commits_too_large > 0 {
         outln!(

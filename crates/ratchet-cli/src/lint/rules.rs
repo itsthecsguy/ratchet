@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ratchet_core::branch::branches_of;
 use ratchet_core::skill::{
     BlockKind, BlockRule, Code, Diagnostic, Pos, ProseLine, Scenario, SkillFile, RULE_INFO, SCENARIO_INFO,
 };
@@ -395,6 +396,9 @@ fn block_entry_pos(file: &SkillFile, rule: &BlockRule, key: &str) -> Pos {
 /// - a command explicitly required by a `when: finish` freshness rule that is
 ///   denied by a `when: run` rule.
 ///
+/// A rule with `on_branch` catches nothing here: what it denies on one branch
+/// is what another rule may ask for on the others.
+///
 /// `when: commit` rules are compared only when their `in` globs are equal or
 /// one of them has none.
 pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
@@ -407,7 +411,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
 
         for rule in group.sidecar {
             let place = paths::CHECKS_FILE.to_owned();
-            if let Some(shape) = shape(rule) {
+            if let Some(shape) = shape(rule).filter(|_| branches_of(rule).is_empty()) {
                 catchers.push((rule, place.clone(), shape, ExampleMatcher::new(rule)));
             }
             all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), Pos::new(1, 1), place));
@@ -415,7 +419,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
         for file in &group.files {
             for rule in &file.compiled.rules {
                 let place = format!("{}:{}", file.file.path, rule_line(rule));
-                if let Some(shape) = shape(&rule.rule) {
+                if let Some(shape) = shape(&rule.rule).filter(|_| branches_of(&rule.rule).is_empty()) {
                     catchers.push((&rule.rule, place.clone(), shape, ExampleMatcher::new(&rule.rule)));
                 }
                 let bpos = block_pos(&file.file, rule);

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ratchet_core::action::CompiledActionSet;
 use ratchet_core::artifact::CompiledArtifactSet;
+use ratchet_core::branch::branches_of;
 use ratchet_core::types::{Kind, Plan, Rule, SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 
@@ -214,6 +215,11 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
                         }
                         let cmds = ratchet_shell::parse(command);
                         for finding in compiled_actions.evaluate_command(&cmds) {
+                            // A transcript does not say which branch was
+                            // checked out, so nothing is said of such a rule.
+                            if plan.rule(&finding.rule_id).is_some_and(|r| !branches_of(r).is_empty()) {
+                                continue;
+                            }
                             let sample = finding.observed.unwrap_or_else(|| command.clone());
                             report.record(
                                 &finding.rule_id,

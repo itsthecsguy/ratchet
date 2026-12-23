@@ -88,6 +88,30 @@ pub(crate) fn resolve_paths_until(started: Instant) -> Instant {
     started + effective_deadline(HookEventName::PreToolUse) * RESOLVE_SHARE.0 / RESOLVE_SHARE.1
 }
 
+/// How long a `PreToolUse` call may take when it has to compare the
+/// session's changes with its test runs (`before:`), and how much of that
+/// the `git` children get. Under the 1 s the harness gives the hook.
+const GATE_TOTAL: Duration = Duration::from_millis(750);
+const GATE_GIT: Duration = Duration::from_millis(600);
+/// A gate that takes this long is reported as a slow hook.
+const GATE_SLOW: Duration = Duration::from_millis(350);
+
+/// Arms the watchdog with the gate's longer deadline, and returns the
+/// deadline of its `git` children.
+pub(crate) fn gate_deadline(ctx: &Ctx<'_>) -> Instant {
+    arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::PreToolUse, ctx.harness, ctx.started());
+    watchdog::extend_to(ctx.started() + GATE_TOTAL * deadline_scale());
+    ctx.started() + GATE_GIT * deadline_scale()
+}
+
+/// Keeps an ordinary gate out of the slow-hook report, whose threshold is
+/// for calls that start no `git`.
+pub(crate) fn settle_gate(ctx: &Ctx<'_>, elapsed: Duration) {
+    if elapsed < GATE_SLOW * deadline_scale() {
+        ctx.add_cmd_elapsed(elapsed);
+    }
+}
+
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
 /// `0` or `off` disables recording; a positive integer overrides the threshold
 /// in milliseconds (capped at 60 s).
