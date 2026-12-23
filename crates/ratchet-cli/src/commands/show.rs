@@ -68,6 +68,8 @@ fn conditions(rule: &Rule) -> (&'static str, Vec<(&'static str, String)>) {
             list("program", &m.program);
             list("subcommand", &m.subcommand);
             list("flags", &m.flags);
+            list("unless", &m.unless);
+            list("on_branch", &m.on_branch);
             list("pattern", m.pattern.as_slice());
             list("write", &m.write);
             list("read", &m.read);
@@ -96,7 +98,12 @@ fn conditions(rule: &Rule) -> (&'static str, Vec<(&'static str, String)>) {
         RuleSpec::Freshness(f) => {
             list("require", &f.commands);
             list("after", &f.changed);
-            "the agent finishes"
+            list("before", &f.before);
+            if f.before.is_empty() {
+                "the agent finishes"
+            } else {
+                "the agent finishes, or runs a command of `before`"
+            }
         }
     };
     // A freshness rule's scope repeats `after`.

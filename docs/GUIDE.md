@@ -12,12 +12,12 @@ The body is `key: value` lines (not YAML): values are taken verbatim, keys may r
 
 | `when:` | Checked | Keys | `ok:` / `bad:` are |
 |---|---|---|---|
-| `run` | before a shell command runs | `deny:` (`PROGRAM [SUBCOMMAND] [FLAG] [*]`, comma list), `pattern:` (regex), `use:` (suggested replacement) | command lines |
+| `run` | before a shell command runs | `deny:` (`PROGRAM [SUBCOMMAND] [FLAG] [*]`, comma list), `pattern:` (regex), `unless:` (flags that let the command through), `on_branch:` (branch names or globs), `use:` (suggested replacement) | command lines |
 | `write` | before a file is written | `deny:` (path globs), `pattern:` (optional regex matched against written content), `in:` and `except:` (path globs) | repo-relative paths |
 | `read` | before a file is read (read tool or shell readers) | `deny:` (path globs), `in:` and `except:` (path globs) | repo-relative paths |
 | `tool` | before an MCP or other tool call runs | `deny:` (tool name globs, e.g. `mcp__prod__*`), `pattern:` (optional regex on JSON arguments) | `<tool>` or `<tool> <json-args>` |
 | `commit` (or `diff`) | on added lines or via an external command, when the agent finishes and in CI | `pattern:` (regex on added lines) or `command:` (shell command) with optional `timeout:` (seconds), `in:` and `except:` (path globs) | single lines of a file (for `pattern:`) |
-| `finish` | when the agent finishes | `require:` (a test command) with optional `scoped:` (`yes`/`no`), `capture_exit:` (`yes`/`no`) and `max_blocks:` (1 to 5), or `command:` with optional `timeout:` (seconds); `after:` (globs of files whose change makes the last run stale) | traces: `edit src/a.js -> run pnpm test -> stop` (for `require:`) |
+| `finish` | when the agent finishes | `require:` (a test command) with optional `scoped:` (`yes`/`no`), `capture_exit:` (`yes`/`no`) and `max_blocks:` (1 to 5), or `command:` with optional `timeout:` (seconds); `after:` (globs of files whose change makes the last run stale); with `require:`, `before:` (commands that wait for the run, e.g. `git commit`) | traces: `edit src/a.js -> run pnpm test -> stop` (for `require:`) |
 
 Common keys: `level` (`enforce`, `ask`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `id`, `reason`, `max_level`, `on_opaque` (`allow`, `ask`, `deny`), `fail_closed` (`true`/`false`), `locked` (`true`/`false`, for personal rules). `warn`, `ask`, and `enforce` require at least one `ok:` and one `bad:` example (except `command:` checks). A block containing `kind:` is parsed as a full `checks.yaml` rule in YAML (useful for diff checks such as append-only migrations).
 
@@ -215,6 +215,36 @@ A `require:` rule takes two more keys. `max_blocks: N` (1 to 5) lets it block th
 
 A flag in the required command is part of the family: `require: go test -race` is met by `go test -race ./...` and by `go test ./... -race`, and not by `go test ./...`. The flag may stand anywhere after the subcommand and before `--`; a value the family gives it must follow it (`--fail-on warning` or `--fail-on=warning`).
 
+**`before:` holds a command back until the tests have passed** (since 0.6.0). A finish rule speaks up when the agent stops, which is after it has committed. With `before:` the same rule also stops the command:
+
+```text
+when: finish
+require: cargo test
+after: src/**
+before: git commit, gh pr create
+```
+
+`git commit` is denied (or asked about, or warned about, by the rule's level) while a file under `src/` that the session changed has no passing `cargo test` after it, and goes through once there is one. Nothing is held back when the session changed no such file. `cargo test && git commit -m x` goes through as well, since the line itself stops when the tests fail; `cargo test; git commit -m x` and `cargo test | tail && git commit -m x` do not.
+
+- An item is `PROGRAM [WORD]... [FLAG]...`: `git commit`, `git push --force`, `gh pr create`. Every word and flag has to be there. Unlike a `deny:` list, the items need not have the same shape.
+- The rule still blocks the finish as before.
+- A command in another repository (`git -C ../other commit`) is not held back.
+- The comparison starts `git`, which an ordinary hook call does not: about 4 ms in a repository of 300 files and 100 ms in one of 30,000, on the held commands only. When the changes cannot be read in time (about 0.6 s), the command goes through, `ratchet log` says "not held back", and Stop still asks; with `fail_closed: true` it is denied instead.
+- `ratchet try 'git commit -m x'` has no session to look at, so it says what the command would wait for.
+- `ratchet approve '<command>'` lets one through.
+
+### `when: run` on a branch, and with an exception
+
+**`on_branch:`** (since 0.6.0) limits a run rule to commands that act on a branch it names. `deny: git commit` with `on_branch: main, release/*` stops a commit while `main` is checked out and no other. `*` stands for any characters but `/`, `**` for any at all.
+
+- The branch is the one checked out where the command runs, so `git -C ../wt commit`, `cd ../wt && git commit` and linked worktrees are judged by their own.
+- A switch earlier on the line counts, and is taken to succeed: `git switch -c fix/a && git commit -m x` goes through on `main`, and `git switch main && git commit -m x` is stopped on `fix/a`.
+- The rule does not apply on a detached `HEAD`, in a repository with no commit yet, outside a repository, or where the directory is not spelled out (`git -C "$DIR" commit`) or the repository is named by `--git-dir` or `GIT_DIR`.
+- It is about the branch that is checked out, not one the command names. For "never push to `main`" use a `pattern:` on the target too; `ratchet init` writes both rules.
+- An `ok:` or `bad:` example is matched as if the branch were one of those named. `ratchet audit` cannot know which branch a past command ran on: it leaves these rules out and names them under "Not judged".
+
+**`unless:`** (since 0.6.0) lists flags that let a command through. `deny: git commit` with `unless: -s, --signoff` stops a commit that is not signed off. A flag is found as `deny:` finds one, in a cluster too (`-asm x`), and not where it is another option's value (`-m -s`). One of the flags is enough.
+
 ### Harness-specific notes
 
 - **Antigravity**: No argument filter on `run_command`; PreToolUse fails closed on non-JSON/non-zero output (Ratchet exits 0 silently on allow/error); PostToolUse reads `Command exited with code N.` from the step's `output.txt`.
@@ -234,7 +264,7 @@ A flag in the required command is part of the family: `require: go test -race` i
   ```yaml
   repos:
     - repo: https://github.com/itsthecsguy/ratchet
-      rev: v0.5.0
+      rev: v0.6.0
       hooks:
         - id: ratchet-check
           args: [--staged]

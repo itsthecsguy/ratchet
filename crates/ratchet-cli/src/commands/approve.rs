@@ -6,7 +6,7 @@ use ratchet_core::{action, render};
 use ratchet_io::{paths, state};
 
 use crate::commands::shared::{find_root, load, parse_duration_secs, unknown_rule};
-use crate::commands::try_cmd::{join_try_command, normalize_cli_path, shell_line_findings};
+use crate::commands::try_cmd::{held_commands, join_try_command, normalize_cli_path, shell_line_findings};
 use crate::style::outln;
 
 pub(crate) struct ApproveOptions<'a> {
@@ -236,13 +236,23 @@ pub(crate) fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
         if let Ok(loaded) = load(&root) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
             let compiled = action::CompiledActionSet::new(&loaded.plan);
-            let (findings, _, _) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &joined);
+            let (findings, lexed, _) = shell_line_findings(&loaded.plan, &compiled, &root, &cwd, &joined);
             for f in findings.iter().filter(|f| matches!(f.level, Level::Ask | Level::Enforce)) {
                 if opts.rule.is_some_and(|only| only != f.rule_id) {
                     continue;
                 }
                 let (subject, kind) = action::approval_key(&loaded.plan, f, "bash");
                 let key = (opts.rule.map(str::to_owned), normalize_deny_subject(subject), kind.to_owned());
+                if !key.1.is_empty() && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            // What a finish rule holds back until the tests pass.
+            for held in held_commands(&loaded.plan, &root, &cwd, &lexed.commands) {
+                if !matches!(held.level, Level::Ask | Level::Enforce) || opts.rule.is_some_and(|only| only != held.rule_id) {
+                    continue;
+                }
+                let key = (opts.rule.map(str::to_owned), normalize_deny_subject(&held.command), "bash".to_owned());
                 if !key.1.is_empty() && !keys.contains(&key) {
                     keys.push(key);
                 }

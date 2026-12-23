@@ -11,7 +11,9 @@ use ratchet_core::types::{
     PreToolUseInput, SessionEntry, SessionState, SimpleCommand, ToolCall, DENY_MAX_BYTES, POWERSHELL_TOOL,
     SEARCH_TOOLS,
 };
-use ratchet_core::{action, render};
+use ratchet_core::branch::retain_on_branch;
+use ratchet_core::{action, freshness, render};
+use ratchet_io::branch::Checkouts;
 use ratchet_io::{paths, state};
 use serde::Deserialize;
 
@@ -368,6 +370,22 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
                 if !behind.is_empty() {
                     findings.extend(behind);
                     ratchet_core::types::sort_findings(&mut findings);
+                }
+            }
+            // `on_branch` rules: only what acts on such a branch, judged over
+            // the whole line, since it may switch first. Reads no file when
+            // no finding is of such a rule.
+            let checkouts = Checkouts::new(cwd, ctx.deadline);
+            retain_on_branch(ctx.plan, &mut findings, &lexed.commands, &checkouts);
+            // Finish rules that also come before a command (`before: git commit`).
+            if ctx.pattern.is_none() {
+                let gated = freshness::gated_commands(ctx.plan, &lexed.commands, &|cmd| checkouts.may_act_in(ctx.root, cmd));
+                if !gated.is_empty() {
+                    let stale = crate::stop::gated_findings(ctx, session_id, &gated, &lexed.commands)?;
+                    if !stale.is_empty() {
+                        findings.extend(stale);
+                        ratchet_core::types::sort_findings(&mut findings);
+                    }
                 }
             }
             // Gap 2: opt-in `on_opaque` policy (`allow` | `ask` | `deny`).

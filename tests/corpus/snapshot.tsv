@@ -2,10 +2,12 @@ ALBEDO-TABAI/lets-go-rss	recall	1/1
 AmanSikarwar/freedium_mobile	W102	2
 AmanSikarwar/freedium_mobile	recall	6/8
 Andersbakken/rtags	W102	4
+Andersbakken/rtags	W102+rule	1
 Andersbakken/rtags	recall	5/8
 AppThreat/vulnerability-db	W102	16
 AppThreat/vulnerability-db	recall	6/6
 Automattic/simplenote-android	W102	16
+Automattic/simplenote-android	W102+rule	3
 Automattic/simplenote-android	recall	1/13
 BraaMohammed/bricks	W102	2
 BraaMohammed/bricks	recall	1/1
@@ -22,6 +24,7 @@ ExplosiveCoderflome/ani-book-skill	recall	3/5
 Gerstep/HumanCompiler	recall	3/4
 LAVARONG/wechat-automation-api	recall	2/3
 NaverPayDev/pie	W102	7
+NaverPayDev/pie	W102+rule	1
 NaverPayDev/pie	recall	2/5
 PaloAltoNetworks/docusaurus-openapi-docs	W102	1
 PaloAltoNetworks/docusaurus-openapi-docs	recall	2/6
@@ -58,6 +61,7 @@ dataforseo/mcp-server-typescript	recall	0/1
 digitalpetri/opc-ua-demo-server	W102	1
 digitalpetri/opc-ua-demo-server	recall	7/7
 forter/agentic-readiness-guide	W102	7
+forter/agentic-readiness-guide	W102+rule	1
 forter/agentic-readiness-guide	recall	1/2
 gitkb/meta	W102	23
 gitkb/meta	recall	0/12
@@ -95,6 +99,7 @@ nutllwhy/code-brand-film	recall	7/11
 paritytech/revive	W102	3
 paritytech/revive	recall	0/2
 pyed/transmission-telegram	W102	11
+pyed/transmission-telegram	W102+rule	1
 pyed/transmission-telegram	recall	16/20
 s1dashu/ip-as-logo-skill	W102	32
 saubakirov/KZ-IT-telegram-list	W102	25
@@ -119,7 +124,7 @@ thetahealth/mirobody-eval	W102	13
 thetahealth/mirobody-eval	W103	6
 thetahealth/mirobody-eval	recall	53/63
 vllm-project/agentic-api	W102	49
-vllm-project/agentic-api	W102+rule	2
+vllm-project/agentic-api	W102+rule	3
 vllm-project/agentic-api	recall	1/16
 walkccc/CLRS	W102	8
 walkccc/CLRS	W102+rule	1

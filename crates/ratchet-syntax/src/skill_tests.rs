@@ -402,7 +402,7 @@ fn unknown_and_repeated_keys() {
     assert_eq!((d.line, d.col), (5, 1));
     assert_eq!(
         d.message,
-        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, use)"
+        "unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, unless, on_branch, use)"
     );
     assert_eq!(d.hint.as_deref(), Some("did you mean `deny`?"));
 
@@ -1348,4 +1348,45 @@ fn locked_rule_blocks_parse_validate_and_round_trip() {
     ));
     assert_eq!(kind_bad.len(), 1);
     assert!(kind_bad[0].2.contains("`locked` must be `true` or `false`"), "{kind_bad:?}");
+}
+
+#[test]
+fn unless_on_branch_and_before_compile_and_round_trip() {
+    let run = rule(&block(
+        "when: run\nlevel: warn\ndeny: git commit\nunless: -s, --signoff\non_branch: main, release/*\nok: git commit -s\nbad: git commit",
+    ));
+    let m = &run.rule.action().unwrap().matcher;
+    assert_eq!(m.unless, ["-s", "--signoff"]);
+    assert_eq!(m.on_branch, ["main", "release/*"]);
+    let finish = rule(&block(
+        "when: finish\nlevel: enforce\nrequire: pnpm test\nafter: src/**\nbefore: git commit, git push --force, gh pr create\n\
+         ok: edit src/a.ts -> run pnpm test -> run git commit -> stop\nbad: edit src/a.ts -> run git commit",
+    ));
+    assert_eq!(finish.rule.freshness().unwrap().before, ["git commit", "git push --force", "gh pr create"]);
+    for compiled in [&run.rule, &finish.rule] {
+        let rendered = render_rule_block(compiled, Some("r"));
+        assert!(!rendered.contains("kind:"), "shorthand:\n{rendered}");
+        assert_eq!(rule(&format!("# r\n\n{rendered}")).rule.spec, compiled.spec, "{rendered}");
+        // And through checks.yaml.
+        let yaml = checks::render_checks(std::slice::from_ref(compiled), &[]);
+        let parsed = checks::parse_checks(yaml.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{yaml}"));
+        assert_eq!(parsed.plan.rules[0].spec, compiled.spec, "{yaml}");
+    }
+}
+
+#[test]
+fn unless_on_branch_and_before_are_checked() {
+    let message = |body: &str| errors(&block(body)).into_iter().map(|e| e.2).collect::<Vec<_>>();
+    assert_eq!(message("when: run\ndeny: git commit\nunless: signoff"), ["`unless`: `signoff` must be a flag and start with `-`"]);
+    assert_eq!(message("when: run\ndeny: git commit\nunless: --a=b"), ["`unless`: `--a=b` must be one flag, without a value or `*`"]);
+    assert_eq!(message("when: finish\nrequire: pnpm test\nbefore: ./x.sh"), ["`before`: `./x.sh` is not a bare program name"]);
+    assert_eq!(message("when: finish\nrequire: pnpm test\nbefore: git pu*"), ["`before`: `pu*` in `git pu*`: only a final `*` is allowed"]);
+    assert_eq!(message("when: finish\ncommand: ./x.sh\nbefore: git commit"), ["`before` only applies to `require:` rules"]);
+    assert_eq!(message("when: run\ndeny: git commit\non_branch: \"[\"").len(), 1);
+    // They narrow a command, not a path.
+    assert!(message("when: write\ndeny: a.ts\non_branch: main")[0].starts_with("unknown key `on_branch`"));
+    assert_eq!(
+        message("kind: action\nlevel: shadow\nmatch: { write: [a.ts], on_branch: [main] }\nmessage: m"),
+        ["`match.unless` and `match.on_branch` apply to command rules only"]
+    );
 }

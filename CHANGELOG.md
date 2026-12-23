@@ -4,7 +4,39 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-22
+## [0.6.0] - 2026-12-23
+
+Three rule keys for sentences that many guides contain and no rule could state: "run the tests before committing", "never commit on `main`", "sign off every commit". `ratchet init` turns those sentences, and "never push without asking", into rules. Rules already in a repository decide exactly what they did.
+
+### Added
+- **`before:` on a finish rule holds a command back until the tests have passed.** A finish rule speaks up when the agent stops, which is after it has committed. With `before: git commit, gh pr create`, the command is stopped too while a file the rule is about has changed since the last passing run. `cargo test && git commit` goes through, as the line itself stops when the tests fail. See [the guide](docs/GUIDE.md#when-finish-test-run-freshness).
+- **`on_branch:` on a run rule** limits it to commands that act on a branch it names: `deny: git commit` with `on_branch: main, release/*`. Switches earlier on the line, `git -C`, `cd` and linked worktrees are followed, so `git switch -c fix/a && git commit` goes through on `main`.
+- **`unless:` on a run rule** lists flags that let the command through: `deny: git commit` with `unless: -s, --signoff`.
+- **`ratchet init` and `lint --fix --rules` turn more sentences into rules**:
+  - "run the tests before committing" (or pushing, or opening a pull request) adds `before:` to the test rule;
+  - "never commit to `main`" and "never push to `main`", the second now also for a bare `git push` while `main` is checked out;
+  - "sign off every commit";
+  - "never commit without explicit permission": a rule that asks you each time (`max_level: ask`, so `promote` does not turn it into a block);
+  - "`src/api.ts` is generated, never edit it": a write rule on the file.
+- **`ratchet try` says what a command would wait for** (`before: ...`, and `held` in `--json`), as it has no session to look at. `ratchet show` prints the new keys.
+
+### Fixed
+- **One narrow rule no longer keeps the starter packs out.** `ratchet init` and `setup` add them when the guidance gives no rule. A guide whose only rule was "never push to `main`" or "never edit `generated/`", which 0.5.0 began to read, got that rule and none of the packs. It gets both.
+
+### Performance
+- An ordinary hook call costs what it did.
+- `before:` compares the session's changes with its test runs when one of its commands is about to run, which starts `git`: 4 ms in a repository of 300 files and 98 ms in one of 30,000. When that takes longer than about 0.6 s the command goes through, the log says so, and Stop still asks; `fail_closed: true` denies it instead.
+
+### Changed
+- **`check --ci` counts as weakening** a new `unless` flag, a new or narrower `on_branch`, and a dropped `before` command.
+- **`ratchet audit` leaves `on_branch` rules out** and names them under "Not judged" (`rules_not_judged` in `--json`): a transcript does not say which branch was checked out.
+- **Crate API.** `ratchet_core`: the `branch` module, `freshness::gated_commands` and `evaluate_gated` are new; `ActionMatch` has `unless` and `on_branch`, and `FreshnessSpec` has `before`. `ratchet_io`: the `branch` module is new.
+
+### Upgrading
+- **Upgrade every machine and CI before a rule uses a new key.** Ratchet 0.5.0 and earlier do not know `before`, `on_branch` or `unless`: `lint` reports the block as `E001`, and the hook leaves the whole rule out and says so. The workflow that `ratchet ci init` wrote pins the version in `RATCHET_VERSION`.
+- `ratchet init --dry-run` shows what the new sentences would add.
+
+## [0.5.0] - 2026-12-23
 
 Speed on large repositories, and a better answer when you ask about a rule. `check --ci`, `lint` and the hook no longer slow down the way they did with thousands of guidance files or hundreds of rules. `ratchet show` prints one rule whole, a mistyped command or rule id is answered with the one that was meant, and shells can complete commands. The six findings 0.4.0 left for later are closed. No rule changes what it allows or denies.
 

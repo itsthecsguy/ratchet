@@ -179,6 +179,15 @@ pub struct ActionMatch {
     pub tool: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_pattern: Option<String>,
+    /// Command rules: a command that carries one of these flags is not
+    /// matched. "Always sign off commits" is `git commit` unless `-s`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<String>,
+    /// Command rules: branch patterns. The rule applies only to a command
+    /// that acts on such a branch (`crate::branch`); an example is matched
+    /// as if it did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_branch: Vec<String>,
 }
 
 impl ActionMatch {
@@ -275,6 +284,11 @@ pub struct FreshnessSpec {
     /// unchanged scoped content in a session (1 to 5); `None` is 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_blocks: Option<u8>,
+    /// `require.before`: commands (`git commit`, `git push`) the rule also
+    /// stops while it has no fresh passing run: `PROGRAM [WORD]...
+    /// [FLAG]...` each, as `gh pr create`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<String>,
 }
 
 /// Values `max_blocks` may take.

@@ -328,6 +328,32 @@ fn check_action_pattern(pattern: &str, at: &str, p: &mut Problems) {
     }
 }
 
+/// Why `flag` cannot be an `unless` item: it is compared as a whole word.
+pub(crate) fn unless_problem(flag: &str) -> Option<String> {
+    if !flag.starts_with('-') || flag.trim_matches('-').is_empty() {
+        return Some(format!("`{}` must be a flag and start with `-`", one_line(flag)));
+    }
+    flag.contains(|c: char| c.is_whitespace() || "*?[]{}=".contains(c))
+        .then(|| format!("`{}` must be one flag, without a value or `*`", one_line(flag)))
+}
+
+/// Why `item` cannot be a `before` item: `PROGRAM [WORD]... [FLAG]...`.
+pub(crate) fn before_problem(item: &str) -> Option<String> {
+    let mut words: Vec<&str> = item.split_whitespace().collect();
+    if words.len() > 1 && words.last() == Some(&"*") {
+        words.pop();
+    }
+    let program = words.first()?;
+    let glob = |word: &str| word.contains(['*', '?', '[', ']', '{', '}']);
+    if program.contains('/') || program.starts_with('-') || glob(program) {
+        return Some(format!("`{}` is not a bare program name", one_line(program)));
+    }
+    words[1..]
+        .iter()
+        .find(|word| glob(word))
+        .map(|word| format!("`{word}` in `{}`: only a final `*` is allowed", one_line(item)))
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     let mut chars = id.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
@@ -367,7 +393,7 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
     let m = fields(
         raw,
         "match",
-        &["program", "subcommand", "flags", "pattern", "write", "read", "tool", "content_pattern"],
+        &["program", "subcommand", "flags", "pattern", "write", "read", "tool", "content_pattern", "unless", "on_branch"],
         p,
     )?;
     let matcher = ActionMatch {
@@ -379,7 +405,14 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
         read: glob_list(m.get("read"), "match.read", p),
         tool: glob_list(m.get("tool"), "match.tool", p),
         content_pattern: m.get("content_pattern").and_then(|v| non_empty_string(v, "match.content_pattern", p)),
+        unless: word_list(m.get("unless"), "match.unless", p),
+        on_branch: glob_list(m.get("on_branch"), "match.on_branch", p),
     };
+    for flag in &matcher.unless {
+        if let Some(why) = unless_problem(flag) {
+            p.error(format!("`match.unless`: {why}"));
+        }
+    }
     if let Some(pattern) = &matcher.pattern {
         check_action_pattern(pattern, "match.pattern", p);
     }
@@ -396,6 +429,9 @@ fn parse_action(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Option<R
     let is_tool = matcher.is_tool_match();
     if matcher.content_pattern.is_some() && !is_write {
         p.error("`match.content_pattern` applies to path-write rules (`match.write`) only");
+    }
+    if (is_write || is_read || is_tool) && !(matcher.unless.is_empty() && matcher.on_branch.is_empty()) {
+        p.error("`match.unless` and `match.on_branch` apply to command rules only");
     }
     if is_write && (command_part || is_read || is_tool) {
         p.error("`match.write` cannot be combined with `program`, `subcommand`, `flags`, `pattern`, `read` or `tool`");
@@ -553,10 +589,16 @@ fn parse_freshness(f: &Fields<'_>, scope: &mut Scope, p: &mut Problems) -> Optio
     }
     match f.get("require") {
         Some(raw) => {
-            if let Some(r) = fields(raw, "require", &["commands", "accept_scoped", "capture_exit", "max_blocks"], p) {
+            if let Some(r) = fields(raw, "require", &["commands", "accept_scoped", "capture_exit", "max_blocks", "before"], p) {
                 spec.commands = word_list(r.get("commands"), "require.commands", p);
                 if spec.commands.is_empty() {
                     p.error("`require.commands` needs at least one test command, e.g. \"pnpm test\"");
+                }
+                spec.before = word_list(r.get("before"), "require.before", p);
+                for item in &spec.before {
+                    if let Some(why) = before_problem(item) {
+                        p.error(format!("`require.before`: {why}"));
+                    }
                 }
                 spec.accept_scoped =
                     r.get("accept_scoped").and_then(|v| boolean(v, "require.accept_scoped", p)).unwrap_or(false);
@@ -1276,6 +1318,11 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
             if let Some(content_pattern) = &m.content_pattern {
                 entries.push(format!("content_pattern: {}", quoted(content_pattern)));
             }
+            for (key, list) in [("unless", &m.unless), ("on_branch", &m.on_branch)] {
+                if !list.is_empty() {
+                    entries.push(format!("{key}: {}", flow_list(list)));
+                }
+            }
             line(format!("match: {}", flow_map(&entries)));
             if !action.suggest.is_empty() {
                 let entries: Vec<String> =
@@ -1333,6 +1380,9 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
                     }
                     if let Some(n) = f.max_blocks {
                         entries.push(format!("max_blocks: {n}"));
+                    }
+                    if !f.before.is_empty() {
+                        entries.push(format!("before: {}", flow_list(&f.before)));
                     }
                     entries
                 })

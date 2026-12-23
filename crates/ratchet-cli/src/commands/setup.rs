@@ -17,7 +17,7 @@ use crate::commands::harness::{resolve_targets, sync_now, DetectedHarnesses};
 use crate::commands::init::{describe_write_targets, WriteTargetOpts};
 use crate::commands::shared::{
     apply_starting_level, detect_toolchain_fast, effective_starting_level, find_root, format_level_counts,
-    level_guidance_line, load, parse_level, plural, prose_comments, short_source, starter_pack_fallback,
+    level_guidance_line, load, parse_level, plural, prose_comments, short_source, add_starter_packs,
     write_inline_proposals, write_or_merge_checks_yaml,
 };
 use crate::detect;
@@ -121,9 +121,8 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
     let left = proposed.left_as_prose;
     let mut from_starter_packs = false;
-    if !repo_configured && kept.is_empty() {
-        kept = starter_pack_fallback(&tc, &left);
-        from_starter_packs = !kept.is_empty();
+    if !repo_configured {
+        from_starter_packs = add_starter_packs(&mut kept, &tc, &left);
     }
 
     // 3. Quick bounded audit across existing + proposed rules.

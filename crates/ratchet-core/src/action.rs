@@ -1212,6 +1212,9 @@ fn command_matches(
     if !m.flags.is_empty() && !m.flags.iter().any(|f| flag_present(f, cmd)) {
         return false;
     }
+    if m.unless.iter().any(|f| flag_present(f, cmd)) {
+        return false;
+    }
     match &m.pattern {
         Some(raw_pat) => {
             if m.program.is_empty() && PRINTERS.contains(&cmd.program.as_str()) {
@@ -1576,6 +1579,11 @@ pub fn rule_matches_commands(rule: &Rule, commands: &[SimpleCommand]) -> bool {
     let Some(spec) = rule.action() else { return false };
     let Some(matcher) = CommandMatcher::new(&spec.matcher) else { return false };
     commands.iter().any(|c| matcher.matches(c))
+}
+
+/// True when `m`, a command match, holds for `cmd`.
+pub(crate) fn match_holds(m: &ActionMatch, cmd: &SimpleCommand) -> bool {
+    CommandMatcher::new(m).is_some_and(|matcher| matcher.matches(cmd))
 }
 
 /// `rule_matches_commands` for many command lines: the pattern is compiled
@@ -2528,7 +2536,12 @@ pub fn approval_kind_of_rule(plan: &Plan, rule_id: &str) -> Option<&'static str>
     if rule_id == "opaque-command" {
         return Some("bash");
     }
-    let m = &plan.rule(rule_id)?.action()?.matcher;
+    let rule = plan.rule(rule_id)?;
+    // A finish rule stops a command only through its `before`.
+    if rule.freshness().is_some_and(|spec| !spec.before.is_empty()) {
+        return Some("bash");
+    }
+    let m = &rule.action()?.matcher;
     Some(if m.is_path_read() {
         "read"
     } else if m.is_path_write() {
@@ -3110,6 +3123,12 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
             continue;
         }
         gated |= matches!(rule.level, Level::Ask | Level::Enforce);
+    }
+    // A finish rule that also stops a command (`before: git commit`).
+    for rule in plan.rules_of(Kind::Freshness) {
+        if rule.freshness().is_some_and(|spec| !spec.before.is_empty()) {
+            add(Some("Bash"), None, rule.level == Level::Shadow);
+        }
     }
     // The human-only guard (`self_tamper_command` in the hook) needs a sync
     // Bash pre-hook whenever anything can block or prompt, whatever its kind.

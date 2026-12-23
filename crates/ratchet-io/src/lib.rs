@@ -10,6 +10,7 @@
 pub mod amp;
 pub mod antigravity;
 pub mod backtest;
+pub mod branch;
 pub mod codex;
 pub mod copilot;
 pub mod cursor;

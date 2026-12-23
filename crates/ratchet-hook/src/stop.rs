@@ -2,11 +2,12 @@
 //! `post_tool_use_failure`, and `stop`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    EventKind, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
-    PostToolUseInput, SessionEntry, SessionRecord, SessionStartInput, SessionState, StopInput,
+    EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
+    PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
     StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
 use ratchet_core::{artifact, freshness, render};
@@ -339,6 +340,75 @@ fn defer_once(
     }
 }
 
+/// The new session base, recorded, when `base` is no longer in HEAD's
+/// history because the branch moved to other commits.
+fn rebaseline(ctx: &Ctx<'_>, session_id: &str, base: &str, deadline: Instant) -> anyhow::Result<Option<String>> {
+    if base.is_empty() {
+        return Ok(None);
+    }
+    let head = git::head(ctx.root, deadline)?.unwrap_or_default();
+    if head.is_empty()
+        || base == head
+        || git::is_ancestor(ctx.root, base, &head, deadline)?
+        || git::rewritten_from(ctx.root, base, &head, deadline)?
+    {
+        return Ok(None);
+    }
+    state::append_session(
+        ctx.state_dir,
+        session_id,
+        &SessionEntry::Rebase { base: head.clone(), ts: state::now_secs() },
+    )?;
+    Ok(Some(head))
+}
+
+/// Findings of the finish rules that a command of this call has to wait for
+/// (`freshness::gated_commands`): the session's changes against its test
+/// runs, as Stop judges them. It starts `git`, so the call gets the longer
+/// `runtime::gate_deadline`; only a line with such a command pays for it.
+///
+/// When the changes cannot be read in time the command is let through with
+/// a deferral in the log, since Stop still asks; a `fail_closed` rule turns
+/// that into a deny.
+pub(crate) fn gated_findings(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    gated: &[(&Rule, usize)],
+    commands: &[SimpleCommand],
+) -> anyhow::Result<Vec<Finding>> {
+    let asked = Instant::now();
+    let deadline = crate::runtime::gate_deadline(ctx);
+    let judged: anyhow::Result<Vec<Finding>> = (|| {
+        let mut session = state::load_session(ctx.state_dir, session_id)?;
+        let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
+        let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
+            let changes = git::session_changes(ctx.root, base, Some(record.started_ms()), deadline)?;
+            Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
+        };
+        // The runs so far were recorded against this base, so a run after a
+        // rebase counts here, before the base moves.
+        let found = judge(&record.base)?;
+        if found.is_empty() || just_read_head {
+            return Ok(found);
+        }
+        match rebaseline(ctx, session_id, &record.base, deadline)? {
+            Some(head) => judge(&head),
+            None => Ok(found),
+        }
+    })();
+    crate::runtime::settle_gate(ctx, asked.elapsed());
+    match judged {
+        Err(e) if gated.iter().any(|(rule, _)| rule.fail_closed) => Err(e),
+        Err(e) => {
+            let (rule, index) = gated[0];
+            let detail = format!("`{}` not held back: {e:#}", render::sanitize(&commands[index].text));
+            log_event(ctx, EventKind::Deferral, session_id, HookEventName::PreToolUse, Some(&rule.id), detail);
+            Ok(Vec::new())
+        }
+        found => found,
+    }
+}
+
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
 /// last Stop's and nothing blocked, evaluates artifact and freshness rules,
@@ -366,18 +436,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     // changes are still measured from the base, so the rewrite hides
     // nothing. When the reflog cannot tell, the base moves, as in 0.3.0.
     let mut base = record.base.clone();
-    if !base.is_empty() && !just_read_head {
-        let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
-        if !head.is_empty()
-            && base != head
-            && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)?
-            && !git::rewritten_from(ctx.root, &base, &head, ctx.deadline)?
-        {
-            state::append_session(
-                ctx.state_dir,
-                session_id,
-                &SessionEntry::Rebase { base: head.clone(), ts: state::now_secs() },
-            )?;
+    if !just_read_head {
+        if let Some(head) = rebaseline(ctx, session_id, &base, ctx.deadline)? {
             base = head;
             defer_once(
                 ctx,

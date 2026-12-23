@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod artifact;
+pub mod branch;
 pub mod freshness;
 pub mod glob;
 pub mod pattern;

@@ -45,23 +45,23 @@ const FAST_UNTRACKED_INDEX_BYTES: u64 = 64 * 1024;
 /// back to a full `git ls-files --others` scan.
 const MAX_UNTRACKED_DIR_ARGS: usize = 200;
 
-struct Output {
+pub(crate) struct Output {
     code: Option<i32>,
     stdout: Vec<u8>,
 }
 
 impl Output {
-    fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         self.code == Some(0)
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8_lossy(&self.stdout).trim().to_owned()
     }
 }
 
 /// Runs one read-only git child, killing it at `deadline`.
-fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     let now = Instant::now();
     if now >= deadline {
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
@@ -219,7 +219,7 @@ pub fn is_shallow_repo(root: &Path) -> bool {
 
 /// HEAD without a child process, for the common layouts (loose or packed
 /// ref, detached HEAD). `None` means "ask git".
-fn head_from_files(root: &Path) -> Option<String> {
+pub(crate) fn head_from_files(root: &Path) -> Option<String> {
     let gd = git_dir(root)?;
     let head = std::fs::read_to_string(gd.join("HEAD")).ok()?;
     let head = head.trim();

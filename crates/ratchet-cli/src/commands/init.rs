@@ -18,7 +18,7 @@ use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
 use crate::commands::harness::{resolve_targets, sync_now, DetectedHarnesses};
 use crate::commands::shared::{
     apply_starting_level, detect_toolchain_fast, find_root, format_level_counts, level_guidance_line, load,
-    next_starting_level, parse_level, plural, prose_comments, short_source, starter_pack_fallback,
+    next_starting_level, parse_level, plural, prose_comments, short_source, add_starter_packs,
     write_inline_proposals, write_or_merge_checks_yaml,
 };
 use crate::detect;
@@ -182,10 +182,13 @@ pub(crate) fn render_screen(
         .filter(|(i, _)| opts.selected.get(*i).copied().unwrap_or(true))
         .count();
     let any_deselected = selected_count < proposals.len();
+    let from_packs = proposals.iter().filter(|p| p.rule.from.source.starts_with("pack:")).count();
     let origin_note = if opts.from_starter_packs {
-        " from toolchain starter packs"
+        " from toolchain starter packs".to_string()
+    } else if from_packs > 0 {
+        format!(" ({from_packs} from toolchain starter packs)")
     } else {
-        ""
+        String::new()
     };
     let level_banner = match opts.level {
         Level::Enforce => "ENFORCE by default (blocks violations with fix hints; downgrade anytime with --level warn|shadow or `ratchet demote`)",
@@ -223,6 +226,10 @@ pub(crate) fn render_screen(
                 let h = backtest_report.and_then(|bt| bt.hits_for(&r.id));
                 match h {
                     Some(hits) => format!("{}   ", style::styled_pad(&plural(hits.count, "hit", "hits"), 10, style::yellow)),
+                    // History does not say which branch was checked out.
+                    None if !ratchet_core::branch::branches_of(r).is_empty() => {
+                        format!("{}   ", style::styled_pad("not known", 10, style::dim))
+                    }
                     None => format!("{}   ", style::styled_pad("0 hits", 10, style::dim)),
                 }
             } else {
@@ -259,7 +266,13 @@ pub(crate) fn render_screen(
                 p.pack,
                 hist_col,
                 style::dim(&short_source(&r.from.source, r.from.line)),
-                if p.hedged { "  (hedged: at most warn)" } else { "" },
+                if p.hedged {
+                    "  (hedged: at most warn)"
+                } else if r.max_level == Some(Level::Ask) {
+                    "  (asks you first)"
+                } else {
+                    ""
+                },
                 example_note,
             ));
         }
@@ -418,9 +431,8 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
 
     // Zero-friction fallback on fresh repos with no matching prose rules.
     let mut from_starter_packs = false;
-    if !repo_configured && kept.is_empty() {
-        kept = starter_pack_fallback(&tc, &left);
-        from_starter_packs = !kept.is_empty();
+    if !repo_configured {
+        from_starter_packs = add_starter_packs(&mut kept, &tc, &left);
     }
 
     let bt = if kept.is_empty() {

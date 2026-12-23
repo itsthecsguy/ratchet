@@ -123,6 +123,8 @@ The compiled rule passes the same validation as a checks.yaml rule: regexes and 
 |---|---|---|
 | `deny` | 0..n, comma list | `match.program`, `match.subcommand`, `match.flags` (below) |
 | `pattern` | 0..1 | `match.pattern` (regex on the normalised command text) |
+| `unless` | 0..n, comma list | `match.unless`: flags, one word each (`-s`, `--signoff`). A command that carries one of them is not matched |
+| `on_branch` | 0..n, comma list | `match.on_branch`: branch names or globs (`main`, `release/*`). The rule applies only to a command that acts on such a branch; examples are matched as if it did |
 | `use` | 0..n | `suggest`: `use: pnpm {{args}}` sets key `*`; `use: npx => pnpm dlx {{args}}` sets key `npx` (split at the first ` => `) |
 | `ok` | 0..n | `tests.no_match` (a command line) |
 | `bad` | 0..n | `tests.match` (a command line) |
@@ -163,13 +165,14 @@ deny: npm install, yarn *                       E001: not a cross product (split
 |---|---|---|
 | `require` | 1..n (not a comma list) | `require.commands` (test-command family heads, e.g. `pnpm test`) |
 | `after` | 0..n, comma list | `when.changed` and `scope.paths`. Default `**` |
+| `before` | 0..n, comma list | `require.before`: commands the rule also stops while it has no fresh passing run, `PROGRAM [WORD]... [FLAG]...` each (`git commit`, `gh pr create`). With `require` only |
 | `scoped` | 0..1, `yes` or `no` (`true` and `false` are accepted) | `require.accept_scoped`. Default `no` |
 | `capture_exit` | 0..1, `yes` or `no` (`true` and `false` are accepted) | `require.capture_exit`: under Codex on Unix, a test call the rule recognises is wrapped so that its exit status is read back (GUIDE, Codex notes). Default `no` |
 | `max_blocks` | 0..1, a whole number from 1 to 5 | `require.max_blocks`: how many times the rule may block the finish for the same changes, and at most in one turn that its blocks keep going. Default 1 |
 | `ok` | 0..n | a trace fixture with `expect: pass` |
 | `bad` | 0..n | a trace fixture with `expect: fail` |
 
-A finish example is a trace in arrow form: steps separated by ` -> `, each `edit <path>`, `run <command>` (exit 0), `fail <command>` (exit 1) or `stop`. A missing final `stop` is added.
+A finish example is a trace in arrow form: steps separated by ` -> `, each `edit <path>`, `run <command>` (exit 0), `fail <command>` (exit 1) or `stop`. A missing final `stop` is added. In a rule with `before`, a `run` step of such a command before the tests have passed fails the trace: `bad: edit src/a.js -> run git commit -m x`.
 
 ```rule
 id: tests-before-done-example
@@ -284,7 +287,7 @@ This is the existing rule: fail open in session, fail closed in CI.
 
 `Plan.source_hash` (its first 16 hex characters are the hooks stamp): when no scanned file has a rule block it is the SHA-256 of the checks.yaml bytes, exactly as before. Otherwise it is the SHA-256 of the concatenation of: the checks.yaml hash in hex (64 zeros when there is no file), then for each file with at least one rule block, in path order, `path`, a NUL byte, and the hex SHA-256 of the file.
 
-**No-weaken in CI.** `ratchet check --ci` loads the plan of the base commit and the plan of the head commit with `plan_io::load_plan_at(rev)`: checks.yaml at that commit plus the rule blocks of the scanned files at that commit (listed with `git ls-tree`, read with `git show`). `weaken::weakenings(base, head)` then works on plans and does not know where a rule lives, so removing a block, deleting its file, lowering its `level:`, narrowing its `deny`/`in`/`after` or dropping a `bad:` example is reported exactly as for checks.yaml, and a `reason:` in the block declares a demotion. Moving a rule between checks.yaml and a block with the same id and content is not a weakening.
+**No-weaken in CI.** `ratchet check --ci` loads the plan of the base commit and the plan of the head commit with `plan_io::load_plan_at(rev)`: checks.yaml at that commit plus the rule blocks of the scanned files at that commit (listed with `git ls-tree`, read with `git show`). `weaken::weakenings(base, head)` then works on plans and does not know where a rule lives, so removing a block, deleting its file, lowering its `level:`, narrowing its `deny`/`in`/`after`, adding an `unless` flag, adding or narrowing `on_branch`, dropping a `before` command or dropping a `bad:` example is reported exactly as for checks.yaml, and a `reason:` in the block declares a demotion. Moving a rule between checks.yaml and a block with the same id and content is not a weakening.
 
 ## 6. Plan cache: no markdown on the hook path
 
@@ -343,7 +346,7 @@ Exit status: 1 when there is any error; with `--strict` also when there is any w
 **E001: a block does not parse, or has an unknown key.** At the offending line.
 
 ```text
-CLAUDE.md:9:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, deny, pattern, use)
+CLAUDE.md:9:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, unless, on_branch, use)
   hint: did you mean `deny`?
 ```
 
