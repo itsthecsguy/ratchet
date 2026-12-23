@@ -842,7 +842,7 @@ Release with `scripts/release.sh`, then run `pnpm run deploy`.
 EOF
 o="$(cd "$repo7" && "$bin" lint 2>&1)"; c=$?
 expect_code "lint: a file with errors" 1 "$c" "$o"
-expect_contains "lint E001 unknown key, with the valid keys" 'CLAUDE.md:23:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, use)' "$o"
+expect_contains "lint E001 unknown key, with the valid keys" 'CLAUDE.md:23:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, on_opaque, fail_closed, locked, deny, pattern, unless, on_branch, use)' "$o"
 expect_contains "lint E001 hint" 'hint: did you mean `deny`?' "$o"
 expect_contains "lint E002 duplicate id" 'CLAUDE.md:29:1: error[E002]: rule `pnpm-only` is already defined at CLAUDE.md:6' "$o"
 expect_contains "lint E003 bad example not caught" 'CLAUDE.md:10:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg add ms' "$o"
@@ -1134,6 +1134,79 @@ hook8 PostToolUseFailure "$(printf '{"session_id":"r8stop","cwd":"%s","hook_even
 hook8 Stop "$(printf '{"session_id":"r8stop","cwd":"%s","hook_event_name":"Stop","stop_hook_active":true,"last_assistant_message":"Tried tests."}' "$repo8")"
 expect_code "2nd Stop still blocks after failing test re-run" 2 "$code" "$out$err"
 expect_contains "2nd Stop explains the test run failed" "run failed" "$err"
+
+# ---------------------------------------------------------------------------
+echo "== before, on_branch and unless, on every harness that is asked before a command"
+repo14="$work/repo14"
+mkdir -p "$repo14/src" && (cd "$repo14" && git init -q -b main)
+cat > "$repo14/AGENTS.md" <<'EOT'
+# Guide
+
+## tests-first
+
+Run the tests before committing.
+
+```rule
+when: finish
+level: enforce
+require: pnpm test
+after: src/**
+before: git commit
+ok: edit src/a.ts -> run pnpm test -> run git commit -m x -> stop
+bad: edit src/a.ts -> run git commit -m x
+```
+
+## no-push-on-main
+
+```rule
+when: run
+level: enforce
+deny: git push
+on_branch: main
+unless: --tags
+ok: git push --tags
+bad: git push
+```
+EOT
+printf 'export const a = 1;\n' > "$repo14/src/a.ts"
+(cd "$repo14" && git add -A && git commit -q -m init)
+o="$( (cd "$repo14" && "$bin" lint --strict AGENTS.md) 2>&1)"; c=$?
+expect_contains "lint reads the new keys" "4 examples run" "$o"
+o="$( (cd "$repo14" && "$bin" test) 2>&1)"; c=$?
+expect_code "test runs their examples" 0 "$c" "$o"
+hook14() { out="$(printf '%s' "$2" | (cd "$repo14" && "$bin" hook "$1") 2>"$work/stderr")"; code=$?; err="$(cat "$work/stderr")"; }
+# asked <harness> <command>: "stop" or "go", as that harness is told.
+asked() {
+  local harness="$1" line="$2" o c
+  case "$harness" in
+    claude) o="$(printf '{"session_id":"s14","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook PreToolUse) 2>&1)"; c=$? ;;
+    codex) o="$(printf '{"session_id":"s14","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"}}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook PreToolUse --harness codex) 2>&1)"; c=$? ;;
+    antigravity) o="$(printf '{"toolCall":{"name":"run_command","args":{"CommandLine":"%s","Cwd":"%s"}},"stepIdx":3,"conversationId":"s14","workspacePaths":["%s"]}' "$line" "$repo14" "$repo14" | (cd "$repo14" && "$bin" hook PreToolUse --harness antigravity) 2>&1)"; c=$? ;;
+    cursor) o="$(printf '{"conversation_id":"s14","cwd":"%s","command":"%s"}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook beforeShellExecution --harness cursor) 2>&1)"; c=$? ;;
+    gemini) o="$(printf '{"session_id":"s14","cwd":"%s","hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"%s"}}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook BeforeTool --harness gemini) 2>&1)"; c=$? ;;
+    amp) o="$(printf '{"thread":{"id":"s14"},"toolUseID":"t","tool":"shell_command","input":{"command":"%s"},"cwd":"%s"}' "$line" "$repo14" | (cd "$repo14" && "$bin" hook tool.call --harness amp) 2>&1)"; c=$? ;;
+    copilot) o="$(printf '{"sessionId":"s14","cwd":"%s","toolName":"bash","toolArgs":"{\\"command\\":\\"%s\\"}"}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook preToolUse --harness copilot) 2>&1)"; c=$? ;;
+    opencode) o="$(printf '{"sessionID":"s14","cwd":"%s","tool":"bash","args":{"command":"%s"}}' "$repo14" "$line" | (cd "$repo14" && "$bin" hook tool.execute.before --harness opencode) 2>&1)"; c=$? ;;
+    windsurf) o="$(printf '{"agent_action_name":"pre_run_command","trajectory_id":"s14","tool_info":{"command_line":"%s","cwd":"%s"}}' "$line" "$repo14" | (cd "$repo14" && "$bin" hook pre_run_command --harness windsurf) 2>&1)"; c=$? ;;
+  esac
+  case "$o" in *tests-first* | *no-push-on-main*) echo stop ;; *) echo "go" ;; esac
+}
+hook14 SessionStart "$(printf '{"session_id":"s14","cwd":"%s","hook_event_name":"SessionStart","source":"startup"}' "$repo14")"
+sleep 0.1
+printf 'export const a = 2;\n' > "$repo14/src/a.ts"
+all9="claude codex antigravity cursor gemini amp copilot opencode windsurf"
+for h in $all9; do
+  check "$h: a commit waits for the tests" test "$(asked "$h" 'git commit -am x')" = stop
+  check "$h: a push is stopped on main" test "$(asked "$h" 'git push')" = stop
+  check "$h: a push of the tags is not" test "$(asked "$h" 'git push --tags')" = go
+  check "$h: nor one after a switch on the line" test "$(asked "$h" 'git switch -c fix/a && git push')" = go
+done
+hook14 PostToolUse "$(printf '{"session_id":"s14","cwd":"%s","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"pnpm test"},"tool_response":{"stdout":"","stderr":"","interrupted":false}}' "$repo14")"
+(cd "$repo14" && git switch -q -c topic)
+for h in $all9; do
+  check "$h: a push goes through on another branch" test "$(asked "$h" 'git push')" = go
+done
+check "the commit goes through once the tests have passed" test "$(asked claude 'git commit -am x')" = go
 
 # ---------------------------------------------------------------------------
 echo "== seamless UX: empty check --staged, status --json stale resync, init --inline/--dry-run/--merge, add --inline, git-hook, ci init, doctor --fix --json, lint --fix"
