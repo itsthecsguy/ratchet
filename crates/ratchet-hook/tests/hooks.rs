@@ -1627,7 +1627,11 @@ fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
     // the breaker does not count it.
     let dir = npm_repo("late-deny", "");
     let state = scratch("late-deny-state");
-    let slow = [("RATCHET_DEADLINE_SCALE", "2"), ("RATCHET_TEST_PLAN_BUILD_DELAY_MS", "400")];
+    //
+    // The watchdog starts its load one deadline after the main thread's, so
+    // the main thread has that long to get from its plan to its answer: a
+    // second here. (At 200 ms a busy Windows runner lost the race.)
+    let slow = [("RATCHET_DEADLINE_SCALE", "10"), ("RATCHET_TEST_PLAN_BUILD_DELAY_MS", "1500")];
     for i in 0..4 {
         // A guidance file changed: the plan is built again.
         write(&dir, "AGENTS.md", &format!("{AGENTS}{}", "\n".repeat(i + 1)));

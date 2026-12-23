@@ -4,6 +4,46 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+Speed on large repositories, and a better answer when you ask about a rule. `check --ci`, `lint` and the hook no longer slow down the way they did with thousands of guidance files or hundreds of rules. `ratchet show` prints one rule whole, a mistyped command or rule id is answered with the one that was meant, and shells can complete commands. The six findings 0.4.0 left for later are closed. No rule changes what it allows or denies.
+
+### Performance
+Medians on one Linux machine, 0.4.0 and 0.5.0 run in turn, with the same output:
+
+| | 0.4.0 | 0.5.0 |
+|---|---|---|
+| `check --ci`, 300 skills | 86 ms | 45 ms |
+| `check --ci`, 2,000 skills | 1,020 ms | 164 ms |
+| `lint`, 400 `when: commit` rules in one file | 1,302 ms | 63 ms |
+| `lint`, 400 `when: run` patterns in one file | 296 ms | 54 ms |
+| `lint`, 4,000 skills | 225 ms | 74 ms |
+| hook, 2,000 skills | 7.7 ms | 4.5 ms |
+| hook after an edit, 4,000 skills | 95 ms | 52 ms |
+
+- **The hook after an edit is well inside its deadline on very large repositories.** At 4,000 skills the rebuild took about as long as the 100 ms after which a call is let through unchecked. Files are now compiled, and their stamps compared, on up to four threads when there are many, and the plan cache is written once instead of twice.
+- **`check --ci` reads guidance files by object id**, in one `git cat-file` batch, instead of having git look each path up in the tree again.
+- **`lint` compiles each rule and reads each example once** when it compares every rule with every other one's examples.
+- **An ordinary hook call costs what it did**: 1.98 ms and 1.96 ms allowed, 1.93 ms and 1.89 ms denied.
+
+### Added
+- **`ratchet show <id>`** prints one rule whole: the file and line it is defined at, when it is asked and what it matches, what it says, its examples, whether it is muted on this machine, and its latest hits. `--json` has the same facts.
+- **`ratchet completions bash|zsh|fish|powershell|elvish`** prints a completion script.
+- **"Did you mean".** `show`, `promote`, `demote`, `wrong` and `approve --rule` name the rule id that was probably meant, and `log --rule` notes an id no rule has. A mistyped command or option is answered with the nearest one. A long list of known ids stops at twenty.
+- **`ratchet init` and `lint --fix --rules` turn more sentences into rules**: "never edit `generated/`" (a write rule on the directory), "never push to `main`", and "keep the tests green".
+- **`lint --strict` says why it fails** when the only findings are the judgment claims the report leaves out.
+
+### Fixed
+- **Chinese guidance is no longer read as Japanese.** `不可` before a verb and `一切` ("everything") made W102 fire on ordinary Chinese sentences. In a line with no kana `不可` now counts only at the end of a clause, and `一切` never. Chinese is not a language Ratchet reads, so a real ban written in it (`不可删除链接`), which was reported by chance, no longer is.
+
+### Changed
+- **Crate API.** `ratchet_core` (`ratchet-rules-core`): `action::CommandRuleMatcher`, `action::WriteRuleMatcher` and `artifact::LineMatcher` are new. `ratchet_io`: `git::TreeFile` has `oid`, `git::show_blobs` and `skills::discover_blobs_at` are new, `plan::LoadedSessionPlan` has `unwritten` and is no longer `Clone`, and the plan cache is format 7 (an older one is rebuilt by the first hook).
+- The Linux binary is about 135 KB larger (5.11 MB), for the completion scripts and the suggestions.
+
+### Upgrading
+- `ratchet lint --strict` can pass where it failed (Chinese text). A recorded baseline entry that no longer fires is reported, and `ratchet baseline --prune` drops it.
+- Rules already in a repository are not changed; `ratchet init --dry-run` shows what the new sentences would add.
+
 ## [0.4.0] - 2026-12-19
 
 Security, accuracy and two features from pull requests. A review of 0.3.0 found 64 problems, each reproduced against the released binary: ways a rule could be stepped around, false positives, gaps in the release pipeline, and slow paths. This release fixes 55 of them and makes three more lines count as ones Ratchet cannot read (so `on_opaque: deny` stops them); six are left for later. A second review, of the fixes themselves, found more of the same kinds, and they are fixed here as well. A test run in Codex CLI can now report its exit status, and a finish rule can block more than once. Hook latency is unchanged.

@@ -31,7 +31,7 @@ path = "src/main.rs"
 ratchet-cli = { path = "crates/ratchet-cli" }
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -40,18 +40,19 @@ homepage = "https://github.com/itsthecsguy/ratchet"
 publish = true
 
 [workspace.dependencies]
-ratchet-core = { package = "ratchet-rules-core", version = "0.4.0", path = "crates/ratchet-core" }
-ratchet-shell = { version = "0.4.0", path = "crates/ratchet-shell" }
-ratchet-syntax = { version = "0.4.0", path = "crates/ratchet-syntax" }
-ratchet-io = { version = "0.4.0", path = "crates/ratchet-io" }
-ratchet-hook = { version = "0.4.0", path = "crates/ratchet-hook" }
-ratchet-modeltest = { version = "0.4.0", path = "crates/ratchet-modeltest" }
+ratchet-core = { package = "ratchet-rules-core", version = "0.5.0", path = "crates/ratchet-core" }
+ratchet-shell = { version = "0.5.0", path = "crates/ratchet-shell" }
+ratchet-syntax = { version = "0.5.0", path = "crates/ratchet-syntax" }
+ratchet-io = { version = "0.5.0", path = "crates/ratchet-io" }
+ratchet-hook = { version = "0.5.0", path = "crates/ratchet-hook" }
+ratchet-modeltest = { version = "0.5.0", path = "crates/ratchet-modeltest" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_yaml_ng = "0.10"
 regex = { version = "1", default-features = false, features = ["std", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "unicode-case", "unicode-perl"] }
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
+clap_complete = { version = "4", default-features = false }
 anyhow = "1"
 thiserror = "2"
 sha2 = "0.10"

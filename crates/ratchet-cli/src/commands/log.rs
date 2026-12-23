@@ -4,7 +4,7 @@ use anyhow::Result;
 use ratchet_core::types::{Event, EventKind};
 use ratchet_io::{paths, state};
 
-use crate::commands::shared::{event_kind_label, find_root, format_utc_ts, parse_duration_secs, parse_event_kind};
+use crate::commands::shared::{event_kind_label, find_root, format_utc_ts, load, meant_rule, parse_duration_secs, parse_event_kind};
 use crate::style::{self, outln};
 
 pub(crate) struct LogOptions<'a> {
@@ -109,6 +109,16 @@ pub(crate) fn log_events(opts: LogOptions<'_>) -> Result<i32> {
             outln!("No events recorded.");
         } else {
             outln!("No events recorded for {}.", qualifiers.join(" · "));
+        }
+        // Events outlive their rule, so an id the plan does not have is no
+        // error; with nothing recorded for it, it is likely a typo.
+        if let Some(id) = opts.rule {
+            if let Ok(loaded) = load(&root) {
+                if loaded.plan.rule(id).is_none() {
+                    let hint = meant_rule(&loaded.plan, id).map(|near| format!(" Did you mean `{near}`?")).unwrap_or_default();
+                    outln!("{} no check is named `{id}`.{hint}", style::yellow("note:"));
+                }
+            }
         }
         return Ok(0);
     }

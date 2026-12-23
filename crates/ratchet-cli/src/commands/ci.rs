@@ -337,6 +337,9 @@ pub(crate) fn lint_cmd(
         } else {
             out!("{}", crate::lint::render_text_with_options(&final_report, all));
         }
+        if strict {
+            out!("{}", crate::lint::render_strict_note(&final_report, all));
+        }
         // A rule block in a file enforces nothing until a hook reads it.
         // With hooks installed the next tool call has the rule; without
         // them this is the step a first run is missing.

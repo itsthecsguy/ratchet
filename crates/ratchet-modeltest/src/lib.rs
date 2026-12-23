@@ -444,7 +444,9 @@ pub fn run_report(options: &Options) -> Result<Report> {
     }
     if let Some(id) = &options.rule {
         if plan.rule(id).is_none() {
-            bail!("unknown rule `{id}` (--rule)");
+            let mut ids: Vec<&str> = plan.rules.iter().map(|r| r.id.as_str()).collect();
+            ids.sort_unstable();
+            bail!("unknown rule `{id}` (--rule); the rules are: {}", ids.join(", "));
         }
     }
     if let Some(name) = &options.scenario {

@@ -56,6 +56,16 @@ checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstyle",
  "clap_lex",
+ "strsim",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
@@ -187,10 +197,11 @@ dependencies = [
 
 [[package]]
 name = "ratchet-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
+ "clap_complete",
  "ratchet-hook",
  "ratchet-io",
  "ratchet-modeltest",
@@ -205,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-hook"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ratchet-io",
@@ -219,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-io"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ratchet-rules-core",
@@ -232,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-modeltest"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "ratchet-io",
@@ -245,14 +256,14 @@ dependencies = [
 
 [[package]]
 name = "ratchet-pre-commit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ratchet-cli",
 ]
 
 [[package]]
 name = "ratchet-rules-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "regex",
  "serde",
@@ -262,14 +273,14 @@ dependencies = [
 
 [[package]]
 name = "ratchet-shell"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ratchet-rules-core",
 ]
 
 [[package]]
 name = "ratchet-syntax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ratchet-rules-core",
  "regex",
@@ -383,6 +394,12 @@ dependencies = [
  "cpufeatures",
  "digest",
 ]
+
+[[package]]
+name = "strsim"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "syn"

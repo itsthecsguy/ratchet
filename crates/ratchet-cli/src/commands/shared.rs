@@ -42,10 +42,35 @@ pub(crate) fn parse_level(s: &str) -> Result<Level> {
     Level::parse(s).ok_or_else(|| anyhow!("unknown level `{s}` (shadow, warn, ask, enforce)"))
 }
 
+/// The most ids `unknown_rule` lists.
+const MAX_LISTED_IDS: usize = 20;
+
+/// The rule id that was probably meant: the nearest one in spelling, or the
+/// only one that `id` is a part of (`pnpm` for `pnpm-only`).
+pub(crate) fn meant_rule<'a>(plan: &'a Plan, id: &str) -> Option<&'a str> {
+    if let Some(near) = crate::lint::nearest(id, plan.rules.iter().map(|r| &r.id)) {
+        return Some(near);
+    }
+    if id.chars().count() < 3 {
+        return None;
+    }
+    let mut holding = plan.rules.iter().filter(|r| r.id.contains(id));
+    match (holding.next(), holding.next()) {
+        (Some(only), None) => Some(&only.id),
+        _ => None,
+    }
+}
+
 pub(crate) fn unknown_rule(plan: &Plan, id: &str) -> anyhow::Error {
+    if let Some(near) = meant_rule(plan, id) {
+        return anyhow!("no check named `{id}`. Did you mean `{near}`? (`ratchet status --all` lists every check)");
+    }
     let mut ids: Vec<&str> = plan.rules.iter().map(|r| r.id.as_str()).collect();
     ids.sort_unstable();
-    anyhow!("no check named `{id}`. Known checks: {}", ids.join(", "))
+    let more = ids.len().saturating_sub(MAX_LISTED_IDS);
+    ids.truncate(MAX_LISTED_IDS);
+    let more = if more > 0 { format!(" and {more} more (`ratchet status --all`)") } else { String::new() };
+    anyhow!("no check named `{id}`. Known checks: {}{more}", ids.join(", "))
 }
 
 pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {

@@ -19,6 +19,7 @@ mod propose;
 mod rules;
 mod setup;
 mod shared;
+mod show;
 mod status;
 mod sync;
 mod try_cmd;
@@ -112,6 +113,11 @@ pub fn run(command: Command) -> Result<i32> {
             })
         }
         Command::Status { json, all, since } => status::status(json, all, since.as_deref()),
+        Command::Show { id, json } => show::show(&id, json),
+        Command::Completions { shell } => {
+            crate::style::out_script(&crate::completion_script(shell));
+            Ok(0)
+        }
         Command::Log { rule, kind, since, limit, json } => log::log_events(log::LogOptions {
             rule: rule.as_deref(),
             kind: kind.as_deref(),
