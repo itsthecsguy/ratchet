@@ -1,5 +1,3 @@
-0xquqi/sun-skill	W102	5
-ALBEDO-TABAI/lets-go-rss	W102	2
 ALBEDO-TABAI/lets-go-rss	recall	1/1
 AmanSikarwar/freedium_mobile	W102	2
 AmanSikarwar/freedium_mobile	recall	6/8
@@ -32,7 +30,6 @@ ParthJadhav/ios-marketing-capture	recall	2/2
 PeonPing/openpeon	W102	1
 PeonPing/openpeon	recall	4/4
 RNA4219/anything-frontend-art-direction	W102	4
-Rimagination/dy-note	W102	1
 Rimagination/dy-note	recall	14/14
 SSSYoung/vibe-coding-mobile-engineering	W107	1
 SemineChen/yueban-image-to-code	W102	6
@@ -43,7 +40,6 @@ WJZ-P/gemini-skill	W102	1
 WJZ-P/gemini-skill	recall	2/2
 aashaexo/soundshuman	W102	10
 aashaexo/soundshuman	recall	2/5
-alchaincyf/huashu-excel	W102	2
 alchaincyf/huashu-excel	recall	19/19
 amanning3390/deepswarm	W102	1
 assafkip/research-mode	W102	4
@@ -52,8 +48,6 @@ b1rdmania/hinge-profile-optimizer	recall	15/16
 butterbase-ai/butterbase-skills	E006	1
 butterbase-ai/butterbase-skills	W102	109
 butterbase-ai/butterbase-skills	recall	0/4
-bytehola/muse-guardian	W102	2
-cangtianhuang/humanizer-academic-zh	W102	1
 ckotzbauer/vulnerability-operator	recall	0/6
 comonicon/Comonicon.jl	recall	1/4
 dangreenisrael/eslint-plugin-jest-formatting	W102	4
@@ -76,7 +70,7 @@ iAmCorey/wifi-optimizer	W102	7
 iAmCorey/wifi-optimizer	recall	2/3
 jasonanewcoder/abaqus_skills	W102	4
 jasonanewcoder/abaqus_skills	recall	32/42
-kiri603/To-Sheet-Music-Skill	W102	4
+kiri603/To-Sheet-Music-Skill	W102	2
 kiri603/To-Sheet-Music-Skill	recall	2/2
 kousen/java_8_recipes	recall	2/4
 lambda-curry/medusa2-starter	W102	4
@@ -112,11 +106,11 @@ semos-labs/attyx	W102	33
 semos-labs/attyx	W107	1
 semos-labs/attyx	recall	1/1
 sethlaw/sputr	recall	10/11
-shengjidaguai-china/goutoujunshi-chat	W102	2
+shengjidaguai-china/goutoujunshi-chat	W102	1
 sibylsea-hub/touch-space	recall	5/7
 spaceamoeba-t/tapq	W102	9
 spaceamoeba-t/tapq	recall	0/1
-star23/content-os	W102	8
+star23/content-os	W102	7
 star23/content-os	recall	0/1
 stas00/ml-engineering	W102	77
 stefanbschneider/mobile-env	W102	1

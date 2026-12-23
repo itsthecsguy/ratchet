@@ -213,12 +213,28 @@ fn not_a_sentence(sentence: &str, core: &str) -> bool {
     core.ends_with(['？', '?', 'か']) || sentence.trim_end().trim_end_matches(['*', '_']).ends_with([':', '：']) && n <= 8 || n <= 3
 }
 
+/// Is `marker`, followed by `after`, a rule in text without kana? Such text
+/// may be Chinese, where 不可 also begins 不可变 (immutable), 不可用
+/// (unavailable) and 不可复制 (cannot be copied), and 一切 is "everything".
+/// 「使用不可。」 ends its clause with it in both languages.
+fn marks_without_kana(marker: &str, after: &str) -> bool {
+    match marker {
+        "不可" => after.chars().next().is_none_or(|c| !is_japanese_char(c)),
+        "一切" => false,
+        _ => true,
+    }
+}
+
 /// The first absolute marker of `core` that is the skill's own word: not
 /// negated (「禁止ではなく」), not part of a longer word (「不可欠」), not
 /// quoted, not inside a condition clause. Every occurrence is tried.
 fn absolute_marker(core: &str) -> Option<(usize, &'static str)> {
+    let kana = core.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'));
     let own = |at: usize, marker: &str| {
         let after = &core[at + marker.len()..];
+        if !kana && !marks_without_kana(marker, after) {
+            return false;
+        }
         let negated = after.starts_with("ではな")
             || after.starts_with("でな")
             || after.starts_with("じゃな")
@@ -863,6 +879,16 @@ mod tests {
             ("main へ push してはいけません。", Some("てはいけません")),
             ("`eval` は不可。", Some("不可")),
             ("検証は不可欠である。", None),
+            // Chinese: descriptions, not rules.
+            ("字符串是不可变的。", None),
+            ("该接口在旧版本中不可用。", None),
+            ("成功不可复制，但失败可以避免。", None),
+            ("这些文件对用户不可见。", None),
+            ("一切正常后继续下一步。", None),
+            // Without kana, at the end of a clause, it is a rule in both.
+            ("本番環境使用不可。", Some("不可")),
+            ("直接編集不可、要申請。", Some("不可")),
+            ("禁止直接推送到主分支。", Some("禁止")),
             ("`eval` の結果は表示されない。", None),
             ("失敗したテストは消さずユーザーに報告する", Some("ず")),
             ("`git add -A` せず、変更したファイルだけ add する", Some("ず")),
