@@ -654,6 +654,96 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
 }
 
 #[inline]
+/// The commands that "run the tests before committing" and the like name, in
+/// the form of a `before:` item. Empty when the sentences name none.
+fn commands_after_the_tests<'t>(texts: impl Iterator<Item = &'t str>) -> Vec<String> {
+    // "before committing to a design" and "before pushing back" are not about git.
+    static BEFORE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(concat!(
+            r"(?i)\bbefore\s+(?:you\s+|any\s+|each\s+|every\s+|a\s+|the\s+)?",
+            r"(?P<what>(?:(?:`?git\s+)?(?:commits?|committing|push|pushes|pushing)\b`?(?:\s+(?:code|changes|anything))?",
+            r"|(?:open|opening|creat(?:e|ing)|submit|submitting|rais(?:e|ing))\s+(?:an?\s+|the\s+|any\s+|your\s+)?(?:PRs?|pull\s+requests?)\b",
+            r"|(?:PRs?|pull\s+requests?)\b)",
+            r"(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+|\s*/\s*)(?:`?git\s+)?(?:commits?|committing|push|pushing|(?:open|opening|creat(?:e|ing)|submit|submitting)\s+(?:an?\s+|the\s+)?(?:PRs?|pull\s+requests?))\b`?)*)",
+            r"(?P<next>\s+(?:to|back|hooks?)\b)?",
+        ))
+    });
+    static PR: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:PRs?|pull\s+requests?)\b"));
+    let mut out: Vec<String> = Vec::new();
+    for text in texts {
+        let plain = text.replace(['*', '_'], "");
+        for found in BEFORE.captures_iter(plain.as_bytes()) {
+            let what = String::from_utf8_lossy(&found["what"]).to_ascii_lowercase();
+            // "before pushing to main" still is a push.
+            let next = found.name("next").map(|m| String::from_utf8_lossy(m.as_bytes()).trim().to_owned());
+            if next.as_deref().is_some_and(|n| n != "to" || what.contains("commit")) {
+                continue;
+            }
+            for (named, command) in [
+                (what.contains("commit"), "git commit"),
+                (what.contains("push"), "git push"),
+                (PR.is_match(what.as_bytes()), "gh pr create"),
+            ] {
+                if named && !out.iter().any(|c| c == command) {
+                    out.push(command.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `text` without `**` and `_` around words. Inside code spans, where they
+/// are part of a path, each becomes `\0` (see `named_paths`).
+fn without_emphasis(text: &str) -> String {
+    text.split('`')
+        .enumerate()
+        .map(|(n, part)| if n % 2 == 1 { format!("`{}`", part.replace(['*', '_'], "\0")) } else { part.replace(['*', '_'], "") })
+        .collect()
+}
+
+/// The paths in the code spans of `named`, a piece of `without_emphasis` of
+/// `written`: each with whether it is a directory (which `directory` says of
+/// one that does not itself). `None` when one of them is not a path of this
+/// repository, or may be several. With `siblings`, a bare file name after a
+/// path is a file next to it.
+fn named_paths(written: &str, named: &str, directory: bool, siblings: bool) -> Option<Vec<(String, bool)>> {
+    static PATH: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"^(?:\./)?[\w@][\w.@-]*(?:/[\w.@-]+)*(?:/|/\*\*?|/\*\*/\*)?$"));
+    // Not a path of this repository.
+    const PLACEHOLDERS: &[&str] = &["path", "foo", "bar", "example", "examples", "your", "node_modules"];
+    let mut beside: Option<String> = None;
+    named
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|masked| {
+            let path = written.split('`').skip(1).step_by(2).find(|p| p.replace(['*', '_'], "\0") == masked)?;
+            let clean = path.strip_prefix("./").unwrap_or(path);
+            let first = clean.split('/').next().unwrap_or_default();
+            if !PATH.is_match(path.as_bytes()) || clean.split('/').any(|c| c == "..") || PLACEHOLDERS.contains(&first) {
+                return None;
+            }
+            let bare = clean.trim_end_matches("/*").trim_end_matches("/**").trim_end_matches('/');
+            let last = bare.rsplit('/').next().unwrap_or_default();
+            if bare.len() < clean.len() {
+                Some((bare.to_string(), true))
+            } else if last.trim_start_matches('.').contains('.') {
+                // `src/api/client.ts`; a bare `client.ts` may be any of them.
+                match bare.rsplit_once('/') {
+                    Some((dir, _)) => {
+                        beside = Some(dir.to_string());
+                        Some((bare.to_string(), false))
+                    }
+                    None => beside.as_ref().filter(|_| siblings).map(|dir| (format!("{dir}/{bare}"), false)),
+                }
+            } else {
+                directory.then(|| (bare.to_string(), true))
+            }
+        })
+        .collect()
+}
+
 fn is_ascii_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -1614,24 +1704,41 @@ impl<'a> Builder<'a> {
         // Prefer the sentence that names the command itself.
         let chosen = hits.iter().copied().find(|&i| self.sentences[i].text.contains(cmd.as_str())).unwrap_or(first);
         self.cover(&hits);
+        let before = commands_after_the_tests(hits.iter().map(|&i| self.sentences[i].text.as_str()));
         let language = self.tc.language;
         let edit = TraceStep::Edit { path: sample_source(language).to_string() };
         let run = |command: &str, exit: i32| TraceStep::Run { command: command.to_string(), exit };
+        let mut traces = vec![
+            TraceFixture { trace: vec![edit.clone(), run(&cmd, 0), TraceStep::Stop], expect: Expect::Pass },
+            TraceFixture { trace: vec![run(&cmd, 0), edit.clone(), TraceStep::Stop], expect: Expect::Fail },
+            TraceFixture { trace: vec![edit.clone(), run(&cmd, 1), TraceStep::Stop], expect: Expect::Fail },
+            TraceFixture { trace: vec![edit.clone(), run(&format!("{cmd} || true"), 0), TraceStep::Stop], expect: Expect::Fail },
+        ];
+        if let Some(next) = before.first() {
+            traces.push(TraceFixture { trace: vec![edit.clone(), run(&cmd, 0), run(next, 0), TraceStep::Stop], expect: Expect::Pass });
+            traces.push(TraceFixture { trace: vec![edit, run(next, 0), run(&cmd, 0), TraceStep::Stop], expect: Expect::Fail });
+        }
+        let (then, fix) = if before.is_empty() {
+            ("Run `{cmd}`, fix failures, then finish.", "Run `{cmd}`, fix any failures, then finish.")
+        } else {
+            ("Run `{cmd}` and fix failures first.", "Run `{cmd}` and fix any failures first.")
+        };
+        let (then, fix) = (then.replace("{cmd}", &cmd), fix.replace("{cmd}", &cmd));
         self.push(
             "tests-before-done",
             "tests-fresh",
             Kind::Freshness,
             chosen,
             Scope { paths: source_globs(language), exclude: vec![] },
-            format!("Files changed after the last passing `{cmd}` ({{{{stale_files}}}}). Run `{cmd}`, fix failures, then finish."),
-            Some(format!("Run `{cmd}`, fix any failures, then finish.")),
-            RuleSpec::Freshness(FreshnessSpec { changed: source_globs(language), commands: vec![cmd.clone()], ..FreshnessSpec::default() }),
-            Fixtures::Trace(vec![
-                TraceFixture { trace: vec![edit.clone(), run(&cmd, 0), TraceStep::Stop], expect: Expect::Pass },
-                TraceFixture { trace: vec![run(&cmd, 0), edit.clone(), TraceStep::Stop], expect: Expect::Fail },
-                TraceFixture { trace: vec![edit.clone(), run(&cmd, 1), TraceStep::Stop], expect: Expect::Fail },
-                TraceFixture { trace: vec![edit, run(&format!("{cmd} || true"), 0), TraceStep::Stop], expect: Expect::Fail },
-            ]),
+            format!("Files changed after the last passing `{cmd}` ({{{{stale_files}}}}). {then}"),
+            Some(fix),
+            RuleSpec::Freshness(FreshnessSpec {
+                changed: source_globs(language),
+                commands: vec![cmd.clone()],
+                before,
+                ..FreshnessSpec::default()
+            }),
+            Fixtures::Trace(traces),
         );
     }
 
@@ -2676,9 +2783,6 @@ impl<'a> Builder<'a> {
                 r"(?P<tail>(?:\s*(?:[.,;:(!]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
             ))
         });
-        static PATH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^(?:\./)?[\w@][\w.@-]*(?:/[\w.@-]+)*(?:/|/\*\*?|/\*\*/\*)?$"));
-        // Not a path of this repository.
-        const PLACEHOLDERS: &[&str] = &["path", "foo", "bar", "example", "examples", "your", "node_modules"];
         for i in 0..self.sentences.len() {
             // A template that knows what the path is (a lockfile, migrations,
             // `.env`) has been here. In a nested file a path may be relative
@@ -2687,9 +2791,7 @@ impl<'a> Builder<'a> {
             if !self.eligible(i) || self.covered.contains(&i) || nested {
                 continue;
             }
-            let text = self.sentences[i].text.replace(['*', '_'], "\0");
-            // Emphasis goes; the `*` and `_` of a path stay.
-            let text: String = text.split('`').enumerate().map(|(n, part)| if n % 2 == 1 { format!("`{part}`") } else { part.replace('\0', "") }).collect();
+            let text = without_emphasis(&self.sentences[i].text);
             let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
             let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
             if Self::takes_back(&group("tail").unwrap_or_default()) {
@@ -2697,72 +2799,93 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let directory = found.name("within").is_some() || found.name("noun").is_some();
-            // The original text again: `\0` stands for `*` or `_`.
-            let written = &self.sentences[i].text;
-            let named = group("paths").unwrap_or_default();
-            let globs: Option<Vec<(String, bool)>> = named
-                .split('`')
-                .skip(1)
-                .step_by(2)
-                .map(|masked| {
-                    let path = written.split('`').skip(1).step_by(2).find(|p| p.replace(['*', '_'], "\0") == masked)?;
-                    let clean = path.strip_prefix("./").unwrap_or(path);
-                    let first = clean.split('/').next().unwrap_or_default();
-                    if !PATH.is_match(path.as_bytes()) || clean.split('/').any(|c| c == "..") || PLACEHOLDERS.contains(&first) {
-                        return None;
-                    }
-                    let bare = clean.trim_end_matches("/*").trim_end_matches("/**").trim_end_matches('/');
-                    let last = bare.rsplit('/').next().unwrap_or_default();
-                    if bare.len() < clean.len() {
-                        Some((bare.to_string(), true))
-                    } else if last.trim_start_matches('.').contains('.') {
-                        // `src/api/client.ts`; a bare `client.ts` may be any of them.
-                        bare.contains('/').then(|| (bare.to_string(), false))
-                    } else {
-                        directory.then(|| (bare.to_string(), true))
-                    }
-                })
-                .collect();
-            let Some(globs) = globs else { continue };
-            self.cover(&[i]);
-            let slug: String = globs[0].0.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-            let mut id = format!("no-edit-{}", slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-"));
-            id.truncate(40);
-            let source = self.sentences[i].source.clone();
-            let inside = |(path, dir): &(String, bool)| if *dir { format!("{path}/x") } else { path.clone() };
-            self.push(
-                "generated-files",
-                id.trim_end_matches('-'),
-                Kind::Action,
-                i,
-                Scope::default(),
-                "This repo's guidance says not to edit {{file}}.".to_string(),
-                Some(format!("Leave {{{{file}}}} as it is and change what it is made from (see {source}).")),
-                RuleSpec::Action(ActionSpec {
-                    matcher: ActionMatch {
-                        write: globs.iter().map(|(path, dir)| if *dir { format!("{path}/**") } else { path.clone() }).collect(),
-                        ..ActionMatch::default()
-                    },
-                    suggest: BTreeMap::new(),
-                }),
-                Fixtures::Action {
-                    matching: globs.iter().map(inside).collect(),
-                    no_match: globs.iter().map(|g| format!("{}-other/x", g.0)).collect(),
-                },
-            );
+            let Some(globs) = named_paths(&self.sentences[i].text, &group("paths").unwrap_or_default(), directory, false) else {
+                continue;
+            };
+            self.no_edit(i, &globs);
         }
     }
 
+    /// "`src/api.ts` and `src/types.ts` are generated, never edit directly":
+    /// the ban comes after the paths it is about.
+    pub(super) fn generated_paths(&mut self) {
+        static SAID: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:[\w][\w\s-]{0,40}:\s*)?(?:(?:the\s+)?files?\s+)?",
+                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)",
+                r"(?P<noun>\s+(?:directory|directories|folders?|dir))?(?:\s+files?)?",
+                r"\s+(?:is|are)\s+(?:all\s+|fully\s+)?(?:auto(?:matically)?[\s-]*)?(?:re)?generated(?:\s+(?:output|files?|code|by\s+`[^`]+`|from\s+`[^`]+`))?",
+                r"\s*(?:[,;.:(]|—|–|-)?\s*(?:and\s+|so\s+)?(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:be\s+)?(?:hand[\s-]?|manually\s+|directly\s+)?",
+                r"(?:edit(?:ed)?|modify|modified|touch(?:ed)?)(?:\s+(?:it|them|these|this))?(?:\s+(?:directly|manually|by\s+hand))*(?P<tail>(?:\s*(?:[.,;:(!)]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            ))
+        });
+        for i in 0..self.sentences.len() {
+            let nested = self.sentences[i].source.contains('/') && !self.sentences[i].source.starts_with('.');
+            if !self.eligible(i) || self.covered.contains(&i) || nested {
+                continue;
+            }
+            let text = without_emphasis(&self.sentences[i].text);
+            let Some(found) = SAID.captures(text.trim().as_bytes()) else { continue };
+            let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
+            if Self::takes_back(&group("tail").unwrap_or_default()) {
+                self.defer(&[i], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
+                continue;
+            }
+            let directory = found.name("noun").is_some();
+            let Some(globs) = named_paths(&self.sentences[i].text, &group("paths").unwrap_or_default(), directory, true) else {
+                continue;
+            };
+            self.no_edit(i, &globs);
+        }
+    }
+
+    /// The write rule on `globs`: `(path, it is a directory)`.
+    fn no_edit(&mut self, i: usize, globs: &[(String, bool)]) {
+        self.cover(&[i]);
+        // The end of a long path says more than its start.
+        let mut named = globs[0].0.as_str();
+        while named.len() > 32 {
+            let Some((_, rest)) = named.split_once('/') else { break };
+            named = rest;
+        }
+        let slug: String = named.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+        let mut id = format!("no-edit-{}", slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-"));
+        id.truncate(40);
+        let source = self.sentences[i].source.clone();
+        let inside = |(path, dir): &(String, bool)| if *dir { format!("{path}/x") } else { path.clone() };
+        self.push(
+            "generated-files",
+            id.trim_end_matches('-'),
+            Kind::Action,
+            i,
+            Scope::default(),
+            "This repo's guidance says not to edit {{file}}.".to_string(),
+            Some(format!("Leave {{{{file}}}} as it is and change what it is made from (see {source}).")),
+            RuleSpec::Action(ActionSpec {
+                matcher: ActionMatch {
+                    write: globs.iter().map(|(path, dir)| if *dir { format!("{path}/**") } else { path.clone() }).collect(),
+                    ..ActionMatch::default()
+                },
+                suggest: BTreeMap::new(),
+            }),
+            Fixtures::Action {
+                matching: globs.iter().map(inside).collect(),
+                no_match: globs.iter().map(|g| format!("{}-other/x", g.0)).collect(),
+            },
+        );
+    }
+
     /// "Never push directly to `main`": `git push` with that branch as its
-    /// target. A `git push` that names no branch is not seen: which branch
-    /// it pushes is not on the line.
+    /// target, and one that names no branch while it is checked out. "Never
+    /// commit to `main`": `git commit` while it is.
     pub(super) fn never_push_to(&mut self) {
         const BRANCH: &str = r"[`]?(?:main|master|trunk|develop|production|release)[`]?";
         static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(&format!(
                 concat!(
-                    r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:commit\s+(?:or|and)\s+)?(?:directly\s+)?",
-                    r"(?:`?git\s+push`?|push)\s+(?:(?:commits?|changes|code|anything|work)\s+)?(?:directly\s+|straight\s+)?(?:to|on|onto)\s+(?:the\s+)?",
+                    r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:directly\s+)?",
+                    r"(?P<what>`?(?:git\s+)?(?:commit|push)`?(?:(?:\s+(?:or|and)\s+|\s*/\s*)`?(?:git\s+)?(?:commit|push)`?)?)",
+                    r"\s+(?:(?:commits?|changes|code|anything|work)\s+)?(?:directly\s+|straight\s+)?(?:to|on|onto)\s+(?:the\s+)?",
                     r"(?P<branches>{b}(?:(?:\s*/\s*|,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+){b})*)",
                     r"(?:\s+(?:branch|branches|directly))*",
                     r"(?P<tail>(?:\s*(?:[.,;:(!]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
@@ -2785,9 +2908,38 @@ impl<'a> Builder<'a> {
                 NAME.find_iter(&found["branches"]).map(|m| String::from_utf8_lossy(m.as_bytes()).to_ascii_lowercase()).collect();
             branches.dedup();
             self.cover(&[i]);
+            let what = String::from_utf8_lossy(&found["what"]).to_ascii_lowercase();
             let first = branches[0].clone();
-            let id = format!("no-push-to-{first}");
             let list = branches.join(", ");
+            let own_branch = "Work on a branch of your own (`git switch -c <branch>`) and open a pull request.";
+            if what.contains("commit") {
+                self.push(
+                    "git-hygiene",
+                    &format!("no-commit-on-{first}"),
+                    Kind::Action,
+                    i,
+                    Scope::default(),
+                    format!("This repo's guidance says not to commit on {list}."),
+                    Some(own_branch.to_string()),
+                    RuleSpec::Action(ActionSpec {
+                        matcher: ActionMatch {
+                            program: strs(&["git"]),
+                            subcommand: strs(&["commit"]),
+                            on_branch: branches.clone(),
+                            ..ActionMatch::default()
+                        },
+                        suggest: BTreeMap::new(),
+                    }),
+                    Fixtures::Action {
+                        matching: strs(&["git commit -m x", "git commit --amend --no-edit"]),
+                        no_match: strs(&["git status", "git log --grep commit"]),
+                    },
+                );
+            }
+            if !what.contains("push") {
+                continue;
+            }
+            let id = format!("no-push-to-{first}");
             self.push(
                 "git-hygiene",
                 &id,
@@ -2818,6 +2970,189 @@ impl<'a> Builder<'a> {
                     ],
                 },
             );
+            self.push(
+                "git-hygiene",
+                &format!("no-push-on-{first}"),
+                Kind::Action,
+                i,
+                Scope::default(),
+                format!("`git push` pushes {list} while it is checked out, and this repo's guidance says not to."),
+                Some(own_branch.to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch {
+                        program: strs(&["git"]),
+                        subcommand: strs(&["push"]),
+                        // No branch, or `HEAD`, is what is checked out.
+                        pattern: Some(r"\spush(?:\s+-\S+)*(?:\s+[^\s-]\S*(?:\s+-\S+)*(?:\s+HEAD)?)?\s*$".to_string()),
+                        unless: strs(&["--tags", "--dry-run", "-n"]),
+                        on_branch: branches.clone(),
+                        ..ActionMatch::default()
+                    },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: strs(&["git push", "git push origin", "git push -u origin HEAD"]),
+                    no_match: strs(&["git push origin fix/a", "git push --tags", "git push -n", "git pull"]),
+                },
+            );
+        }
+    }
+
+    /// "Always sign off commits with `-s`": `git commit` without the flag.
+    pub(super) fn sign_off(&mut self) {
+        static SAID: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:(?:always|must|you\s+must)\s+)?sign[\s-]?off\s+(?:on\s+)?(?:(?:all|every|each|your|any|the)\s+)*commits?\b",
+                r"|^(?:all\s+|every\s+|your\s+)?commits?\s+(?:must|have\s+to|need\s+to)\s+(?:all\s+)?be\s+signed[\s-]?off\b",
+            ))
+        });
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) || self.covered.contains(&i) {
+                continue;
+            }
+            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let Some(found) = SAID.find(text.trim().as_bytes()) else { continue };
+            let tail = &text.trim()[found.end()..];
+            static LIMIT: LazyLock<BytesRegex> =
+                LazyLock::new(|| compile_re(r"(?i)\b(?:unless|except|only|if|when|where)\b"));
+            if LIMIT.is_match(tail.as_bytes()) {
+                self.defer(&[i], "commits are signed off only sometimes: a rule would stop the ones that need no sign-off");
+                continue;
+            }
+            self.cover(&[i]);
+            self.push(
+                "git-hygiene",
+                "sign-off-commits",
+                Kind::Action,
+                i,
+                Scope::default(),
+                "This repo's commits are signed off (`Signed-off-by:`).".to_string(),
+                Some("Add `-s` (`git commit -s`).".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch {
+                        program: strs(&["git"]),
+                        subcommand: strs(&["commit"]),
+                        // An amended commit keeps its trailer.
+                        unless: strs(&["-s", "--signoff", "--amend"]),
+                        ..ActionMatch::default()
+                    },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: strs(&["git commit -m 'fix: a'", "git commit -m '-s'"]),
+                    no_match: strs(&["git commit -s -m 'fix: a'", "git commit --signoff -am x", "git commit --amend --no-edit", "git status"]),
+                },
+            );
+            return;
+        }
+    }
+
+    /// "Never push without explicit permission", "Do not commit unless
+    /// asked": the user decides each time, which is what `ask` is for. The
+    /// rule never goes above it: at `enforce` it would stop the very commits
+    /// the user has asked for. A command in backticks ("never `git push`
+    /// without asking") is `never_run`'s, whose rule blocks.
+    pub(super) fn ask_first(&mut self) {
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:automatically\s+)?",
+                r"(?P<what>(?:git\s+)?(?:commit|push|(?:create|open|submit|raise)\s+(?:an?\s+|any\s+|the\s+)?(?:PRs?|pull\s+requests?))\b[^.;:()]*?)",
+                r"[\s,]+(?:unless|without|until)\s+(?P<who>[^.;:()]*)(?P<tail>.*)$",
+            ))
+        });
+        // The user is asked, not CI: "unless tests pass" is another rule.
+        static ASKED: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:(?:the\s+|your\s+|an?\s+|my\s+|any\s+|first\s+|getting\s+|having\s+|user(?:'s)?\s+|human\s+|express(?:ed)?\s+|clear\s+|prior\s+|direct\s+|explicit(?:ly)?\s+)*",
+                r"(?:permission|approval|authori[sz]ation|consent|confirmation|instructions?|requests?|command|asking|asked|requested|told|instructed|approved|authori[sz]ed)\b",
+                r"|(?:the\s+)?(?:user|I|human|owner|maintainer)\s+(?:(?:has|have|is|explicitly|directly|specifically|clearly)\s+)*(?:ask(?:s|ed|ing)?|request(?:s|ed|ing)?|approv(?:es?|ed|ing)|confirm(?:s|ed|ing)?|says?|tells?|told|permits?|authori[sz]e[sd]?)\b)",
+            ))
+        });
+        static COMMIT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|,\s*|\bor\s+|\band\s+|/\s*)`?(?:git\s+)?commit\b"));
+        static PUSH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|,\s*|\bor\s+|\band\s+|/\s*)`?(?:git\s+)?push\b"));
+        static PR: LazyLock<BytesRegex> =
+            LazyLock::new(|| compile_re(r"(?i)\b(?:create|open|submit|raise)\s+(?:an?\s+|any\s+|the\s+)?(?:PRs?|pull\s+requests?)\b"));
+        // Some pushes, commits or files, not all of them.
+        static SOME: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:that|which|with|if|when|while|secrets?|files?|directly|force|main|master|trunk|develop|production|release|amend|to\s+an?)\b|--|`")
+        });
+        let mut git: Option<usize> = None;
+        let mut verbs: BTreeSet<&'static str> = BTreeSet::new();
+        let mut pr: Option<usize> = None;
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) || self.covered.contains(&i) {
+                continue;
+            }
+            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
+            if !ASKED.is_match(&found["who"]) || SOME.is_match(&found["what"]) {
+                continue;
+            }
+            let what = &found["what"];
+            let (commit, push, opens) = (COMMIT.is_match(what), PUSH.is_match(what), PR.is_match(what));
+            if commit || push {
+                git.get_or_insert(i);
+                verbs.extend(commit.then_some("commit"));
+                verbs.extend(push.then_some("push"));
+            }
+            if opens {
+                pr.get_or_insert(i);
+            }
+            if commit || push || opens {
+                self.cover(&[i]);
+            }
+        }
+        if let Some(i) = git {
+            let verbs: Vec<&str> = verbs.into_iter().collect();
+            self.push(
+                "git-hygiene",
+                &format!("ask-before-{}", verbs.join("-or-")),
+                Kind::Action,
+                i,
+                Scope::default(),
+                format!("This repo's guidance leaves each {} to the user.", verbs.join(" and ")),
+                Some("Say what you would run, and wait for the user to agree.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch { program: strs(&["git"]), subcommand: strs(&verbs), ..ActionMatch::default() },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: verbs.iter().map(|v| if *v == "commit" { "git commit -m x".to_string() } else { "git push origin fix/a".to_string() }).collect(),
+                    no_match: strs(&["git status", "git diff", "git stash push"]),
+                },
+            );
+            self.cap_at_ask();
+        }
+        if let Some(i) = pr {
+            self.push(
+                "git-hygiene",
+                "ask-before-pull-request",
+                Kind::Action,
+                i,
+                Scope::default(),
+                "This repo's guidance leaves opening a pull request to the user.".to_string(),
+                Some("Say what the pull request would hold, and wait for the user to agree.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch {
+                        program: strs(&["gh"]),
+                        subcommand: strs(&["pr"]),
+                        pattern: Some(r"\spr\s(?:.*\s)?(?:create|new)(?:\s|$)".to_string()),
+                        ..ActionMatch::default()
+                    },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: strs(&["gh pr create --fill", "gh pr -R o/r create"]),
+                    no_match: strs(&["gh pr view 12", "gh pr list", "gh issue create"]),
+                },
+            );
+            self.cap_at_ask();
+        }
+    }
+
+    fn cap_at_ask(&mut self) {
+        if let Some(last) = self.out.last_mut() {
+            last.rule.max_level = Some(last.rule.max_level.map_or(Level::Ask, |cap| cap.min(Level::Ask)));
         }
     }
 

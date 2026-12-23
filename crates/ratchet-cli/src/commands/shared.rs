@@ -481,6 +481,31 @@ pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain, left: &[LeftAsProse]
     out
 }
 
+/// A rule about one path, one branch or one habit of its repository. A guide
+/// that gives only such rules has said nothing about hooks, lockfiles or
+/// tests, so the starter packs are still due.
+fn is_narrow(p: &Proposal) -> bool {
+    p.pack == "generated-files"
+        || p.rule.id == "sign-off-commits"
+        || ["ask-before-", "no-commit-on-", "no-push-to-", "no-push-on-"].iter().any(|start| p.rule.id.starts_with(start))
+}
+
+/// The starter packs for a fresh repository whose guidance gave no rule, or
+/// only narrow ones (`is_narrow`), added after what it gave. True when every
+/// proposal is from a pack.
+pub(crate) fn add_starter_packs(kept: &mut Vec<Proposal>, tc: &detect::Toolchain, left: &[LeftAsProse]) -> bool {
+    if !kept.iter().all(is_narrow) {
+        return false;
+    }
+    let of_its_own = kept.len();
+    for p in starter_pack_fallback(tc, left) {
+        if !kept.iter().any(|have| have.rule.id == p.rule.id) {
+            kept.push(p);
+        }
+    }
+    of_its_own == 0 && !kept.is_empty()
+}
+
 pub(crate) fn prose_comments(left: &[LeftAsProse]) -> Vec<String> {
     let mut out: Vec<String> = left
         .iter()
@@ -709,6 +734,41 @@ mod tests {
         // A guide that names no runner keeps the pack's rule.
         let ids = fallback("# Plugin\n\nKeep functions small.\n");
         assert!(ids.iter().any(|id| id == "tests-fresh"), "{ids:?}");
+    }
+
+    /// A guide whose one rule is about a branch or a path still gets the
+    /// packs; one that speaks of the tools does not.
+    #[test]
+    fn narrow_rules_do_not_keep_the_starter_packs_out() {
+        let tc = Toolchain {
+            package_manager: Some("pnpm".into()),
+            lockfile: Some("pnpm-lock.yaml".into()),
+            test_command: Some("pnpm test".into()),
+            test_runner: None,
+            language: Language::Node,
+            migration_dirs: vec![],
+        };
+        let ids = |guide: &str| {
+            let proposed = catalogue::propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", guide), &tc);
+            let mut kept = proposed.proposals;
+            let all = add_starter_packs(&mut kept, &tc, &proposed.left_as_prose);
+            (all, kept.into_iter().map(|p| p.rule.id).collect::<Vec<_>>())
+        };
+        for (sentence, first) in [
+            ("Never commit without explicit permission.", "ask-before-commit"),
+            ("Never push to `main`.", "no-push-to-main"),
+            ("Never edit `src/generated/`.", "no-edit-src-generated"),
+        ] {
+            let (all, ids) = ids(&format!("# Guide\n\n- {sentence}\n"));
+            assert!(!all);
+            assert_eq!(ids[0], first);
+            for id in ["no-verify", "no-force-push", "pnpm-only", "tests-fresh"] {
+                assert!(ids.iter().any(|have| have == id), "{sentence}: {ids:?}");
+            }
+        }
+        let (all, only) = ids("# Guide\n\n- Never run npm.\n- Never push to `main`.\n");
+        assert!(!all && !only.iter().any(|id| id == "no-verify"), "{only:?}");
+        assert!(ids("# Guide\n\nKeep functions small.\n").0);
     }
 
     #[test]
