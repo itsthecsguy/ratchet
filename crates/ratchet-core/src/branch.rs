@@ -92,6 +92,7 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     let words = operands(cmd, sub);
     let create: &[&str] = if sub == "switch" { &["-c", "-C", "--create", "--force-create", "--orphan"] } else { &["-b", "-B", "--orphan"] };
     let mut names: Vec<&str> = Vec::new();
+    let mut tracks = false;
     let mut i = 0;
     while let Some(word) = words.get(i).map(String::as_str) {
         if create.contains(&word) {
@@ -109,12 +110,15 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
             // What follows are files.
             "--" | "-p" | "--patch" | "--ours" | "--theirs" => return Move::Stays,
             "--conflict" | "--pathspec-from-file" => i += 1,
-            _ if word.starts_with('-') => {}
+            _ if word.starts_with("--") => tracks |= word == "--track" || word.starts_with("--track="),
+            _ if word.starts_with('-') => tracks |= word.contains('t'),
             _ => names.push(word),
         }
         i += 1;
     }
     match names.as_slice() {
+        // `git switch -t origin/topic` makes and enters `topic`.
+        [name] if tracks => Move::To(name.split_once('/').map_or(*name, |(_, branch)| branch).to_owned()),
         [name] if sub == "switch" || branches.exists(dir, name) => Move::To((*name).to_owned()),
         // `git checkout HEAD~2`, a tag or a commit: detached. A file stays.
         // Neither is told apart from the other here, and a commit made on a
@@ -234,6 +238,12 @@ mod tests {
             ("topic", "git switch main;git commit -m x", true),
             ("topic", "git checkout main;git commit -m x", true),
             ("main", "git switch topic;git switch main;git commit -m x", true),
+            // A branch made after the remote's.
+            ("topic", "git switch -t origin/main;git commit -m x", true),
+            ("topic", "git checkout -qt origin/main;git commit -m x", true),
+            ("topic", "git checkout --track=direct origin/main;git commit -m x", true),
+            ("main", "git checkout --track origin/other;git commit -m x", false),
+            ("topic", "git switch -c new -t origin/main;git commit -m x", false),
             // Files, not branches.
             ("main", "git checkout src/a.ts;git commit -m x", true),
             ("main", "git checkout -- topic;git commit -m x", true),
