@@ -4,7 +4,7 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-22
+## [0.5.0] - 2026-12-23
 
 Speed on large repositories, and a better answer when you ask about a rule. `check --ci`, `lint` and the hook no longer slow down the way they did with thousands of guidance files or hundreds of rules. `ratchet show` prints one rule whole, a mistyped command or rule id is answered with the one that was meant, and shells can complete commands. The six findings 0.4.0 left for later are closed. No rule changes what it allows or denies.
 
