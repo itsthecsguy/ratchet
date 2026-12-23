@@ -1578,6 +1578,37 @@ pub fn rule_matches_commands(rule: &Rule, commands: &[SimpleCommand]) -> bool {
     commands.iter().any(|c| matcher.matches(c))
 }
 
+/// `rule_matches_commands` for many command lines: the pattern is compiled
+/// at most once.
+pub struct CommandRuleMatcher<'a>(CommandMatcher<'a>);
+
+impl<'a> CommandRuleMatcher<'a> {
+    /// `None` for a rule that matches no command.
+    pub fn new(rule: &'a Rule) -> Option<CommandRuleMatcher<'a>> {
+        CommandMatcher::new(&rule.action()?.matcher).map(CommandRuleMatcher)
+    }
+
+    /// True when the rule matches one of `commands`.
+    pub fn matches(&self, commands: &[SimpleCommand]) -> bool {
+        commands.iter().any(|c| self.0.matches(c))
+    }
+}
+
+/// `rule_matches_write` for many paths: the globs are compiled once.
+pub struct WriteRuleMatcher(WriteMatcher);
+
+impl WriteRuleMatcher {
+    /// `None` for a rule that matches no path.
+    pub fn new(rule: &Rule) -> Option<WriteRuleMatcher> {
+        WriteMatcher::new(rule, rule.action()?).map(WriteRuleMatcher)
+    }
+
+    /// True when the rule matches the repo-relative `path`.
+    pub fn matches(&self, path: &str) -> bool {
+        self.0.matches(path)
+    }
+}
+
 /// True when the action PATH-WRITE rule matches the repo-relative `path`
 /// (`ActionMatch::write` globs, minus `scope.exclude`; `*` never crosses
 /// `/`). False for command rules and non-action rules.

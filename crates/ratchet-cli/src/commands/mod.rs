@@ -28,7 +28,7 @@ use ratchet_io::paths;
 
 use crate::Command;
 
-pub use fixtures::{example_hit, run_fixtures, FixtureOutcome};
+pub use fixtures::{example_hit, run_fixtures, Example, ExampleMatcher, FixtureOutcome};
 
 /// Runs one CLI command and returns the process exit code.
 pub fn run(command: Command) -> Result<i32> {

@@ -111,6 +111,53 @@ pub fn example_hit(rule: &Rule, example: &str) -> Option<bool> {
     }
 }
 
+/// An example asked of many rules: it is lexed at most once.
+pub struct Example<'a> {
+    text: &'a str,
+    commands: std::cell::OnceCell<Vec<ratchet_core::types::SimpleCommand>>,
+}
+
+impl<'a> Example<'a> {
+    pub fn new(text: &'a str) -> Example<'a> {
+        Example { text, commands: std::cell::OnceCell::new() }
+    }
+}
+
+/// `example_hit` of one rule for many examples: what the rule matches with
+/// is compiled once.
+pub enum ExampleMatcher<'a> {
+    Command(Option<action::CommandRuleMatcher<'a>>),
+    Write(Option<action::WriteRuleMatcher>),
+    Line(Option<artifact::LineMatcher>),
+    /// Rules few enough, or cheap enough, to ask as they are.
+    Other(&'a Rule),
+}
+
+impl<'a> ExampleMatcher<'a> {
+    pub fn new(rule: &'a Rule) -> ExampleMatcher<'a> {
+        match &rule.spec {
+            RuleSpec::Action(spec) if spec.matcher.is_path_write() => ExampleMatcher::Write(action::WriteRuleMatcher::new(rule)),
+            RuleSpec::Action(spec) if !spec.matcher.is_path_read() && !spec.matcher.is_tool_match() => {
+                ExampleMatcher::Command(action::CommandRuleMatcher::new(rule))
+            }
+            RuleSpec::Artifact(ArtifactCheck::Line(_)) => ExampleMatcher::Line(artifact::LineMatcher::new(rule)),
+            _ => ExampleMatcher::Other(rule),
+        }
+    }
+
+    /// Does the rule catch `example`? False when it cannot be evaluated.
+    pub fn hits(&self, example: &Example) -> bool {
+        match self {
+            ExampleMatcher::Command(m) => {
+                m.as_ref().is_some_and(|m| m.matches(example.commands.get_or_init(|| lex(example.text))))
+            }
+            ExampleMatcher::Write(m) => m.as_ref().is_some_and(|m| m.matches(example.text)),
+            ExampleMatcher::Line(m) => m.as_ref().is_some_and(|m| m.matches(example.text)),
+            ExampleMatcher::Other(rule) => example_hit(rule, example.text) == Some(true),
+        }
+    }
+}
+
 /// `ratchet test --list-models [--json]`: displays built-in and custom
 /// (`.ratchet/models.yaml`) harnesses, drivers, and aliases with PATH status.
 pub(crate) fn test_list_models(json: bool) -> Result<i32> {
@@ -379,6 +426,43 @@ mod tests {
         assert_eq!(example_hit(rule("lockfile"), "package.json"), Some(false));
         assert_eq!(example_hit(rule("no-skip"), "test.skip('x', () => {})"), Some(true));
         assert_eq!(example_hit(rule("no-skip"), "test('x', () => {})"), Some(false));
+    }
+
+    /// The compiled matchers answer as `example_hit` does, for each kind of
+    /// rule the conflict check of `ratchet lint` compares.
+    #[test]
+    fn compiled_examples_agree_with_single_ones() {
+        let head = |id: &str, kind: &str| format!("  - id: {id}\n    kind: {kind}\n    from: {{ source: A.md, quote: q }}\n    level: shadow\n    message: m\n");
+        let bodies = [
+            ("program", "action", "    match: { program: [npm, npx] }\n"),
+            ("pattern", "action", "    match: { pattern: \"tok_[a-z]+\" }\n"),
+            ("write", "action", "    match: { write: [\"**/*.lock\"] }\n"),
+            ("read", "action", "    match: { read: [\"**/.env\"] }\n"),
+            ("tool", "action", "    match: { tool: [\"mcp__db__*\"] }\n"),
+            ("line", "artifact", "    scope: { paths: [\"src/**\"] }\n    check: { line: { pattern: \"dbg!\" } }\n"),
+            ("comments", "artifact", "    scope: { paths: [\"src/**\"] }\n    check: { line: { pattern: \"TODO\" } }\n"),
+        ];
+        let text: String = std::iter::once("ratchet: 1\nchecks:\n".to_owned())
+            .chain(bodies.iter().map(|(id, kind, body)| head(id, kind) + body))
+            .collect();
+        let plan = checks::parse_checks(text.as_bytes()).unwrap_or_else(|e| panic!("{e:?}")).plan;
+        let examples = [
+            "npm i", "sh -c 'npx tsc'", "echo npm", "pnpm i", "curl tok_abc", "X=tok_abc curl x", "a/b.lock", "./b.lock", ".env", "cat .env",
+            "mcp__db__drop {\"a\":1}", "dbg!(x)", "// dbg!(x)", "a\r\n  dbg!(x)\r\n", "// TODO", "", "echo 'unterminated",
+        ];
+        let mut hits = 0;
+        for rule in &plan.rules {
+            let matcher = ExampleMatcher::new(rule);
+            let mut caught = false;
+            for text in examples {
+                let hit = matcher.hits(&Example::new(text));
+                assert_eq!(hit, example_hit(rule, text) == Some(true), "{}: {text:?}", rule.id);
+                caught |= hit;
+                hits += usize::from(hit);
+            }
+            assert!(caught, "{}: no example is caught", rule.id);
+        }
+        assert!(hits >= bodies.len());
     }
 
     fn sentence(line: u32, text: &str) -> guidance::Sentence {
