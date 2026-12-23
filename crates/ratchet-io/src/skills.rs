@@ -1044,6 +1044,11 @@ pub fn is_guidance_path(path: &str) -> bool {
 /// Lists the guidance files as of commit `rev` (`git ls-tree`, filtered
 /// with `classify_guidance`). Used by `ratchet check --ci`.
 pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<String>> {
+    Ok(discover_blobs_at(root, rev, deadline)?.into_iter().map(|f| f.path).collect())
+}
+
+/// `discover_at` with the object of each file, for `git::show_blobs`.
+pub fn discover_blobs_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<git::TreeFile>> {
     let files = git::list_tree(root, rev, &[], deadline)?;
     // The ignore file of that commit, not of the working tree: a commit
     // that lists a directory there removes its rules, and the comparison
@@ -1055,7 +1060,6 @@ pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<Stri
     Ok(files
         .into_iter()
         .filter(|f| !f.symlink && f.size <= MAX_SKILL_BYTES && classify_guidance(&f.path).is_some() && !ignore.excludes(&f.path))
-        .map(|f| f.path)
         .collect())
 }
 

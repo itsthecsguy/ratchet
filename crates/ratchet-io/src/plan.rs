@@ -896,13 +896,14 @@ pub fn load_plan_at(
     deadline: Instant,
 ) -> Result<Option<Loaded>> {
     let checks_bytes = git::show_file(root, rev, paths::CHECKS_FILE, deadline)?;
-    let files = skills::discover_at(root, rev, deadline)?;
+    let listed = skills::discover_blobs_at(root, rev, deadline)?;
     // One `git cat-file --batch` for the files, not a child for each. A
     // file that could not be read is not "a file without rules", so a
     // failure here is the failure of the whole.
     let blobs = RefCell::new(
-        git::show_files(root, rev, &files, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
+        git::show_blobs(root, rev, &listed, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
     );
+    let files: Vec<String> = listed.into_iter().map(|f| f.path).collect();
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let set = skills::load_skill_set(&files, &|rel| {
         let bytes = blobs.borrow_mut().remove(rel)?;
