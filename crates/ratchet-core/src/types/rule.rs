@@ -535,11 +535,6 @@ impl Plan {
             .any(|s| s.matcher.is_path_write() && s.matcher.content_pattern.is_some())
     }
 
-    /// True when a freshness rule names commands it must come `before`.
-    pub fn has_before_rules(&self) -> bool {
-        self.rules_of(Kind::Freshness).filter_map(Rule::freshness).any(|s| !s.before.is_empty())
-    }
-
     /// True when any supported action rule targets path reads (`when: read`).
     pub fn has_read_rules(&self) -> bool {
         self.rules_of(Kind::Action).filter_map(Rule::action).any(|s| s.matcher.is_path_read())

@@ -378,17 +378,23 @@ pub(crate) fn gated_findings(
 ) -> anyhow::Result<Vec<Finding>> {
     let asked = Instant::now();
     let deadline = crate::runtime::gate_deadline(ctx);
-    let judged = (|| {
+    let judged: anyhow::Result<Vec<Finding>> = (|| {
         let mut session = state::load_session(ctx.state_dir, session_id)?;
         let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
-        let mut base = record.base.clone();
-        if !just_read_head {
-            if let Some(head) = rebaseline(ctx, session_id, &base, deadline)? {
-                base = head;
-            }
+        let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
+            let changes = git::session_changes(ctx.root, base, Some(record.started_ms()), deadline)?;
+            Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
+        };
+        // The runs so far were recorded against this base, so a run after a
+        // rebase counts here, before the base moves.
+        let found = judge(&record.base)?;
+        if found.is_empty() || just_read_head {
+            return Ok(found);
         }
-        let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), deadline)?;
-        Ok::<_, anyhow::Error>(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
+        match rebaseline(ctx, session_id, &record.base, deadline)? {
+            Some(head) => judge(&head),
+            None => Ok(found),
+        }
     })();
     crate::runtime::settle_gate(ctx, asked.elapsed());
     match judged {
