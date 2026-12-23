@@ -57,6 +57,10 @@ const IMPERATIVE_STARTS: &[&str] = &[
     "no", "pass", "put", "run", "take", "test", "use", "write",
 ];
 
+/// Imperatives of two words. "Sign" alone also starts "Sign in at ...",
+/// which is no rule.
+const IMPERATIVE_PAIRS: &[[&str; 2]] = &[["sign", "off"]];
+
 /// Words that soften a rule.
 const HEDGE_WORDS: &[&str] = &[
     "prefer", "preferably", "preferred", "usually", "should", "shouldn't", "generally", "ideally", "typically",
@@ -96,8 +100,18 @@ fn classify_english(text: &str) -> (bool, bool) {
     let normative = hedged
         || words.iter().any(|w| NORMATIVE_WORDS.contains(&w.as_str()))
         || has_phrase(NORMATIVE_PHRASES)
-        || words.first().is_some_and(|w| IMPERATIVE_STARTS.contains(&w.as_str()));
+        || starts_with_imperative(&words);
     (normative, hedged)
+}
+
+/// "Run the tests", "Please run the tests", "Sign off every commit".
+fn starts_with_imperative(words: &[String]) -> bool {
+    let words = match words {
+        [first, rest @ ..] if first == "please" => rest,
+        all => all,
+    };
+    words.first().is_some_and(|w| IMPERATIVE_STARTS.contains(&w.as_str()))
+        || matches!(words, [a, b, ..] if IMPERATIVE_PAIRS.contains(&[a.as_str(), b.as_str()]))
 }
 
 /// Byte length of a list marker, blockquote mark or task box at the start of
@@ -339,13 +353,13 @@ mod tests {
 
     #[test]
     fn normative_markers() {
-        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database.", "Don\u{2018}t mock the database.", "Don\u{2BC}t mock the database."] {
+        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database.", "Don\u{2018}t mock the database.", "Don\u{2BC}t mock the database.", "Sign off every commit.", "Sign-off all commits.", "Please run the tests.", "Please sign off your commits."] {
             assert_eq!(classify(text), (true, false), "{text}");
         }
         for text in ["You should run the linter.", "Try to keep functions small.", "Typically one class per file."] {
             assert_eq!(classify(text), (true, true), "{text}");
         }
-        for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish."] {
+        for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish.", "Sign in at example.com.", "Please see the docs.", "Please", "Sign"] {
             assert_eq!(classify(text), (false, false), "{text}");
         }
     }

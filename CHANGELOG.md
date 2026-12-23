@@ -4,6 +4,11 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-23
+
+### Fixed
+- **`ratchet init` reads "Sign off every commit."** The 0.6.0 notes said it did, but only a sentence with a word like "always" or "must" in it was taken for an instruction: "Always sign off every commit" became a rule, and the plain sentence was skipped without a word. "Please" in front no longer hides an instruction either: "Please run the tests before committing" is read as it is without it. `lint` is as it was: it reports, and `--fix --rules` turns into rules, only sentences with a word like "always", "never" or "must". Rules already in a repository decide exactly what they did.
+
 ## [0.6.0] - 2026-12-23
 
 Three rule keys for sentences that many guides contain and no rule could state: "run the tests before committing", "never commit on `main`", "sign off every commit". `ratchet init` turns those sentences, and "never push without asking", into rules. Rules already in a repository decide exactly what they did.
