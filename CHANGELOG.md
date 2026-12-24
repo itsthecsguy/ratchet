@@ -4,6 +4,10 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
+`ratchet init` understands more of what a guide says, makes narrower rules where a sentence is about one branch or one directory, and says what it left out. It also fixes a crash in `init` and `lint`. Rules already in a repository decide exactly what they did.
+
 ### Added
 - **`ratchet init` reads more of the ways a guide says the same thing**:
   - "Before committing, run the tests" gives the rule that "Run the tests before committing" gives. It was skipped without a word;
@@ -13,17 +17,11 @@ All notable changes to Ratchet are documented in this file.
 - **`ratchet init --dry-run` says what it left out and why**, where it gave a number. That includes sentences that would give a rule if they read as an instruction, which nothing counted.
 
 ### Fixed
+- **`ratchet init` and `ratchet lint` no longer stop with an internal error on a dash before a package manager's name.** "Always update packages — `npm install` does it." in a pnpm project was enough: an em or en dash, or in two rarer places a Japanese comma or full stop, before the name was cut in the middle of the character. Versions since at least 0.4.0 are affected. The hooks do not read these sentences and kept working. The test that feeds random text to both commands had no lockfile in its repository and gave `init` nothing to read; it now finds this.
 - **The same line in `AGENTS.md` and `CLAUDE.md` is proposed as one rule**, not also as `no-push-to-main-2`.
 
 ### Changed
 - **Crate API.** `ratchet_syntax::guidance::Sentence` has `advice`.
-
-Rules already in a repository decide exactly what they did.
-
-## [0.6.2] - 2026-12-23
-
-### Fixed
-- **`ratchet init` and `ratchet lint` no longer stop with an internal error on a dash before a package manager's name.** "Always update packages — `npm install` does it." in a pnpm project was enough: an em or en dash, or in two rarer places a Japanese comma or full stop, before the name was cut in the middle of the character. Versions since at least 0.4.0 are affected. The hooks do not read these sentences and kept working. The test that feeds random text to both commands had no lockfile in its repository and gave `init` nothing to read; it now finds this.
 
 ## [0.6.1] - 2026-12-23
 

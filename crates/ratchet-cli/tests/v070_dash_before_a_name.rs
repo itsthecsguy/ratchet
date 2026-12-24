@@ -1,4 +1,4 @@
-//! 0.6.2: a dash or a Japanese comma before the name of a package manager or
+//! 0.7.0: a dash or a Japanese comma before the name of a package manager or
 //! a lockfile ended `init` and `lint` with an internal error.
 
 mod common;
@@ -17,7 +17,7 @@ fn punctuation_of_several_bytes_before_a_name_is_read() {
     .into_iter()
     .enumerate()
     {
-        let repo = TestRepo::new("v062", &format!("dash-{n}"));
+        let repo = TestRepo::new("v070", &format!("dash-{n}"));
         repo.write("package.json", "{\"name\":\"x\"}\n");
         repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
         repo.write("AGENTS.md", &format!("# Guide\n\n- {sentence}\n"));
@@ -28,7 +28,7 @@ fn punctuation_of_several_bytes_before_a_name_is_read() {
         }
     }
     // The clause after the dash is the one that counts.
-    let repo = TestRepo::new("v062", "clause");
+    let repo = TestRepo::new("v070", "clause");
     repo.write("package.json", "{\"name\":\"x\"}\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write("AGENTS.md", "# Guide\n\n- Always use pnpm \u{2014} never npm.\n");
