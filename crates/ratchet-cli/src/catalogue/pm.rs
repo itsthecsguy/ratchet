@@ -78,7 +78,7 @@ pub(super) fn manager_negated(text: &str, banned_re: &BytesRegex) -> bool {
     let boundary = |c: char| matches!(c, ';' | ',' | '(' | ')' | '\u{2014}' | '\u{2013}');
     manager_mentions(text, banned_re).any(|(start, end)| {
         let before = &text[..start];
-        let clause_before = &before[before.rfind(boundary).map_or(0, |at| at + 1)..];
+        let clause_before = before.rsplit(boundary).next().unwrap_or(before);
         let after = &text[end..];
         let clause_after = &after[..after.find(boundary).unwrap_or(after.len())];
         BEFORE.is_match(clause_before.as_bytes()) || AFTER.is_match(clause_after.as_bytes())

@@ -19,6 +19,8 @@ pub struct Sentence {
     /// Contains a hedge: prefer, usually, should, try to, when possible.
     /// Proposals from hedged sentences are capped at `warn`.
     pub hedged: bool,
+    /// Covered by `<!-- ratchet: advice -->`: neither of the two, on purpose.
+    pub advice: bool,
 }
 
 /// Splits `---` YAML frontmatter from a markdown document: returns
@@ -61,6 +63,13 @@ const IMPERATIVE_STARTS: &[&str] = &[
 /// which is no rule.
 const IMPERATIVE_PAIRS: &[[&str; 2]] = &[["sign", "off"]];
 
+/// Imperatives that make a rule of what has to be asked for "before" a step.
+/// Without one ("Ask questions in the forum") they are no rule.
+const ASKING_STARTS: &[&str] = &["ask", "confirm", "get", "obtain", "request", "stop", "wait"];
+
+/// Imperatives after "Before committing, ...".
+const BEFORE_THAT: &[&str] = &["check", "ensure", "make", "run"];
+
 /// Words that soften a rule.
 const HEDGE_WORDS: &[&str] = &[
     "prefer", "preferably", "preferred", "usually", "should", "shouldn't", "generally", "ideally", "typically",
@@ -100,18 +109,34 @@ fn classify_english(text: &str) -> (bool, bool) {
     let normative = hedged
         || words.iter().any(|w| NORMATIVE_WORDS.contains(&w.as_str()))
         || has_phrase(NORMATIVE_PHRASES)
-        || starts_with_imperative(&words);
+        || starts_with_imperative(text, &words);
     (normative, hedged)
 }
 
-/// "Run the tests", "Please run the tests", "Sign off every commit".
-fn starts_with_imperative(words: &[String]) -> bool {
+/// "Run the tests", "Please run the tests", "Sign off every commit", "Ask
+/// before pushing", "Before committing, run the tests".
+fn starts_with_imperative(text: &str, words: &[String]) -> bool {
     let words = match words {
         [first, rest @ ..] if first == "please" => rest,
         all => all,
     };
-    words.first().is_some_and(|w| IMPERATIVE_STARTS.contains(&w.as_str()))
-        || matches!(words, [a, b, ..] if IMPERATIVE_PAIRS.contains(&[a.as_str(), b.as_str()]))
+    match words {
+        [] => false,
+        [a, b, ..] if IMPERATIVE_PAIRS.contains(&[a.as_str(), b.as_str()]) => true,
+        [first, ..] if IMPERATIVE_STARTS.contains(&first.as_str()) => true,
+        [first, rest @ ..] if ASKING_STARTS.contains(&first.as_str()) => rest.iter().any(|w| w == "before" || w == "prior"),
+        // What to do comes after the comma, and the first comma may be one of
+        // a list ("Before committing, pushing or tagging, run the tests").
+        [first, ..] if first == "before" => text.match_indices(',').any(|(at, _)| {
+            let then = self::words(&text[at + 1..]);
+            let then = match then.as_slice() {
+                [first, rest @ ..] if first == "please" => rest,
+                all => all,
+            };
+            then.first().is_some_and(|w| BEFORE_THAT.contains(&w.as_str()) || ASKING_STARTS.contains(&w.as_str()))
+        }),
+        _ => false,
+    }
 }
 
 /// Byte length of a list marker, blockquote mark or task box at the start of
@@ -274,6 +299,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
                 heading: heading.clone(),
                 normative,
                 hedged,
+                advice: advice.is_some(),
             });
         }
     }
@@ -353,13 +379,13 @@ mod tests {
 
     #[test]
     fn normative_markers() {
-        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database.", "Don\u{2018}t mock the database.", "Don\u{2BC}t mock the database.", "Sign off every commit.", "Sign-off all commits.", "Please run the tests.", "Please sign off your commits."] {
+        for text in ["You must not commit secrets.", "Do not edit generated files.", "No default exports.", "Tests are required.", "Don’t mock the database.", "Don\u{2018}t mock the database.", "Don\u{2BC}t mock the database.", "Sign off every commit.", "Sign-off all commits.", "Please run the tests.", "Please sign off your commits.", "Ask before pushing.", "Please ask the user before you commit.", "Stop and wait for approval prior to pushing.", "Before committing, run the tests.", "Before committing, pushing or tagging, run the tests.", "Before you push, please ask me."] {
             assert_eq!(classify(text), (true, false), "{text}");
         }
         for text in ["You should run the linter.", "Try to keep functions small.", "Typically one class per file."] {
             assert_eq!(classify(text), (true, true), "{text}");
         }
-        for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish.", "Sign in at example.com.", "Please see the docs.", "Please", "Sign"] {
+        for text in ["The API lives in services/api.", "Nothing to see here.", "Musty rooms are onlyish.", "Sign in at example.com.", "Please see the docs.", "Please", "Sign", "Ask", "Ask questions in the forum.", "Get the token from the vault.", "Before 2.0, the API was different.", "Before", "Before that,"] {
             assert_eq!(classify(text), (false, false), "{text}");
         }
     }

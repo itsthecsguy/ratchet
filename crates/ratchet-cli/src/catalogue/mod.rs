@@ -108,6 +108,32 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
     b.into_proposals()
 }
 
+/// The sentences that would give a rule if they read as an instruction, which
+/// `propose` passes over: without this nothing says so. Leaves out those
+/// under `<!-- ratchet: advice -->` and those whose rule is there already.
+pub fn unread(sentences: &[Sentence], tc: &Toolchain, have: &[Proposal]) -> Vec<LeftAsProse> {
+    sentences
+        .iter()
+        .filter(|s| !(s.normative || s.hedged || s.advice))
+        .filter_map(|s| {
+            let rule = match_enforceable_sentence(&s.source, s.line, &s.text, tc)?.rule;
+            // `src/api.ts` of "`src/api.ts` is generated. Do not edit." is in a rule.
+            let known = have.iter().any(|p| p.rule.id == rule.id || (p.rule.from.source == s.source && p.rule.from.line == Some(s.line)));
+            (!known).then(|| LeftAsProse {
+                source: s.source.clone(),
+                line: s.line,
+                text: s.text.clone(),
+                reason: format!("{UNREAD}; if it is one, say so (`Always ...`, `Never ...`) and it gives `{}`", rule.id),
+            })
+        })
+        .collect()
+}
+
+const UNREAD: &str = "does not read as an instruction";
+
+/// The reason of a sentence no template knows, which says nothing.
+pub(crate) const NO_TEMPLATE: &str = "no matching check template";
+
 /// Did the guidance say to run a test runner other than the detected test
 /// command? tests-fresh then left that sentence as prose, and the starter
 /// packs leave out their tests-fresh for the same reason.
@@ -127,6 +153,7 @@ pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Tool
         heading: None,
         normative: true,
         hedged: false,
+        advice: false,
     }];
     let mut b = Builder::new(&sentences, tc);
     macro_rules! try_pack {
@@ -224,7 +251,7 @@ mod tests {
             ("Do not edit `gen/**` or `src/my_types/`.", Some(&["gen/**", "src/my_types/**"])),
             // Limited, or not clear enough.
             ("Never edit `src/generated/` without running codegen.", None),
-            ("Do not edit files in `src/generated/` unless asked.", None),
+            ("Do not edit files in `src/generated/` unless asked.", Some(&["src/generated/**"])),
             ("Do not edit `src/generated/` (except `README.md`).", None),
             ("Never edit `src/core/` while the server is running.", None),
             ("Do not edit `src/a.ts` and `src/b.ts` in the same commit.", None),
@@ -279,6 +306,133 @@ mod tests {
         );
     }
 
+    /// Each sentence as `init` gets it, through the guidance reader: whether
+    /// it counts as an instruction, and where it ends, is part of the test.
+    #[test]
+    fn sentences_read_from_a_guide() {
+        let ids = |text: &str| -> Vec<String> {
+            let read = ratchet_syntax::guidance::split_sentences("AGENTS.md", &format!("# Guide\n\n- {text}\n"));
+            let found = propose(&read, &pnpm()).proposals;
+            for p in &found {
+                assert_examples_hold(&p.rule, text);
+                assert!(text.contains(&p.rule.from.quote), "{text}: {}", p.rule.from.quote);
+                if p.rule.id.starts_with("ask-") {
+                    assert_eq!(p.rule.max_level, Some(Level::Ask), "{text}");
+                }
+            }
+            found.into_iter().map(|p| p.rule.id).collect()
+        };
+        for (text, want) in [
+            // Ask first.
+            ("Ask before pushing.", &["ask-before-push"][..]),
+            ("Ask before you commit.", &["ask-before-commit"]),
+            ("Always ask before committing or pushing.", &["ask-before-commit-or-push"]),
+            ("Ask me before opening a PR.", &["ask-before-pull-request"]),
+            ("Ask the user for permission before every commit.", &["ask-before-commit"]),
+            ("**STOP and wait for user approval** before committing.", &["ask-before-commit"]),
+            ("Get explicit approval before you push or open a pull request.", &["ask-before-push", "ask-before-pull-request"]),
+            ("Check with me before pushing changes to the remote.", &["ask-before-push"]),
+            ("Before pushing, ask the user.", &["ask-before-push"]),
+            ("Before committing or pushing, ask for approval; never assume it.", &["ask-before-commit-or-push"]),
+            ("Ask before pushing, so I can look at the diff.", &["ask-before-push"]),
+            // On a branch, or in a file or directory.
+            ("Ask before pushing to production.", &["ask-before-push-to-production", "ask-before-push-on-production"]),
+            ("Before pushing to main, ask the user.", &["ask-before-push-to-main", "ask-before-push-on-main"]),
+            ("Ask before committing to main or master.", &["ask-before-commit-on-main"]),
+            ("Never commit or push to main unless I ask you to.", &["ask-before-commit-on-main", "ask-before-push-to-main", "ask-before-push-on-main"]),
+            ("Ask before pushing to main or opening a PR.", &["ask-before-push-to-main", "ask-before-push-on-main", "ask-before-pull-request"]),
+            ("Ask before editing `db/migrations/`.", &["ask-before-edit-db-migrations"]),
+            ("Ask before editing anything in `src/core`.", &["ask-before-edit-src-core"]),
+            ("Before modifying `src/auth/session.ts`, ask me.", &["ask-before-edit-src-auth-session-ts"]),
+            ("Ask before making changes to `infra/`.", &["ask-before-edit-infra"]),
+            ("Do not edit `src/core/` without permission.", &["ask-before-edit-src-core"]),
+            ("`src/a.gen.ts` is generated. Do not edit it unless asked.", &["ask-before-edit-src-a-gen-ts"]),
+            // Some of them only, another thing, or nobody to ask.
+            ("Ask before pushing to main or committing.", &[]),
+            ("Ask before pushing to `feature`.", &[]),
+            ("Never push to main without a review.", &[]),
+            ("Ask before editing `src/core/` if the tests fail.", &[]),
+            ("Ask before editing `client.ts`.", &[]),
+            ("Ask before editing anything.", &[]),
+            ("Ask before pushing if CI is red.", &[]),
+            ("Ask before pushing, unless it is a docs change.", &[]),
+            ("Ask before committing to an approach.", &[]),
+            ("Ask before committing generated files.", &[]),
+            ("Ask before deleting files.", &[]),
+            ("Ask yourself before committing whether the change is small.", &[]),
+            ("Before you push, ask yourself if it is ready.", &[]),
+            ("Do not ask before committing.", &[]),
+            ("No need to ask before committing.", &[]),
+            ("Get a review before pushing to main.", &[]),
+            ("Wait for CI before pushing.", &[]),
+            // The step first, then what to do.
+            ("Before committing, run the tests.", &["tests-fresh"]),
+            ("Before committing, pushing or tagging, run the tests.", &["tests-fresh"]),
+            ("Before opening a PR, run `pnpm test`.", &["tests-fresh"]),
+            ("**Before committing**, ensure the tests pass.", &["tests-fresh"]),
+            ("Before you run the tests, run `docker compose up`.", &[]),
+            ("Before running `pnpm test`, run `docker compose up`.", &[]),
+            ("Before the tests pass, run nothing else.", &[]),
+            ("Before committing, check the diff.", &[]),
+            // The ban in the sentence after the path.
+            ("`src/api.ts` is generated. Do not edit.", &["no-edit-src-api-ts"]),
+            ("**Auto-generated files**: `src/a.gen.ts` is auto-generated. Do not edit it by hand.", &["no-edit-src-a-gen-ts"]),
+            ("`src/gen/` is auto-generated by `make gen`. Never edit these files directly.", &["no-edit-src-gen"]),
+            ("`src/api.ts` is generated. Do not edit `src/other.ts`.", &["no-edit-src-other-ts"]),
+            ("`src/api.ts` is generated. Do not edit it unless codegen is broken.", &[]),
+            ("`src/api.ts` is generated. Run codegen. Do not edit.", &[]),
+            ("`src/api.ts` is generated by hand. Do not edit.", &[]),
+            ("`src/api.ts` is not generated. Do not edit.", &[]),
+        ] {
+            assert_eq!(ids(text), want, "{text}");
+        }
+        // On another line it may be about something else.
+        let apart = ratchet_syntax::guidance::split_sentences("AGENTS.md", "- `src/api.ts` is generated.\n- Do not edit.\n");
+        assert!(propose(&apart, &pnpm()).proposals.is_empty());
+        // "Run the tests before committing" and the other order are one rule.
+        let before = |text: &str| {
+            let read = ratchet_syntax::guidance::split_sentences("AGENTS.md", text);
+            propose(&read, &pnpm()).proposals[0].rule.freshness().unwrap().before.clone()
+        };
+        assert_eq!(before("Before committing or pushing, run the tests."), before("Run the tests before committing or pushing."));
+        // "main or master": both, in one rule.
+        let read = ratchet_syntax::guidance::split_sentences("AGENTS.md", "Ask before committing to main or master.\n");
+        assert_eq!(propose(&read, &pnpm()).proposals[0].rule.action().unwrap().matcher.on_branch, ["main", "master"]);
+        // The same line in two files is one rule; a ban and a question are two.
+        let mut read = ratchet_syntax::guidance::split_sentences("AGENTS.md", "Never push to main.\n");
+        read.extend(ratchet_syntax::guidance::split_sentences("CLAUDE.md", "Never push to main.\n"));
+        let of_both = |read: &[Sentence]| propose(read, &pnpm()).proposals.into_iter().map(|p| p.rule.id).collect::<Vec<_>>();
+        assert_eq!(of_both(&read), ["no-push-to-main", "no-push-on-main"]);
+        read.extend(ratchet_syntax::guidance::split_sentences("GEMINI.md", "Ask before pushing to main.\n"));
+        assert_eq!(of_both(&read).len(), 4);
+        // The plainer sentence is quoted.
+        let two = "- Ask before pushing.\n- Never push without explicit permission.\n";
+        let found = propose(&ratchet_syntax::guidance::split_sentences("AGENTS.md", two), &pnpm()).proposals;
+        assert_eq!(found.iter().map(|p| p.rule.from.line).collect::<Vec<_>>(), [Some(2)]);
+    }
+
+    /// A sentence that is passed over is named when it would give a rule.
+    #[test]
+    fn sentences_that_do_not_read_as_an_instruction_are_named() {
+        let unread = |text: &str| -> Vec<String> {
+            let read = ratchet_syntax::guidance::split_sentences("AGENTS.md", text);
+            let have = propose(&read, &pnpm()).proposals;
+            super::unread(&read, &pnpm(), &have).into_iter().map(|l| l.reason).collect()
+        };
+        let one = unread("CI runs `pnpm test` on each push.\n");
+        assert!(matches!(&one[..], [reason] if reason.contains("does not read as an instruction") && reason.contains("tests-fresh")), "{one:?}");
+        for none in [
+            "Always run the tests.\n",
+            "The API lives in `services/api`.\n",
+            // The rule is there already.
+            "Always run the tests.\nCI runs `pnpm test` on each push.\n",
+            // Advice is no claim, on purpose.
+            "# CI\n\n<!-- ratchet: advice -->\nCI runs `pnpm test` on each push.\n",
+        ] {
+            assert_eq!(unread(none), Vec::<String>::new(), "{none}");
+        }
+    }
+
     /// "Without asking" is a question to the user, not a ban.
     #[test]
     fn commits_and_pushes_the_user_decides_on_are_asked_about() {
@@ -304,7 +458,7 @@ mod tests {
             ("Never commit without running the tests.", &[]),
             ("Do not push unless CI is green.", &[]),
             ("Never commit secrets without permission.", &[]),
-            ("Never push to main without approval.", &[]),
+            ("Never push to main without approval.", &["ask-before-push-to-main", "ask-before-push-on-main"]),
             ("Never commit files with conflicts unless asked.", &[]),
             ("Do not commit to a design without approval.", &[]),
             ("Do not commit `dist/` without approval.", &[]),
@@ -367,7 +521,7 @@ mod tests {
         let lower = text.to_ascii_lowercase();
         let hedged = ["prefer", "usually", "should", "try to"].iter().any(|h| lower.contains(h));
         let normative = ["always", "never", "must", "don't", "do not", "only", "use "].iter().any(|m| lower.contains(m));
-        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, normative, hedged }
+        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, normative, hedged, advice: false }
     }
 
     fn pnpm() -> Toolchain {

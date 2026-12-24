@@ -128,9 +128,10 @@ pub fn fingerprint(message: &str) -> String {
     while i < bytes.len() {
         // `<letter or digit>:<digits>` after a `.ext`: a position.
         if bytes[i] == b':' && i > 0 && bytes[i - 1].is_ascii_alphanumeric() && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            let word_start = message[..i].rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))).map_or(0, |at| at + 1);
+            let word = message[..i].rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))).next();
             // `AGENTS.md`, `rules/a.mdc`; not `v1.2` (no extension starts with a digit).
-            let named_file = message[word_start..i]
+            let named_file = word
+                .unwrap_or_default()
                 .rsplit('/')
                 .next()
                 .and_then(|name| name.rsplit_once('.'))
@@ -459,6 +460,7 @@ mod tests {
 
     #[test]
     fn a_fingerprint_has_no_positions() {
+        assert_eq!(fingerprint("also in\u{3001}AGENTS.md:12"), "also in\u{3001}AGENTS.md");
         assert_eq!(fingerprint("duplicate instruction paragraph (also in AGENTS.md:12)"), "duplicate instruction paragraph (also in AGENTS.md)");
         assert_eq!(
             fingerprint("3 instruction paragraphs repeat docs/a/AGENTS.md (the first is at docs/a/AGENTS.md:7:3)"),

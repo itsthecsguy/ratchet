@@ -80,6 +80,7 @@ pub(crate) struct ScreenOpts<'a> {
     pub ci: bool,
     pub harnesses: &'a DetectedHarnesses,
     pub from_starter_packs: bool,
+    dry_run: bool,
 }
 
 pub(crate) struct WriteTargetOpts<'a> {
@@ -296,7 +297,11 @@ pub(crate) fn render_screen(
         }
     }
     if !left.is_empty() || !opts.from_starter_packs {
-        out.push_str(&format!(" {} left as prose (p)\n", plural(left.len(), "sentence", "sentences")));
+        let key = if opts.dry_run { "" } else { " (p)" };
+        out.push_str(&format!(" {} left as prose{key}\n", plural(left.len(), "sentence", "sentences")));
+        if opts.dry_run {
+            out.push_str(&render_prose_preview(left));
+        }
     }
     out.push('\n');
     if selected_count == 0 {
@@ -323,6 +328,34 @@ fn render_prose(left: &[LeftAsProse]) -> String {
     let mut out = String::new();
     for l in left {
         out.push_str(&format!("   {}:{}  {}\n      -> {}\n", l.source, l.line, l.text, l.reason));
+    }
+    out
+}
+
+/// `render_prose` for `--dry-run`, which has no `p` to press: the sentences
+/// with a reason first, then some of those no template knows.
+fn render_prose_preview(left: &[LeftAsProse]) -> String {
+    const SHOWN: usize = 8;
+    let (unknown, with_reason): (Vec<_>, Vec<_>) = left.iter().partition(|l| l.reason == catalogue::NO_TEMPLATE);
+    let mut out = String::new();
+    for (title, list, reasons) in [("Not made into a rule", with_reason, true), ("No built-in rule for", unknown, false)] {
+        if list.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("   {title}:\n"));
+        for l in list.iter().take(SHOWN) {
+            let mut text: String = l.text.chars().take(100).collect();
+            if text.len() < l.text.len() {
+                text.push_str("...");
+            }
+            out.push_str(&format!("     {}  {text}\n", style::dim(&short_source(&l.source, Some(l.line)))));
+            if reasons {
+                out.push_str(&format!("       -> {}\n", l.reason));
+            }
+        }
+        if list.len() > SHOWN {
+            out.push_str(&format!("     ... and {} more\n", list.len() - SHOWN));
+        }
     }
     out
 }
@@ -404,7 +437,8 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             _ => kept.push(p),
         }
     }
-    let left = proposed.left_as_prose;
+    let mut left = catalogue::unread(&sentences, &tc, &kept);
+    left.append(&mut proposed.left_as_prose);
 
     if repo_configured && kept.is_empty() {
         outln!(
@@ -473,6 +507,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
                 ci: opts.ci,
                 harnesses: &det,
                 from_starter_packs,
+                dry_run: opts.dry_run,
             },
             bt.as_ref(),
         )
@@ -641,6 +676,7 @@ mod tests {
                 heading: None,
                 normative: true,
                 hedged: false,
+                advice: false,
             },
             guidance::Sentence {
                 source: ".claude/skills/ts/SKILL.md".into(),
@@ -649,6 +685,7 @@ mod tests {
                 heading: None,
                 normative: true,
                 hedged: false,
+                advice: false,
             },
         ];
         let p = catalogue::propose(&sentences, &tc);
@@ -670,6 +707,7 @@ mod tests {
                 ci: false,
                 harnesses: &claude_det,
                 from_starter_packs: false,
+                dry_run: false,
             },
             None,
         );
@@ -708,6 +746,7 @@ Harnesses: claude (.claude/)
                 ci: false,
                 harnesses: &agy_det,
                 from_starter_packs: false,
+                dry_run: false,
             },
             None,
         );
