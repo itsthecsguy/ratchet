@@ -69,7 +69,7 @@ const CODE: &[&str] = &[
 
 const MARKS: &[&str] = &[
     ".", ",", ":", ";", "!", "?", "(", ")", "[", "]", "{", "}", "<", ">", "`", "``", "```", "*", "**", "_", "~", "|", "/", "\\",
-    "#", "-", "--", "—", "…", "'", "\"", "=", "+", "&", "%", "$", "@", "é", "ü", "\u{200b}", "\u{feff}", "\u{301}", "\t",
+    "#", "-", "--", "—", "–", "…", "'", "\"", "=", "+", "&", "%", "$", "@", "é", "ü", "\u{200b}", "\u{feff}", "\u{301}", "\t",
 ];
 
 const STARTS: &[&str] = &["", "", "", "- ", "* ", "1. ", "> ", "  - ", "    ", "# ", "## ", "### ", "| ", "<!-- ", "**", "`"];
@@ -170,7 +170,9 @@ fn series(files: usize, seed: u64) {
     let repo = TestRepo::new("random", "input");
     repo.write("src/index.ts", "export const x = 1;\n");
     repo.write("docs/guide.md", "# Guide\n");
-    repo.write("package.json", "{\"name\":\"x\",\"scripts\":{\"build\":\"tsc\",\"lint\":\"eslint .\"}}\n");
+    repo.write("package.json", "{\"name\":\"x\",\"scripts\":{\"build\":\"tsc\",\"lint\":\"eslint .\",\"test\":\"vitest\"}}\n");
+    // Without a lockfile the templates about a package manager read nothing.
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write("migrations/001_init.sql", "create table t (id int);\n");
     repo.write("AGENTS.md", "# Rules\n\n## no-npm\n\nUse pnpm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n```\n\n## no-migration-edits\n\nNever edit migrations.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\non_opaque: ask\nok: src/index.ts\nbad: migrations/001_init.sql\n```\n\n## no-env-reads\n\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: \"**/.env*\"\nok: src/index.ts\nbad: .env\n```\n");
     repo.commit("base");
@@ -193,7 +195,8 @@ fn series(files: usize, seed: u64) {
             &["lint", "--strict"],
             &["lint", "--format", "sarif"],
             &["lint", "--fix", "--rules", "--dry-run"],
-            &["init", "--dry-run"],
+            // Without `--merge` it stops at the rules the repository has.
+            &["init", "--dry-run", "--merge"],
             &["test"],
         ] {
             let out = repo.run(args);

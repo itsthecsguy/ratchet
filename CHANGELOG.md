@@ -4,6 +4,11 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-23
+
+### Fixed
+- **`ratchet init` and `ratchet lint` no longer stop with an internal error on a dash before a package manager's name.** "Always update packages — `npm install` does it." in a pnpm project was enough: an em or en dash, or in two rarer places a Japanese comma or full stop, before the name was cut in the middle of the character. Versions since at least 0.4.0 are affected. The hooks do not read these sentences and kept working. The test that feeds random text to both commands had no lockfile in its repository and gave `init` nothing to read; it now finds this.
+
 ## [0.6.1] - 2026-12-23
 
 ### Fixed

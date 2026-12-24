@@ -440,7 +440,7 @@ fn suppression_named(text: &str, token: &BytesRegex) -> Option<bool> {
     let mut named = None;
     for m in token.find_iter(text.as_bytes()) {
         let before = &text[..m.start()];
-        let clause = &before[before.rfind([',', ';', '.', '、', '。']).map_or(0, |at| at + 1)..];
+        let clause = before.rsplit([',', ';', '.', '、', '。']).next().unwrap_or(before);
         let recommended = (!NEGATIVE.is_match(clause.as_bytes()) && USE_BEFORE.is_match(clause.as_bytes()))
             || USE_AFTER.is_match(&text.as_bytes()[m.end()..]);
         if recommended {
