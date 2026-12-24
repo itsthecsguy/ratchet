@@ -703,9 +703,56 @@ fn what_to_do(text: &str) -> &str {
     }
 }
 
+/// "Ask the user", "get explicit approval", "check with me first".
+static ASK: LazyLock<String> = LazyLock::new(|| {
+    let who = r"(?:me|us|the\s+user|a\s+human|(?:the|an?)\s+(?:owner|maintainers?|team))";
+    let leave = concat!(
+        r"(?:(?:my|the|an?|user(?:'s)?|human|owner(?:'s)?|explicit|express|clear|prior|direct|current)\s+)*",
+        r"(?:permission|approval|confirmation|consent|authori[sz]ation|go-ahead)",
+    );
+    format!(
+        r"(?:stop\s+and\s+)?(?:ask(?:\s+{who})?(?:\s+for\s+{leave})?|(?:check|confirm)\s+with\s+{who}|(?:get|obtain|request|wait\s+for)\s+{leave}(?:\s+from\s+{who})?)(?:\s+first)?"
+    )
+});
+
+/// What follows "unless", "without" or "until" when it is the user who
+/// decides, not CI ("unless tests pass").
+static ASKED: LazyLock<BytesRegex> = LazyLock::new(|| {
+    compile_re(concat!(
+        r"(?i)^(?:(?:the\s+|your\s+|an?\s+|my\s+|any\s+|first\s+|getting\s+|having\s+|user(?:'s)?\s+|human\s+|express(?:ed)?\s+|clear\s+|prior\s+|direct\s+|explicit(?:ly)?\s+)*",
+        r"(?:permission|approval|authori[sz]ation|consent|confirmation|instructions?|requests?|command|asking|asked|requested|told|instructed|approved|authori[sz]ed)\b",
+        r"|(?:the\s+)?(?:user|I|human|owner|maintainer)\s+(?:(?:has|have|is|explicitly|directly|specifically|clearly)\s+)*(?:ask(?:s|ed|ing)?|request(?:s|ed|ing)?|approv(?:es?|ed|ing)|confirm(?:s|ed|ing)?|says?|tells?|told|permits?|authori[sz]e[sd]?)\b)",
+    ))
+});
+
+/// Is `tail` ("..., unless asked", "... without approval") an exception that
+/// the user makes each time?
+fn unless_asked(tail: &str) -> bool {
+    static EXCEPTION: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)^\s*,?\s*(?:unless|without|until)\s+(?P<who>[^.;:()]*)"));
+    EXCEPTION.captures(tail.as_bytes()).is_some_and(|found| ASKED.is_match(&found["who"]))
+}
+
+/// The branches a rule can be about when a sentence names them.
+const BRANCH: &str = r"[`]?(?:main|master|trunk|develop|production|release)[`]?";
+
+/// The names in `text`, a list of [`BRANCH`]es, in lower case.
+fn branch_names(text: &[u8]) -> Vec<String> {
+    static NAME: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:main|master|trunk|develop|production|release)\b"));
+    let mut names: Vec<String> = Vec::new();
+    for m in NAME.find_iter(text) {
+        let name = String::from_utf8_lossy(m.as_bytes()).to_ascii_lowercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// What [`asked_before`] reads in a sentence.
 enum AskedBefore {
-    Always { commit: bool, push: bool, opens: bool },
+    /// `on`: the branches the commits and pushes are to, empty for any.
+    Always { commit: bool, push: bool, opens: bool, on: Vec<String> },
     /// The sentence limits it ("unless it is a docs change").
     Sometimes,
 }
@@ -713,18 +760,8 @@ enum AskedBefore {
 /// "Ask before pushing", "Get approval before you commit or open a PR",
 /// "Before pushing, ask the user": what the user is asked about. `None` when
 /// the sentence says no such thing of a commit, a push or a pull request, or
-/// says it of some of them only ("before pushing to production").
+/// says it of some of them that a rule cannot tell ("before pushing a fix").
 fn asked_before(text: &str) -> Option<AskedBefore> {
-    static ASK: LazyLock<String> = LazyLock::new(|| {
-        let who = r"(?:me|us|the\s+user|a\s+human|(?:the|an?)\s+(?:owner|maintainers?|team))";
-        let leave = concat!(
-            r"(?:(?:my|the|an?|user(?:'s)?|human|owner(?:'s)?|explicit|express|clear|prior|direct|current)\s+)*",
-            r"(?:permission|approval|confirmation|consent|authori[sz]ation|go-ahead)",
-        );
-        format!(
-            r"(?:stop\s+and\s+)?(?:ask(?:\s+{who})?(?:\s+for\s+{leave})?|(?:check|confirm)\s+with\s+{who}|(?:get|obtain|request|wait\s+for)\s+{leave}(?:\s+from\s+{who})?)(?:\s+first)?"
-        )
-    });
     static ASK_THEN: LazyLock<BytesRegex> = LazyLock::new(|| {
         compile_re(&format!(r"(?i)^(?:please\s+)?(?:always\s+)?{},?\s+(?:before|prior\s+to)\s+(?P<what>.+)$", *ASK))
     });
@@ -760,18 +797,39 @@ fn asked_before(text: &str) -> Option<AskedBefore> {
     let found = ASK_THEN.captures(text.as_bytes()).or_else(|| THEN_ASK.captures(text.as_bytes()))?;
     let all = String::from_utf8_lossy(&found["what"]).into_owned();
     let what = all.split(['\u{2014}', '\u{2013}']).next().unwrap_or(&all);
-    let what = END.find(what.as_bytes()).map_or(what, |m| &what[..m.start()]).trim();
+    let what = END.find(what.as_bytes()).map_or(what, |m| &what[..m.start()]);
+    let what = LIMIT.find(what.as_bytes()).map_or(what, |m| &what[..m.start()]).trim_end_matches([' ', ',']);
+    // "to `main`", and the further branches of "to `main` or `production`".
+    static ONTO: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(&format!(r"(?i)^(?P<step>.+?)\s+(?:directly\s+|straight\s+)?(?:to|on|onto)\s+(?:the\s+)?(?P<branch>{BRANCH})(?:\s+branch)?$"))
+    });
+    static ALSO: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!(r"(?i)^(?:the\s+)?{BRANCH}(?:\s+branch(?:es)?)?$")));
     let (mut commit, mut push, mut opens) = (false, false, false);
+    let mut on: Vec<String> = Vec::new();
     for step in AND.split(what.as_bytes()) {
-        commit |= COMMIT.is_match(step);
-        push |= PUSH.is_match(step);
+        if !on.is_empty() && ALSO.is_match(step) {
+            on.extend(branch_names(step));
+            continue;
+        }
+        let onto = ONTO.captures(step);
+        let step = onto.as_ref().and_then(|found| found.name("step")).map_or(step, |m| m.as_bytes());
+        let (commits, pushes) = (COMMIT.is_match(step), PUSH.is_match(step));
+        match onto {
+            Some(found) if commits || pushes => on.extend(branch_names(&found["branch"])),
+            // "pushing to main or committing": is that any commit?
+            _ if (commits || pushes) && !on.is_empty() => return None,
+            _ => {}
+        }
+        commit |= commits;
+        push |= pushes;
         opens |= PR.is_match(step);
     }
+    on.dedup();
     if !(commit || push || opens) {
         return None;
     }
     let limited = LIMIT.is_match(all.as_bytes()) || found.name("tail").is_some_and(|t| LIMIT.is_match(t.as_bytes()));
-    Some(if limited { AskedBefore::Sometimes } else { AskedBefore::Always { commit, push, opens } })
+    Some(if limited { AskedBefore::Sometimes } else { AskedBefore::Always { commit, push, opens, on } })
 }
 
 /// `text` without `**` and `_` around words. Inside code spans, where they
@@ -935,6 +993,8 @@ pub(super) struct Builder<'a> {
     /// or reported speech. No template reads them.
     not_claims: BTreeSet<usize>,
     pub(super) out: Vec<Proposal>,
+    /// The rules being pushed ask the user each time: never above `ask`.
+    asking: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -983,6 +1043,7 @@ impl<'a> Builder<'a> {
             ids: BTreeSet::new(),
             not_claims,
             out: Vec::new(),
+            asking: false,
         }
     }
 
@@ -992,7 +1053,7 @@ impl<'a> Builder<'a> {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
-            let reason = self.reasons.get(&i).cloned().unwrap_or_else(|| "no matching check template".to_string());
+            let reason = self.reasons.get(&i).cloned().unwrap_or_else(|| super::NO_TEMPLATE.to_string());
             left.push(LeftAsProse { source: s.source.clone(), line: s.line, text: s.text.clone(), reason });
         }
         Proposals { proposals: self.out, left_as_prose: left }
@@ -1050,6 +1111,12 @@ impl<'a> Builder<'a> {
     ) {
         let s = &self.written[sentence];
         let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
+        // A hedged sentence allows exceptions: never above `warn`.
+        let max_level = if hedged { Some(Level::Warn) } else { self.asking.then_some(Level::Ask) };
+        // The same line in `AGENTS.md` and `CLAUDE.md` is one rule.
+        if self.out.iter().any(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == max_level) {
+            return;
+        }
         let id = self.unique_id(id);
         self.out.push(Proposal {
             rule: Rule {
@@ -1063,8 +1130,7 @@ impl<'a> Builder<'a> {
                 spec,
                 tests,
                 demote_reason: None,
-                // A hedged sentence allows exceptions: never above `warn`.
-                max_level: hedged.then_some(Level::Warn),
+                max_level,
                 fail_closed: false,
                 on_opaque: ratchet_core::types::OpaquePolicy::Allow,
                 locked: false,
@@ -2852,18 +2918,33 @@ impl<'a> Builder<'a> {
     /// directory or file. Only a ban that opens its sentence, with nothing
     /// that limits it, and only a path that says by itself whether it is a
     /// directory: a wrong rule here blocks every edit under it.
+    /// "Ask before editing `db/`" and "unless asked" make one that asks.
     pub(super) fn never_edit(&mut self) {
+        const WHAT: &str = concat!(
+            r"(?:(?:any|the|all|files?|anything|code|contents?|(?:auto-?)?generated)\s+)*",
+            r"(?P<within>(?:in|under|inside|within|of)\s+(?:the\s+)?)?",
+            r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)",
+            r"(?P<noun>\s+(?:directory|directories|folders?|dir))?",
+            r"(?:\s+(?:files?|by\s+hand|manually|directly))*",
+        );
+        const TAIL: &str =
+            r"(?P<tail>(?:\s*(?:[.,;:(!]|\x{2014}|\x{2013})|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$";
+        const EDITING: &str =
+            r"(?:you\s+)?(?:(?:mak(?:e|ing)\s+)?(?:any\s+)?changes\s+(?:to|in)|edit(?:ing)?|modify(?:ing)?|chang(?:e|ing)|touch(?:ing)?|updat(?:e|ing))\s+";
         static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(concat!(
-                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:manually\s+|directly\s+)?",
-                r"(?:hand[\s-]?edit|edit|modify|touch)\s+",
-                r"(?:(?:any|the|all|files?|anything|code|contents?|(?:auto-?)?generated)\s+)*",
-                r"(?P<within>(?:in|under|inside|within|of)\s+(?:the\s+)?)?",
-                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)",
-                r"(?P<noun>\s+(?:directory|directories|folders?|dir))?",
-                r"(?:\s+(?:files?|by\s+hand|manually|directly))*",
-                r"(?P<tail>(?:\s*(?:[.,;:(!]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            compile_re(&format!(
+                concat!(
+                    r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:manually\s+|directly\s+)?",
+                    r"(?:hand[\s-]?edit|edit|modify|touch)\s+{}{}",
+                ),
+                WHAT, TAIL
             ))
+        });
+        static ASK_THEN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(&format!(r"(?i)^(?:please\s+)?(?:always\s+)?{},?\s+(?:before|prior\s+to)\s+{EDITING}{WHAT}{TAIL}", *ASK))
+        });
+        static THEN_ASK: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(&format!(r"(?i)^(?:please\s+)?before\s+{EDITING}{WHAT}\s*,\s*(?:please\s+)?(?:always\s+)?{}{TAIL}", *ASK))
         });
         for i in 0..self.sentences.len() {
             // A template that knows what the path is (a lockfile, migrations,
@@ -2874,9 +2955,18 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let text = without_emphasis(&self.sentences[i].text);
-            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
+            let text = text.trim().as_bytes();
+            let mut ask = false;
+            let mut asks = |found| {
+                ask = true;
+                found
+            };
+            let found = BAN.captures(text).or_else(|| ASK_THEN.captures(text).or_else(|| THEN_ASK.captures(text)).map(&mut asks));
+            let Some(found) = found else { continue };
             let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
-            if Self::takes_back(&group("tail").unwrap_or_default()) {
+            let tail = group("tail").unwrap_or_default();
+            let by_the_user = !ask && unless_asked(&tail);
+            if !by_the_user && Self::takes_back(&tail) {
                 self.defer(&[i], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
                 continue;
             }
@@ -2884,7 +2974,7 @@ impl<'a> Builder<'a> {
             let Some(globs) = named_paths(&self.sentences[i].text, &group("paths").unwrap_or_default(), directory, false) else {
                 continue;
             };
-            self.no_edit(i, &globs);
+            self.no_edit(i, &globs, ask || by_the_user);
         }
     }
 
@@ -2926,7 +3016,9 @@ impl<'a> Builder<'a> {
             let text = without_emphasis(&written);
             let Some(found) = SAID.captures(text.trim().as_bytes()) else { continue };
             let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
-            if Self::takes_back(&group("tail").unwrap_or_default()) {
+            let tail = group("tail").unwrap_or_default();
+            let ask = unless_asked(&tail);
+            if !ask && Self::takes_back(&tail) {
                 self.defer(&[ban], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
                 continue;
             }
@@ -2935,12 +3027,13 @@ impl<'a> Builder<'a> {
                 continue;
             };
             self.cover(&[ban]);
-            self.no_edit(i, &globs);
+            self.no_edit(i, &globs, ask);
         }
     }
 
-    /// The write rule on `globs`: `(path, it is a directory)`.
-    fn no_edit(&mut self, i: usize, globs: &[(String, bool)]) {
+    /// The write rule on `globs`: `(path, it is a directory)`. With `ask` it
+    /// leaves each edit to the user.
+    fn no_edit(&mut self, i: usize, globs: &[(String, bool)], ask: bool) {
         self.cover(&[i]);
         // The end of a long path says more than its start.
         let mut named = globs[0].0.as_str();
@@ -2949,18 +3042,23 @@ impl<'a> Builder<'a> {
             named = rest;
         }
         let slug: String = named.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-        let mut id = format!("no-edit-{}", slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-"));
+        let mut id = format!("{}-{}", if ask { "ask-before-edit" } else { "no-edit" }, slug.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-"));
         id.truncate(40);
         let source = self.sentences[i].source.clone();
         let inside = |(path, dir): &(String, bool)| if *dir { format!("{path}/x") } else { path.clone() };
+        self.asking = ask;
         self.push(
             "generated-files",
             id.trim_end_matches('-'),
             Kind::Action,
             i,
             Scope::default(),
-            "This repo's guidance says not to edit {{file}}.".to_string(),
-            Some(format!("Leave {{{{file}}}} as it is and change what it is made from (see {source}).")),
+            if ask { "This repo's guidance leaves edits of {{file}} to the user." } else { "This repo's guidance says not to edit {{file}}." }.to_string(),
+            Some(if ask {
+                "Say what you would change, and wait for the user to agree.".to_string()
+            } else {
+                format!("Leave {{{{file}}}} as it is and change what it is made from (see {source}).")
+            }),
             RuleSpec::Action(ActionSpec {
                 matcher: ActionMatch {
                     write: globs.iter().map(|(path, dir)| if *dir { format!("{path}/**") } else { path.clone() }).collect(),
@@ -2973,13 +3071,13 @@ impl<'a> Builder<'a> {
                 no_match: globs.iter().map(|g| format!("{}-other/x", g.0)).collect(),
             },
         );
+        self.asking = false;
     }
 
     /// "Never push directly to `main`": `git push` with that branch as its
     /// target, and one that names no branch while it is checked out. "Never
     /// commit to `main`": `git commit` while it is.
     pub(super) fn never_push_to(&mut self) {
-        const BRANCH: &str = r"[`]?(?:main|master|trunk|develop|production|release)[`]?";
         static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(&format!(
                 concat!(
@@ -2993,109 +3091,135 @@ impl<'a> Builder<'a> {
                 b = BRANCH
             ))
         });
-        static NAME: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:main|master|trunk|develop|production|release)\b"));
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
             let text = self.sentences[i].text.replace(['*', '_'], "");
-            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
-            if Self::takes_back(&String::from_utf8_lossy(&found["tail"])) {
+            let Some(found) = BAN.captures(text.trim().as_bytes()) else {
+                // "Ask before pushing to production".
+                if let Some(AskedBefore::Always { commit, push, opens, on }) = asked_before(text.trim()) {
+                    if !on.is_empty() && (commit || push) {
+                        // `ask_first` still has the pull request to read.
+                        if !opens {
+                            self.cover(&[i]);
+                        }
+                        self.branch_rules(i, (commit, push), &on, true);
+                    }
+                }
+                continue;
+            };
+            let tail = String::from_utf8_lossy(&found["tail"]).into_owned();
+            let ask = unless_asked(&tail);
+            if !ask && Self::takes_back(&tail) {
                 self.defer(&[i], "the ban on pushing holds only sometimes: a rule would block the pushes the sentence allows");
                 continue;
             }
-            let mut branches: Vec<String> =
-                NAME.find_iter(&found["branches"]).map(|m| String::from_utf8_lossy(m.as_bytes()).to_ascii_lowercase()).collect();
-            branches.dedup();
             self.cover(&[i]);
             let what = String::from_utf8_lossy(&found["what"]).to_ascii_lowercase();
-            let first = branches[0].clone();
-            let list = branches.join(", ");
-            let own_branch = "Work on a branch of your own (`git switch -c <branch>`) and open a pull request.";
-            if what.contains("commit") {
-                self.push(
-                    "git-hygiene",
-                    &format!("no-commit-on-{first}"),
-                    Kind::Action,
-                    i,
-                    Scope::default(),
-                    format!("This repo's guidance says not to commit on {list}."),
-                    Some(own_branch.to_string()),
-                    RuleSpec::Action(ActionSpec {
-                        matcher: ActionMatch {
-                            program: strs(&["git"]),
-                            subcommand: strs(&["commit"]),
-                            on_branch: branches.clone(),
-                            ..ActionMatch::default()
-                        },
-                        suggest: BTreeMap::new(),
-                    }),
-                    Fixtures::Action {
-                        matching: strs(&["git commit -m x", "git commit --amend --no-edit"]),
-                        no_match: strs(&["git status", "git log --grep commit"]),
-                    },
-                );
-            }
-            if !what.contains("push") {
-                continue;
-            }
-            let id = format!("no-push-to-{first}");
+            let branches = branch_names(&found["branches"]);
+            self.branch_rules(i, (what.contains("commit"), what.contains("push")), &branches, ask);
+        }
+    }
+
+    /// The rules on committing on and pushing to `branches`: a ban, or with
+    /// `ask` a question to the user each time.
+    fn branch_rules(&mut self, i: usize, (commit, push): (bool, bool), branches: &[String], ask: bool) {
+        let first = branches[0].clone();
+        let list = branches.join(", ");
+        let own_branch = "Work on a branch of your own (`git switch -c <branch>`) and open a pull request.";
+        let wait = "Say what you would run, and wait for the user to agree.";
+        let own_branch = if ask { wait } else { own_branch };
+        let id = |ban: &str, asks: &str| format!("{}-{first}", if ask { asks } else { ban });
+        self.asking = ask;
+        if commit {
             self.push(
                 "git-hygiene",
-                &id,
+                &id("no-commit-on", "ask-before-commit-on"),
                 Kind::Action,
                 i,
                 Scope::default(),
-                format!("This repo's guidance says not to push to {list}."),
-                Some("Push a branch of your own (`git push -u origin <branch>`) and open a pull request.".to_string()),
-                RuleSpec::Action(ActionSpec {
-                    matcher: ActionMatch {
-                        program: strs(&["git"]),
-                        subcommand: strs(&["push"]),
-                        pattern: Some(format!(r"\spush\s(?:.*\s)?\+?(?:\S+:)?(?:refs/heads/)?(?:{})(?:\s|$)", branches.join("|"))),
-                        ..ActionMatch::default()
-                    },
-                    suggest: BTreeMap::new(),
-                }),
-                Fixtures::Action {
-                    matching: branches
-                        .iter()
-                        .flat_map(|b| [format!("git push origin {b}"), format!("git push -u origin HEAD:{b}"), format!("git push origin +refs/heads/{b}")])
-                        .collect(),
-                    no_match: vec![
-                        format!("git push origin fix/{first}"),
-                        format!("git push origin {first}-fix"),
-                        format!("git push origin {first}:backup"),
-                        format!("git pull origin {first}"),
-                    ],
-                },
-            );
-            self.push(
-                "git-hygiene",
-                &format!("no-push-on-{first}"),
-                Kind::Action,
-                i,
-                Scope::default(),
-                format!("`git push` pushes {list} while it is checked out, and this repo's guidance says not to."),
+                if ask { format!("This repo's guidance leaves each commit on {list} to the user.") } else { format!("This repo's guidance says not to commit on {list}.") },
                 Some(own_branch.to_string()),
                 RuleSpec::Action(ActionSpec {
                     matcher: ActionMatch {
                         program: strs(&["git"]),
-                        subcommand: strs(&["push"]),
-                        // No branch, or `HEAD`, is what is checked out.
-                        pattern: Some(r"\spush(?:\s+-\S+)*(?:\s+[^\s-]\S*(?:\s+-\S+)*(?:\s+HEAD)?)?\s*$".to_string()),
-                        unless: strs(&["--tags", "--dry-run", "-n"]),
-                        on_branch: branches.clone(),
+                        subcommand: strs(&["commit"]),
+                        on_branch: branches.to_vec(),
                         ..ActionMatch::default()
                     },
                     suggest: BTreeMap::new(),
                 }),
                 Fixtures::Action {
-                    matching: strs(&["git push", "git push origin", "git push -u origin HEAD"]),
-                    no_match: strs(&["git push origin fix/a", "git push --tags", "git push -n", "git pull"]),
+                    matching: strs(&["git commit -m x", "git commit --amend --no-edit"]),
+                    no_match: strs(&["git status", "git log --grep commit"]),
                 },
             );
         }
+        if !push {
+            self.asking = false;
+            return;
+        }
+        self.push(
+            "git-hygiene",
+            &id("no-push-to", "ask-before-push-to"),
+            Kind::Action,
+            i,
+            Scope::default(),
+            if ask { format!("This repo's guidance leaves each push to {list} to the user.") } else { format!("This repo's guidance says not to push to {list}.") },
+            Some(if ask { wait } else { "Push a branch of your own (`git push -u origin <branch>`) and open a pull request." }.to_string()),
+            RuleSpec::Action(ActionSpec {
+                matcher: ActionMatch {
+                    program: strs(&["git"]),
+                    subcommand: strs(&["push"]),
+                    pattern: Some(format!(r"\spush\s(?:.*\s)?\+?(?:\S+:)?(?:refs/heads/)?(?:{})(?:\s|$)", branches.join("|"))),
+                    ..ActionMatch::default()
+                },
+                suggest: BTreeMap::new(),
+            }),
+            Fixtures::Action {
+                matching: branches
+                    .iter()
+                    .flat_map(|b| [format!("git push origin {b}"), format!("git push -u origin HEAD:{b}"), format!("git push origin +refs/heads/{b}")])
+                    .collect(),
+                no_match: vec![
+                    format!("git push origin fix/{first}"),
+                    format!("git push origin {first}-fix"),
+                    format!("git push origin {first}:backup"),
+                    format!("git pull origin {first}"),
+                ],
+            },
+        );
+        self.push(
+            "git-hygiene",
+            &id("no-push-on", "ask-before-push-on"),
+            Kind::Action,
+            i,
+            Scope::default(),
+            if ask {
+                format!("`git push` pushes {list} while it is checked out, and this repo's guidance leaves that to the user.")
+            } else {
+                format!("`git push` pushes {list} while it is checked out, and this repo's guidance says not to.")
+            },
+            Some(own_branch.to_string()),
+            RuleSpec::Action(ActionSpec {
+                matcher: ActionMatch {
+                    program: strs(&["git"]),
+                    subcommand: strs(&["push"]),
+                    // No branch, or `HEAD`, is what is checked out.
+                    pattern: Some(r"\spush(?:\s+-\S+)*(?:\s+[^\s-]\S*(?:\s+-\S+)*(?:\s+HEAD)?)?\s*$".to_string()),
+                    unless: strs(&["--tags", "--dry-run", "-n"]),
+                    on_branch: branches.to_vec(),
+                    ..ActionMatch::default()
+                },
+                suggest: BTreeMap::new(),
+            }),
+            Fixtures::Action {
+                matching: strs(&["git push", "git push origin", "git push -u origin HEAD"]),
+                no_match: strs(&["git push origin fix/a", "git push --tags", "git push -n", "git pull"]),
+            },
+        );
+        self.asking = false;
     }
 
     /// "Always sign off commits with `-s`": `git commit` without the flag.
@@ -3160,14 +3284,6 @@ impl<'a> Builder<'a> {
                 r"[\s,]+(?:unless|without|until)\s+(?P<who>[^.;:()]*)(?P<tail>.*)$",
             ))
         });
-        // The user is asked, not CI: "unless tests pass" is another rule.
-        static ASKED: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(concat!(
-                r"(?i)^(?:(?:the\s+|your\s+|an?\s+|my\s+|any\s+|first\s+|getting\s+|having\s+|user(?:'s)?\s+|human\s+|express(?:ed)?\s+|clear\s+|prior\s+|direct\s+|explicit(?:ly)?\s+)*",
-                r"(?:permission|approval|authori[sz]ation|consent|confirmation|instructions?|requests?|command|asking|asked|requested|told|instructed|approved|authori[sz]ed)\b",
-                r"|(?:the\s+)?(?:user|I|human|owner|maintainer)\s+(?:(?:has|have|is|explicitly|directly|specifically|clearly)\s+)*(?:ask(?:s|ed|ing)?|request(?:s|ed|ing)?|approv(?:es?|ed|ing)|confirm(?:s|ed|ing)?|says?|tells?|told|permits?|authori[sz]e[sd]?)\b)",
-            ))
-        });
         static COMMIT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|,\s*|\bor\s+|\band\s+|/\s*)`?(?:git\s+)?commit\b"));
         static PUSH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)(?:^|,\s*|\bor\s+|\band\s+|/\s*)`?(?:git\s+)?push\b"));
         static PR: LazyLock<BytesRegex> =
@@ -3197,9 +3313,10 @@ impl<'a> Builder<'a> {
                     (COMMIT.is_match(what), PUSH.is_match(what), PR.is_match(what))
                 }
                 None => match asked_before(text.trim()) {
-                    Some(AskedBefore::Always { commit, push, opens }) => {
+                    Some(AskedBefore::Always { commit, push, opens, on }) => {
                         asks = true;
-                        (commit, push, opens)
+                        // `never_push_to` has made the rules for a branch.
+                        (commit && on.is_empty(), push && on.is_empty(), opens)
                     }
                     Some(AskedBefore::Sometimes) => {
                         self.defer(&[i], "the user is asked only sometimes: a rule would ask each time");
@@ -3222,6 +3339,7 @@ impl<'a> Builder<'a> {
         }
         if let Some((_, i)) = git {
             let verbs: Vec<&str> = verbs.into_iter().collect();
+            self.asking = true;
             self.push(
                 "git-hygiene",
                 &format!("ask-before-{}", verbs.join("-or-")),
@@ -3239,9 +3357,10 @@ impl<'a> Builder<'a> {
                     no_match: strs(&["git status", "git diff", "git stash push"]),
                 },
             );
-            self.cap_at_ask();
+            self.asking = false;
         }
         if let Some((_, i)) = pr {
+            self.asking = true;
             self.push(
                 "git-hygiene",
                 "ask-before-pull-request",
@@ -3264,13 +3383,7 @@ impl<'a> Builder<'a> {
                     no_match: strs(&["gh pr view 12", "gh pr list", "gh issue create"]),
                 },
             );
-            self.cap_at_ask();
-        }
-    }
-
-    fn cap_at_ask(&mut self) {
-        if let Some(last) = self.out.last_mut() {
-            last.rule.max_level = Some(last.rule.max_level.map_or(Level::Ask, |cap| cap.min(Level::Ask)));
+            self.asking = false;
         }
     }
 

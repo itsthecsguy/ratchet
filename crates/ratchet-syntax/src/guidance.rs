@@ -19,6 +19,8 @@ pub struct Sentence {
     /// Contains a hedge: prefer, usually, should, try to, when possible.
     /// Proposals from hedged sentences are capped at `warn`.
     pub hedged: bool,
+    /// Covered by `<!-- ratchet: advice -->`: neither of the two, on purpose.
+    pub advice: bool,
 }
 
 /// Splits `---` YAML frontmatter from a markdown document: returns
@@ -297,6 +299,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
                 heading: heading.clone(),
                 normative,
                 hedged,
+                advice: advice.is_some(),
             });
         }
     }

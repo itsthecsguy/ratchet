@@ -7,10 +7,18 @@ All notable changes to Ratchet are documented in this file.
 ### Added
 - **`ratchet init` reads more of the ways a guide says the same thing**:
   - "Before committing, run the tests" gives the rule that "Run the tests before committing" gives. It was skipped without a word;
-  - "Ask before pushing", "Get approval before you commit or open a PR" and "Before pushing, ask the user" give the rule that "Never push without asking" gives: it asks you each time. "Ask before pushing to production" and "Ask before pushing if CI is red" are about some pushes only and give none;
+  - "Ask before pushing", "Get approval before you commit or open a PR" and "Before pushing, ask the user" give the rule that "Never push without asking" gives: it asks you each time;
   - "`src/api.ts` is generated. Do not edit." gives the write rule that the same words in one sentence give.
+- **`init` makes a rule for one branch, directory or file when that is what the user is asked about**: "Ask before pushing to production", "Never push to main without approval", "Ask before editing `db/migrations/`", "Do not edit `src/core/` unless asked". Each asks you, or on a harness that cannot ask, blocks until `ratchet approve` (`--write <PATH>` for an edit). "Ask before pushing if CI is red" still gives none, as a rule cannot tell.
+- **`ratchet init --dry-run` says what it left out and why**, where it gave a number. That includes sentences that would give a rule if they read as an instruction, which nothing counted.
 
-  Rules already in a repository decide exactly what they did.
+### Fixed
+- **The same line in `AGENTS.md` and `CLAUDE.md` is proposed as one rule**, not also as `no-push-to-main-2`.
+
+### Changed
+- **Crate API.** `ratchet_syntax::guidance::Sentence` has `advice`.
+
+Rules already in a repository decide exactly what they did.
 
 ## [0.6.2] - 2026-12-23
 
