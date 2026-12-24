@@ -693,6 +693,87 @@ fn commands_after_the_tests<'t>(texts: impl Iterator<Item = &'t str>) -> Vec<Str
     out
 }
 
+/// `text` without the "Before ..., " it starts with: in "Before you run the
+/// tests, start the database" the tests are not what to do.
+fn what_to_do(text: &str) -> &str {
+    let plain = text.trim_start_matches(['*', '_', ' ']);
+    match text.split_once(',') {
+        Some((_, rest)) if starts_with_ci(plain.as_bytes(), b"before ") || starts_with_ci(plain.as_bytes(), b"please before ") => rest,
+        _ => text,
+    }
+}
+
+/// What [`asked_before`] reads in a sentence.
+enum AskedBefore {
+    Always { commit: bool, push: bool, opens: bool },
+    /// The sentence limits it ("unless it is a docs change").
+    Sometimes,
+}
+
+/// "Ask before pushing", "Get approval before you commit or open a PR",
+/// "Before pushing, ask the user": what the user is asked about. `None` when
+/// the sentence says no such thing of a commit, a push or a pull request, or
+/// says it of some of them only ("before pushing to production").
+fn asked_before(text: &str) -> Option<AskedBefore> {
+    static ASK: LazyLock<String> = LazyLock::new(|| {
+        let who = r"(?:me|us|the\s+user|a\s+human|(?:the|an?)\s+(?:owner|maintainers?|team))";
+        let leave = concat!(
+            r"(?:(?:my|the|an?|user(?:'s)?|human|owner(?:'s)?|explicit|express|clear|prior|direct|current)\s+)*",
+            r"(?:permission|approval|confirmation|consent|authori[sz]ation|go-ahead)",
+        );
+        format!(
+            r"(?:stop\s+and\s+)?(?:ask(?:\s+{who})?(?:\s+for\s+{leave})?|(?:check|confirm)\s+with\s+{who}|(?:get|obtain|request|wait\s+for)\s+{leave}(?:\s+from\s+{who})?)(?:\s+first)?"
+        )
+    });
+    static ASK_THEN: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(&format!(r"(?i)^(?:please\s+)?(?:always\s+)?{},?\s+(?:before|prior\s+to)\s+(?P<what>.+)$", *ASK))
+    });
+    static THEN_ASK: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(&format!(
+            r"(?i)^(?:please\s+)?before\s+(?P<what>[^.;:()]+?),\s*(?:please\s+)?(?:always\s+)?{}(?P<tail>\s*(?:[.,;:(!]|$).*)$",
+            *ASK
+        ))
+    });
+    // One step each, and all of its kind: not "to `main`", "to an approach"
+    // or "a commit message".
+    const DOING: &str = r"^(?:(?:you|any|each|every|an?|the|making|creating)\s+)*";
+    const ALL_OF_IT: &str = r"(?:\s+(?:any|the|your|my|all|changes?|code|work|anything|to|remote|origin|upstream|github|repo|repository))*$";
+    static COMMIT: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(&format!(r"(?i){DOING}`?(?:git\s+)?commit(?:s|ting)?`?{ALL_OF_IT}")));
+    static PUSH: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(&format!(r"(?i){DOING}`?(?:git\s+)?push(?:es|ing)?`?{ALL_OF_IT}")));
+    static PR: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(&format!(
+            r"(?i){DOING}(?:(?:creat|open|submitt?|rais)(?:e|ing)?\s+)?(?:(?:an?|any|the|new)\s+)*(?:PRs?|pull\s+requests?)$"
+        ))
+    });
+    static AND: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\s*,\s*(?:(?:or|and)\s+)?|\s+(?:or|and)\s+|\s*/\s*"));
+    static LIMIT: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)\b(?:unless|except|if|when|whenever|while|only|until|but)\b"));
+    // Where the reason starts, or the next clause.
+    static END: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)[.;:(!]|\s-\s|,?\s+(?:so|since|because)\b"));
+
+    if !any_ascii_ci(text, &[b"before", b"prior to"]) {
+        return None;
+    }
+    let found = ASK_THEN.captures(text.as_bytes()).or_else(|| THEN_ASK.captures(text.as_bytes()))?;
+    let all = String::from_utf8_lossy(&found["what"]).into_owned();
+    let what = all.split(['\u{2014}', '\u{2013}']).next().unwrap_or(&all);
+    let what = END.find(what.as_bytes()).map_or(what, |m| &what[..m.start()]).trim();
+    let (mut commit, mut push, mut opens) = (false, false, false);
+    for step in AND.split(what.as_bytes()) {
+        commit |= COMMIT.is_match(step);
+        push |= PUSH.is_match(step);
+        opens |= PR.is_match(step);
+    }
+    if !(commit || push || opens) {
+        return None;
+    }
+    let limited = LIMIT.is_match(all.as_bytes()) || found.name("tail").is_some_and(|t| LIMIT.is_match(t.as_bytes()));
+    Some(if limited { AskedBefore::Sometimes } else { AskedBefore::Always { commit, push, opens } })
+}
+
 /// `text` without `**` and `_` around words. Inside code spans, where they
 /// are part of a path, each becomes `\0` (see `named_paths`).
 fn without_emphasis(text: &str) -> String {
@@ -1636,6 +1717,7 @@ impl<'a> Builder<'a> {
                 {
                     return true;
                 }
+                let bytes = what_to_do(t).as_bytes();
                 let start = TEST_SUBJECT.find(bytes).map(|m| m.start()).or_else(|| find_test_object(bytes));
                 let Some(start) = start else { return false };
                 !NEG_BEFORE.is_match(&bytes[..start])
@@ -1675,7 +1757,7 @@ impl<'a> Builder<'a> {
                             if !cond && !ja_forbids_after(t, at + cmd.len(), None) {
                                 hits.push(i);
                             }
-                        } else if !NEG_BEFORE.is_match(&t.as_bytes()[..at]) {
+                        } else if at >= t.len() - what_to_do(t).len() && !NEG_BEFORE.is_match(&t.as_bytes()[..at]) {
                             hits.push(i);
                         }
                     }
@@ -2807,7 +2889,8 @@ impl<'a> Builder<'a> {
     }
 
     /// "`src/api.ts` and `src/types.ts` are generated, never edit directly":
-    /// the ban comes after the paths it is about.
+    /// the ban comes after the paths it is about, in the same sentence or in
+    /// the next one on the line ("`src/api.ts` is generated. Do not edit.").
     pub(super) fn generated_paths(&mut self) {
         static SAID: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(concat!(
@@ -2816,25 +2899,42 @@ impl<'a> Builder<'a> {
                 r"(?P<noun>\s+(?:directory|directories|folders?|dir))?(?:\s+files?)?",
                 r"\s+(?:is|are)\s+(?:all\s+|fully\s+)?(?:auto(?:matically)?[\s-]*)?(?:re)?generated(?:\s+(?:output|files?|code|by\s+`[^`]+`|from\s+`[^`]+`))?",
                 r"\s*(?:[,;.:(]|—|–|-)?\s*(?:and\s+|so\s+)?(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:be\s+)?(?:hand[\s-]?|manually\s+|directly\s+)?",
-                r"(?:edit(?:ed)?|modify|modified|touch(?:ed)?)(?:\s+(?:it|them|these|this))?(?:\s+(?:directly|manually|by\s+hand))*(?P<tail>(?:\s*(?:[.,;:(!)]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+                r"(?:edit(?:ed)?|modify|modified|touch(?:ed)?)(?:\s+(?:it|them|(?:these|this|those|the)(?:\s+files?)?))?(?:\s+(?:directly|manually|by\s+hand))*(?P<tail>(?:\s*(?:[.,;:(!)]|—|–)|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
             ))
         });
         for i in 0..self.sentences.len() {
             let nested = self.sentences[i].source.contains('/') && !self.sentences[i].source.starts_with('.');
-            if !self.eligible(i) || self.covered.contains(&i) || nested {
+            if self.covered.contains(&i) || self.not_claims.contains(&i) || nested {
                 continue;
             }
-            let text = without_emphasis(&self.sentences[i].text);
+            // The sentence with the ban: this one, or the one after it.
+            let mut ban = i;
+            let mut written = self.sentences[i].text.clone();
+            if !self.eligible(i) {
+                let here = &self.sentences[i];
+                let Some(there) = self.sentences.get(i + 1) else { continue };
+                if (&here.source, here.line) != (&there.source, there.line)
+                    || !any_ascii_ci(&here.text, &[b"generated"])
+                    || !self.eligible(i + 1)
+                    || self.covered.contains(&(i + 1))
+                {
+                    continue;
+                }
+                ban = i + 1;
+                written = format!("{} {}", here.text, there.text);
+            }
+            let text = without_emphasis(&written);
             let Some(found) = SAID.captures(text.trim().as_bytes()) else { continue };
             let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned());
             if Self::takes_back(&group("tail").unwrap_or_default()) {
-                self.defer(&[i], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
+                self.defer(&[ban], "the ban on editing holds only sometimes: a rule would block the edits the sentence allows");
                 continue;
             }
             let directory = found.name("noun").is_some();
-            let Some(globs) = named_paths(&self.sentences[i].text, &group("paths").unwrap_or_default(), directory, true) else {
+            let Some(globs) = named_paths(&written, &group("paths").unwrap_or_default(), directory, true) else {
                 continue;
             };
+            self.cover(&[ban]);
             self.no_edit(i, &globs);
         }
     }
@@ -3048,7 +3148,7 @@ impl<'a> Builder<'a> {
     }
 
     /// "Never push without explicit permission", "Do not commit unless
-    /// asked": the user decides each time, which is what `ask` is for. The
+    /// asked", "Ask before pushing": the user decides each time, which is what `ask` is for. The
     /// rule never goes above it: at `enforce` it would stop the very commits
     /// the user has asked for. A command in backticks ("never `git push`
     /// without asking") is `never_run`'s, whose rule blocks.
@@ -3076,33 +3176,51 @@ impl<'a> Builder<'a> {
         static SOME: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:that|which|with|if|when|while|secrets?|files?|directly|force|main|master|trunk|develop|production|release|amend|to\s+an?)\b|--|`")
         });
-        let mut git: Option<usize> = None;
+        // The sentence to quote: a ban says it more plainly than "ask before",
+        // which is often one step of a skill's procedure.
+        let mut git: Option<(bool, usize)> = None;
         let mut verbs: BTreeSet<&'static str> = BTreeSet::new();
-        let mut pr: Option<usize> = None;
+        let mut pr: Option<(bool, usize)> = None;
+        let first = |have: Option<(bool, usize)>, this| Some(have.map_or(this, |have| have.min(this)));
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
             let text = self.sentences[i].text.replace(['*', '_'], "");
-            let Some(found) = BAN.captures(text.trim().as_bytes()) else { continue };
-            if !ASKED.is_match(&found["who"]) || SOME.is_match(&found["what"]) {
-                continue;
-            }
-            let what = &found["what"];
-            let (commit, push, opens) = (COMMIT.is_match(what), PUSH.is_match(what), PR.is_match(what));
+            let mut asks = false;
+            let (commit, push, opens) = match BAN.captures(text.trim().as_bytes()) {
+                Some(found) => {
+                    if !ASKED.is_match(&found["who"]) || SOME.is_match(&found["what"]) {
+                        continue;
+                    }
+                    let what = &found["what"];
+                    (COMMIT.is_match(what), PUSH.is_match(what), PR.is_match(what))
+                }
+                None => match asked_before(text.trim()) {
+                    Some(AskedBefore::Always { commit, push, opens }) => {
+                        asks = true;
+                        (commit, push, opens)
+                    }
+                    Some(AskedBefore::Sometimes) => {
+                        self.defer(&[i], "the user is asked only sometimes: a rule would ask each time");
+                        continue;
+                    }
+                    None => continue,
+                },
+            };
             if commit || push {
-                git.get_or_insert(i);
+                git = first(git, (asks, i));
                 verbs.extend(commit.then_some("commit"));
                 verbs.extend(push.then_some("push"));
             }
             if opens {
-                pr.get_or_insert(i);
+                pr = first(pr, (asks, i));
             }
             if commit || push || opens {
                 self.cover(&[i]);
             }
         }
-        if let Some(i) = git {
+        if let Some((_, i)) = git {
             let verbs: Vec<&str> = verbs.into_iter().collect();
             self.push(
                 "git-hygiene",
@@ -3123,7 +3241,7 @@ impl<'a> Builder<'a> {
             );
             self.cap_at_ask();
         }
-        if let Some(i) = pr {
+        if let Some((_, i)) = pr {
             self.push(
                 "git-hygiene",
                 "ask-before-pull-request",

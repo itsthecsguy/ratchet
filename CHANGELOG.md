@@ -4,6 +4,14 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`ratchet init` reads more of the ways a guide says the same thing**:
+  - "Before committing, run the tests" gives the rule that "Run the tests before committing" gives. It was skipped without a word;
+  - "Ask before pushing", "Get approval before you commit or open a PR" and "Before pushing, ask the user" give the rule that "Never push without asking" gives: it asks you each time. "Ask before pushing to production" and "Ask before pushing if CI is red" are about some pushes only and give none;
+  - "`src/api.ts` is generated. Do not edit." gives the write rule that the same words in one sentence give.
+
+  Rules already in a repository decide exactly what they did.
+
 ## [0.6.2] - 2026-12-23
 
 ### Fixed
