@@ -176,6 +176,49 @@ fn the_prompt_quotes_a_long_sentence_whole() {
     assert!(quotes.contains(&long) && quotes.contains(&"Never wait..."), "{prompt}");
 }
 
+/// Also in a file that lint reads and `init` does not. What the prompt quotes
+/// makes a rule that `propose` takes.
+#[test]
+fn a_whole_quote_of_any_linted_file_is_accepted() {
+    let repo = repo("prompt-skill");
+    let long = "Never write the generated report to a folder outside of the output directory that was given on the command line, \
+                not even when the user names one in passing, `path/to/it.md` included.";
+    let text = format!("---\nname: report\ndescription: Writes a report.\n---\n\n# Report\n\nIntro. {long} Then stop.\n\n- {long}\n");
+    repo.write("SKILL.md", &text);
+    let prompt = repo.ok(&["propose", "--prompt"]);
+    for line in [8, 10] {
+        assert!(prompt.contains(&format!("- SKILL.md:{line}: \"{long}\"\n")), "{prompt}");
+    }
+    let rule = format!(
+        "ratchet: 1\nchecks:\n  - id: no-report\n    kind: action\n    level: enforce\n    from: {{ source: SKILL.md, quote: {} }}\n    \
+         match: {{ write: [\"report.md\"] }}\n    message: m\n    tests: {{ match: [\"report.md\"], no_match: [\"a.md\"] }}\n",
+        serde_json::Value::from(long)
+    );
+    let out = repo.run_stdin(&["propose", "--stdin", "--dry-run"], &rule);
+    assert!(out.code == 0 && out.stdout.contains("no-report"), "{out:?}");
+}
+
+/// The prompt takes time in proportion to the guide: it split the whole file
+/// once for each long claim.
+#[test]
+fn a_prompt_for_a_long_guide_is_made_at_once() {
+    let repo = repo("prompt-long");
+    let bullets: String = (0..3000)
+        .map(|n| {
+            format!(
+                "- Never merge the branch {n} into the release line of module M{n} before the owner of that module has looked at \
+                 every file it changes and has said so in writing.\n"
+            )
+        })
+        .collect();
+    repo.write("AGENTS.md", &format!("# Guide\n\n{bullets}"));
+    let started = std::time::Instant::now();
+    let prompt = repo.ok(&["propose", "--prompt"]);
+    assert!(prompt.contains("said so in writing.\""), "{prompt}");
+    // Under a second in a debug build, and minutes before.
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
 /// A log that is there and cannot be read is not an empty one.
 #[test]
 fn an_unreadable_event_log_is_told() {

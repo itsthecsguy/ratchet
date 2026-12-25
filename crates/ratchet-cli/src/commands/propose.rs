@@ -7,6 +7,7 @@ use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use ratchet_core::skill::SkillFile;
 use ratchet_core::types::{Level, Rule};
 use ratchet_io::{paths, plan as plan_io, skills};
 use ratchet_syntax::{checks, guidance, skill};
@@ -41,17 +42,19 @@ fn extract_w102_quote(msg: &str) -> Option<&str> {
     rest.strip_suffix('"')
 }
 
-/// The sentence of `file` that `claim`, the quote of a `W102` at `line`,
+/// The sentence that `claim`, the quote of a `W102` at `line` of `file`,
 /// names. Lint cuts a long one for its message, and a rule must quote the
-/// text of the file: what is cut is looked up, or at least ends where the
-/// cut is.
-fn whole_claim(guidance_files: &[(String, String)], file: &str, line: u32, claim: &str) -> String {
-    let Some(start) = claim.strip_suffix("...") else { return claim.to_owned() };
-    let text = guidance_files.iter().find(|(rel, _)| rel == file).map_or("", |(_, text)| text);
-    guidance::split_sentences(file, text)
-        .into_iter()
-        .find(|s| s.line == line && s.text.trim().starts_with(start))
-        .map_or_else(|| start.to_owned(), |s| s.text.trim().to_owned())
+/// text of the file, so what is cut is looked up in the line it is from. A
+/// quote that cannot be found keeps the `...` that says it is cut.
+fn whole_claim(file: Option<&SkillFile>, line: u32, claim: &str) -> String {
+    let found = claim.strip_suffix("...").and_then(|start| {
+        let file = file?;
+        // Prose lines are in file order.
+        let at = file.prose.binary_search_by_key(&line, |p| p.line).ok()?;
+        let sentences = guidance::split_sentences(&file.path, &file.prose[at].text);
+        sentences.into_iter().map(|s| s.text.trim().to_owned()).find(|text| text.starts_with(start))
+    });
+    found.unwrap_or_else(|| claim.to_owned())
 }
 
 /// Generates a compact, self-contained, pipe-ready LLM prompt for turning
@@ -108,10 +111,11 @@ fn propose_prompt(root: &Path) -> Result<i32> {
             }
         }
         let report = crate::lint::lint(&input, &crate::lint::DiskFacts, false);
+        let files: BTreeMap<&str, &SkillFile> = input.files.iter().map(|f| (f.file.path.as_str(), &f.file)).collect();
         for d in &report.diagnostics {
             if d.code == ratchet_core::skill::Code::W102 {
                 let quote = extract_w102_quote(&d.message).unwrap_or(&d.message).trim();
-                let quote = whole_claim(&guidance_files, &d.file, d.line, quote);
+                let quote = whole_claim(files.get(d.file.as_str()).copied(), d.line, quote);
                 if !quote.is_empty() && !existing_quotes.contains(&quote.to_ascii_lowercase()) {
                     let key = (d.file.clone(), d.line, quote);
                     if seen_claims.insert(key.clone()) {
