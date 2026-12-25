@@ -151,6 +151,8 @@ pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) ->
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
 pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet>; // lines only of the files `rules` reads
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;
+pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>>;
+pub fn show_listed(root: &Path, tree: &[TreeFile], path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>; // None: not in the commit; an error: there, and git cannot read it
 pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 // state.rs
 pub fn now_secs() -> u64;                                   // implemented
@@ -181,7 +183,7 @@ pub fn ensure_local_exclude(root: &Path) -> Result<bool>;
 pub struct Loaded { plan: Plan, warnings: Vec<Diagnostic>, origins, scenarios }   // origins: rule id -> sidecar | block { file, line }
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>>;                     // checks.yaml rules + block rules, strict; refreshes the cache
 pub fn load_sidecar(root: &Path) -> Result<Option<Loaded>>;                             // checks.yaml rules only (for lint)
-pub fn load_plan_at(root, rev, read_at_head, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
+pub fn load_plan_at(root, rev, tree, read_source, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
 pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan>; // hooks: from the cache; Missing | Invalid(why) | Ready { plan, skipped }
 pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>) -> Result<String>;                                                // promote / demote: edits checks.yaml or the block
 pub fn warm_cache(root: &Path, state_dir: &Path) -> Result<()>;

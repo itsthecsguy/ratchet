@@ -103,3 +103,71 @@ fn a_guide_that_cannot_be_fetched_is_not_a_guide_without_rules() {
     assert_eq!(out.code, 3, "{}", out.combined());
     assert!(out.stderr.contains("could not evaluate"), "{}", out.stderr);
 }
+
+/// `check --ci` in a clone that has `src` and the files of the root, and not
+/// `.ratchet`: with the remote there, and with the remote gone.
+fn with_and_without_the_remote(base: &[(&str, &str)], topic: &[(&str, &str)], tag: &str) -> (Out, Out) {
+    let repo = TestRepo::new("partial", tag);
+    repo.write("src/a.ts", "const a = 1;\n");
+    for (rel, text) in base {
+        repo.write(rel, text);
+    }
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    // A new file: git needs nothing from the remote for the diff.
+    repo.write("src/new.ts", "const b = 1; // TODO\n");
+    for (rel, text) in topic {
+        repo.write(rel, text);
+    }
+    repo.commit("topic");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let [there, gone] = ["there", "gone"].map(|name| {
+        let clone = blobless(&repo, name, &["--no-checkout"]);
+        git(&clone, &["sparse-checkout", "set", "src"]);
+        git(&clone, &["checkout", "-q", "topic"]);
+        assert!(clone.join("src/new.ts").exists() && !clone.join(".ratchet").exists());
+        if name == "gone" {
+            git(&clone, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+        }
+        check(&repo, &clone).0
+    });
+    (there, gone)
+}
+
+fn checks_yaml(level: &str) -> String {
+    format!(
+        "ratchet: 1\nchecks:\n  - id: no-todo\n    kind: artifact\n    level: {level}\n    scope: {{ paths: ['src/**'] }}\n    \
+         check: {{ line: {{ pattern: TODO }} }}\n    message: '{{{{file}}}}'\n    from: {{ source: AGENTS.md, quote: Rules }}\n    tests: {{ invalid: [TODO], valid: [done] }}\n"
+    )
+}
+
+#[test]
+fn a_file_of_ratchet_that_cannot_be_fetched_is_not_a_missing_one() {
+    const CHECKS: &str = ".ratchet/checks.yaml";
+    const IGNORE: &str = ".ratchet/ignore";
+    const BASELINE: &str = ".ratchet/lint-baseline.json";
+    const NO_ENTRIES: &str = "{ \"version\": 1, \"entries\": [] }\n";
+    let one_entry = "{ \"version\": 1, \"entries\": [{ \"file\": \"AGENTS.md\", \"code\": \"W107\", \"message\": \"m\" }] }\n";
+    let (enforce, warn) = (checks_yaml("enforce"), checks_yaml("warn"));
+    // A rule that finds nothing in `src/new.ts`.
+    let other = rule("other", "in: src/**\n").replace("TODO", "FIXME");
+
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, Files, Files, &str, i32); 6] = [
+        ("only-checks", &[(CHECKS, &enforce)], &[], CHECKS, 3),
+        ("both", &[(CHECKS, &enforce), ("AGENTS.md", &other)], &[], CHECKS, 3),
+        ("lowered", &[(CHECKS, &enforce), ("AGENTS.md", &other)], &[(CHECKS, &warn)], CHECKS, 3),
+        // The base can be read: a head that cannot is one whose rules do not
+        // load, which is an undeclared weakening.
+        ("ignored", &[("AGENTS.md", &other)], &[(IGNORE, "AGENTS.md\n")], IGNORE, 1),
+        ("no-longer-ignored", &[("AGENTS.md", &other), (IGNORE, "docs\n")], &[(IGNORE, "AGENTS.md\n")], IGNORE, 3),
+        ("baseline", &[("AGENTS.md", &other), (BASELINE, NO_ENTRIES)], &[(BASELINE, one_entry)], BASELINE, 3),
+    ];
+    for (tag, base, topic, file, code) in cases {
+        let (there, gone) = with_and_without_the_remote(base, topic, tag);
+        assert_eq!(there.code, 1, "{tag}: {}", there.combined());
+        assert_eq!(gone.code, code, "{tag}: {}", gone.combined());
+        assert!(gone.combined().contains(&format!("{file} is in the commit and git could not read it")), "{tag}: {}", gone.combined());
+    }
+}

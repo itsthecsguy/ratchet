@@ -1295,7 +1295,8 @@ fn commit_log_batch(
     Ok((commits, cut))
 }
 
-/// `git show <rev>:<path>`. `Ok(None)` when the path does not exist at `rev`.
+/// `git show <rev>:<path>`. `Ok(None)` when the path does not exist at
+/// `rev`, or git cannot read it: see `show_listed`.
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
     check_rev(rev)?;
     let spec = format!("{rev}:{path}");
@@ -1312,6 +1313,23 @@ pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Resul
         bail!("git: unknown revision {rev}")
     }
 }
+
+/// The contents of `path`, looked up in `tree` (`list_tree` of a commit,
+/// all of it). `Ok(None)` when it is not a file there. An error when it is
+/// and git cannot read it, as in a partial clone whose remote does not
+/// answer. `show_file` cannot tell the two apart, so what must not be
+/// overlooked, the rules of a commit, is read with this.
+pub fn show_listed(root: &Path, tree: &[TreeFile], path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
+    let Ok(at) = tree.binary_search_by(|f| f.path.as_str().cmp(path)) else { return Ok(None) };
+    let out = run(root, &["cat-file", "blob", &tree[at].oid], deadline)?;
+    if !out.ok() {
+        bail!("{path} is in the commit and git could not read it{UNREADABLE_HINT}");
+    }
+    Ok(Some(out.stdout))
+}
+
+const UNREADABLE_HINT: &str =
+    " (a clone made with a filter or a sparse checkout fetches missing files from its remote, which has to be reachable)";
 
 /// What `git cat-file --batch` said of one object.
 #[derive(Debug, PartialEq, Eq)]
@@ -1358,7 +1376,7 @@ pub fn show_blobs(
                     found.insert(file.path.clone(), bytes);
                 }
                 Some(_) => {}
-                None => bail!("git cat-file: {} at {rev} could not be read", file.path),
+                None => bail!("{} is in the commit and git could not read it{UNREADABLE_HINT}", file.path),
             },
         }
     }
@@ -1414,9 +1432,10 @@ fn is_partial_clone(root: &Path) -> bool {
 /// partial clone does not have, in one request for up to
 /// `MAX_PATHSPEC_BYTES` of paths. `git cat-file` fetches each missing blob
 /// by itself, so 300 guides outside a sparse checkout were 300 fetches;
-/// `git diff` asks for all it is about to read at once. In a full clone this
-/// does nothing. A failure is not reported here: reading the files says
-/// what is wrong.
+/// `git diff` asks at once for all that a statistic of it may read, and
+/// `--dirstat=files` then reads none of it. In a full clone this does
+/// nothing. A failure is not reported here: reading the files says what is
+/// wrong.
 pub fn fetch_missing(root: &Path, rev: &str, paths: &[&str], deadline: Instant) {
     if check_rev(rev).is_err() || !is_partial_clone(root) {
         return;
@@ -1434,7 +1453,7 @@ pub fn fetch_missing(root: &Path, rev: &str, paths: &[&str], deadline: Instant) 
             .count();
         let (group, after) = rest.split_at(fits.max(1));
         rest = after;
-        let mut args = vec!["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", EMPTY_TREE, rev, "--"];
+        let mut args = vec!["diff", "--dirstat=files", "--no-renames", "--no-ext-diff", "--no-textconv", EMPTY_TREE, rev, "--"];
         args.extend(group.iter().map(String::as_str));
         if !run(root, &args, deadline).is_ok_and(|out| out.ok()) {
             return;
@@ -2151,6 +2170,15 @@ index 587be6b..0000000
         assert_eq!(show_file(&dir, &c1, "b.txt", far()).unwrap(), None);
         assert!(show_file(&dir, "no-such-rev", "a.txt", far()).is_err());
         assert!(show_file(&dir, "--output=x", "a.txt", far()).is_err());
+
+        // From the listing, a file that is not there and one that cannot be
+        // read are two answers.
+        let mut tree = list_tree(&dir, &c2, &[], far()).unwrap();
+        assert_eq!(show_listed(&dir, &tree, "b.txt", far()).unwrap().as_deref(), Some(&b"b\n"[..]));
+        assert_eq!(show_listed(&dir, &tree, "b", far()).unwrap(), None);
+        tree[1].oid = "1".repeat(40);
+        let error = show_listed(&dir, &tree, "b.txt", far()).unwrap_err().to_string();
+        assert!(error.starts_with("b.txt is in the commit and git could not read it"), "{error}");
 
         // Packed refs and a detached HEAD are still read without a child.
         git(&dir, &["pack-refs", "--all"]);

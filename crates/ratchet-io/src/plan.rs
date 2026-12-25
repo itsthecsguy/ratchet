@@ -953,7 +953,9 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
 /// that commit plus the rule blocks of the guidance files at that commit
-/// (`skills::guidance_at`, read with `git cat-file`). `Ok(None)` when the
+/// (`skills::guidance_at`, read with `git cat-file`). `tree` is
+/// `git::list_tree` of `rev`, all of it: a file it lists that cannot be
+/// read is an error, never a commit without rules. `Ok(None)` when the
 /// commit has neither. Strict like `load_plan`. `read_source` fills quote
 /// lines of checks.yaml rules.
 ///
@@ -965,11 +967,12 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
 pub fn load_plan_at(
     root: &Path,
     rev: &str,
+    tree: &[git::TreeFile],
     read_source: &dyn Fn(&str) -> Option<String>,
     deadline: Instant,
 ) -> Result<Option<Loaded>> {
-    let guidance = skills::guidance_at(root, rev, deadline)?;
-    let checks_bytes = git::show_file(root, rev, paths::CHECKS_FILE, deadline)?;
+    let guidance = skills::guidance_at(root, rev, tree, deadline)?;
+    let checks_bytes = git::show_listed(root, tree, paths::CHECKS_FILE, deadline)?;
     let files: Vec<String> = guidance.keys().cloned().collect();
     let blobs = RefCell::new(guidance);
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
@@ -2394,7 +2397,8 @@ bad: yarn add ms
 
     fn plan_at(root: &Path, rev: &str) -> Option<Plan> {
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        load_plan_at(root, rev, &|_| None, deadline).unwrap().map(|l| l.plan)
+        let tree = git::list_tree(root, rev, &[], deadline).unwrap();
+        load_plan_at(root, rev, &tree, &|_| None, deadline).unwrap().map(|l| l.plan)
     }
 
     /// What the no-weaken check of `ratchet check --ci` reports between
@@ -2512,9 +2516,10 @@ bad: yarn add ms
         write(&root, "CLAUDE.md", "# Rules\n\n```rule\nid: pnpm-only\nwhen: run\n```\n");
         commit(&root, "break");
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        let error = format!("{:#}", load_plan_at(&root, "HEAD", &|_| None, deadline).unwrap_err());
+        let tree = git::list_tree(&root, "HEAD", &[], deadline).unwrap();
+        let error = format!("{:#}", load_plan_at(&root, "HEAD", &tree, &|_| None, deadline).unwrap_err());
         assert!(error.contains("CLAUDE.md:3:1: error[E001]"), "{error}");
-        assert!(load_plan_at(&root, "no-such-rev", &|_| None, deadline).is_err());
+        assert!(git::list_tree(&root, "no-such-rev", &[], deadline).is_err());
     }
 
     #[test]

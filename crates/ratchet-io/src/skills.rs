@@ -1043,16 +1043,23 @@ pub fn is_guidance_path(path: &str) -> bool {
 
 /// Lists the guidance files as of commit `rev`: the names of `guidance_at`.
 pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<String>> {
-    Ok(guidance_at(root, rev, deadline)?.into_keys().collect())
+    let tree = git::list_tree(root, rev, &[], deadline)?;
+    Ok(guidance_at(root, rev, &tree, deadline)?.into_keys().collect())
 }
 
-/// The guidance files as of commit `rev` and their contents, by path
-/// (`git ls-tree`, filtered with `classify_guidance`, then `git cat-file`).
+/// The guidance files as of commit `rev` and their contents, by path:
+/// `tree` (`git::list_tree` of `rev`, all of it) filtered with
+/// `classify_guidance`, then read with `git cat-file`.
 /// A file over `MAX_SKILL_BYTES` has no entry, as in the working tree. Used
 /// by `ratchet check --ci`.
-pub fn guidance_at(root: &Path, rev: &str, deadline: Instant) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut files = git::list_tree(root, rev, &[], deadline)?;
-    files.retain(|f| !f.symlink && classify_guidance(&f.path).is_some());
+pub fn guidance_at(
+    root: &Path,
+    rev: &str,
+    tree: &[git::TreeFile],
+    deadline: Instant,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files: Vec<git::TreeFile> =
+        tree.iter().filter(|f| !f.symlink && classify_guidance(&f.path).is_some()).cloned().collect();
     // With `.ratchet`, whose files are read one at a time.
     let mut wanted: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
     wanted.push(".ratchet");
@@ -1060,7 +1067,7 @@ pub fn guidance_at(root: &Path, rev: &str, deadline: Instant) -> Result<BTreeMap
     // The ignore file of that commit, not of the working tree: a commit
     // that lists a directory there removes its rules, and the comparison
     // of two commits has to see that.
-    let ignore = match git::show_file(root, rev, IGNORE_FILE, deadline)? {
+    let ignore = match git::show_listed(root, tree, IGNORE_FILE, deadline)? {
         Some(bytes) => Ignore::parse(&String::from_utf8_lossy(&bytes)),
         None => Ignore::default(),
     };
@@ -1387,7 +1394,8 @@ mod tests {
         write(&root, "skills/keep/SKILL.md", RULE);
         run_git(&root, &["add", "-A"]);
         run_git(&root, &["commit", "-q", "-m", "one"]);
-        let at_head = guidance_at(&root, "HEAD", deadline()).unwrap();
+        let tree = git::list_tree(&root, "HEAD", &[], deadline()).unwrap();
+        let at_head = guidance_at(&root, "HEAD", &tree, deadline()).unwrap();
         assert_eq!(at_head.keys().collect::<Vec<_>>(), ["GEMINI.md", "skills/keep/SKILL.md"]);
         assert_eq!(at_head["GEMINI.md"].len(), limit);
         assert_eq!(at_head["skills/keep/SKILL.md"], RULE.as_bytes());
