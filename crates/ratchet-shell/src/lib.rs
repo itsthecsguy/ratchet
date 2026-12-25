@@ -1091,29 +1091,64 @@ struct Tokenizer<'a> {
     parens: Option<ParenMemo>,
     /// For `scan_balanced` and `read_heredocs`.
     scan_misses: usize,
+    /// `src` is the list of an array (`array_substitutions`).
+    in_array: bool,
+    /// The parentheses of a pattern open in that list (`@(a|b)`).
+    in_pattern: usize,
+    /// That list has an operator or a parenthesis on its own.
+    broken_array: bool,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
 fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>) {
-    let mut t = Tokenizer {
-        src,
-        b: src.as_bytes(),
-        i: 0,
-        toks: Vec::new(),
-        heredocs: Vec::new(),
-        pending: Vec::new(),
-        w: None,
-        redir: None,
-        arith_until: 0,
-        parens: None,
-        scan_misses: 0,
-        opaque,
-    };
+    let mut t = Tokenizer::new(src, opaque);
     t.run();
     (t.toks, t.heredocs)
 }
 
+/// The scripts of the substitutions in `list`, the text between the
+/// parentheses of `name=( ... )`: the shell runs them to make the elements,
+/// which are data. An array has no array in it, so this does not call itself.
+///
+/// With an operator among the elements (`name=(a && b`), bash refuses the
+/// line and goes on with the next one, which may be in the list. The list
+/// is then read as a script, and the line is opaque.
+fn array_substitutions(list: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    if !list.contains(['(', '`', '&', '|', ';', '<', '>']) {
+        return Vec::new();
+    }
+    let mut t = Tokenizer { in_array: true, ..Tokenizer::new(list, opaque) };
+    t.run();
+    let (toks, broken) = (t.toks, t.broken_array);
+    if broken {
+        opaque.insert(Opaque::Syntax);
+        return vec![list.to_owned()];
+    }
+    let subs = toks.into_iter().map(|tok| if let Tok::Word(w) = tok { w.subs } else { Vec::new() });
+    subs.flatten().collect()
+}
+
 impl<'a> Tokenizer<'a> {
+    fn new(src: &'a str, opaque: &'a mut BTreeSet<Opaque>) -> Tokenizer<'a> {
+        Tokenizer {
+            src,
+            b: src.as_bytes(),
+            i: 0,
+            toks: Vec::new(),
+            heredocs: Vec::new(),
+            pending: Vec::new(),
+            w: None,
+            redir: None,
+            arith_until: 0,
+            parens: None,
+            scan_misses: 0,
+            in_array: false,
+            in_pattern: 0,
+            broken_array: false,
+            opaque,
+        }
+    }
+
     fn word(&mut self) -> &mut WordBuf {
         self.w.get_or_insert_with(|| WordBuf { name_ok: true, ..WordBuf::default() })
     }
@@ -1189,6 +1224,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn op(&mut self, op: Operator, width: usize) {
+        self.broken_array = self.in_array;
         self.flush();
         self.redir = None;
         self.toks.push(Tok::Op(op));
@@ -1434,6 +1470,7 @@ impl<'a> Tokenizer<'a> {
             self.process_substitution();
             return;
         }
+        self.broken_array = self.in_array;
         if c == b'<' && n1 == Some(b'<') && self.i < self.arith_until {
             // A shift in `(( x = 1 << 2 ))`. The words of the arithmetic are
             // read as a command, as before, and the line is opaque, since
@@ -1505,6 +1542,26 @@ impl<'a> Tokenizer<'a> {
                 b'#' if self.w.is_none() => {
                     self.i = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
                 }
+                b'(' if self.in_array && self.w.as_ref().is_some_and(|w| w.bytes == b"=") => {
+                    // zsh's `=(cmd)`: the file `cmd` prints to.
+                    self.i -= 1;
+                    self.process_substitution();
+                }
+                // Part of a pattern (`@(a|b)`, `*(#qN)`).
+                b'(' if self.in_array && self.w.is_some() => {
+                    self.in_pattern += 1;
+                    self.lit(self.i, self.i + 1);
+                    self.i += 1;
+                }
+                b'(' | b')' | b'|' | b'&' | b';' if self.in_pattern > 0 => {
+                    match c {
+                        b'(' => self.in_pattern += 1,
+                        b')' => self.in_pattern -= 1,
+                        _ => {}
+                    }
+                    self.lit(self.i, self.i + 1);
+                    self.i += 1;
+                }
                 b';' => {
                     let width = if matches!(next, Some(b';' | b'&')) { 2 } else { 1 };
                     self.op(Operator::Seq, width);
@@ -1531,9 +1588,12 @@ impl<'a> Tokenizer<'a> {
                         if !ok {
                             self.opaque.insert(Opaque::Unterminated);
                         }
+                        let subs = array_substitutions(self.slice(self.i + 1, end), self.opaque);
                         self.lit(self.i, end + 1);
+                        self.word().subs.extend(subs);
                         self.i = (end + 1).min(self.b.len());
                     } else {
+                        self.broken_array = self.in_array;
                         self.flush();
                         if next == Some(b'(') && self.i >= self.arith_until {
                             // `(( ... ))`, when the second parenthesis closes

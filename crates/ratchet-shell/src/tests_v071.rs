@@ -167,7 +167,7 @@ fn a_here_document_ends_with_the_substitution_it_is_in() {
 
 #[test]
 fn many_here_documents_that_never_close_are_read_in_linear_time() {
-    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n", "$(a #)\n", "$(a # <<x) ", "x=(#)\n", "$(((((((#", "a<<E\nE)\n", "a<<E <<E\nE)\n"] {
+    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n", "$(a #)\n", "$(a # <<x) ", "x=(#)\n", "$(((((((#", "a<<E\nE)\n", "a<<E <<E\nE)\n", "a=(", "a=($(", "a=(;", "a=(;) ", "a=(x(;", "a=(\n;`b` ", "a=( `b` ) ", "a=(x('", "$((a) ", "$((a);$((", "\"$((a)", "a=($((b) ) ) "] {
         let line = each.repeat(MAX_COMMAND_BYTES / each.len());
         let started = std::time::Instant::now();
         lex(&line);
@@ -314,5 +314,45 @@ fn sed_takes_a_long_option_by_its_start() {
     // `--f` could be `--follow-symlinks`: sed stops.
     for line in ["sed --expr=s/a/b/ .env", "sed --quiet p .env", "sed --in-pl"] {
         assert!(writes(line).is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn a_command_that_makes_the_elements_of_an_array_is_listed() {
+    // Each of these runs `npm i` in bash 5.3 (the pattern with `extglob`),
+    // and the last one in zsh.
+    for line in [
+        "files=( $(npm i) )",
+        "files=($(npm i))",
+        "files+=( a $(npm i) b )",
+        "files=( `npm i` )",
+        "files=( \"$(npm i)\" )",
+        "files=( [0]=$(npm i) [1]=b )",
+        "files=( <(npm i) )",
+        "files=(\n  a.txt # it's one\n  $(npm i)\n)",
+        "declare -a files=( $(npm i) )",
+        "local -A files=( [a]=$(npm i) )",
+        "x=$(files=( $(npm i) ))",
+        "files=( $(cat <<'EOF'\nit's :(\nEOF\n) $(npm i) )",
+        "files=(@(#a|$(npm i)))",
+        "files=(*(#qN) $(npm i))",
+        "files=( =(npm i) )",
+    ] {
+        assert!(runs_npm(line), "{line:?}: {:?}", parse(line));
+        assert!(!lex(line).is_opaque(), "{line:?}: {:?}", lex(line).opaque);
+        assert!(parse(line).iter().all(|c| c.program != "npm" || (c.status_masked && c.args == ["i"])), "{line:?}");
+    }
+    // The elements are data.
+    for line in ["files=(npm i)", "files=( '$(npm i)' )", "files=( \\$\\(npm i\\) )", "files=(a # $(npm i)\n)", "files=( $((npm + i)) )", "files=(@(npm i|a;b|c&d) !(x))"] {
+        assert!(!runs_npm(line), "{line:?}: {:?}", parse(line));
+        assert!(!lex(line).is_opaque(), "{line:?}: {:?}", lex(line).opaque);
+    }
+    assert!(runs_npm("files=( ${x:-$(npm i)} )"));
+    assert!(lex("files=( $($cmd) )").opaque.contains(&Opaque::DynamicProgram));
+    assert_eq!(programs("files=( $(ls) ) && npm i"), ["ls", "npm"]);
+    // bash 5.3 refuses the first line of each and runs the others.
+    for error in ["b && c", "b; c", "b (c", "b | c", "b & c", "b > c", "b < c", "`ls` <<< c"] {
+        let line = format!("files=(a {error}\nnpm i\n)");
+        assert!(runs_npm(&line) && lex(&line).opaque.contains(&Opaque::Syntax), "{line:?}: {:?}", parse(&line));
     }
 }
