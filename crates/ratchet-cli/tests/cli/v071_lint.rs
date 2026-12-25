@@ -361,19 +361,28 @@ fn a_path_rule_does_not_conflict_with_a_command() {
         "x509",
         "when: run\ndeny: openssl s_client *\nfix: openssl x509 -in certs/ca.pem\nok: openssl x509 -in certs/ca.pem\nbad: openssl s_client -connect a\n",
     );
+    let tool = run("no-tls", "when: tool\ndeny: \"*openssl*\"\nok: mcp__db__query\nbad: mcp__openssl__sign\n");
     let fin = run("verified", "when: finish\nrequire: openssl verify certs/ca.pem\nok: edit a -> run openssl verify certs/ca.pem -> stop\nbad: edit a -> stop\n");
-    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{fin}"));
+    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{tool}{fin}"));
     assert_eq!(messages(&repo, "E005"), Vec::<String>::new());
 
-    // What does conflict: a path with a path, and the `fix:` of any rule
-    // with a rule for commands.
+    // What does conflict: a path with a path, a tool with a tool, and the
+    // `fix:` of any rule with a rule for commands.
     let public = run("public", "when: read\ndeny: secrets/**\nok: certs/public.pem\nbad: secrets/a\n");
     let req = run("no-req", "when: run\ndeny: openssl req *\nok: openssl version\nbad: openssl req -new\n");
-    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{fin}{public}{req}"));
+    let sign = run("sign", "when: tool\ndeny: mcp__pay__*\nok: mcp__openssl__sign\nbad: mcp__pay__out\nfix: openssl req -new\n");
+    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{tool}{fin}{public}{sign}{req}"));
     let found = messages(&repo, "E005");
-    assert_eq!(found.len(), 2, "{found:?}");
-    assert!(found[0].contains("`fix` command of `no-pem` is caught by `no-req`"), "{found:?}");
-    assert!(found[1].contains("`ok` example of `public` is caught by `no-pem`"), "{found:?}");
+    let expected = [
+        "`fix` command of `no-pem` is caught by `no-req`",
+        "`ok` example of `public` is caught by `no-pem`",
+        "`ok` example of `sign` is caught by `no-tls`",
+        "`fix` command of `sign` is caught by `no-req`",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:?}");
+    for (at, message) in found.iter().zip(expected) {
+        assert!(at.contains(message), "{message}: {at}");
+    }
 }
 
 #[test]
