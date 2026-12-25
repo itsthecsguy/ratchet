@@ -160,3 +160,21 @@ fn an_unreadable_event_log_is_told() {
     let doctor = repo.run(&["doctor"]).stdout;
     assert!(doctor.contains("the recorded events cannot be read") && !doctor.contains("events recorded"), "{doctor}");
 }
+
+/// Guidance the repository leaves out gives init, setup and propose nothing,
+/// and a skill of a harness without a name here is read, as lint does.
+#[test]
+fn init_reads_the_guidance_the_hooks_read() {
+    let repo = repo("guidance");
+    repo.write(".ratchet/ignore", "sample\n");
+    repo.write("sample/AGENTS.md", "Never run `terraform apply`.\n");
+    repo.write(".foo/skills/a/SKILL.md", "---\nname: a\ndescription: Use for a.\n---\n\nNever run `terraform destroy`.\n");
+    for args in [&["init", "--dry-run", "--no-hooks"][..], &["setup", "--dry-run", "--yes"]] {
+        let out = repo.ok(args);
+        assert!(out.contains(".foo/skills/a/SKILL.md:6") && !out.contains("sample/AGENTS.md"), "{args:?}: {out}");
+    }
+    let rule = format!("## no-npm\n\nNever run `terraform apply`.\n\n```rule\n{BLOCK}```\n");
+    repo.run_stdin(&["propose", "--stdin", "--no-hooks"], &rule);
+    let checks = repo.read(".ratchet/checks.yaml");
+    assert!(checks.contains("pack:proposed") && !checks.contains("sample"), "{checks}");
+}
