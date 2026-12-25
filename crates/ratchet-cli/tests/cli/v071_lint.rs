@@ -272,3 +272,25 @@ fn every_alternative_of_a_glob_counts() {
         assert_eq!(w108(&glob, &["src/a.e41"]), 1, "{glob}");
     }
 }
+
+#[test]
+fn what_is_always_loaded_does_not_depend_on_where_lint_runs() {
+    let repo = TestRepo::new("v071-lint", "always");
+    let same = "Name every new module after the thing it owns, keep its tests beside it, and say in one line why it is there.\n";
+    repo.write("CLAUDE.md", "Hello.\n");
+    repo.write(".cursor/rules/a.mdc", same);
+    repo.write(".windsurf/rules/a.md", same);
+    let inside = repo.lint(&["--json"]).json();
+    assert_eq!(inside["diagnostics"].as_array().unwrap().len(), 0, "{inside}");
+    let abs = repo.dir.to_str().unwrap();
+    for arg in ["repo", abs] {
+        let outside = repo.run_in(&repo.base, &["lint", "--json", arg]).json();
+        assert_eq!(outside, inside, "{arg}");
+    }
+    // A file that is always loaded still is, and so is the copy.
+    repo.write("AGENTS.md", same);
+    let found = repo.run_in(&repo.base, &["lint", "--json", "repo"]).json();
+    let codes: Vec<&str> = found["diagnostics"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, repo.found("W107", &[]).iter().map(|_| "W107").collect::<Vec<_>>());
+    assert!(!codes.is_empty());
+}

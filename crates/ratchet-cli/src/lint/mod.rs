@@ -409,7 +409,10 @@ fn is_under_skill_dir(path: &str) -> bool {
         || dir.ends_with("/.agent/skills")
 }
 
-fn is_always_loaded(path: &str) -> bool {
+/// Is this a file a harness loads in every session? Told by where it is in
+/// its repository, not by how the path was given to `ratchet lint`.
+fn is_always_loaded(file: &LintFile) -> bool {
+    let path = file.rel.as_deref().unwrap_or(&file.file.path);
     if is_under_skill_dir(path) {
         return false;
     }
@@ -616,7 +619,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
 
 fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_file: bool) -> PerFileResult {
     let mut diagnostics = Vec::new();
-    let always_loaded_tokens = if is_always_loaded(&file.file.path) {
+    let always_loaded_tokens = if is_always_loaded(file) {
         file.raw_bytes.div_ceil(4)
     } else {
         0

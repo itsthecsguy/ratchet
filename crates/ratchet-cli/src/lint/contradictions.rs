@@ -685,7 +685,8 @@ pub(super) fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTree
     if group.files.len() < 2 {
         return Vec::new();
     }
-    let mut seen: BTreeMap<&str, Vec<(&str, u32)>> = BTreeMap::new();
+    // A paragraph -> (file, always loaded, line).
+    let mut seen: BTreeMap<&str, Vec<(&str, bool, u32)>> = BTreeMap::new();
     // (file, the file it repeats) -> (line here, line there, paragraphs).
     let mut pairs: BTreeMap<(&str, &str), (u32, u32, usize)> = BTreeMap::new();
     for lf in &group.files {
@@ -694,16 +695,16 @@ pub(super) fn check_duplicate_paragraphs(group: &Group<'_>, paras_by_ptr: &BTree
         }
         let Some(&paras) = paras_by_ptr.get(&(*lf as *const LintFile as usize)) else { continue };
         let cur_path = lf.file.path.as_str();
-        let cur_always = is_always_loaded(cur_path);
+        let cur_always = is_always_loaded(lf);
         for (line, para) in paras {
             let entry = seen.entry(para.as_str()).or_default();
-            if let Some(&(other_file, other_line)) = entry.iter().find(|&&(other_file, _)| {
+            if let Some(&(other_file, _, other_line)) = entry.iter().find(|&&(other_file, other_always, _)| {
                 other_file != cur_path
-                    && (cur_always || is_always_loaded(other_file) || is_skill_sibling_agents(cur_path, other_file))
+                    && (cur_always || other_always || is_skill_sibling_agents(cur_path, other_file))
             }) {
                 pairs.entry((cur_path, other_file)).or_insert((*line, other_line, 0)).2 += 1;
             }
-            entry.push((cur_path, *line));
+            entry.push((cur_path, cur_always, *line));
         }
     }
     pairs
