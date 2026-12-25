@@ -2790,6 +2790,35 @@ fn reader_args(program: &str) -> ReaderArgs {
     }
 }
 
+/// Programs that take any start of a long option which no other option has
+/// (GNU getopt): `sed --expr=p` is `sed --expression=p`.
+const ABBREVIATING_READERS: &[&str] = &["awk", "cp", "egrep", "fgrep", "gawk", "grep", "sed", "sort"];
+
+impl ReaderArgs {
+    /// The full name of the long option `name`, when it is written as the
+    /// start of exactly one that this table knows.
+    fn full_name<'a>(&self, program: &str, name: &'a str) -> &'a str {
+        let known = || {
+            [self.value_longs, self.two_value_longs, self.file_longs, self.expression_longs]
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(self.target_dir_long)
+        };
+        if name.len() < 3 || !ABBREVIATING_READERS.contains(&program) || known().any(|long| long == name) {
+            return name;
+        }
+        let mut full: Option<&'static str> = None;
+        for long in known().filter(|long| long.starts_with(name)) {
+            if full.is_some_and(|other| other != long) {
+                return name;
+            }
+            full = Some(long);
+        }
+        full.unwrap_or(name)
+    }
+}
+
 /// Most candidate files taken from one command: more than a command line
 /// of the lexer's maximum length can hold, so nothing is cut off here. What
 /// bounds the work is the caller's path budget, which reports a line it
@@ -2906,7 +2935,7 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
                 Some((n, v)) => (format!("--{n}"), Some(v)),
                 None => (arg.to_owned(), None),
             };
-            let name = name.as_str();
+            let name = spec.full_name(program, &name);
             has_expression_flag |= spec.expression_longs.contains(&name);
             has_target_dir |= spec.target_dir_long == Some(name);
             let is_file = spec.file_longs.contains(&name);
@@ -4635,6 +4664,18 @@ mod tests {
         let mut redirected = cmd("python3", &["-"]);
         redirected.input_files = strs(&[".env"]);
         assert_eq!(shell_read_targets(&redirected), [".env"]);
+        // A long option by the start of its name, as GNU getopt takes it.
+        assert_eq!(targets("sed", &["--expr=p", ".env"]), [".env"]);
+        assert_eq!(targets("sed", &["-n", "--expr", "p", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--regex=KEY", ".env"]), [".env"]);
+        assert_eq!(targets("sort", &["--out", "sorted", ".env"]), [".env"]);
+        assert_eq!(targets("cp", &["--target=out", "a", ".env"]), ["a", ".env"]);
+        // In full, or the start of two: as written.
+        assert_eq!(targets("grep", &["--exclude=x", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("sed", &["--in-place", "s/a/b/", ".env"]), [".env"]);
+        // ripgrep takes no short form; `--ignore` is an option of its own.
+        assert_eq!(targets("rg", &["--ignore", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("jq", &["--slurp", ".a", "x.json"]), ["x.json"]);
     }
 
     #[test]
