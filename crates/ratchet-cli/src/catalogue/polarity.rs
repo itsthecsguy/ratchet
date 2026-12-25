@@ -515,7 +515,8 @@ mod tests {
         let start = std::time::Instant::now();
         assert_eq!(said_of(&line, &keyword).len(), 20_000);
         assert!(without_what_is_asked(&line).is_some());
-        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+        // About 4 s in a debug build; a slow runner needs a few times that.
+        assert!(start.elapsed() < std::time::Duration::from_secs(60), "{:?}", start.elapsed());
     }
 
     #[test]
