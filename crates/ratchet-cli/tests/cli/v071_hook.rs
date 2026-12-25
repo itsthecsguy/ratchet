@@ -23,6 +23,39 @@ fn blocked(repo: &TestRepo, harness: &str, event: &str, payload: Value) -> bool 
     out.stdout.contains(r#""deny""#) || out.stdout.contains("reject-and-continue")
 }
 
+/// Gemini CLI tells a command's exit status only in the text it gives the
+/// model, and only when it is not 0.
+#[test]
+fn a_failed_run_under_gemini_does_not_prove_the_finish() {
+    let shell = |text: &str| json!({ "llmContent": text, "returnDisplay": "" });
+    let cases = [
+        ("fail", shell("Output: 1 failed | 3 passed (4)\nExit Code: 1"), true),
+        ("fail-group", shell("Output: 1 failed\nExit Code: 101\nProcess Group PGID: 7"), true),
+        ("cancelled", shell("Command was cancelled by user before it could complete."), true),
+        ("background", shell("Command moved to background (PID: 7). Output hidden."), true),
+        ("pass", shell("Output: 4 passed\nProcess Group PGID: 7"), false),
+        ("quiet-pass", shell("Output: (empty)"), false),
+        ("status", json!({ "stdout": "ok", "exit_code": 0 }), false),
+        ("bad-status", json!({ "stdout": "", "exit_code": 1 }), true),
+    ];
+    for (tag, response, stays_open) in cases {
+        let repo = repo(
+            tag,
+            "# tests\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: pnpm test\nafter: src/**\nok: edit src/a.ts -> run pnpm test -> stop\nbad: edit src/a.ts -> stop\n```\n",
+        );
+        let hook = |event: &str, more: Value| {
+            let mut payload = json!({ "session_id": "g1", "cwd": repo.dir });
+            payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            repo.hook(event, &["--harness", "gemini"], &payload).json()
+        };
+        hook("SessionStart", json!({}));
+        repo.write("src/a.ts", "export const a = 2;\n");
+        let input = json!({ "command": "pnpm test" });
+        hook("AfterTool", json!({ "tool_name": "run_shell_command", "tool_input": input, "tool_response": response }));
+        assert_eq!(hook("AfterAgent", json!({}))["decision"] == "deny", stays_open, "{tag}");
+    }
+}
+
 /// The paths of a patch are in its text, not in a key of the input.
 #[test]
 fn a_patch_tool_is_asked_about_every_file_of_the_patch() {
