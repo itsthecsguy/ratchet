@@ -512,6 +512,82 @@ mod tests {
         assert!(!has_pending_deny(&dir, "s-read"));
     }
 
+    /// A call no approval covers is answered without `overrides.lock`: with
+    /// the lock left behind by a hook that was killed, a wait for it would
+    /// outlast the hook's deadline.
+    #[test]
+    fn a_call_that_takes_no_approval_does_not_wait_for_the_lock() {
+        let dir = temp_dir("state-waiver-lock").join("state");
+        let now = now_secs();
+        let waiver = |subject: &str, expires_at: u64| Waiver {
+            rule_id: None,
+            subject: subject.into(),
+            tool_kind: "bash".into(),
+            created_at: now,
+            expires_at,
+            remaining: 1,
+        };
+        let ask = |command: &str, id: &str| consume_waiver_batch(&dir, &[("pnpm-only", command, "bash")], Some(id), now);
+        add_waiver(&dir, waiver("npm i zod", now + 600)).unwrap();
+        add_waiver(&dir, waiver("npm i other", now + 600)).unwrap();
+        assert!(ask("npm i zod", "t0"));
+        assert!(!dir.join("overrides.lock").exists());
+
+        let lock = dir.join("overrides.lock");
+        fs::write(&lock, "1\n").unwrap();
+        // Kept new, as one that a series of hooks leaves behind.
+        fs::File::options().write(true).open(&lock).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(600)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!ask("npm i ms", "t1"), "no approval names it");
+        assert!(!ask("npm i zod", "t2"), "its one use is taken");
+        assert!(ask("npm i zod", "t0"), "another handler of the approved call");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "waited for the lock");
+        assert!(!ask("npm i other", "t3"), "a use is only taken under the lock");
+        fs::remove_file(&lock).unwrap();
+        assert!(ask("npm i other", "t3"));
+        assert!(!ask("npm i other", "t4"));
+        assert_eq!(load_overrides(&dir).waivers, vec![]);
+    }
+
+    /// The hook holds `overrides.lock` while it writes: a slow disk must not
+    /// keep it, and the calls after it, past their deadline.
+    #[test]
+    fn a_use_of_an_approval_is_taken_without_waiting_for_the_disk() {
+        let dir = temp_dir("state-waiver-sync").join("state");
+        let now = now_secs();
+        let syncs = || super::io::SYNCS.with(std::cell::Cell::get);
+        let waiver = Waiver { rule_id: None, subject: "npm i".into(), tool_kind: "bash".into(), created_at: now, expires_at: now + 600, remaining: 1 };
+        add_waiver(&dir, waiver).unwrap();
+        let given = syncs();
+        assert!(given > 0, "`ratchet approve` waits for the disk");
+        assert!(consume_waiver_batch(&dir, &[("pnpm-only", "npm i", "bash")], Some("t"), now));
+        assert_eq!(load_overrides(&dir).waivers, vec![], "the use was written");
+        assert_eq!(syncs(), given);
+    }
+
+    /// However many calls ask at once, one approval lets one of them through.
+    #[test]
+    fn one_approval_is_used_once_by_calls_side_by_side() {
+        let dir = temp_dir("state-waiver-race").join("state");
+        let now = now_secs();
+        for round in 0..10 {
+            let waiver = Waiver { rule_id: None, subject: "npm i".into(), tool_kind: "bash".into(), created_at: now, expires_at: now + 600, remaining: 1 };
+            add_waiver(&dir, waiver).unwrap();
+            let allowed = std::thread::scope(|scope| {
+                let calls: Vec<_> = (0..8)
+                    .map(|i| {
+                        let dir = &dir;
+                        scope.spawn(move || {
+                            consume_waiver_batch(dir, &[("pnpm-only", "npm i", "bash")], Some(&format!("t{round}-{i}")), now)
+                        })
+                    })
+                    .collect();
+                calls.into_iter().filter_map(|c| c.join().ok()).filter(|allowed| *allowed).count()
+            });
+            assert_eq!(allowed, 1, "round {round}");
+        }
+    }
+
     #[test]
     fn last_blocked_call_tracks_dual_read_write_and_isolates_adjacent_calls() {
         let dir = temp_dir("state-last-blocked").join("state");

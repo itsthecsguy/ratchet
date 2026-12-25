@@ -107,6 +107,12 @@ pub(super) fn read_log(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has waited for the disk in `write_atomic`.
+    pub(super) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let parent = path.parent().context("path has no parent directory")?;
     fs::create_dir_all(parent)?;
@@ -130,6 +136,8 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         if sync {
+            #[cfg(test)]
+            SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
             file.sync_all()?;
         }
         // Close handle before renaming so Windows never fails with ERROR_SHARING_VIOLATION.
@@ -155,7 +163,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Writes `bytes` to `path` through a temporary file and an atomic rename
 /// WITHOUT calling `sync_all()`. Use for regeneratable/ephemeral files on the
-/// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`).
+/// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`), and
+/// for `overrides.json` when a hook takes a use of an approval.
 pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, false)
 }
