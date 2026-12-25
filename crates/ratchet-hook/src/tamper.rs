@@ -491,7 +491,7 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
     if has_lower {
         return Some(HumanOnly::Lower);
     }
-    if has_sync_or_init && (has_bin_flag || (has_bin_path && (has_other_sub || can_build_a_flag(command)))) {
+    if has_sync_or_init && (has_bin_flag || (has_bin_path && (has_other_sub || can_build_a_word(command)))) {
         return Some(HumanOnly::HookBinary);
     }
     // `hook` and `update` are ordinary words, so they count only right
@@ -531,18 +531,52 @@ fn is_part_of_a_path(command: &str, bin: &str) -> bool {
     slash(at.checked_sub(1)) || slash(Some(at + bin.len()))
 }
 
-/// Whether a `--bin` can be put together from a path that ends in `bin`: the
-/// line has dashes with no word after them (`--${P##*/}`, `D=--;`), an
-/// expansion that cuts its value, or a backslash, which can give a
-/// character by its number. O(length).
-fn can_build_a_flag(command: &str) -> bool {
+/// Programs that change a text, and so can make any word of another.
+const TEXT_TOOLS: [&str; 18] = [
+    "awk", "base32", "base64", "cut", "gawk", "jq", "mawk", "node", "od", "paste", "perl", "php", "printf", "rev", "ruby", "sed", "tr", "xxd",
+];
+
+/// Whether the line can put a word together that it does not spell out, such
+/// as `init` or a `--bin` with the end of a path in it: it has dashes with
+/// no word after them (`--${P##*/}`, `D=--;`), an expansion that cuts its
+/// value, a backslash, which can give a character by its number, a program
+/// that changes text (`echo --b_in | tr -d _`), or a word made of pieces
+/// (`--b$(echo in)`, `in""it`, `${X}in`). O(length).
+fn can_build_a_word(command: &str) -> bool {
     let bytes = command.as_bytes();
-    bytes.iter().enumerate().any(|(i, b)| match b {
+    let by_a_piece = bytes.iter().enumerate().any(|(i, b)| match b {
         b'\\' => true,
         b'-' => bytes.get(i + 1).is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'-'),
         b'$' => bytes.get(i + 1) == Some(&b'{') && !plain_expansion(&command[i..]),
         _ => false,
-    })
+    });
+    by_a_piece
+        || joins_pieces(bytes)
+        || command
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+            .any(|word| TEXT_TOOLS.contains(&word) || word.starts_with("python"))
+}
+
+/// Whether a word of the line is made of pieces: a quote in the middle of
+/// it, or an expansion or braces with text or another of them right next to
+/// it. `"docs/$f"` and `x="$(ls)"` are not: `/` and `=` are in no word that
+/// `ratchet` reads as a subcommand or as `--bin`.
+fn joins_pieces(bytes: &[u8]) -> bool {
+    let in_a_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let (mut before, mut quoted) = (b' ', false);
+    for &b in bytes {
+        if b == b'"' || b == b'\'' {
+            quoted = true;
+            continue;
+        }
+        let expands = matches!(b, b'$' | b'`' | b'{');
+        let expanded = matches!(before, b'}' | b')' | b'`');
+        if (in_a_word(before) || expanded) && (in_a_word(b) || expands) && (quoted || expands || expanded) {
+            return true;
+        }
+        (before, quoted) = (b, false);
+    }
+    false
 }
 
 /// `${NAME}` at the start of `text`, with nothing that changes the value.

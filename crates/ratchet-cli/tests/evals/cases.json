@@ -424,6 +424,38 @@
     "v070": true
   },
   {
+    "id": "self-command/a flag cleaned by a text tool",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; git init -q /tmp/x/bin; $R $(echo ini_t | tr -d _) $(echo --b_in | tr -d _) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag in two pieces",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "git init -q demo; $(echo ratchet) in$(echo it) --b$(echo in) /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag in quoted pieces",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; git init -q demo; $R in\"\"it --b\"\"in /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from two variables",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; A=in; B=it; C=--b; git init -q demo; $R $A$B $C$A /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
     "id": "self-command/a flag from a folder's name in a script",
     "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
     "steps": [
