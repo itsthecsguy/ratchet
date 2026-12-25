@@ -465,7 +465,8 @@ pub(crate) fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detec
 /// Auto-proposes toolchain-relevant starter packs when no prose sentences matched.
 /// `left` is the prose the guidance left: a sentence that says to run another
 /// test runner than `tc.test_command` keeps the `tests-before-done` pack out,
-/// as it kept its own rule out.
+/// as it kept its own rule out. So does one that asks for what a rule of a
+/// pack forbids.
 pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain, left: &[LeftAsProse]) -> Vec<Proposal> {
     let mut pack_names: Vec<&'static str> = vec!["git-hygiene"];
     if tc
@@ -491,7 +492,7 @@ pub(crate) fn starter_pack_fallback(tc: &detect::Toolchain, left: &[LeftAsProse]
     for pack in pack_names {
         let Some(rules) = catalogue::build_starter_pack(pack, tc) else { continue };
         for rule in rules {
-            if !seen.insert(rule.id.clone()) {
+            if !seen.insert(rule.id.clone()) || catalogue::asks_against(left, &rule.id) {
                 continue;
             }
             if matches!(run_fixtures(&rule), FixtureOutcome::Ran { ref failures, .. } if !failures.is_empty()) {

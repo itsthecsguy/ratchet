@@ -17,6 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
+use super::polarity::{asks_for, asks_plainly, below, forbids, said_at, said_of, same_object, without_what_is_asked, Said};
 use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
@@ -407,11 +408,14 @@ fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String
     if text.is_ascii() || ja::is_non_instruction(text) {
         return false;
     }
+    // 「ロックファイル以外は編集しない」 is about everything but the lockfile.
+    static OTHERS: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^[`*_\s]*以外"));
     // A match can span a contrastive comma (「`git push` してもよいが、
     // `git push --force` は禁止」): a condition before it governs only when
     // it governs the end of the match too.
     keyword.find_iter(text.as_bytes()).any(|m| {
-        !(ja::conditional_governs(text, m.start()) && ja::conditional_governs(text, m.end()))
+        !OTHERS.is_match(&text.as_bytes()[m.end()..])
+            && !(ja::conditional_governs(text, m.start()) && ja::conditional_governs(text, m.end()))
             && ja_forbids_after(text, m.end(), verbs)
     })
 }
@@ -527,11 +531,51 @@ fn ja_force_push_branch(text: &str, keyword: &BytesRegex, likewise_next: bool) -
     found
 }
 
+// What the built-in rules forbid, as a sentence names it.
+static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b[^.;:()]{0,40}\bhooks?\b"));
+static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r#"(?i)--force-with-lease(?:=[^\s\x80-\xff)"'`]+)?"#));
+/// Each force push a sentence names, once `FORCE_LEASE_RE` is out of it.
+static FORCE_PUSH: LazyLock<BytesRegex> = LazyLock::new(|| {
+    compile_re(r"(?i)\bforce[- ]?push|\bpush\w*\s+(?:[\w/-]+\s+){0,5}?(?:with|using|by|via)\s+force\b|\bpush\w*\s+force\b|--force\b|git\s+push\b[^\n`;,]*\s-f\b")
+});
+static SKIP_MARKER: LazyLock<BytesRegex> = LazyLock::new(|| {
+    compile_re(r"(?i)\.only\b|\.skip\b|\bfocused tests?\b|#\[ignore\]|pytest\.mark\.skip|\bt\.Skip\b|@Disabled\b|-DskipTests\b|-Dmaven\.test\.skip\b")
+});
+static SUPPRESS_TOKEN: LazyLock<BytesRegex> = LazyLock::new(|| {
+    compile_re(r"(?i)ts-ignore|ts-nocheck|eslint-disable|\bnoqa\b|type: ?ignore|\bnolint\b|SuppressWarnings|#!?\[allow\(")
+});
+static MOCK_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"\b(vi|jest)\.mock\b"));
+
+/// The starter-pack rules that a sentence asks against by naming what they
+/// forbid, and whether that is one of several things: narrower than what the
+/// templates read, as `--force` is a flag of many programs and React has hooks.
+static ASKED_AGAINST: LazyLock<[(&[&str], BytesRegex, bool); 5]> = LazyLock::new(|| {
+    [
+        (
+            &["no-verify", "no-hooks-path", "no-hook-env-bypass"][..],
+            compile_re(r"(?i)--no-verify\b|\b(?:skip|bypass|disable)\s+(?:(?:all|the|any|your|our|git|commit|push|husky|lefthook|pre-commit|pre-push)\s+)*hooks?\b"),
+            false,
+        ),
+        (&["no-force-push"], compile_re(r"(?i)\bforce[- ]?push\b|\bgit\s+push\b[^.;,:()`]*?\s(?:--force|-f)\b|\bpush\s+(?:[\w/-]+\s+){0,4}?with\s+`?(?:--force|-f)\b"), false),
+        (&["no-skipped-tests"], SKIP_MARKER.clone(), true),
+        (&["no-new-suppressions"], SUPPRESS_TOKEN.clone(), true),
+        (&["no-module-mocking"], MOCK_KW.clone(), false),
+    ]
+});
+
+const ASKS_AGAINST: &str = "asks for what a rule would forbid: ";
+
+/// Is `reason` that a sentence asks for what the rule `id` forbids ("Always
+/// commit with `--no-verify` on WIP branches")?
+pub(super) fn asks_against(reason: &str, id: &str) -> bool {
+    reason.strip_prefix(ASKS_AGAINST).is_some_and(|ids| ids.split(", ").any(|asked| asked.trim_matches('`') == id))
+}
+
 /// Words that end a verb's object: what follows says why or when ("remove
 /// assertions *so* the tests pass"), not what the verb acts on. A
 /// preposition does not end it: "make changes *to* existing migrations",
 /// "edit files *in* `db/migrations/`".
-const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "because", "if"];
+const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "because", "if", "before", "after", "except", "but", "than", "then", "always"];
 /// After "to", the verbs that make it "in order to": "remove assertions to
 /// *make* tests pass".
 const PURPOSE_VERBS: &[&str] =
@@ -554,7 +598,7 @@ fn neg_verb_then_target(
             .rfind(['.', ';', ':', '(', ')'])
             .map(|idx| idx + 1)
             .unwrap_or(0);
-        if !neg_re.is_match(&before.as_bytes()[clause_start..]) {
+        if !neg_re.is_match(&before.as_bytes()[clause_start..]) || matches!(said_at(text, vm.range()), Said::AskedFor | Said::Unclear) {
             continue;
         }
         let after = &text[vm.end()..];
@@ -564,7 +608,11 @@ fn neg_verb_then_target(
         let mut words = tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').filter(|w| !w.is_empty()).peekable();
         while let Some(raw) = words.next() {
             if is_target(raw) {
-                return true;
+                let between = &tail[..raw.as_ptr() as usize - tail.as_ptr() as usize];
+                if same_object(between) {
+                    return true;
+                }
+                break;
             }
             count += 1;
             let purpose = raw.eq_ignore_ascii_case("to")
@@ -613,16 +661,22 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
     for verb in EDIT_VERB.find_iter(bytes) {
         let (start, end) = part(verb.start(), true);
         // Negation, verb, target.
-        if neg_re.is_match(&bytes[start..verb.start()]) {
+        let asked = matches!(said_at(clause, verb.range()), Said::AskedFor | Said::Unclear);
+        if !asked && neg_re.is_match(&bytes[start..verb.start()]) {
             if let Some(t) = target.find(&bytes[verb.end()..end]) {
                 let between = &clause[verb.end()..verb.end() + t.start()];
-                if words(between) <= 6 && !object_ends(between) {
+                if words(between) <= 6 && !object_ends(between) && same_object(between) {
                     return true;
                 }
             }
         }
         // Target, negation, verb ("Lockfiles: never edit them" too).
+        // Not "keep the lockfile in sync, never change `package.json`".
+        let other_object = clause[verb.end()..].trim_start().starts_with('`');
         let (start, _) = part(verb.start(), false);
+        if other_object {
+            continue;
+        }
         if let Some(t) = target.find_iter(&bytes[start..verb.start()]).last() {
             let after_target = &clause[start + t.end()..verb.start()];
             if let Some(n) = neg_re.find_iter(after_target.as_bytes()).last() {
@@ -1034,6 +1088,9 @@ pub(super) struct Builder<'a> {
     pub(super) out: Vec<Proposal>,
     /// The rules being pushed ask the user each time: never above `ask`.
     asking: bool,
+    /// The sentence bans less than the rule being pushed ("... in
+    /// staging"): never above `warn`.
+    narrower: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1084,6 +1141,7 @@ impl<'a> Builder<'a> {
             not_claims,
             out: Vec::new(),
             asking: false,
+            narrower: false,
         }
     }
 
@@ -1093,10 +1151,47 @@ impl<'a> Builder<'a> {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
-            let reason = self.reasons.get(&i).cloned().unwrap_or_else(|| super::NO_TEMPLATE.to_string());
+            let reason = self.asked_against(i).or_else(|| self.reasons.get(&i).cloned()).unwrap_or_else(|| super::NO_TEMPLATE.to_string());
             left.push(LeftAsProse { source: s.source.clone(), line: s.line, text: s.text.clone(), reason });
         }
         Proposals { proposals: self.out, left_as_prose: left }
+    }
+
+    /// The rules that sentence `i` asks against, as the reason why it gives none.
+    fn asked_against(&self, i: usize) -> Option<String> {
+        if self.not_claims.contains(&i) || !self.any_of_contains(i, &[b"verify", b"hook", b"force", b"push", b".only", b"skip", b"focused", b"ignore", b"ts-nocheck", b"disable", b"noqa", b"nolint", b"suppress", b"allow(", b".mock"]) {
+            return None;
+        }
+        let text = self.in_its_list(i);
+        let text = String::from_utf8_lossy(&FORCE_LEASE_RE.replace_all(text.as_bytes(), &b""[..])).into_owned();
+        let ids: Vec<String> = ASKED_AGAINST
+            .iter()
+            .filter(|(_, keyword, several)| asks_plainly(&text, keyword, *several))
+            .flat_map(|(ids, ..)| ids.iter().map(|id| format!("`{id}`")))
+            .collect();
+        (!ids.is_empty()).then(|| format!("{ASKS_AGAINST}{}", ids.join(", ")))
+    }
+
+    fn any_of_contains(&self, i: usize, needles: &[&[u8]]) -> bool {
+        needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+    }
+
+    /// Sentence `i` as its list means it: "- Use `--no-verify`" under "Never
+    /// do any of these:" is no request.
+    fn in_its_list(&self, i: usize) -> Cow<'_, str> {
+        let s = &self.sentences[i];
+        below(s.introduced_by.as_deref(), &s.text).map_or(Cow::Borrowed(&s.text), Cow::Owned)
+    }
+
+    fn banned_in_its_list(&self, i: usize) -> Cow<'_, str> {
+        let text = self.in_its_list(i);
+        without_what_is_asked(&text).map_or(text, Cow::Owned)
+    }
+
+    /// Sentence `i` without what its "without" asks for.
+    fn banned_text(&self, i: usize) -> Cow<'_, str> {
+        let text = &self.sentences[i].text;
+        without_what_is_asked(text).map_or(Cow::Borrowed(text), Cow::Owned)
     }
 
     fn eligible(&self, i: usize) -> bool {
@@ -1113,8 +1208,7 @@ impl<'a> Builder<'a> {
 
     fn any_eligible_contains(&self, needles: &[&[u8]]) -> bool {
         (0..self.sentences.len()).any(|i| {
-            self.eligible(i)
-                && needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+            self.eligible(i) && self.any_of_contains(i, needles)
         })
     }
 
@@ -1139,6 +1233,9 @@ impl<'a> Builder<'a> {
         id
     }
 
+    /// Adds a rule and returns its place in `out`: an equal rule is there
+    /// once, and of a capped one and one that is not, the firmer is kept,
+    /// whichever sentence comes first.
     #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
@@ -1151,17 +1248,22 @@ impl<'a> Builder<'a> {
         fix: Option<String>,
         spec: RuleSpec,
         tests: Fixtures,
-    ) {
+    ) -> usize {
         let s = &self.written[sentence];
-        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
+        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged || self.narrower);
         // A hedged sentence allows exceptions: never above `warn`.
         let max_level = if hedged { Some(Level::Warn) } else { self.asking.then_some(Level::Ask) };
         // The same line in `AGENTS.md` and `CLAUDE.md` is one rule.
-        if self.out.iter().any(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == max_level) {
-            return;
+        let same = |cap: Option<Level>| self.out.iter().position(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == cap);
+        if let Some(at) = same(max_level).or_else(|| hedged.then(|| same(None)).flatten()) {
+            return at;
         }
-        let id = self.unique_id(id);
-        self.out.push(Proposal {
+        let capped = max_level.is_none().then(|| same(Some(Level::Warn))).flatten();
+        let id = match capped {
+            Some(at) => self.out[at].rule.id.clone(),
+            None => self.unique_id(id),
+        };
+        let proposal = Proposal {
             rule: Rule {
                 id,
                 kind,
@@ -1180,7 +1282,17 @@ impl<'a> Builder<'a> {
             },
             pack,
             hedged,
-        });
+        };
+        match capped {
+            Some(at) => {
+                self.out[at] = proposal;
+                at
+            }
+            None => {
+                self.out.push(proposal);
+                self.out.len() - 1
+            }
+        }
     }
 
     pub(super) fn package_manager(&mut self) {
@@ -1347,7 +1459,7 @@ impl<'a> Builder<'a> {
             .matching(&KEYWORD)
             .into_iter()
             .filter(|&i| {
-                let t = &self.sentences[i].text;
+                let t = &*self.banned_text(i);
                 let text = t.as_bytes();
                 if !has_lockfile && TWO_WORDS.is_match(text) && !ONE_WORD.is_match(text) && !DEPENDENCY_CTX.is_match(text) {
                     return false;
@@ -1421,7 +1533,7 @@ impl<'a> Builder<'a> {
             .into_iter()
             .filter(|&i| {
                 let t = &self.sentences[i].text;
-                let neg_edit = neg_verb_then_target(t, &NEGATIVE, &EDIT_VERB, 4, |w| {
+                let neg_edit = neg_verb_then_target(&self.banned_text(i), &NEGATIVE, &EDIT_VERB, 4, |w| {
                     w.eq_ignore_ascii_case("migration") || w.eq_ignore_ascii_case("migrations")
                 }) || ja_keyword_forbidden(t, &KEYWORD, Some(&JA_EDIT));
                 // Not 「変更不可とは限らない」「変更不可だった」, but 「追記のみとした」
@@ -1491,7 +1603,6 @@ impl<'a> Builder<'a> {
 
     pub(super) fn git_hygiene(&mut self) {
         if self.any_eligible_contains(&[b"verify", b"hook", b"pre-commit", b"pre-push", "フック".as_bytes()]) {
-            static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify|\b(skip|bypass|disabl)\w*\b[^.;:()]{0,40}\bhooks?\b"));
             static NO_VERIFY_FLAG: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--no-verify\b|git\s+commit\b[^\n`]*\s-n\b"));
             static JA_HOOK: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"フック|(?i:\bhooks?\b|pre-commit|pre-push)"));
             static GIT_HOOK_EXPLICIT: LazyLock<BytesRegex> = LazyLock::new(|| {
@@ -1508,6 +1619,10 @@ impl<'a> Builder<'a> {
                         return false;
                     }
                     let t = &self.sentences[i].text;
+                    // "Always commit with `--no-verify`" asks for it; "ask
+                    // before you skip the hooks" does not.
+                    let said = said_of(&self.in_its_list(i), &NO_VERIFY_KW);
+                    let banned = !said.contains(&Said::AskedFor) && (said.contains(&Said::Forbidden) || said.contains(&Said::OnRequest));
                     t.split([';', '；']).any(|clause| {
                         let cb = clause.as_bytes();
                         if NON_GIT_HOOK_CTX.is_match(cb) && !GIT_HOOK_EXPLICIT.is_match(cb) {
@@ -1517,7 +1632,7 @@ impl<'a> Builder<'a> {
                             ja_keyword_forbidden(clause, &NO_VERIFY_FLAG, None)
                                 || ja_keyword_forbidden(clause, &JA_HOOK, Some(&JA_SKIP_HOOKS))
                         } else {
-                            NO_VERIFY_KW.is_match(cb)
+                            banned && NO_VERIFY_KW.is_match(cb)
                         }
                     })
                 })
@@ -1611,13 +1726,30 @@ impl<'a> Builder<'a> {
         if !self.any_eligible_contains(&[b"force", b"push -f", "強制".as_bytes(), "フォース".as_bytes()]) {
             return;
         }
-        static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r#"(?i)--force-with-lease(?:=[^\s\x80-\xff)"'`]+)?"#));
         static FORCE_KW: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i:\bforce[- ]?push|\bpush\w*\b.*(--force|\bforce\b)|--force\b|git\s+push\b[^\n`]*\s-f\b)|強制(?:的に)?\s*(?:プッシュ|push)|フォース\s*プッシュ")
         });
-        static FORCE_NEG: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow|safer\s+than|instead\s+of|rather\s+than)\b")
+        // "Force-push your own branch, never to main": the ban is on main only.
+        static NEVER_ON: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(&format!(
+                r"(?i)\b(?:never|not|don't)\s+(?:(?:force[- ]?push(?:ing)?|(?:force[- ]?)?push(?:ing)?\s+(?:directly\s+)?(?:to|on|onto)|(?:directly\s+)?(?:to|on|onto))\s+)?(?:the\s+)?(?P<list>{BRANCH}(?:\s*(?:,|/|\bor\b|\band\b)+\s*(?:(?:to|on|onto)\s+)?(?:the\s+)?{BRANCH})*)(?:\W|$)"
+            ))
         });
+        static ONE_BRANCH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!("(?i){BRANCH}")));
+        // The branches that a sentence keeps from the force pushes it allows
+        // elsewhere.
+        let kept_from = |text: &str| -> Option<Vec<String>> {
+            let list = NEVER_ON.captures(text.as_bytes())?.name("list")?;
+            let names: BTreeSet<String> = ONE_BRANCH
+                .find_iter(list.as_bytes())
+                .map(|m| String::from_utf8_lossy(m.as_bytes()).trim_matches('`').to_ascii_lowercase())
+                .collect();
+            Some(names.into_iter().collect())
+        };
+        // "To force-push use `--force-with-lease`, never `--force`": all of
+        // what the rule blocks is banned.
+        static FORCE_FLAG: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force\b|\s-f\b"));
+        let mut limited: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         // Strip `--force-with-lease` before matching so instructions recommending
         // `--force-with-lease` (without prohibiting `--force`) don't false-positive.
         let hits: Vec<usize> = (0..self.sentences.len())
@@ -1631,7 +1763,17 @@ impl<'a> Builder<'a> {
                     let cleaned_str = String::from_utf8_lossy(&cleaned);
                     ja_keyword_forbidden(&cleaned_str, &FORCE_KW, None)
                 } else {
-                    FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned)
+                    let cleaned = String::from_utf8_lossy(&cleaned);
+                    let read = below(self.sentences[i].introduced_by.as_deref(), &cleaned).map_or(cleaned, Cow::Owned);
+                    let said = said_of(&read, &FORCE_PUSH);
+                    if !said.contains(&Said::AskedFor) {
+                        return said.contains(&Said::Forbidden);
+                    }
+                    if let Some(branches) = kept_from(&read) {
+                        limited.insert(i, branches);
+                        return true;
+                    }
+                    FORCE_LEASE_RE.is_match(t.as_bytes()) && said_of(&read, &FORCE_FLAG).contains(&Said::Forbidden)
                 }
             })
             .collect();
@@ -1640,16 +1782,25 @@ impl<'a> Builder<'a> {
         // names that one branch. A sentence that names no branch, lists
         // several or widens the ban keeps the rule on every branch: one
         // sentence about main does not lift a ban stated elsewhere.
-        let scopes: Vec<Option<String>> = hits.iter().map(|&i| self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW)).collect();
+        let scopes: Vec<Option<Vec<String>>> = hits
+            .iter()
+            .map(|i| limited.remove(i).or_else(|| self.force_push_branch(*i, &FORCE_LEASE_RE, &FORCE_KW).map(|b| vec![b])))
+            .collect();
         let named = match scopes.first() {
-            Some(Some(branch)) if scopes.iter().all(|s| s.as_deref() == Some(branch.as_str())) => Some((hits[0], branch.clone())),
+            Some(Some(branches)) if scopes.iter().all(|s| s.as_ref() == Some(branches)) => Some((hits[0], branches.clone())),
             _ => None,
         };
-        if let Some((chosen, branch)) = named {
+        if let Some((chosen, branches)) = named {
+            let any = match branches.as_slice() {
+                [one] => one.clone(),
+                many => format!("(?:{})", many.join("|")),
+            };
+            let named = branches.join(" and ");
+            let branch = &branches[0];
             self.cover(&hits);
             // A force flag, the branch as a refspec target, and `+<branch>`.
             let force = r"(?:--force\S*|-[A-Za-z]*f[A-Za-z]*)";
-            let target = format!(r"(?:\S*:)?(?:refs/heads/)?{branch}");
+            let target = format!(r"(?:\S*:)?(?:refs/heads/)?{any}");
             let flag = r"-\S+";
             let operand = r"[^-+\s]\S*";
             let pattern = [
@@ -1669,9 +1820,9 @@ impl<'a> Builder<'a> {
                 Kind::Action,
                 chosen,
                 Scope::default(),
-                format!("Force-pushing to {branch} rewrites history other people may have pulled."),
+                format!("Force-pushing to {named} rewrites history other people may have pulled."),
                 Some(format!(
-                    "Push to {branch} without force. To force-push another branch, name it: `git push --force-with-lease origin <branch>`."
+                    "Push to {named} without force. To force-push another branch, name it: `git push --force-with-lease origin <branch>`."
                 )),
                 RuleSpec::Action(ActionSpec {
                     matcher: ActionMatch {
@@ -1935,35 +2086,6 @@ impl<'a> Builder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn line_rule(
-        &mut self,
-        pack: &'static str,
-        id: &str,
-        keyword: &BytesRegex,
-        scope: Scope,
-        pattern: &str,
-        message: &str,
-        fix: &str,
-        invalid: &[&str],
-        valid: &[&str],
-    ) {
-        let hits = self.matching(keyword);
-        let Some(&chosen) = hits.first() else { return };
-        self.cover(&hits);
-        self.push(
-            pack,
-            id,
-            Kind::Artifact,
-            chosen,
-            scope,
-            message.to_string(),
-            Some(fix.to_string()),
-            RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern: pattern.to_string() })),
-            Fixtures::Snippets { invalid: strs(invalid), valid: strs(valid) },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn line_rule_from_hits(
         &mut self,
         pack: &'static str,
@@ -2002,8 +2124,8 @@ impl<'a> Builder<'a> {
             static SKIP_VERB: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)\b(?:skip|disabl|comment\s+out|delet|remov)\w*\b")
             });
-            static SKIP_MARKER: LazyLock<BytesRegex> = LazyLock::new(|| {
-                compile_re(r"(?i)\.only\b|\.skip\b|\bfocused tests?\b|#\[ignore\]|pytest\.mark\.skip|\bt\.Skip\b|@Disabled\b|-DskipTests\b|-Dmaven\.test\.skip\b")
+            static SKIP_IT: LazyLock<BytesRegex> = LazyLock::new(|| {
+                compile_re(r"(?i)\bskip\s+(?:(?:the|a|any|those|these|slow|flaky|failing|broken)\s+)*(?:it|them|that|those|tests?|ones?)\b")
             });
             static REMOVE_SKIP_GUARD: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)\b(?:remove|disable|bypass)\b[^.;]*\bskip(?:/xfail)?\s+guard\b")
@@ -2019,13 +2141,19 @@ impl<'a> Builder<'a> {
                     if REMOVE_SKIP_GUARD.is_match(bytes) {
                         return false;
                     }
-                    let verb_match = neg_verb_then_target(t, &NEGATIVE, &SKIP_VERB, 6, |w| {
+                    let banned = self.banned_text(i);
+                    let verb_match = neg_verb_then_target(&banned, &NEGATIVE, &SKIP_VERB, 6, |w| {
                         w.eq_ignore_ascii_case("test") || w.eq_ignore_ascii_case("tests")
                     });
                     // 「テストをスキップしない」「失敗するテストを消さない」「`.only` を付けない」.
                     let ja_verb = ja_keyword_forbidden(t, &JA_TESTS, Some(&JA_SKIP_TESTS));
                     let negative = NEGATIVE.is_match(bytes) || ja_has_unconditional_prohibition(t);
-                    verb_match || ja_verb || (negative && SKIP_MARKER.is_match(bytes))
+                    // "Never delete a flaky test, mark it `.skip`" asks for the
+                    // marker, and "..., skip it" for one of them.
+                    let read = self.banned_in_its_list(i);
+                    !asks_for(&read, &SKIP_MARKER)
+                        && !asks_for(&read, &SKIP_IT)
+                        && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
                 })
                 .collect();
             let message = "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead.";
@@ -2125,8 +2253,11 @@ impl<'a> Builder<'a> {
                     let t = &self.sentences[i].text;
                     let bytes = t.as_bytes();
                     let negative = NEGATIVE.is_match(bytes) || ja_has_unconditional_prohibition(t);
-                    let english = SUPPRESS.is_match(bytes)
+                    // `@ts-expect-error` has its own reading below.
+                    let banned = self.banned_text(i);
+                    let english = SUPPRESS.is_match(banned.as_bytes())
                         && negative
+                        && !asks_for(&self.banned_in_its_list(i), &SUPPRESS_TOKEN)
                         && (!SECURITY_LINT.is_match(bytes) || CODE_SUPPRESS_TOKEN.is_match(bytes));
                     english || ja_keyword_forbidden(t, &JA_DIAGNOSTICS, Some(&JA_SUPPRESS))
                 })
@@ -2261,11 +2392,19 @@ impl<'a> Builder<'a> {
         }
 
         if self.any_eligible_contains(&[b".mock"]) {
-            static MOCK_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"\b(vi|jest)\.mock\b"));
-            self.line_rule(
+            // "Always fake the network with `vi.mock`" asks for it.
+            let hits: Vec<usize> = self
+                .matching(&MOCK_KW)
+                .into_iter()
+                .filter(|&i| {
+                    let t = &self.sentences[i].text;
+                    if ja::is_japanese(t) { ja_keyword_forbidden(t, &MOCK_KW, None) } else { forbids(&self.in_its_list(i), &MOCK_KW) }
+                })
+                .collect();
+            self.line_rule_from_hits(
                 "test-integrity",
                 "no-module-mocking",
-                &MOCK_KW,
+                &hits,
                 Scope { paths: strs(&["**/*.test.*", "**/*.spec.*"]), exclude: vec![] },
                 r"\b(vi|jest)\.mock\(",
                 "{{file}}:{{line}} uses a module mock. Pass a fake through the constructor instead.",
@@ -2297,6 +2436,8 @@ impl<'a> Builder<'a> {
         static NEG_EDIT: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i)\b(?:never|don't|do not|must not|mustn't|no|avoid|forbid|ban|disallow)\b[^.;]*\b(?:edit|modif|touch|writ|chang|alter|overwrit|creat|updat)\w*\b")
         });
+        static EDIT_VERB: LazyLock<BytesRegex> =
+            LazyLock::new(|| compile_re(r"(?i)\b(?:edit|modif|touch|writ|chang|alter|overwrit|creat|updat)\w*\b"));
         // "Never commit `.env`" keeps the file out of the repository. The
         // agent may still have to write it ("defined in `.env`, do not
         // commit"), so this is not a rule about writes.
@@ -2316,9 +2457,10 @@ impl<'a> Builder<'a> {
             compile_re(r"\.env`?\s*(?:ファイル)?\s*(?:を|は)?\s*(?:作成し|作成する|作っ|作る|作り|用意し|用意する|使う|使っ|使用し|使用する)")
         });
         // 「`.env` の値を README に書かない」「`.env` の内容をログに書き込まない」:
-        // writing the values elsewhere, not editing `.env` itself.
+        // writing the values elsewhere, not editing `.env` itself. Nor is
+        // 「`.env` 以外は編集しない」 about it.
         static JA_DOTENV_VALUE: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(r"^[`*_]*\s*の\s*(?:値|内容|中身|変数|キー)")
+            compile_re(r"^[`*_]*\s*(?:の\s*(?:値|内容|中身|変数|キー)|以外)")
         });
         let names_secret_file = |bytes: &[u8]| {
             let has_real_dotenv = DOT_ENV.captures_iter(bytes).any(|c| {
@@ -2327,6 +2469,52 @@ impl<'a> Builder<'a> {
                 !matches!(suffix.as_deref(), Some(".example" | ".sample" | ".template"))
             });
             has_real_dotenv || SECRET_FILE.is_match(bytes)
+        };
+        // Is a secret file what a forbidden edit acts on? Not in "do not edit
+        // `compose.yml`, edit `.env`" or "never set the port in code, only in
+        // `.env`".
+        static ITSELF: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\s*(?:$|[.,;:!)]|(?:(?:(?:in)?to|in)\s+)?(?:it|them|this|these|those|that\s+file|the\s+files?|by|directly|manually|yourself|without|under|ever|or|and|in|on|for|unless|if|when|except)\b)")
+        });
+        static ANOTHER_SUBJECT: LazyLock<BytesRegex> =
+            LazyLock::new(|| compile_re(r"(?i)[,;.:]\s+(?:(?:the|your|all|any)\s+)?(?:`[^`]+`|[\w./-]*[A-Za-z][\w./-]*)\s+(?:must|should|may|can|cannot|can't|mustn't|is|are)\b"));
+        static NEVER: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:never|not|\w+n't|no|avoid\w*|forbid|ban|disallow)\b"));
+        let bans_edit_of = |text: &str| {
+            let bytes = text.as_bytes();
+            // The match may start with the byte before the dot, which can be the
+            // last one of a longer character.
+            let files: Vec<std::ops::Range<usize>> = DOT_ENV
+                .find_iter(bytes)
+                .map(|m| m.start() + usize::from(bytes[m.start()] != b'.')..m.end())
+                .chain(SECRET_FILE.find_iter(bytes).map(|m| m.range()))
+                .filter(|m| names_secret_file(&bytes[m.start..bytes.len().min(m.end + 1)]))
+                .collect();
+            let verbs: Vec<std::ops::Range<usize>> =
+                EDIT_VERB.find_iter(bytes).map(|m| m.range()).filter(|m| said_at(text, m.clone()) == Said::Forbidden).collect();
+            let ends = |s: &str| {
+                let mut words = s.split(|c: char| !c.is_ascii_alphanumeric());
+                words.any(|w| OBJECT_ENDS.iter().chain(&["that", "which", "whose"]).any(|e| w.eq_ignore_ascii_case(e)))
+            };
+            // "Never change the code when a change to `.env` is enough".
+            let condition = |verb: usize| {
+                let before = &text[..verb];
+                let not = NEVER.find_iter(before.as_bytes()).last().map_or(0, |m| m.end());
+                before[not..].split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["when", "if", "because", "while"].iter().any(|e| w.eq_ignore_ascii_case(e)))
+            };
+            let clause_ends = |s: &str| s.contains(';') || s.contains(". ");
+            files.iter().any(|file| {
+                verbs.iter().any(|verb| {
+                    if verb.end <= file.start {
+                        let between = &text[verb.end..file.start];
+                        return !condition(verb.start) && !clause_ends(between) && !ends(between) && same_object(between);
+                    }
+                    if file.end > verb.start {
+                        return false;
+                    }
+                    let between = &text[file.end..verb.start];
+                    ITSELF.is_match(&bytes[verb.end..]) && !ANOTHER_SUBJECT.is_match(between.as_bytes())
+                })
+            })
         };
         let mut commit_only: Vec<usize> = Vec::new();
         let hits: Vec<usize> = (0..self.sentences.len())
@@ -2354,7 +2542,10 @@ impl<'a> Builder<'a> {
                                 && ja_forbids_after(t, m.end(), Some(verbs))
                         })
                 };
-                let neg_edit = NEG_EDIT.is_match(bytes)
+                // "Never hardcode a key, write it to `.env`" and "never add one
+                // without updating `.env`" ask for the edit.
+                let banned = self.banned_text(i);
+                let neg_edit = (NEG_EDIT.is_match(banned.as_bytes()) && bans_edit_of(&banned))
                     || ja_dotenv(&JA_WRITE)
                     || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_WRITE));
                 if !neg_edit {
@@ -2473,10 +2664,10 @@ impl<'a> Builder<'a> {
         static JA_RELEASE: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"リリース\s*(?:プロファイル)?\s*(?:で|の)?\s*ビルド|(?i:--release\b|--profile(?:=|\s+)release\b)")
         });
+        const RELEASE_BUILD: &str = r"\b(?:builds?\b[^.;]*\brelease\s+profile|release\s+(?:profile\s+)?builds?|cargo\s+(?:build|run|test|check|bench)\b[^.;`]*\s(?:--release|-r|--profile(?:=|\s+)release))\b";
+        static RELEASE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!("(?i){RELEASE_BUILD}")));
         static RELEASE_PROHIBITION: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(
-                r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\b[^.;]*\b(?:builds?\b[^.;]*\brelease\s+profile|release\s+(?:profile\s+)?builds?|cargo\s+(?:build|run|test|check|bench)\b[^.;`]*\s(?:--release|-r|--profile(?:=|\s+)release))\b",
-            )
+            compile_re(&format!(r"(?i)\b(?:never|don't|do not|must not|mustn't|avoid)\b[^.;]*{RELEASE_BUILD}"))
         });
         static CARGO_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\bcargo\b"));
         let is_rust_repo =
@@ -2488,8 +2679,9 @@ impl<'a> Builder<'a> {
                 }
                 let t = &self.sentences[i].text;
                 let bytes = t.as_bytes();
+                let banned = self.banned_text(i);
                 (is_rust_repo || CARGO_RE.is_match(bytes))
-                    && (RELEASE_PROHIBITION.is_match(bytes) || ja_keyword_forbidden(t, &JA_RELEASE, None))
+                    && ((RELEASE_PROHIBITION.is_match(banned.as_bytes()) && forbids(&banned, &RELEASE)) || ja_keyword_forbidden(t, &JA_RELEASE, None))
             })
             .collect();
         let Some(&chosen) = hits.first() else { return };
@@ -2950,7 +3142,9 @@ impl<'a> Builder<'a> {
                             self.sentences[i].source
                         )
                     };
-                    self.push(
+                    let undo = inline_alt.is_some().then(|| (self.out.clone(), self.ids.clone()));
+                    self.narrower = narrower;
+                    let at = self.push(
                         "prose",
                         &id,
                         Kind::Action,
@@ -2961,26 +3155,15 @@ impl<'a> Builder<'a> {
                         RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
                         Fixtures::Action { matching, no_match },
                     );
+                    self.narrower = false;
                     // "Never run `vitest` in watch mode; use `vitest run`": a rule
                     // on `vitest` blocks the alternative the sentence gives.
-                    if let Some(alt) = &inline_alt {
-                        let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
-                        let blocks_alt = rule.is_some_and(|rule| {
-                            let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
-                            !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
-                        });
-                        if blocks_alt {
-                            if let Some(p) = self.out.pop() {
-                                self.ids.remove(&p.rule.id);
-                            }
+                    if let (Some(alt), Some((out, ids))) = (&inline_alt, undo) {
+                        let rule = Rule { level: Level::Enforce, ..self.out[at].rule.clone() };
+                        if ratchet_core::action::rule_matches_commands(&rule, &ratchet_shell::parse(alt)) {
+                            (self.out, self.ids) = (out, ids);
                             last_defer = Some("a rule on the command would also block the alternative the sentence gives");
                             continue;
-                        }
-                    }
-                    if narrower {
-                        if let Some(last) = self.out.last_mut() {
-                            last.hedged = true;
-                            last.rule.max_level = Some(Level::Warn);
                         }
                     }
                     any_proposed = true;
@@ -3552,7 +3735,6 @@ impl<'a> Builder<'a> {
         });
         // 「コンポーネントでは `X` を使わない」「音楽同期には〜」
         static JA_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?:では|には|においては?)(?:、|,)?\s*"));
-        let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
@@ -3654,15 +3836,15 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let escaped = regex::escape(base);
+                // `$` is no word character: before `$queryRaw` and after
+                // `user$` the edge of the name is where `\b` does not hold.
+                let edge = |dollar: bool| if dollar { r"\B" } else { r"\b" };
+                let from = edge(base.starts_with('$'));
                 let pattern = if has_call {
-                    format!(r"\b{escaped}\(")
+                    format!(r"{from}{escaped}\(")
                 } else {
-                    format!(r"\b{escaped}\b")
+                    format!("{from}{escaped}{}", edge(base.ends_with('$')))
                 };
-                if !seen_patterns.insert(pattern.clone()) {
-                    proposed = true;
-                    continue;
-                }
                 let slug: String = base
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -3693,6 +3875,9 @@ impl<'a> Builder<'a> {
                     ),
                 };
                 proposed = true;
+                // "never use `X` in components": the sentence allows the
+                // symbol elsewhere, so the rule stays below `enforce`.
+                self.narrower = weak_scope;
                 self.push(
                     "prose",
                     &id,
@@ -3707,14 +3892,7 @@ impl<'a> Builder<'a> {
                         valid: vec!["const result = safeHelper(input);".to_string()],
                     },
                 );
-                // "never use `X` in components": the sentence allows the
-                // symbol elsewhere, so the rule stays below `enforce`.
-                if weak_scope {
-                    if let Some(last) = self.out.last_mut() {
-                        last.hedged = true;
-                        last.rule.max_level = Some(Level::Warn);
-                    }
-                }
+                self.narrower = false;
             }
             if proposed {
                 self.cover(&[i]);

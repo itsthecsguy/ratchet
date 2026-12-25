@@ -1,11 +1,12 @@
 //! `ratchet add`: install curated starter packs into checks.yaml or inline blocks.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ratchet_core::types::{Level, Rule};
+use ratchet_core::artifact::line_rule_matches;
+use ratchet_core::types::{ArtifactCheck, Fixtures, Level, Rule, RuleSpec};
 use ratchet_io::{paths, plan as plan_io, skills, state};
 use ratchet_syntax::{checks, skill};
 
@@ -72,6 +73,16 @@ fn append_inline_pack_rules(root: &Path, target_rel: &str, rules: &[Rule]) -> Re
     Ok(())
 }
 
+/// Is `have` a line check that finds none of the bad examples of `new`, a
+/// line check with the same id? Then it checks another language's code, and
+/// `new` is not there yet. One that finds some is a version of `new`, which
+/// may have been edited.
+fn checks_other_code(have: &Rule, new: &Rule) -> bool {
+    let is_line = |r: &Rule| matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Line(_)));
+    let Fixtures::Snippets { invalid, .. } = &new.tests else { return false };
+    is_line(have) && is_line(new) && !invalid.iter().any(|bad| line_rule_matches(have, bad))
+}
+
 pub(crate) fn add_pack(
     pack: Option<&str>,
     list: bool,
@@ -123,21 +134,26 @@ pub(crate) fn add_pack(
         Vec::new()
     };
 
-    let mut existing_ids: BTreeSet<String> = existing_sidecar.iter().map(|r| r.id.clone()).collect();
-    // Check repository rules only so `locked: true` personal rules never hide an existing repo id.
-    if let Ok(Some(loaded)) = plan_io::load_repo_plan(&root) {
-        for r in &loaded.plan.rules {
-            existing_ids.insert(r.id.clone());
-        }
-    }
+    // Repository rules only, so that a `locked: true` personal rule never hides an existing repo id. A
+    // rule file that does not load stops here: its ids are not known, and its rules would be written twice.
+    let existing: BTreeMap<String, Rule> = plan_io::load_repo_plan(&root)?
+        .map(|loaded| loaded.plan.rules)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
 
     let mut added = Vec::new();
     let mut skipped = Vec::new();
-    for r in pack_rules {
-        if existing_ids.insert(r.id.clone()) {
-            added.push(r);
-        } else {
+    for mut r in pack_rules {
+        // `no-skipped-tests` of `ts-hygiene` is not that of `py-hygiene`.
+        if existing.get(&r.id).is_some_and(|have| checks_other_code(have, &r)) {
+            r.id = format!("{}-{}", r.id, pack_name.trim_end_matches("-hygiene"));
+        }
+        if existing.contains_key(&r.id) {
             skipped.push(r.id);
+        } else {
+            added.push(r);
         }
     }
 
@@ -152,14 +168,11 @@ pub(crate) fn add_pack(
         let target_rel = if target_arg.is_empty() {
             default_inline_guidance_file(&root)
         } else {
-            let p = Path::new(target_arg);
-            if p.is_absolute() {
-                paths::repo_relative(&root, &root, target_arg)
-                    .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
-            } else {
-                target_arg.trim_start_matches("./").replace('\\', "/")
-            }
+            let slashes = if Path::new(target_arg).is_absolute() { target_arg.to_string() } else { target_arg.replace('\\', "/") };
+            paths::repo_relative(&root, &root, &slashes)
+                .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
         };
+        paths::refuse_link_out(&root, &target_rel)?;
         append_inline_pack_rules(&root, &target_rel, &added)?;
         if !skills::is_guidance_path(&target_rel) {
             outln!("note: `{target_rel}` is not in Ratchet's default scanned guidance paths (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md, SKILL.md).");
@@ -190,8 +203,11 @@ pub(crate) fn add_pack(
     if !skipped.is_empty() {
         outln!("Skipped already-present checks: {}.", skipped.join(", "));
     }
+    if pack_name == "package-manager" && !added_ids.iter().chain(&skipped).any(|id| id.ends_with("-only")) {
+        outln!("note: no lockfile or `packageManager` field names one package manager this pack knows, so no check says which one to use.");
+    }
     if !no_hooks {
-        if let Ok(Some(loaded)) = plan_io::load_plan(&root) {
+        if let Some(loaded) = plan_io::load_plan(&root)? {
             sync_now(&root, &loaded.plan, &det.targets(), None, false)?;
         }
     }
