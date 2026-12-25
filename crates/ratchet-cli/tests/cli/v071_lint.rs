@@ -330,3 +330,28 @@ fn the_skill_name_lint_suggests_is_one_it_takes() {
     skill(&letters);
     assert_eq!(repo.found("W109", &["."]), []);
 }
+
+/// The hint names what the parser takes, by the parser's own account of it.
+#[test]
+fn the_hint_of_a_rule_block_names_every_key_and_every_when() {
+    let repo = TestRepo::new("v071-lint", "keys");
+    let listed = |message: &str| -> Vec<String> {
+        let list = message.split("(valid: ").nth(1).unwrap().trim_end_matches(')');
+        list.split(", ").map(str::to_owned).collect()
+    };
+    repo.write("AGENTS.md", "# A\n\n```rule\nwhen: nope\nnot_a_key_of_any_rule: x\n```\n");
+    let found = repo.found("E001", &[]);
+    let (when, hint) = found.iter().find(|(at, _)| at.contains("unknown `when` value")).unwrap();
+    let (keys, _) = found.iter().find(|(at, _)| at.contains("unknown key")).unwrap();
+
+    let (rule, scenario) = hint.strip_prefix("valid rule keys: ").unwrap().split_once(" (scenario: ").unwrap();
+    let values = listed(when).join("|");
+    assert!(rule.contains(&format!("when ({values})")), "{hint}");
+    let named: Vec<&str> = rule.split(", ").map(|key| key.split(" (").next().unwrap()).collect();
+    assert_eq!(named, listed(keys));
+
+    repo.write("AGENTS.md", "# A\n\n```scenario\nnot_a_key_of_any_rule: x\n```\n");
+    let found = messages(&repo, "E001");
+    let keys = found.iter().find(|at| at.contains("unknown key")).unwrap();
+    assert_eq!(scenario.trim_end_matches(')').split(", ").collect::<Vec<_>>(), listed(keys));
+}
