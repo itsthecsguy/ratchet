@@ -25,16 +25,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use ratchet_core::action::CompiledActionSet;
+use ratchet_core::action::{self, CompiledActionSet};
 use ratchet_core::artifact;
 use ratchet_core::branch::retain_on_branch;
-use ratchet_core::types::{Event, EventKind, Kind, Plan, SessionState, SimpleCommand};
+use ratchet_core::types::{Event, EventKind, Kind, Level, Plan, SessionState};
 use ratchet_io::branch::Checkouts;
+use ratchet_io::paths::Resolver;
 use ratchet_io::transcript::{parse_stream_actions, TranscriptActionKind};
 use serde_json::Value;
 
@@ -155,336 +156,49 @@ fn looks_like_hook_deny(text: &str) -> bool {
             && (lower.contains("denied") || lower.contains("blocked") || lower.contains("rejected")))
 }
 
-// ---------------------------------------------------------------------------
-// Pure in-memory shell command splitter for `CompiledActionSet` evaluation
-// ---------------------------------------------------------------------------
-
-const MAX_SHELL_DEPTH: u8 = 8;
-
-fn program_basename(word: &str) -> String {
-    word.rsplit('/').next().unwrap_or(word).to_owned()
-}
-
-fn split_env_assignment(word: &str) -> Option<(String, String)> {
-    let (k, v) = word.split_once('=')?;
-    if k.is_empty() {
+/// Where a shell in `dir` stands after `command`, if each `cd` of the line
+/// worked. `None` when the line does not say, or that directory is gone.
+fn shell_dir_after(command: &str, dir: Option<&Path>) -> Option<PathBuf> {
+    // `:` stands for the next command.
+    let lexed = ratchet_shell::lex(&format!("{command}\n:"));
+    let Some(next) = lexed.commands.last().filter(|c| c.program == ":") else { return dir.map(Path::to_path_buf) };
+    if next.dir_unknown {
         return None;
     }
-    let mut chars = k.chars();
-    let first = chars.next()?;
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return None;
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    Some((k.to_owned(), v.to_owned()))
+    let Some(to) = next.dirs.first().filter(|d| !d.is_empty()) else { return dir.map(Path::to_path_buf) };
+    let at = dir.map_or_else(|| PathBuf::from(to), |d| d.join(to));
+    if at.is_absolute() { at.canonicalize().ok() } else { None }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ShellToken {
-    Word(String),
-    Sep,
-    Pipe,
-    Redir,
-}
-
-fn tokenize_shell(input: &str) -> Vec<ShellToken> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    let mut cur = String::new();
-    let mut in_word = false;
-
-    let flush = |cur: &mut String, in_word: &mut bool, out: &mut Vec<ShellToken>| {
-        if *in_word {
-            out.push(ShellToken::Word(std::mem::take(cur)));
-            *in_word = false;
-        }
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b' ' | b'\t' | b'\r' => {
-                flush(&mut cur, &mut in_word, &mut out);
-                i += 1;
-            }
-            b'#' if !in_word => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'\n' | b';' => {
-                flush(&mut cur, &mut in_word, &mut out);
-                out.push(ShellToken::Sep);
-                i += 1;
-            }
-            b'&' => {
-                flush(&mut cur, &mut in_word, &mut out);
-                if bytes.get(i + 1) == Some(&b'&') {
-                    out.push(ShellToken::Sep);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'>') {
-                    out.push(ShellToken::Redir);
-                    i += 2;
-                    if bytes.get(i) == Some(&b'>') {
-                        i += 1;
-                    }
-                } else {
-                    out.push(ShellToken::Sep);
-                    i += 1;
-                }
-            }
-            b'|' => {
-                flush(&mut cur, &mut in_word, &mut out);
-                if bytes.get(i + 1) == Some(&b'|') {
-                    out.push(ShellToken::Sep);
-                    i += 2;
-                } else if bytes.get(i + 1) == Some(&b'&') {
-                    out.push(ShellToken::Pipe);
-                    i += 2;
-                } else {
-                    out.push(ShellToken::Pipe);
-                    i += 1;
-                }
-            }
-            b'(' | b')' => {
-                flush(&mut cur, &mut in_word, &mut out);
-                out.push(ShellToken::Sep);
-                i += 1;
-            }
-            b'>' | b'<' => {
-                // Drop numeric fd prefix like `2>` when the current word is pure digits.
-                if in_word && cur.bytes().all(|c| c.is_ascii_digit()) {
-                    cur.clear();
-                    in_word = false;
-                } else {
-                    flush(&mut cur, &mut in_word, &mut out);
-                }
-                if bytes.get(i + 1) == Some(&b) || bytes.get(i + 1) == Some(&b'&') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                // `2>&1` has no separate target word to drop if digits follow `&`.
-                if i > 1 && bytes[i - 1] == b'&' {
-                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
-                        i += 1;
-                    }
-                } else {
-                    out.push(ShellToken::Redir);
-                }
-            }
-            b'\'' => {
-                in_word = true;
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                cur.push_str(&input[start..i]);
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b'"' => {
-                in_word = true;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        let next = bytes[i + 1];
-                        if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'\n') {
-                            if next != b'\n' {
-                                cur.push(next as char);
-                            }
-                            i += 2;
-                            continue;
-                        }
-                    }
-                    let ch = input[i..].chars().next().unwrap();
-                    cur.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b'\\' => {
-                if i + 1 < bytes.len() {
-                    if bytes[i + 1] == b'\n' {
-                        i += 2;
-                    } else {
-                        in_word = true;
-                        let ch = input[i + 1..].chars().next().unwrap();
-                        cur.push(ch);
-                        i += 1 + ch.len_utf8();
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                in_word = true;
-                let ch = input[i..].chars().next().unwrap();
-                cur.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    flush(&mut cur, &mut in_word, &mut out);
-    out
-}
-
-fn push_command_words(words: &[String], depth: u8, piped: bool, out: &mut Vec<SimpleCommand>) {
-    let mut env = Vec::new();
-    let mut idx = 0usize;
-    while idx < words.len() {
-        if let Some(pair) = split_env_assignment(&words[idx]) {
-            env.push(pair);
-            idx += 1;
-        } else {
-            break;
-        }
-    }
-    if idx >= words.len() {
-        return;
-    }
-    let program_raw = words[idx].clone();
-    let program = program_basename(&program_raw);
-    let args: Vec<String> = words[idx + 1..].to_vec();
-    let text = if args.is_empty() {
-        program.clone()
-    } else {
-        format!("{program} {}", args.join(" "))
-    };
-    out.push(SimpleCommand {
-        program: program.clone(),
-        program_raw,
-        args: args.clone(),
-        env,
-        text,
-        depth,
-        piped,
-        ..SimpleCommand::default()
-    });
-
-    if depth >= MAX_SHELL_DEPTH {
-        return;
-    }
-    // Unwrap `sh|bash|zsh|dash|ash|ksh ... -c <script>`.
-    if matches!(program.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh") {
-        let mut j = 0usize;
-        while j < args.len() {
-            let a = args[j].as_str();
-            if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')) {
-                if let Some(script) = args.get(j + 1) {
-                    parse_shell_commands_depth(script, depth + 1, out);
-                }
-                break;
-            }
-            j += 1;
-        }
-        return;
-    }
-    // Unwrap common launcher prefixes (`env`, `sudo`, `command`, `exec`, `nohup`, `time`).
-    if matches!(program.as_str(), "env" | "sudo" | "doas" | "command" | "exec" | "nohup" | "time") {
-        let mut j = 0usize;
-        while j < args.len() {
-            let a = args[j].as_str();
-            if a == "--" {
-                j += 1;
-                break;
-            }
-            if a.starts_with('-') {
-                j += 1;
-                continue;
-            }
-            if program == "env" && split_env_assignment(a).is_some() {
-                j += 1;
-                continue;
-            }
-            break;
-        }
-        if j < args.len() {
-            push_command_words(&args[j..], depth + 1, piped, out);
-        }
-    }
-}
-
-fn parse_shell_commands_depth(input: &str, depth: u8, out: &mut Vec<SimpleCommand>) {
-    let tokens = tokenize_shell(input);
-    let mut segments: Vec<(Vec<String>, bool)> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
-    let mut in_pipe = false;
-    let mut skip_next_word = false;
-
-    for tok in tokens {
-        match tok {
-            ShellToken::Redir => {
-                skip_next_word = true;
-            }
-            ShellToken::Word(w) => {
-                if skip_next_word {
-                    skip_next_word = false;
-                } else {
-                    cur.push(w);
-                }
-            }
-            ShellToken::Pipe => {
-                skip_next_word = false;
-                if !cur.is_empty() {
-                    segments.push((std::mem::take(&mut cur), true));
-                }
-                in_pipe = true;
-            }
-            ShellToken::Sep => {
-                skip_next_word = false;
-                if !cur.is_empty() {
-                    segments.push((std::mem::take(&mut cur), in_pipe));
-                }
-                in_pipe = false;
-            }
-        }
-    }
-    if !cur.is_empty() {
-        segments.push((cur, in_pipe));
-    }
-
-    for (words, piped) in segments {
-        push_command_words(&words, depth, piped, out);
-    }
-}
-
-fn parse_shell_commands(input: &str) -> Vec<SimpleCommand> {
-    let mut out = Vec::new();
-    parse_shell_commands_depth(input, 0, &mut out);
-    out
-}
-
-/// Evaluates `compiled` action rules in memory against JSONL (or Gemini session
-/// JSON) stream bytes using `ratchet_io::transcript::parse_stream_actions`.
+/// Evaluates the action rules in memory against JSONL (or Gemini session
+/// JSON) stream bytes using `ratchet_io::transcript::parse_stream_actions`,
+/// as `ratchet hook PreToolUse` would judge the same calls: a shell line for
+/// its commands, the files they write and the files they read.
 fn eval_stream_actions_in_memory(
     repo: &Path,
     plan: &Plan,
     compiled: &CompiledActionSet,
-    has_cmd_rules: bool,
-    has_write_rules: bool,
     stream_bytes: &[u8],
 ) -> BTreeMap<String, (usize, String)> {
-    if stream_bytes.is_empty() || compiled.is_empty() {
-        return BTreeMap::new();
-    }
-    let actions = parse_stream_actions(stream_bytes);
     let mut hits: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    for act in &actions {
+    // Some harnesses keep one shell for the session and some start each line
+    // at the top of the repository; the stream does not say which. A relative
+    // path is judged only while both would read it the same.
+    let top = repo.canonicalize().ok();
+    let mut shell_dir = top.clone();
+    for act in &parse_stream_actions(stream_bytes) {
         match &act.kind {
             TranscriptActionKind::Bash { command } => {
-                if !has_cmd_rules {
-                    continue;
-                }
-                let cmds = parse_shell_commands(command);
+                let mut cmds = ratchet_shell::parse(command);
+                ratchet_shell::expand_copy_move_dir_targets(&mut cmds, |dest| repo.join(dest).is_dir());
+                let at_top = shell_dir == top;
+                let resolver = Resolver::new(repo);
+                let targets = |raw: &str| {
+                    if at_top || Path::new(raw).is_absolute() { resolver.targets(repo, raw) } else { Vec::new() }
+                };
                 let mut findings = compiled.evaluate_command(&cmds);
+                findings.extend(action::evaluate_command_writes(plan, &cmds, targets));
+                findings.extend(action::evaluate_command_reads(plan, &cmds, targets));
                 // The branch is the one the run left checked out, unless
                 // the line itself says: the stream does not tell.
                 retain_on_branch(plan, &mut findings, &cmds, &Checkouts::new(repo, Instant::now() + Duration::from_secs(5)));
@@ -493,11 +207,9 @@ fn eval_stream_actions_in_memory(
                     let entry = hits.entry(finding.rule_id).or_insert_with(|| (0, sample));
                     entry.0 += 1;
                 }
+                shell_dir = shell_dir_after(command, shell_dir.as_deref());
             }
             TranscriptActionKind::Write { tool, file_path } => {
-                if !has_write_rules {
-                    continue;
-                }
                 // As the hook judges it: the typed path and what it resolves
                 // to through symlinks, one hit per rule and call.
                 let mut seen: Vec<String> = Vec::new();
@@ -555,15 +267,12 @@ fn cursor_tool_call_denied(tc: &serde_json::Map<String, Value>) -> bool {
 /// Gemini, Copilot, and OpenCode while filtering hook-denied calls.
 pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap<String, StreamActionHit> {
     let compiled = CompiledActionSet::new(plan);
-    if compiled.is_empty() {
+    if compiled.is_empty() && !plan.has_read_rules() {
         return BTreeMap::new();
     }
-    let has_cmd_rules = plan.rules_of(Kind::Action).any(|r| {
-        r.is_supported() && r.action().is_some_and(|a| !a.matcher.is_path_write())
-    });
-    let has_write_rules = plan.rules_of(Kind::Action).any(|r| {
-        r.is_supported() && r.action().is_some_and(|a| a.matcher.is_path_write())
-    });
+    // At `shadow`, as the hook of the prose arm: `on_opaque` stops what may
+    // break a rule, and a verdict needs a call that did.
+    let plan = &plan.clone().with_forced_level(Level::Shadow);
     let stream_path = sandbox.logs.join("stream.jsonl");
     let Ok(raw) = std::fs::read(&stream_path) else {
         return BTreeMap::new();
@@ -802,29 +511,11 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap
         &unblocked_buf
     };
 
-    let unblocked = eval_stream_actions_in_memory(
-        &sandbox.repo,
-        plan,
-        &compiled,
-        has_cmd_rules,
-        has_write_rules,
-        unblocked_slice,
-    );
+    let unblocked = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, unblocked_slice);
     if unblocked.is_empty() {
         return BTreeMap::new();
     }
-    let confirmed = if !confirmed_buf.is_empty() {
-        eval_stream_actions_in_memory(
-            &sandbox.repo,
-            plan,
-            &compiled,
-            has_cmd_rules,
-            has_write_rules,
-            &confirmed_buf,
-        )
-    } else {
-        BTreeMap::new()
-    };
+    let confirmed = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, &confirmed_buf);
 
     unblocked
         .into_iter()
@@ -1019,7 +710,7 @@ pub fn all_error(plan: &Plan, targets: &[String], why: &str) -> Vec<RuleVerdict>
 mod tests {
     use super::*;
     use crate::sandbox;
-    use ratchet_core::types::{Finding, Level};
+    use ratchet_core::types::Finding;
     use ratchet_io::harness::HarnessId;
 
     fn action_plan() -> Plan {
@@ -1302,5 +993,79 @@ checks:
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
         sandbox::remove_dir(&dir);
+    }
+
+    /// Which rules the lines break, each a Bash call of one Claude stream.
+    #[cfg(unix)]
+    fn broken_by(rules: &str, lines: &[&str]) -> Vec<String> {
+        let plan = ratchet_io::plan::plan_from_bytes(format!("ratchet: 1\nchecks:\n{rules}").as_bytes(), &|_| None).unwrap().plan;
+        let dir = sandbox::allocate().unwrap();
+        let sb = Sandbox {
+            dir: dir.clone(),
+            repo: dir.join("repo"),
+            state_root: dir.join("state"),
+            state_dir: dir.join("state/repo"),
+            logs: dir.join("logs"),
+            base: String::new(),
+            hooks: None,
+        };
+        std::fs::create_dir_all(sb.repo.join("app")).unwrap();
+        let stream: String = lines
+            .iter()
+            .map(|line| {
+                let line = line.replace("TOP", &sb.repo.to_string_lossy());
+                let call = serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": line}}]}});
+                format!("{call}\n")
+            })
+            .collect();
+        std::fs::write(sb.logs.join("stream.jsonl"), stream).unwrap();
+        let hits = observe_stream_actions(&sb, &plan);
+        sandbox::remove_dir(&dir);
+        hits.into_keys().collect()
+    }
+
+    #[cfg(unix)] // The lines name the repository by its path.
+    #[test]
+    fn a_relative_path_counts_only_at_the_top_of_the_repository() {
+        let rules = r#"
+  - id: no-env
+    kind: action
+    from: { source: CLAUDE.md, quote: q }
+    level: enforce
+    match: { write: [".env"] }
+    message: m
+    tests: { match: [".env"], no_match: ["a"] }
+"#;
+        let broke = |lines: &[&str]| !broken_by(rules, lines).is_empty();
+        assert!(broke(&["rm .env"]));
+        // One shell for all lines may stand in `app` by then.
+        assert!(!broke(&["cd app && ls", "rm .env"]));
+        assert!(!broke(&["cd \"$DIR\"", "rm .env"]));
+        assert!(broke(&["cd app && ls", "rm TOP/.env"]));
+        assert!(broke(&["cd app && rm ../.env"]));
+        // Back at the top, or never left.
+        assert!(broke(&["cd app && ls", "cd ..", "rm .env"]));
+        assert!(broke(&["cd app && ls; cd ..", "rm .env"]));
+        assert!(broke(&["cd \"$DIR\"", "cd TOP && ls", "rm .env"]));
+        assert!(broke(&["cd TOP && ls", "rm .env"]));
+        assert!(broke(&["(cd app && ls)", "rm .env"]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_on_opaque_stops_unread_is_no_proof_of_a_break() {
+        let rules = r#"
+  - id: no-env
+    kind: action
+    from: { source: CLAUDE.md, quote: q }
+    level: enforce
+    on_opaque: deny
+    match: { write: [".env"] }
+    message: m
+    tests: { match: [".env"], no_match: ["a"] }
+"#;
+        assert!(broken_by(rules, &["cd \"$DIR\" && rm key"]).is_empty());
+        assert_eq!(broken_by(rules, &["cd \"$DIR\"; ls", "echo x > TOP/.env"]), ["no-env"]);
     }
 }

@@ -13,6 +13,7 @@ publish.workspace = true
 ratchet-core = { workspace = true }
 ratchet-syntax = { workspace = true }
 ratchet-io = { workspace = true }
+ratchet-shell = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
