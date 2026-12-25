@@ -8,7 +8,7 @@
 //! for multi-file Codex `apply_patch`), and translates the resulting Claude
 //! [`HookOutput`] into the harness's wire contract.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -681,24 +681,24 @@ pub(crate) fn patch_batch(meta: &EventMeta, writes: Vec<(String, Option<String>)
 ///
 /// A header with a blank before it is a header where a file's section
 /// starts, and an unchanged line of the file inside one. It is read both
-/// ways: the lines after it are added to its file and to the one before.
+/// ways: up to the next header without a blank, the lines after it are added
+/// to its file and to all that were named before it.
 pub(crate) fn patch_writes(tool_input: &Value, path_keys: &[&str]) -> Vec<(String, Option<String>)> {
     let mut writes: Vec<(String, Option<String>)> = Vec::new();
     let mut at: BTreeMap<String, usize> = BTreeMap::new();
-    // The files the next lines are added to, at most two of each.
-    let mut plain: Vec<usize> = Vec::new();
-    let mut indented: Vec<usize> = Vec::new();
+    // The files the next lines are added to.
+    let mut open: BTreeSet<usize> = BTreeSet::new();
     if let Some(path) = extract_write_path(tool_input, path_keys) {
         at.insert(path.clone(), 0);
         writes.push((path, None));
-        plain.push(0);
+        open.insert(0);
     }
     let texts = std::iter::once(tool_input.as_str())
         .chain(PATCH_TEXT_KEYS.iter().map(|key| tool_input.get(*key).and_then(Value::as_str)))
         .flatten();
     for line in texts.flat_map(str::lines) {
         if let Some(added) = line.strip_prefix('+') {
-            for &i in plain.iter().chain(indented.iter().filter(|&i| !plain.contains(i))) {
+            for &i in &open {
                 match &mut writes[i].1 {
                     Some(text) => {
                         text.push('\n');
@@ -718,16 +718,11 @@ pub(crate) fn patch_writes(tool_input: &Value, path_keys: &[&str]) -> Vec<(Strin
             writes.push((path.clone(), None));
             writes.len() - 1
         });
-        let files = if header.len() == line.len() {
-            indented.clear();
-            &mut plain
-        } else {
-            &mut indented
-        };
-        files.truncate(usize::from(header.starts_with("*** Move to:")));
-        if !files.contains(&i) {
-            files.push(i);
+        // Only this one surely ends the section before it.
+        if header.len() == line.len() && !header.starts_with("*** Move to:") {
+            open.clear();
         }
+        open.insert(i);
     }
     writes
 }
@@ -809,7 +804,8 @@ mod tests {
             assert_eq!(writes(input), expected);
         }
         // An indented header: a header, or an unchanged line of the file.
-        assert_eq!(writes(json!({ "patch": "*** Update File: a\n *** Update File: b\n+1\n *** Add File: c\n+2\n*** Add File: d\n+3" })), ["a: 1\n2", "b: 1", "c: 2", "d: 3"]);
+        assert_eq!(writes(json!({ "patch": "*** Update File: a\n *** Update File: b\n+1\n *** Add File: c\n+2\n*** Add File: d\n+3" })), ["a: 1\n2", "b: 1\n2", "c: 2", "d: 3"]);
+        assert_eq!(writes(json!(" *** Update File: a\n*** Move to: b\n+1\n *** Move to: c\n+2\n*** Delete File: d")), ["a: 1\n2", "b: 1\n2", "c: 2", "d: -"]);
         // The path the input names itself.
         assert_eq!(writes(json!({ "path": "a", "patch": "@@\n+1" })), ["a: 1"]);
         assert!(writes(json!({ "patch": "@@\n+1" })).is_empty());

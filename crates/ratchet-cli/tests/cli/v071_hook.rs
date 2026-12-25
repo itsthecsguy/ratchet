@@ -98,6 +98,13 @@ fn each_file_of_a_patch_is_checked_against_its_own_added_lines() {
     assert!(denied(&format!("{sql}+++DROP TABLE t;")));
     // A line of the file that looks like a header does not end its section.
     assert!(denied(&format!("{sql} *** Update File: notes.md\n+DROP TABLE t;")));
+    // Nor does it where a header with a blank before it started the section,
+    // and a new name does not take the lines from the old one.
+    assert!(denied(" *** Update File: db/a.sql\n@@\n *** Update File: notes.md\n+DROP TABLE t;"));
+    assert!(denied("*** Add File: notes.md\n+x\n *** Update File: db/a.sql\n@@\n *** Update File: b.md\n+DROP TABLE t;"));
+    assert!(denied(" *** Update File: db/a.sql\n*** Move to: notes.md\n@@\n+DROP TABLE t;"));
+    // The next header without a blank does end it.
+    assert!(!denied(" *** Update File: db/a.sql\n@@\n+SELECT 1;\n*** Update File: notes.md\n@@\n+DROP TABLE t;"));
 }
 
 #[test]
