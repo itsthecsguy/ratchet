@@ -222,7 +222,7 @@ fn the_arithmetic_test_finds_what_a_scan_from_each_parenthesis_finds() {
         for order in [opens.clone(), opens.iter().rev().copied().collect()] {
             let mut memo = ParenMemo::new(b.len());
             for &k in &order {
-                let (end, ok) = scan_balanced(&b, k + 1, St::Paren);
+                let (end, ok) = scan_closer(&b, k + 1, St::Arith, None);
                 let want = ok.then_some(end);
                 let got = memo.close(&b, k).unwrap_or_else(|()| panic!("gave up on {:?}", String::from_utf8_lossy(&b)));
                 assert_eq!(got, want, "{:?} at {k}", String::from_utf8_lossy(&b));

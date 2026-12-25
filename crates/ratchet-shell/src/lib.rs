@@ -252,7 +252,7 @@ fn note_new_links(commands: &[SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
 fn made_links(cmd: &SimpleCommand) -> Vec<String> {
     let makes = match cmd.program.as_str() {
         "ln" => true,
-        "cp" => has_option(&cmd.args, "sl", &["--symbolic-link", "--link"]),
+        "cp" => has_option("cp", &cmd.args, "sl", &["--symbolic-link", "--link"]),
         _ => false,
     };
     if !makes {
@@ -470,40 +470,77 @@ enum Redir {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum St {
-    Paren,
+    /// `$( ... )`, `<( ... )`: commands, with here-documents of their own.
+    Subst,
+    /// `( ... )` among those commands.
+    Group,
+    /// `(( ... ))` and `$(( ... ))`, where `<<` shifts.
+    Arith,
     Brace,
     DQuote,
     Backtick,
 }
 
 /// Finds the closer matching an opener whose body starts at `start`.
-/// Returns the index of the closer (or `b.len()`) and whether it was found.
-/// Iterative: nesting lives in a heap stack.
-fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
-    let mut stack = vec![initial];
+/// Returns the index of the closer (or `b.len()`) and whether the body was
+/// read.
+///
+/// The body of a here-document in a `$( ... )` is text, and so is a comment:
+/// a quote or a parenthesis in it opens nothing (`git commit -m "$(cat
+/// <<'EOF'`, then a message with an apostrophe). When no closer is found that
+/// way, the body is read once more with neither, and a closer found then is
+/// returned with `false`: the line is not understood, and what follows the
+/// closer must not be lost with it. `misses` counts those second readings
+/// and the `<<` that no line closes, since each costs a look through the
+/// rest of `b`; past `MAX_SCAN_MISSES` there is only the plain reading.
+fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (usize, bool) {
+    if *misses >= MAX_SCAN_MISSES {
+        return scan_closer(b, start, initial, None);
+    }
+    let (end, closed) = scan_closer(b, start, initial, Some(&mut *misses));
+    if closed {
+        return (end, true);
+    }
+    *misses += 1;
+    (scan_closer(b, start, initial, None).0, false)
+}
+
+/// `scan_balanced` in one reading: with here-documents and comments, or,
+/// when `misses` is None, with neither. A `<<` whose closing line is not
+/// there is not taken for a here-document, and what follows it is read as
+/// commands. Iterative: nesting lives in a heap stack.
+fn scan_closer(b: &[u8], start: usize, initial: St, mut misses: Option<&mut usize>) -> (usize, bool) {
+    // Each opener, with where in the stack the `Subst` round it is (itself,
+    // for a `Subst`).
+    let mut stack = vec![(initial, 0usize)];
+    // The here-documents whose bodies start at the next line break of the
+    // `Subst` they are in (its place in the stack).
+    let mut due: Vec<(usize, ScannedHeredoc)> = Vec::new();
     let mut i = start;
     while i < b.len() {
         let c = b[i];
         let next = b.get(i + 1).copied();
-        let top = *stack.last().unwrap_or(&initial);
+        let (top, subst) = *stack.last().unwrap_or(&(initial, 0));
         if c == b'\\' {
             i += 2;
             continue;
         }
+        // What the `(` at `at` after a `$` opens.
+        let after_dollar = |at: usize| if b.get(at + 1) == Some(&b'(') { St::Arith } else { St::Subst };
         match top {
             St::DQuote => match c {
                 b'"' => {
                     stack.pop();
                 }
                 b'$' if next == Some(b'(') => {
-                    stack.push(St::Paren);
+                    stack.push((after_dollar(i + 1), stack.len()));
                     i += 1;
                 }
                 b'$' if next == Some(b'{') => {
-                    stack.push(St::Brace);
+                    stack.push((St::Brace, subst));
                     i += 1;
                 }
-                b'`' => stack.push(St::Backtick),
+                b'`' => stack.push((St::Backtick, subst)),
                 _ => {}
             },
             St::Backtick => {
@@ -514,22 +551,71 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
                     }
                 }
             }
-            St::Paren | St::Brace => match c {
-                b'\'' if top == St::Paren || !stack.contains(&St::DQuote) => {
+            St::Subst | St::Group | St::Arith | St::Brace => match c {
+                b'\'' if top != St::Brace || !stack.iter().any(|(kind, _)| *kind == St::DQuote) => {
                     i = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
                 }
-                b'"' => stack.push(St::DQuote),
-                b'`' => stack.push(St::Backtick),
+                b'"' => stack.push((St::DQuote, subst)),
+                b'`' => stack.push((St::Backtick, subst)),
                 b'$' if next == Some(b'{') => {
-                    stack.push(St::Brace);
+                    stack.push((St::Brace, subst));
                     i += 1;
                 }
-                b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => stack.push(St::Paren),
-                b')' if top == St::Paren => {
+                b'(' if top != St::Brace || (i > start && b[i - 1] == b'$') => {
+                    let prev = if i > start { b[i - 1] } else { b'(' };
+                    let kind = match prev {
+                        b'$' => after_dollar(i),
+                        _ if top == St::Arith => St::Arith,
+                        b'<' | b'>' => St::Subst,
+                        _ if next == Some(b'(') => St::Arith,
+                        _ => St::Group,
+                    };
+                    stack.push((kind, if kind == St::Subst { stack.len() } else { subst }));
+                }
+                b')' if top != St::Brace => {
                     stack.pop();
                     if stack.is_empty() {
                         return (i, true);
                     }
+                    if top == St::Subst {
+                        while due.last().is_some_and(|(of, _)| *of == subst) {
+                            due.pop();
+                        }
+                    }
+                }
+                b'#' if misses.is_some()
+                    && matches!(top, St::Subst | St::Group)
+                    && starts_comment(b, start, i, top == St::Subst) =>
+                {
+                    i = find_byte(b, i, b'\n').unwrap_or(b.len());
+                    continue;
+                }
+                b'<' if next == Some(b'<') && matches!(top, St::Subst | St::Group) => {
+                    if b.get(i + 2) == Some(&b'<') {
+                        i += 3;
+                        continue;
+                    }
+                    if misses.as_ref().is_some_and(|m| **m < MAX_SCAN_MISSES) {
+                        if let Some((heredoc, end)) = ScannedHeredoc::after_operator(b, i + 2) {
+                            due.push((subst, heredoc));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                b'\n' if matches!(top, St::Subst | St::Group) && due.last().is_some_and(|(of, _)| *of == subst) => {
+                    let first = due.iter().rposition(|(of, _)| *of != subst).map_or(0, |at| at + 1);
+                    i += 1;
+                    for (_, heredoc) in due.drain(first..) {
+                        let Some(end) = heredoc.end(b, i) else {
+                            if let Some(m) = misses.as_mut() {
+                                **m += 1;
+                            }
+                            break;
+                        };
+                        i = end;
+                    }
+                    continue;
                 }
                 b'}' if top == St::Brace => {
                     stack.pop();
@@ -545,15 +631,108 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
     (b.len(), false)
 }
 
+/// How often in one script `scan_balanced` looks for a closing line or a
+/// closer that is not there.
+const MAX_SCAN_MISSES: usize = 16;
+
+/// Whether the `#` at `at`, among commands that start at `start`, starts a
+/// comment: it starts a word. `in_subst` when the innermost opener is a
+/// `$(` or a `<(`. After a parenthesis that is part of a word (`*(#qN)` in
+/// zsh, `@(#a|b)`), and after any `)`, it is not taken for one.
+fn starts_comment(b: &[u8], start: usize, at: usize, in_subst: bool) -> bool {
+    let mut i = at;
+    while i > start {
+        let prev = b[i - 1];
+        let escaped = b[start..i - 1].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 1;
+        match prev {
+            // A continued line: what is before it decides.
+            b'\n' if escaped => i -= 2,
+            _ if escaped => return false,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => return true,
+            b'(' if in_subst => return true,
+            b'(' => i -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A here-document as `scan_balanced` steps over it. `Tokenizer` reads the
+/// script it is in afterwards, with the here-document.
+struct ScannedHeredoc {
+    delim: Vec<u8>,
+    strip_tabs: bool,
+}
+
+impl ScannedHeredoc {
+    /// The here-document whose `<<` ends at `at`, and where its delimiter
+    /// ends. None when no delimiter is there, or one with an expansion.
+    fn after_operator(b: &[u8], at: usize) -> Option<(ScannedHeredoc, usize)> {
+        let strip_tabs = b.get(at) == Some(&b'-');
+        let mut i = at + usize::from(strip_tabs);
+        while matches!(b.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        let from = i;
+        let mut delim = Vec::new();
+        while let Some(&c) = b.get(i) {
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' => break,
+                b'\'' | b'"' => {
+                    let quoted = &b[i + 1..find_byte(b, i + 1, c)?];
+                    if c == b'"' && quoted.iter().any(|q| matches!(q, b'\\' | b'$' | b'`')) {
+                        return None;
+                    }
+                    delim.extend_from_slice(quoted);
+                    i += quoted.len() + 2;
+                }
+                b'\\' => {
+                    delim.push(*b.get(i + 1).filter(|n| **n != b'\n')?);
+                    i += 2;
+                }
+                b'$' | b'`' => return None,
+                _ => {
+                    delim.push(c);
+                    i += 1;
+                }
+            }
+        }
+        (i > from).then_some((ScannedHeredoc { delim, strip_tabs }, i))
+    }
+
+    /// Where the script goes on after the body that starts at `from`: past
+    /// the closing line, or, as in bash, after the delimiter that starts a
+    /// line with a `)` further on in it (`EOF)`). O(length of the body).
+    fn end(&self, b: &[u8], from: usize) -> Option<usize> {
+        let mut at = from;
+        while at < b.len() {
+            let end = find_byte(b, at, b'\n').unwrap_or(b.len());
+            let tabs = if self.strip_tabs { b[at..end].iter().take_while(|c| **c == b'\t').count() } else { 0 };
+            if let Some(rest) = b[at + tabs..end].strip_prefix(self.delim.as_slice()) {
+                if rest.iter().all(|c| *c == b'\r') {
+                    return Some((end + 1).min(b.len()));
+                }
+                if rest.contains(&b')') {
+                    return Some(end - rest.len());
+                }
+            }
+            at = end + 1;
+        }
+        None
+    }
+}
+
 /// Not yet known, in `ParenMemo`.
 const SCAN_UNKNOWN: u32 = u32::MAX;
 /// Never closed, in `ParenMemo`.
 const SCAN_OPEN: u32 = u32::MAX - 1;
 
 /// Where each opener of a script closes, as far as the `(( ... ))` test
-/// has read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Paren)`
-/// ends, and so for every other opener a scan meets (the `(` of `$(`, the
-/// `{` of `${`, a `"`, a backquote). A scan reads the body of an opener the
+/// has read: for the `(` at `k`, where `scan_closer(b, k + 1, St::Arith,
+/// None)` ends (every parenthesis is an `St::Arith` here: no here-document
+/// or comment is looked for in a `$( ... )` inside the arithmetic), and so
+/// for every other opener a scan meets (the `(` of `$(`, the `{` of `${`, a
+/// `"`, a backquote). A scan reads the body of an opener the
 /// same way wherever it meets it, given only whether a double-quoted string
 /// is around it (which decides how a `'` in `${ }` is read), so each opener
 /// is recorded under that too (`2 * k + 1` when inside one). A scan records
@@ -587,7 +766,7 @@ impl ParenMemo {
         }
         let limit = Self::WORK_PER_BYTE.saturating_mul(b.len()).max(Self::MIN_WORK);
         // (kind, where it is recorded in `close`)
-        let mut stack: Vec<(St, usize)> = vec![(St::Paren, 2 * open)];
+        let mut stack: Vec<(St, usize)> = vec![(St::Arith, 2 * open)];
         let mut dquotes = 0usize;
         let start = open + 1;
         let mut i = start;
@@ -601,7 +780,7 @@ impl ParenMemo {
             }
             let c = b[i];
             let next = b.get(i + 1).copied();
-            let top = stack.last().map_or(St::Paren, |f| f.0);
+            let top = stack.last().map_or(St::Arith, |f| f.0);
             if c == b'\\' {
                 i += 2;
                 continue;
@@ -613,14 +792,14 @@ impl ParenMemo {
             match top {
                 St::DQuote => match c {
                     b'"' => closes = true,
-                    b'$' if next == Some(b'(') => opener = Some((St::Paren, i + 1)),
+                    b'$' if next == Some(b'(') => opener = Some((St::Arith, i + 1)),
                     b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
                     b'`' => opener = Some((St::Backtick, i)),
                     _ => {}
                 },
                 St::Backtick => closes = c == b'`',
-                St::Paren | St::Brace => match c {
-                    b'\'' if top == St::Paren || dquotes == 0 => {
+                St::Subst | St::Group | St::Arith | St::Brace => match c {
+                    b'\'' if top == St::Arith || dquotes == 0 => {
                         let end = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
                         self.work += end - i;
                         i = end;
@@ -628,8 +807,8 @@ impl ParenMemo {
                     b'"' => opener = Some((St::DQuote, i)),
                     b'`' => opener = Some((St::Backtick, i)),
                     b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
-                    b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => opener = Some((St::Paren, i)),
-                    b')' => closes = top == St::Paren,
+                    b'(' if top == St::Arith || (i > start && b[i - 1] == b'$') => opener = Some((St::Arith, i)),
+                    b')' => closes = top == St::Arith,
                     b'}' => closes = top == St::Brace,
                     _ => {}
                 },
@@ -699,6 +878,7 @@ struct PendingHeredoc {
 fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
     let b = body.as_bytes();
     let mut subs = Vec::new();
+    let mut misses = 0;
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -706,17 +886,17 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
             b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
                 let arith = b.get(i + 1) == Some(&b'(') && b.get(i + 2) == Some(&b'(');
                 let (from, kind) = match (arith, b[i + 1]) {
-                    (true, _) => (i + 3, St::Paren),
-                    (false, b'(') => (i + 2, St::Paren),
+                    (true, _) => (i + 3, St::Arith),
+                    (false, b'(') => (i + 2, St::Subst),
                     _ => (i + 2, St::Brace),
                 };
-                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind);
+                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind, &mut misses);
                 if !ok {
                     opaque.insert(Opaque::Unterminated);
                 }
                 let inner = body.get(from..end.min(b.len())).unwrap_or("");
                 let inner = if arith { inner.strip_suffix(')').unwrap_or(inner) } else { inner };
-                if (kind == St::Paren && !arith) || inner.contains("$(") || inner.contains('`') {
+                if kind == St::Subst || inner.contains("$(") || inner.contains('`') {
                     subs.push(inner.to_owned());
                 }
                 i = end + 1;
@@ -909,6 +1089,8 @@ struct Tokenizer<'a> {
     arith_until: usize,
     /// For the `(( ... ))` test, made at the first `((`.
     parens: Option<ParenMemo>,
+    /// For `scan_balanced` and `read_heredocs`.
+    scan_misses: usize,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
@@ -924,6 +1106,7 @@ fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>
         redir: None,
         arith_until: 0,
         parens: None,
+        scan_misses: 0,
         opaque,
     };
     t.run();
@@ -1013,10 +1196,13 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn read_heredocs(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        for PendingHeredoc { idx, delim, strip_tabs, quoted } in pending {
+        let mut pending = std::mem::take(&mut self.pending).into_iter();
+        while let Some(PendingHeredoc { idx, delim, strip_tabs, quoted }) = pending.next() {
             let mut body = String::new();
             let mut closed = false;
+            // The first line that starts with the delimiter and has a `)`
+            // further on: the length of the body, and where the line goes on.
+            let mut in_group: Option<(usize, usize)> = None;
             while self.i < self.b.len() {
                 let end = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
                 let line = self.slice(self.i, end);
@@ -1026,11 +1212,24 @@ impl<'a> Tokenizer<'a> {
                     closed = true;
                     break;
                 }
+                if in_group.is_none() && cmp.strip_prefix(delim.as_str()).is_some_and(|rest| rest.contains(')')) {
+                    in_group = Some((body.len(), end - cmp.len() + delim.len()));
+                }
                 body.push_str(line);
                 body.push('\n');
             }
             if !closed {
                 self.opaque.insert(Opaque::Unterminated);
+                // In a `$( ... )` bash ends the body there (`(cat <<EOF`,
+                // the text, `EOF) | sh`), and `scan_balanced` has: the
+                // commands after it are not part of the body. Another
+                // here-document of the line starts after the next line break.
+                if let Some((len, at)) = in_group.filter(|_| self.scan_misses < MAX_SCAN_MISSES) {
+                    self.scan_misses += 1;
+                    body.truncate(len);
+                    self.i = at;
+                    self.pending = pending.by_ref().collect();
+                }
             }
             let subs = if quoted { Vec::new() } else { body_substitutions(&body, self.opaque) };
             if let Some(slot) = self.heredocs.get_mut(idx) {
@@ -1120,7 +1319,7 @@ impl<'a> Tokenizer<'a> {
             Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
                 // Arithmetic expansion `$(( ... ))`: not a command substitution,
                 // so do not emit arithmetic operands as fake commands.
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1133,7 +1332,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'(') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1143,7 +1342,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'{') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1211,7 +1410,7 @@ impl<'a> Tokenizer<'a> {
     /// `<( ... )` / `>( ... )` at `self.i`.
     fn process_substitution(&mut self) {
         let i = self.i;
-        let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+        let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
         if !ok {
             self.opaque.insert(Opaque::Unterminated);
         }
@@ -1328,7 +1527,7 @@ impl<'a> Tokenizer<'a> {
                     let array = self.w.as_ref().is_some_and(|w| w.assign.is_some_and(|(_, v)| v == w.bytes.len()));
                     if array {
                         // `name=( ... )`: an array assignment, kept as one word.
-                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Paren);
+                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Subst, &mut self.scan_misses);
                         if !ok {
                             self.opaque.insert(Opaque::Unterminated);
                         }
@@ -2580,7 +2779,8 @@ struct Cur {
 }
 
 impl Cur {
-    /// Inside `[[ ... ]]`, where `&&`, `||` and parentheses are not operators.
+    /// Inside `[[ ... ]]`, where `&&`, `||` and parentheses are not
+    /// operators, and `<` and `>` compare strings.
     fn in_test(&self) -> bool {
         self.words.first().is_some_and(|w| w.plain() && w.text == "[[") && !self.words.iter().any(|w| w.text == "]]")
     }
@@ -2747,11 +2947,6 @@ impl Frame {
         &mut self.ctxs[last]
     }
 
-    /// True inside `[[ ... ]]`, where `<` and `>` compare strings.
-    fn in_double_bracket_test(&self) -> bool {
-        self.cur.words.first().is_some_and(|w| w.text == "[[") && !self.cur.words.iter().any(|w| w.text == "]]")
-    }
-
     /// True when a redirect here belongs to the group or loop that just
     /// closed (`done < file`, `(cmd) > out`), and so to the commands
     /// already emitted. It is then recorded on the last of them without
@@ -2775,7 +2970,7 @@ impl Frame {
     }
 
     fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
-        if is_ignored_input_file(&source) || self.in_double_bracket_test() {
+        if is_ignored_input_file(&source) || self.cur.in_test() {
             return;
         }
         for (n, source) in self.with_bound(source, carry, opaque).into_iter().enumerate() {
@@ -2804,7 +2999,7 @@ impl Frame {
     /// A path held in a variable the line binds (`> "$f"`) is recorded as
     /// typed and with each value put in.
     fn note_write_target(&mut self, out: &mut [SimpleCommand], target: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
-        if is_ignored_write_target(&target) || self.in_double_bracket_test() {
+        if is_ignored_write_target(&target) || self.cur.in_test() {
             return;
         }
         for (n, target) in self.with_bound(target, carry, opaque).into_iter().enumerate() {
@@ -4006,18 +4201,31 @@ fn extract_positional_targets(
     }
 }
 
+/// The short options of `cp`, `mv`, `ln` and `install` that take a value:
+/// what follows one in a cluster is its value and no more options
+/// (`-odaemon`, `-S.bat`).
+fn copy_value_letters(program: &str) -> &'static str {
+    match program {
+        "install" => "mogSt",
+        "cp" | "mv" | "ln" => "St",
+        _ => "",
+    }
+}
+
 /// The `-t` directory and the plain operands of `cp`, `mv`, `ln` or
 /// `install`, each read with its own options that take a value.
 fn copy_operands<'a>(program: &str, args: &'a [String]) -> (Option<&'a str>, Vec<&'a str>) {
-    match program {
-        "install" => parse_copy_args(args, "mogS", &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"]),
-        _ => parse_copy_args(args, "S", &["--suffix"]),
-    }
+    let val_long: &[&str] = match program {
+        "install" => &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"],
+        _ => &["--suffix"],
+    };
+    parse_copy_args(args, copy_value_letters(program), val_long)
 }
 
 /// The `-t` directory and the plain operands of a command that copies its
 /// operands to the last of them (`cp`, `mv`, `ln`, `install`).
-/// `val_short` and `val_long` are its other options that take a value.
+/// `val_short` (with `t`) and `val_long` (without `--target-directory`) are
+/// its options that take a value.
 fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -> (Option<&'a str>, Vec<&'a str>) {
     let mut after_dd = false;
     let mut target_dir: Option<&str> = None;
@@ -4036,7 +4244,7 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 i += 1;
                 continue;
             }
-            if arg == "--target-directory" || arg == "-t" {
+            if arg == "--target-directory" {
                 if let Some(dir) = args.get(i + 1) {
                     target_dir = Some(dir.as_str());
                 }
@@ -4048,23 +4256,17 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 continue;
             }
             if arg.len() > 1 && arg.starts_with('-') {
-                let cluster = &arg[1..];
-                if let Some(pos) = cluster.find('t') {
-                    let rest = &cluster[pos + 1..];
-                    if rest.is_empty() {
-                        if let Some(dir) = args.get(i + 1) {
-                            target_dir = Some(dir.as_str());
-                        }
-                        i += 2;
-                    } else {
-                        target_dir = Some(rest);
+                if let Some(at) = arg.find(|c| val_short.contains(c)) {
+                    let mut value = Some(&arg[at + 1..]);
+                    if at + 1 == arg.len() {
                         i += 1;
+                        value = args.get(i).map(String::as_str);
                     }
-                    continue;
+                    if arg[at..].starts_with('t') {
+                        target_dir = value.or(target_dir);
+                    }
                 }
-                let takes = cluster.chars().position(|c| val_short.contains(c));
-                let last = cluster.chars().count().saturating_sub(1);
-                i += if takes == Some(last) { 2 } else { 1 };
+                i += 1;
                 continue;
             }
         }
@@ -4111,10 +4313,10 @@ pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
     if !matches!(program, "cp" | "mv" | "ln" | "install") {
         return Vec::new();
     }
-    if matches!(program, "ln" | "install") && has_option(&cmd.args, "T", &["--no-target-directory"]) {
+    if matches!(program, "ln" | "install") && has_option(program, &cmd.args, "T", &["--no-target-directory"]) {
         return Vec::new();
     }
-    if program == "install" && has_option(&cmd.args, "d", &["--directory"]) {
+    if program == "install" && has_option(program, &cmd.args, "d", &["--directory"]) {
         return Vec::new();
     }
     let (target_dir, positionals) = copy_operands(program, &cmd.args);
@@ -4227,13 +4429,15 @@ fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
 }
 
 /// True when one of `args` before `--` is the long option `long` or a
-/// cluster of short options with one of `short` in it.
-fn has_option(args: &[String], short: &str, long: &[&str]) -> bool {
+/// cluster of short options with one of `short` in it. (A value that is the
+/// next word, `-o -d`, is read as an option.)
+fn has_option(program: &str, args: &[String], short: &str, long: &[&str]) -> bool {
+    let valued = copy_value_letters(program);
     args.iter().take_while(|a| *a != "--").any(|a| {
         if a.starts_with("--") {
             long.contains(&a.as_str())
         } else {
-            a.len() > 1 && a.starts_with('-') && a[1..].chars().any(|c| short.contains(c))
+            a.len() > 1 && a.starts_with('-') && a[1..].chars().take_while(|c| !valued.contains(*c)).any(|c| short.contains(c))
         }
     })
 }
@@ -4351,8 +4555,8 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
                     i += 1;
                 }
             } else if arg.len() > 1 && arg.starts_with('-') {
-                let cluster = &arg[1..];
-                if cluster.chars().last().is_some_and(|c| val_short.contains(c)) {
+                // The value is the rest of the word, or else the next one.
+                if arg.find(|c| val_short.contains(c)).is_some_and(|at| at + 1 == arg.len()) {
                     i += 1;
                 }
             } else {
@@ -4454,6 +4658,19 @@ fn wget_spider_off(arg: &str) -> bool {
     }
 }
 
+/// `--output-document` or `--directory-prefix` in full: wget takes a long
+/// option by any start no other option has (`--output-file` and
+/// `--directories` here). curl does not.
+fn full_wget_option(option: &str) -> &str {
+    if option.len() >= "--output-d".len() && "--output-document".starts_with(option) {
+        "--output-document"
+    } else if option.len() >= "--directory".len() && "--directory-prefix".starts_with(option) {
+        "--directory-prefix"
+    } else {
+        option
+    }
+}
+
 /// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`. `wget
 /// --spider` checks that a page is there and saves nothing, unless it
 /// recurses (`-r`, `-m`) or fetches what a page needs (`-p`): then it
@@ -4472,7 +4689,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
         let arg = args[i].as_str();
         let next = args.get(i + 1).map(String::as_str);
         if let Some((option, value)) = arg.split_once('=').filter(|(o, _)| o.starts_with("--")) {
-            match option {
+            match if curl { option } else { full_wget_option(option) } {
                 "--output" | "--output-document" => named.push(value),
                 "--output-dir" | "--directory-prefix" => dir = Some(value),
                 _ if !curl && option.len() >= 4 && "--execute".starts_with(option) => recursive = true,
@@ -4482,6 +4699,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
             }
             i += 1;
         } else if arg.starts_with("--") {
+            let arg = if curl { arg } else { full_wget_option(arg) };
             match arg {
                 "--output" | "--output-document" => named.extend(next),
                 "--output-dir" | "--directory-prefix" => dir = next,
@@ -4668,7 +4886,7 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             let before = out.len();
             extract_positional_targets(args, "", &[], out);
             // `rm -r dir` removes what is beneath `dir`.
-            if program == "rm" && has_option(args, "rR", &["--recursive"]) {
+            if program == "rm" && has_option(program, args, "rR", &["--recursive"]) {
                 for target in &out[before..] {
                     push_write_target(trees, target.clone());
                 }
@@ -4688,9 +4906,9 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             let moves = program == "mv";
             // What is put at the destination is a tree when a directory
             // is moved or copied there.
-            let tree = moves || (program == "cp" && has_option(args, "rRa", &["--recursive", "--archive"]));
+            let tree = moves || (program == "cp" && has_option(program, args, "rRa", &["--recursive", "--archive"]));
             // `install -d a b` makes directories and writes no file.
-            if program == "install" && has_option(args, "d", &["--directory"]) {
+            if program == "install" && has_option(program, args, "d", &["--directory"]) {
                 return;
             }
             let mut put = |out: &mut Vec<String>, target: String| {
@@ -4758,6 +4976,8 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                         i += 1;
                         continue;
                     }
+                    let full = full_long_option("sed", arg);
+                    let arg = full.as_ref();
                     if arg == "--in-place" || arg.starts_with("--in-place=") {
                         in_place = true;
                         i += 1;
@@ -5285,9 +5505,10 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
-/// Every long option of the launchers that read them with getopt_long,
-/// which takes an option by any start that is unique among them (`env --ch
-/// dir` is `env --chdir dir`). Sorted.
+/// Every long option of the launchers that read them with getopt_long, and
+/// of `sed`, which writes files with one of them. getopt_long takes an
+/// option by any start that is unique among them (`env --ch dir` is `env
+/// --chdir dir`). Sorted.
 const GETOPT_LONG: &[(&str, &[&str])] = &[
     (
         "env",
@@ -5305,6 +5526,29 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
             "--split-string",
             "--unset",
             "--version",
+        ],
+    ),
+    (
+        "sed",
+        &[
+            "--binary",
+            "--debug",
+            "--expression",
+            "--file",
+            "--follow-symlinks",
+            "--help",
+            "--in-place",
+            "--line-length",
+            "--null-data",
+            "--posix",
+            "--quiet",
+            "--regexp-extended",
+            "--sandbox",
+            "--separate",
+            "--silent",
+            "--unbuffered",
+            "--version",
+            "--zero-terminated",
         ],
     ),
     (
@@ -5409,7 +5653,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         return cmd_script(args);
     }
     if program.eq_ignore_ascii_case("powershell") || program.eq_ignore_ascii_case("pwsh") {
-        return powershell_script(args);
+        return powershell_script(args, program.eq_ignore_ascii_case("powershell"));
     }
     if program.eq_ignore_ascii_case("invoke-expression") {
         return invoke_expression_script(args);
@@ -6047,12 +6291,15 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
     Unwrap::Script { script: script.join(" "), pipefail: false }
 }
 
-/// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags).
+/// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags). From Git
+/// Bash the switch is written `//c`, which keeps it from being turned into a
+/// path.
 fn cmd_script(args: &[Word]) -> Unwrap {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
-        if t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k") {
+        let switch = if t.starts_with("//") { &t[1..] } else { t };
+        if switch.eq_ignore_ascii_case("/c") || switch.eq_ignore_ascii_case("/k") {
             let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
             return if rest.is_empty() {
                 Unwrap::None
@@ -6083,35 +6330,39 @@ fn is_ps_command_flag(flag: &str) -> bool {
     let Some(rest) = ps_switch(flag) else {
         return false;
     };
-    rest.eq_ignore_ascii_case("c")
-        || rest.eq_ignore_ascii_case("cmd")
-        || (rest.len() >= 3 && "command".starts_with(&rest.to_ascii_lowercase()))
+    rest.eq_ignore_ascii_case("cmd") || starts_ps_switch(rest, "command", "c")
 }
+
+/// PowerShell takes a switch by any start of its name that is no shorter
+/// than `least` (`-Exec` is `-ExecutionPolicy`).
+fn starts_ps_switch(word: &str, name: &str, least: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    word.starts_with(least) && name.starts_with(&word)
+}
+
+/// The switches that take the next word as their value, each with its
+/// shortest start (PowerShell's `CommandLineParameterParser`). `-e` starts
+/// `-EncodedCommand` and `-i` starts `-Interactive`.
+const PS_VALUE_SWITCHES: &[(&str, &str)] = &[
+    ("executionpolicy", "ex"),
+    ("windowstyle", "w"),
+    ("workingdirectory", "wo"),
+    ("inputformat", "inp"),
+    ("outputformat", "o"),
+    ("configurationname", "config"),
+    ("configurationfile", "configurationf"),
+    ("custompipename", "cus"),
+    ("settingsfile", "settings"),
+    ("version", "v"),
+    ("psconsolefile", "psc"),
+];
 
 fn is_ps_value_flag(flag: &str) -> bool {
     let Some(rest) = ps_switch(flag) else {
         return false;
     };
-    let lower = rest.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "executionpolicy"
-            | "ep"
-            | "windowstyle"
-            | "w"
-            | "workingdirectory"
-            | "wd"
-            | "inputformat"
-            | "if"
-            | "outputformat"
-            | "of"
-            | "configurationname"
-            | "custompipename"
-            | "settingsfile"
-            | "version"
-            | "v"
-            | "psconsolefile"
-    )
+    ["ep", "wd", "if", "of"].iter().any(|short| rest.eq_ignore_ascii_case(short))
+        || PS_VALUE_SWITCHES.iter().any(|(name, least)| starts_ps_switch(rest, name, least))
 }
 
 /// `-EncodedCommand` (`-e`, `-ec`, `-enc`, ...) and `-EncodedArguments`
@@ -6128,13 +6379,18 @@ fn is_ps_encoded_flag(flag: &str) -> bool {
 
 /// `powershell -Command <script>` / `pwsh -c <script>` (case-insensitive).
 /// An encoded script (`-EncodedCommand`) is not decoded: the line is
-/// opaque.
-fn powershell_script(args: &[Word]) -> Unwrap {
+/// opaque. Words after no switch are a command to Windows' `powershell`
+/// (`windows`) and a script file to `pwsh`.
+fn powershell_script(args: &[Word], windows: bool) -> Unwrap {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--" {
             break;
+        }
+        if windows && ps_switch(t).is_none() {
+            let script: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
+            return Unwrap::Script { script: script.join(" "), pipefail: false };
         }
         if is_ps_encoded_flag(t.split_once(':').map_or(t, |(flag, _)| flag)) {
             return Unwrap::Opaque(Opaque::Syntax);
@@ -6167,8 +6423,7 @@ fn powershell_script(args: &[Word]) -> Unwrap {
             };
         }
         if let Some(switch) = ps_switch(t) {
-            let lower = switch.to_ascii_lowercase();
-            if matches!(lower.as_str(), "file" | "f") {
+            if starts_ps_switch(switch, "file", "f") {
                 return Unwrap::None;
             }
             i += if is_ps_value_flag(t) { 2 } else { 1 };
@@ -6373,3 +6628,5 @@ mod tests_v040_targets;
 mod tests_r2_lexing;
 #[cfg(test)]
 mod tests_r2_targets;
+#[cfg(test)]
+mod tests_v071;
