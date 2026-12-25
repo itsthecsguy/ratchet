@@ -122,24 +122,63 @@ fn the_new_text_of_every_edit_in_a_call_is_read() {
     }
 }
 
-/// The check's shell starts a program and is not replaced by it.
+/// A repository with changed files and a command check, and the payload that
+/// makes `Stop` run it.
 #[cfg(unix)]
-#[test]
-fn a_command_check_that_times_out_leaves_nothing_running() {
-    let repo = repo("timeout", "Keep the build green.\n");
+fn repo_with_check(tag: &str, run: &str, timeout_secs: u32) -> (TestRepo, Value) {
+    let repo = repo(tag, "Keep the build green.\n");
     repo.write(
         ".ratchet/checks.yaml",
-        "ratchet: 1\nchecks:\n  - id: slow\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Keep the build green.\" }\n    level: enforce\n    check: { command: { run: 'sh -c \"sleep 3; touch late\"; true', timeout_secs: 1 } }\n    message: \"The build is red.\"\n",
+        &format!("ratchet: 1\nchecks:\n  - id: slow\n    kind: artifact\n    from: {{ source: AGENTS.md, quote: \"Keep the build green.\" }}\n    level: enforce\n    check: {{ command: {{ run: '{run}', timeout_secs: {timeout_secs} }} }}\n    message: \"The build is red.\"\n"),
     );
     let payload = json!({ "session_id": "s", "cwd": repo.dir });
     repo.hook("SessionStart", &[], &payload);
     repo.write("src/a.ts", "export const a = 2;\n");
+    (repo, payload)
+}
+
+/// The check's shell starts a program and is not replaced by it.
+#[cfg(unix)]
+#[test]
+fn a_command_check_that_times_out_leaves_nothing_running() {
+    let (repo, payload) = repo_with_check("timeout", "sh -c \"sleep 3; touch late\"; true", 1);
     let out = repo.hook("Stop", &[], &payload);
     assert_eq!(out.code, 0, "{out:?}");
     let events = std::fs::read_to_string(repo.state_subdir().join("events.jsonl")).unwrap();
     assert!(events.contains("timed out after 1s"), "{events}");
     std::thread::sleep(std::time::Duration::from_millis(3500));
     assert!(!repo.dir.join("late").exists());
+}
+
+/// The hook's time limit is gone with the hook, so the check has to go too.
+/// One that ended by itself keeps what it left running.
+#[cfg(unix)]
+#[test]
+fn a_command_check_ends_with_a_hook_that_is_killed() {
+    use std::io::Write;
+    use std::time::Duration;
+    let (repo, payload) = repo_with_check("killed", "touch started; sh -c \"sleep 3; touch late\"; true", 10);
+    let mut cmd = repo.cmd(&["hook", "Stop"]);
+    let mut hook = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+    hook.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    for _ in 0..1000 {
+        if repo.dir.join("started").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(repo.dir.join("started").exists());
+    // The check may be a step ahead of the shell that ends it.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(hook.try_wait().unwrap().is_none(), "the hook did not wait for the check");
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+
+    let (passed, payload) = repo_with_check("passed", "(sleep 1; touch kept) >/dev/null 2>&1 & true", 10);
+    assert_eq!(passed.hook("Stop", &[], &payload).code, 0);
+    std::thread::sleep(Duration::from_millis(3500));
+    assert!(!repo.dir.join("late").exists());
+    assert!(passed.dir.join("kept").exists());
 }
 
 /// Two readings of one call (Codex names the directory of a call): the time
