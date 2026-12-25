@@ -3834,6 +3834,36 @@ index 587be6b..0000000
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// One request for all that is missing, in a clone of either format.
+    #[test]
+    fn what_a_partial_clone_does_not_have_is_fetched() {
+        for format in ["sha1", "sha256"] {
+            let origin = temp_dir("git-fetch-origin");
+            let made = Command::new("git").arg("-C").arg(&origin).args(["init", "-q", "--object-format", format]).output().unwrap();
+            if !made.status.success() {
+                continue; // a git older than 2.29
+            }
+            write(&origin, "docs/AGENTS.md", "one\n");
+            write(&origin, "src/a.txt", "two\n");
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-qm", "base"]);
+            git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            let dir = temp_dir("git-fetch-clone");
+            let url = format!("file://{}", origin.display());
+            git(&dir, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
+            let missing = || {
+                let out = run(&dir, &["rev-list", "--objects", "--missing=print", "HEAD"], far()).unwrap().text();
+                out.lines().filter(|line| line.starts_with('?')).count()
+            };
+            assert_eq!(missing(), 2, "{format}");
+            fetch_missing(&dir, "HEAD", &["docs/AGENTS.md"], far());
+            assert_eq!(missing(), 1, "{format}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&origin).unwrap();
+        }
+    }
+
     /// The list of the changed files is enough where no rule reads a line:
     /// no blob is opened, so one that is missing is not missed.
     #[cfg(unix)]
@@ -3938,7 +3968,7 @@ index 587be6b..0000000
     #[test]
     fn indexed_untracked_scan_matches_git_ls_files_on_all_edge_cases() {
         let dir = repo("git-untracked-parity");
-        write(&dir, ".gitignore", "ignored_dir/\nignored_nodir\n*.log\n!keep.log\nforced_ignored/\n");
+        write(&dir, ".gitignore", "ignored_dir/\nignored_nodir\n*.log\n!keep.log\nforced_ignored/\n:gone.txt\n:gone/\n");
         write(&dir, "tracked.txt", "t\n");
         write(&dir, "src/a.ts", "export const a = 1;\n");
         write(&dir, "src/deep/b.ts", "export const b = 2;\n");
@@ -3978,7 +4008,7 @@ index 587be6b..0000000
         std::fs::create_dir_all(dir.join("empty_dir")).unwrap();
         // 10. Names git reads as pathspec magic when it gets them bare.
         #[cfg(unix)]
-        for odd in [":odd/y.txt", ":!not/y.txt", ":(top)src/y.txt", ":(top)ignored_dir/y.txt", ":^file.txt", "src/:!x.txt", "g[ab]/y.txt"] {
+        for odd in [":odd/y.txt", ":!not/y.txt", ":(top)src/y.txt", ":(top)ignored_dir/y.txt", ":^file.txt", "src/:!x.txt", "g[ab]/y.txt", ":gone.txt", ":gone/y.txt"] {
             write(&dir, odd, "odd\n");
         }
 

@@ -1271,6 +1271,9 @@ mod tests {
         let scan = scan_dirs(std::slice::from_ref(&dir), MAX_TOTAL_BYTES);
         assert_eq!((scan.sessions_scanned, scan.actions.len(), scan.truncated), (1, 1, false));
 
+        assert_eq!(parse_stream_actions(session(MAX_LINE_BYTES + 100).as_bytes()).len(), 1);
+        assert_eq!(parse_stream_actions(session(MAX_DOCUMENT_BYTES).as_bytes()).len(), 0);
+
         // Too large, or more than is left to read: not counted as read.
         let scan = scan_dirs(std::slice::from_ref(&dir), MAX_LINE_BYTES as u64);
         assert_eq!((scan.sessions_scanned, scan.actions.len(), scan.truncated), (0, 0, true));

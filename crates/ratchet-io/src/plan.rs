@@ -2681,6 +2681,22 @@ bad: yarn add ms
         assert_eq!(format!("{:#}", set_rule_level(&blocks_only, "nope", Level::Warn, None).unwrap_err()), "no check named `nope`");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_level_is_set_in_the_checks_file_a_link_leads_to() {
+        let root = temp_dir("plan-set-level-link");
+        crate::testutil::git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "config/checks.yaml", SIDECAR);
+        let link = root.join(CHECKS_FILE);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../config/checks.yaml", &link).unwrap();
+        set_rule_level(&root, "no-verify", Level::Enforce, None).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let written = std::fs::read_to_string(root.join("config/checks.yaml")).unwrap();
+        assert_eq!(written, SIDECAR.replace("level: warn", "level: enforce"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     // ---- a commit's plan and the no-weaken check --------------------------
 
     fn commit(root: &Path, message: &str) {
@@ -2975,10 +2991,6 @@ bad: yarn add ms
         assert!(ids(&ready(&root, &state_dir).0).contains(&"web-no-bun"));
     }
 
-    /// Repeated, because a cache that is stale the moment it is written shows
-    /// up only some of the time (first seen on Windows, where a directory
-    /// listing can report a subdirectory's times later than the subdirectory
-    /// itself does).
     /// Every place a hook reads rules from is watched from the start, whether
     /// or not its harness directory is there already.
     #[test]
@@ -3051,6 +3063,10 @@ bad: yarn add ms
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Repeated, because a cache that is stale the moment it is written shows
+    /// up only some of the time (first seen on Windows, where a directory
+    /// listing can report a subdirectory's times later than the subdirectory
+    /// itself does).
     #[test]
     fn nested_agent_skill_and_rule_additions_invalidate_warm_cache() {
         for round in 0..25 {
