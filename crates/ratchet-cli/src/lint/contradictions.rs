@@ -146,12 +146,13 @@ fn tool_mention_re() -> &'static Regex {
 const TOOL_ALT: &str = "pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest";
 
 /// Explicit prohibitions: "never use X", "do not run X", "don't use X",
-/// "must not use X", "should not use X", "avoid using X".
+/// "must not use X", "should not use X", "avoid using X". Editors write the
+/// apostrophe as U+2019.
 fn neg_stance_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         RegexBuilder::new(&format!(
-            r"(?i)\b(?:(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:ever\s+)?(?:use|run)|avoid\s+(?:using|running))\s+(?P<delim>`|\*\*)?(?P<tool>{TOOL_ALT})"
+            r"(?i)\b(?:(?:never|do\s+not|don(?:'|\u{{2019}})t|must\s+not|mustn(?:'|\u{{2019}})t|should\s+not|shouldn(?:'|\u{{2019}})t)\s+(?:ever\s+)?(?:use|run)|avoid\s+(?:using|running))\s+(?P<delim>`|\*\*)?(?P<tool>{TOOL_ALT})"
         ))
         .unicode(false)
         .build()
@@ -215,6 +216,27 @@ const STANCE_PRESCRIPTIVE_LEADS: &[&str] = &[
     "always", "must", "should", "shall", "please", "strictly", "exclusively", "only",
 ];
 
+/// Words that open a clause saying where or when the rest of the sentence
+/// holds: "For the docs site, use yarn."
+const SCOPE_LEADS: &[&str] = &[
+    "if", "unless", "whether", "when", "whenever", "while", "where", "for", "in", "inside", "within", "under", "on",
+    "at", "from", "during",
+];
+
+/// Words of a clause that limits nothing: "In this repository", "For
+/// installing packages". One word that is not here, and the clause is taken
+/// to name a place.
+const UNSCOPED_WORDS: &[&str] = &[
+    "a", "an", "the", "this", "our", "your", "all", "any", "every", "each", "whole", "entire", "new", "and", "or",
+    "of", "to", "you", "we", "need", "want", "repo", "repository", "project", "codebase", "monorepo", "workspace",
+    "code", "everything", "package", "packages", "dependency", "dependencies", "module", "modules", "library",
+    "libraries", "manager", "management", "install", "installs", "installing", "installation", "add", "adding",
+    "update", "updating", "upgrade", "upgrading", "remove", "removing", "manage", "managing", "run", "running",
+    "work", "working", "develop", "developing", "development", "build", "builds", "building", "script", "scripts",
+    "command", "commands", "task", "tasks", "test", "tests", "testing", "unit", "lint", "linting", "javascript",
+    "typescript", "js", "ts", "node", "python", "general", "consistency", "simplicity", "speed", "now", "times", "doubt",
+];
+
 const STANCE_ILLUSTRATIVE: &[&str] = &["e.g.", "for example", "for instance", "such as", "example:"];
 
 /// Strict trailing boundary for bare tool tokens: rejects `pipenv` as `pip`,
@@ -258,6 +280,55 @@ fn stance_clause_after(sentence: &str, at: usize) -> &str {
     let after = &sentence[at..];
     let end = after.find([',', ';', ':', '(', ')', '.', '!', '?', '\u{2014}', '\u{2013}']).unwrap_or(after.len());
     &after[..end]
+}
+
+/// The clauses of `sentence` that end before `at`, in lower case: back to
+/// the last `;`, without the unfinished one `at` is in.
+fn clauses_before(sentence: &str, at: usize) -> Vec<String> {
+    let before = &sentence[..at];
+    let part = before.rsplit(';').next().unwrap_or(before);
+    let part = part.replace(" - ", ",").replace('\u{2019}', "'").to_ascii_lowercase();
+    let mut clauses: Vec<String> = part
+        .split([',', ':', '(', ')', '\u{2014}', '\u{2013}'])
+        .map(|clause| strip_list_and_emphasis(clause).trim().to_owned())
+        .collect();
+    clauses.pop();
+    clauses
+}
+
+/// "Never, under any circumstances, use npm": the clause ends in the
+/// negation, which belongs to the verb after the insertion. "Don't guess,
+/// use npm" has its own verb.
+fn leaves_negation_open(clause: &str) -> bool {
+    let clause = clause.strip_suffix(" ever").unwrap_or(clause);
+    clause.split_whitespace().next_back().is_some_and(|w| STANCE_NEGATIONS.contains(&w)) || clause.ends_with("no circumstances")
+}
+
+/// "For the docs site", "Only in `docs/`", and the label "`docs/`": what
+/// the sentence says holds there and not in the whole repository.
+fn names_a_scope(clause: &str) -> bool {
+    if clause.starts_with('`') && clause.ends_with('`') && clause.contains('/') {
+        return true;
+    }
+    let mut words = clause.split_whitespace().skip_while(|w| matches!(*w, "only" | "but" | "and"));
+    words.next().is_some_and(|w| SCOPE_LEADS.contains(&w))
+        && words.any(|w| !UNSCOPED_WORDS.contains(&w.trim_matches(['*', '_', '"', '\''])) && !SCOPE_LEADS.contains(&w))
+}
+
+/// Is a stance at `start..end` of `sentence` limited to a part of the
+/// repository, by a clause before it or by a path after it ("Use npm in
+/// `docs/`")?
+fn is_scoped(sentence: &str, start: usize, end: usize) -> bool {
+    let after = sentence[end..].trim_start().to_ascii_lowercase();
+    let path_after = after
+        .split_once(' ')
+        .is_some_and(|(lead, rest)| SCOPE_LEADS.contains(&lead) && rest.strip_prefix('`').and_then(|r| r.split('`').next()).is_some_and(|p| p.contains('/')));
+    path_after || clauses_before(sentence, start).iter().any(|clause| names_a_scope(clause))
+}
+
+/// The words of the clause before a stance, in lower case.
+fn stance_lead_words(clause_lower: &str) -> Vec<&str> {
+    clause_lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect()
 }
 
 fn strip_list_and_emphasis(raw: &str) -> &str {
@@ -324,7 +395,7 @@ pub(super) fn extract_toolchain_stances_from_prose(
             if let Some(neg_re) = neg_re {
                 for caps in neg_re.captures_iter(s) {
                     let full = caps.get(0).unwrap();
-                    let Some((tool_m, is_bare, _)) = match_stance_delim(s, &caps) else { continue };
+                    let Some((tool_m, is_bare, match_end)) = match_stance_delim(s, &caps) else { continue };
                     if is_bare && !bare_tool_boundary_ok(s, tool_m.end()) {
                         continue;
                     }
@@ -335,11 +406,11 @@ pub(super) fn extract_toolchain_stances_from_prose(
                     if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
                         continue;
                     }
+                    if is_scoped(s, full.start(), match_end) {
+                        continue;
+                    }
                     let before_lower = strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase();
-                    let before_words: Vec<&str> = before_lower
-                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-                        .filter(|w| !w.is_empty())
-                        .collect();
+                    let before_words = stance_lead_words(&before_lower);
                     if before_words.iter().any(|w| STANCE_CONDITIONS.contains(w)) {
                         continue;
                     }
@@ -371,11 +442,12 @@ pub(super) fn extract_toolchain_stances_from_prose(
                 if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
                     continue;
                 }
-                let before_lower = strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase();
-                let before_words: Vec<&str> = before_lower
-                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
-                    .filter(|w| !w.is_empty())
-                    .collect();
+                if clauses_before(s, full.start()).iter().any(|clause| leaves_negation_open(clause)) || is_scoped(s, full.start(), match_end) {
+                    continue;
+                }
+                let before_lower =
+                    strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase().replace('\u{2019}', "'");
+                let before_words = stance_lead_words(&before_lower);
                 if before_words.iter().any(|w| STANCE_NEGATIONS.contains(w) || STANCE_CONDITIONS.contains(w)) {
                     continue;
                 }
