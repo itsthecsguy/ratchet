@@ -318,12 +318,16 @@ pub fn check_examples(file: &str, rule: &BlockRule) -> (Vec<Diagnostic>, usize) 
 enum Shape {
     Command,
     Write,
+    Read,
+    Tool,
     Line,
 }
 
 fn shape(rule: &Rule) -> Option<Shape> {
     match &rule.spec {
         RuleSpec::Action(spec) if spec.matcher.is_path_write() => Some(Shape::Write),
+        RuleSpec::Action(spec) if spec.matcher.is_path_read() => Some(Shape::Read),
+        RuleSpec::Action(spec) if spec.matcher.is_tool_match() => Some(Shape::Tool),
         RuleSpec::Action(_) => Some(Shape::Command),
         RuleSpec::Artifact(ArtifactCheck::Line(_)) => Some(Shape::Line),
         _ => None,
@@ -391,8 +395,8 @@ fn block_entry_pos(file: &SkillFile, rule: &BlockRule, key: &str) -> Pos {
 /// E005: concrete contradictions between rules of one repository (and its
 /// checks.yaml):
 /// - an `ok` example of one rule caught by another rule of the same shape;
-/// - a concrete `fix:` command of a `when: run` rule caught by another
-///   `when: run` rule;
+/// - a concrete `fix:` command of a `when: run`, `read` or `tool` rule caught
+///   by another rule, a `when: run` one;
 /// - a command explicitly required by a `when: finish` freshness rule that is
 ///   denied by a `when: run` rule.
 ///
@@ -464,11 +468,11 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
             }
         }
 
-        // 2. Concrete `fix:` commands (`when: run` vs `when: run`) and
+        // 2. Concrete `fix:` commands (against `when: run`) and
         //    `when: finish` required commands (`when: finish` vs `when: run`).
         for &(rule, diag_file, _bpos, fix_pos, req_pos, ref here) in &all_rules {
             let id = rule.id.as_str();
-            if shape(rule) == Some(Shape::Command) {
+            if matches!(shape(rule), Some(Shape::Command | Shape::Read | Shape::Tool)) {
                 if let Some(fix_cmd) = rule.fix.as_deref().and_then(concrete_fix_command) {
                     let example = Example::new(fix_cmd);
                     for (other, place, other_shape, matcher) in &catchers {

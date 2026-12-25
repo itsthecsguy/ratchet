@@ -294,3 +294,27 @@ fn what_is_always_loaded_does_not_depend_on_where_lint_runs() {
     assert_eq!(codes, repo.found("W107", &[]).iter().map(|_| "W107").collect::<Vec<_>>());
     assert!(!codes.is_empty());
 }
+
+#[test]
+fn a_path_rule_does_not_conflict_with_a_command() {
+    let repo = TestRepo::new("v071-lint", "conflict");
+    let run = |id: &str, body: &str| format!("## {id}\n\n```rule\n{body}```\n\n");
+    let pem = run("no-pem", "when: read\ndeny: \"**/*.pem\"\nok: src/a.rs\nbad: certs/key.pem\nfix: openssl req -new\n");
+    let cert = run(
+        "x509",
+        "when: run\ndeny: openssl s_client *\nfix: openssl x509 -in certs/ca.pem\nok: openssl x509 -in certs/ca.pem\nbad: openssl s_client -connect a\n",
+    );
+    let fin = run("verified", "when: finish\nrequire: openssl verify certs/ca.pem\nok: edit a -> run openssl verify certs/ca.pem -> stop\nbad: edit a -> stop\n");
+    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{fin}"));
+    assert_eq!(messages(&repo, "E005"), Vec::<String>::new());
+
+    // What does conflict: a path with a path, and the `fix:` of any rule
+    // with a rule for commands.
+    let public = run("public", "when: read\ndeny: secrets/**\nok: certs/public.pem\nbad: secrets/a\n");
+    let req = run("no-req", "when: run\ndeny: openssl req *\nok: openssl version\nbad: openssl req -new\n");
+    repo.write("AGENTS.md", &format!("# A\n\n{pem}{cert}{fin}{public}{req}"));
+    let found = messages(&repo, "E005");
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found[0].contains("`fix` command of `no-pem` is caught by `no-req`"), "{found:?}");
+    assert!(found[1].contains("`ok` example of `public` is caught by `no-pem`"), "{found:?}");
+}
