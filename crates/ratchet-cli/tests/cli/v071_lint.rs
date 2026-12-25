@@ -154,3 +154,70 @@ fn fix_finds_a_file_that_is_not_of_the_repository_around_it() {
     let text = std::fs::read_to_string(plain.path.join("AGENTS.md")).unwrap();
     assert!(text.contains("```rule"), "{text}\n{}", out.combined());
 }
+
+/// A SKILL.md whose frontmatter has these lines after `name` and before
+/// `description`.
+fn e006(lines: &str) -> Vec<(String, String)> {
+    let repo = TestRepo::new("v071-lint", "frontmatter");
+    repo.write("skills/a/SKILL.md", &format!("---\nname: a\n{lines}description: b\n---\n\nText.\n"));
+    repo.found("E006", &[])
+}
+
+#[test]
+fn a_backslash_before_a_character_that_is_not_ascii_does_not_stop_lint() {
+    let found = e006("menu: \"caf\\\u{e9} menu\"\n");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].0.starts_with("skills/a/SKILL.md:3:7: malformed") && found[0].0.contains("`\\\u{e9}`"), "{found:?}");
+    for fine in ["menu: \"caf\u{e9} \\\\\u{e9}\"\n", "menu: 'caf\\\u{e9}'\n", "menu: \"\\d+ \\u00e9\"\n"] {
+        assert_eq!(e006(fine), [], "{fine}");
+    }
+
+    let repo = TestRepo::new("v071-lint", "flow-escape");
+    repo.write("src/\u{e9}.ts", "");
+    repo.write(".claude/rules/g.md", "---\nglobs: [\"src/\\\u{e9}.ts\"]\n---\n\nText.\n");
+    let out = repo.lint(&[]);
+    assert_eq!(out.code, 0, "{}", out.combined());
+}
+
+#[test]
+fn a_nested_value_may_go_on_below_its_line() {
+    for valid in [
+        "metadata:\n  note: \"first line\n    second line\"\n",
+        "metadata:\n  note: 'first line\n\n    say: \"second line'\n  other: x\n",
+        "metadata:\n  text: |\n    say: \"oops\n  other: x\n",
+        "metadata:\n  deep:\n    text: >- # folded\n      - \"oops\n",
+        "notes:\n  - \"first line\n    second line\"\n  - x\n",
+        "notes:\n- \"first line\n  second line\"\n- x\n",
+        "notes:\n  - |\n    say: \"oops\n",
+        "notes:\n  - text: |\n      say: \"oops\n    other: x\n",
+    ] {
+        assert_eq!(e006(valid), [], "{valid}");
+    }
+    for (broken, at) in [
+        ("metadata:\n  note: \"oops\n", "4:9"),
+        ("metadata:\n  note: \"oops\n  other: \"x\"\n", "4:9"),
+        ("notes:\n  - \"oops\n  - x\n", "4:5"),
+        ("notes:\n- \"oops\n", "4:3"),
+        // The block ends at the next key of the same mapping.
+        ("metadata:\n  text: |\n    fine\n  note: \"oops\n", "6:9"),
+        ("notes:\n  - text: |\n      fine\n    note: \"oops\n", "6:11"),
+    ] {
+        let found = e006(broken);
+        assert_eq!(found.len(), 1, "{broken}: {found:?}");
+        assert!(found[0].0.starts_with(&format!("skills/a/SKILL.md:{at}: malformed YAML frontmatter: unclosed")), "{broken}: {found:?}");
+    }
+}
+
+#[test]
+fn a_key_lint_does_not_take_is_not_called_malformed() {
+    for (line, key) in [("allowed tools: x\n", "allowed tools"), ("$schema: y\n", "$schema"), ("prix_\u{e9}:\n", "prix_\u{e9}")] {
+        let found = e006(line);
+        assert_eq!(found.len(), 1, "{line}: {found:?}");
+        assert!(found[0].0.ends_with(&format!(":3:1: unsupported frontmatter key: `{key}`")), "{found:?}");
+        assert!(found[0].1.contains("`allowed-tools`"), "{found:?}");
+    }
+    for line in ["just words\n", "@at: x\n", "- : x\n"] {
+        let found = e006(line);
+        assert!(found.len() == 1 && !found[0].0.contains("unsupported"), "{line}: {found:?}");
+    }
+}
