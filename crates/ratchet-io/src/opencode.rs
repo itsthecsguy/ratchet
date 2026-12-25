@@ -243,9 +243,12 @@ pub fn sync_in(root: &Path, plan: &Plan, bin_path: &Path, state_dir: &Path) -> R
             }
         }
         Some(text) if !is_ratchet_plugin(text) => {
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let _ = std::fs::write(dir.join(BACKUP_FILE), text.as_bytes());
-            }
+            // The user's own plugin, which is replaced whole: not without a
+            // copy to restore on uninstall.
+            let backup = dir.join(BACKUP_FILE);
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&backup, text.as_bytes()))
+                .with_context(|| format!("{} is not Ratchet's and stays as it is: cannot keep a copy of it in {}", path.display(), backup.display()))?;
         }
         Some(_) => {}
     }
@@ -389,5 +392,18 @@ mod tests {
         assert!(remove_in(&root, &state).unwrap());
         assert!(!remove_in(&root, &state).unwrap());
         assert!(!root.join(OPENCODE_DIR).exists());
+    }
+
+    /// The user's own plugin is replaced whole, so not before it is saved.
+    #[test]
+    fn a_plugin_of_the_users_is_not_replaced_without_a_copy() {
+        let root = temp_dir("opencode-no-backup");
+        let own = "// my own plugin\n";
+        write(&root, HOOKS_PATH, own);
+        // A file where the state directory should be: nothing can be written.
+        write(&root, "state", "");
+        let error = sync_in(&root, &plan(&[ACTION]), Path::new("/abs/ratchet"), &root.join("state")).unwrap_err();
+        assert!(format!("{error:#}").contains("stays as it is"), "{error:#}");
+        assert_eq!(std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap(), own);
     }
 }
