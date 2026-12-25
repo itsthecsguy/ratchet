@@ -625,10 +625,46 @@ fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, sho
 /// Arguments that only ask a program about itself.
 const INFO_FLAGS: [&str; 5] = ["--help", "--version", "-V", "-h", "-v"];
 
+/// Programs that do their work with no other argument, and where this one
+/// makes them say more while they do it: `pytest -v` runs every test.
+const VERBOSE_RUNS: &[(&str, &str)] = &[
+    ("behave", "-v"),
+    ("ctest", "-V"),
+    ("ninja", "-v"),
+    ("nosetests", "-v"),
+    ("nox", "-v"),
+    ("phpunit", "-v"),
+    ("py.test", "-v"),
+    ("pytest", "-v"),
+    ("rake", "-v"),
+    ("tox", "-v"),
+];
+
 /// `npm --version`, `terraform apply --help`: nothing is run.
 fn info_only(cmd: &SimpleCommand) -> bool {
-    cmd.args.iter().any(|a| a == "--help")
-        || (!cmd.args.is_empty() && cmd.args.iter().all(|a| INFO_FLAGS.contains(&a.as_str())))
+    let asks = |a: &String| INFO_FLAGS.contains(&a.as_str()) && !VERBOSE_RUNS.contains(&(cmd.program.as_str(), a.as_str()));
+    asks_for_help(cmd) || (cmd.args.iter().any(asks) && cmd.args.iter().all(|a| INFO_FLAGS.contains(&a.as_str())))
+}
+
+/// True for a `--help` that the program itself reads: not one after `--`
+/// (`cargo run -- --help` runs the program), not the value of an option
+/// (`git commit -m --help`), and not one of the command a container is told
+/// to run (`docker run alpine cat --help`).
+fn asks_for_help(cmd: &SimpleCommand) -> bool {
+    let Some(at) = cmd.args.iter().position(|a| a == "--help") else { return false };
+    flag_in_abbreviated("--help", cmd, &value_options(&cmd.program, subcommand(cmd)), usize::MAX) && !in_container(cmd, at)
+}
+
+/// True when the word at `at` belongs to the command that `docker run` or
+/// `docker exec` starts: a plain word, the image or the container, stands
+/// before it. A word right after an option may be its value (`--name x`)
+/// and says nothing.
+fn in_container(cmd: &SimpleCommand, at: usize) -> bool {
+    if !matches!(cmd.program.as_str(), "docker" | "podman") || !matches!(subcommand(cmd), Some("exec" | "run")) {
+        return false;
+    }
+    let Some(sub) = subcommand_index(cmd) else { return false };
+    (sub + 1..at).any(|i| !cmd.args[i].starts_with('-') && (i == sub + 1 || !cmd.args[i - 1].starts_with('-')))
 }
 
 /// Programs that print their arguments; a rule with only a `pattern` does
@@ -3397,6 +3433,35 @@ mod tests {
             ("--dry-run", "--dry", true),
         ] {
             assert_eq!(flag_present(flag, &cmd("tool", &["x", word])), present, "{word} for {flag}");
+        }
+    }
+
+    #[test]
+    fn only_a_question_about_the_program_itself_runs_nothing() {
+        for (program, args, runs) in [
+            ("pytest", &["-v"][..], true),
+            ("pytest", &["-v", "-v"], true),
+            ("ctest", &["-V"], true),
+            ("pytest", &["--version", "-v"], false),
+            ("pytest", &["-h"], false),
+            ("ctest", &["--version"], false),
+            ("npx", &["-v"], false),
+            ("make", &["-v"], false),
+            ("cargo", &["run", "--", "--help"], true),
+            ("cargo", &["run", "--help"], false),
+            ("npm", &["install", "--help"], false),
+            ("git", &["commit", "-m", "--help"], true),
+            ("git", &["commit", "--message", "--help"], true),
+            ("git", &["commit", "-m", "x", "--help"], false),
+            ("docker", &["run", "alpine", "cat", "--help"], true),
+            ("docker", &["run", "--rm", "-it", "alpine", "sh", "--help"], true),
+            ("docker", &["exec", "web", "ls", "--help"], true),
+            ("docker", &["run", "--help"], false),
+            ("docker", &["run", "--name", "x", "--help"], false),
+            ("docker", &["compose", "up", "--help"], false),
+        ] {
+            let r = rule("no", Level::Enforce, programs(&[program]));
+            assert_eq!(rule_matches_commands(&r, &[cmd(program, args)]), runs, "{program} {args:?}");
         }
     }
 
