@@ -643,6 +643,19 @@ fn with_rules_added(old: &str, had: &[Rule], added: &[Rule]) -> Option<String> {
     (rules_of(&text)? == want).then_some(text)
 }
 
+/// `rel`, or `rel.2`, `rel.3` and so on: the first that nothing in the
+/// repository at `root` is called, so that a copy never takes the place of
+/// another one.
+fn free_name(root: &Path, rel: &str) -> String {
+    let mut name = rel.to_owned();
+    let mut n = 2;
+    while fs::symlink_metadata(root.join(&name)).is_ok() {
+        name = format!("{rel}.{n}");
+        n += 1;
+    }
+    name
+}
+
 /// Merges `new_rules` into `.ratchet/checks.yaml` (the rules it has stay, and
 /// so do its comments), validating before atomic write. `comments` are for a
 /// new file.
@@ -684,7 +697,7 @@ pub(crate) fn write_or_merge_checks_yaml(root: &Path, new_rules: &[Rule], commen
             }
             // Written anew: its comments would be gone without a word.
             if let Some(old) = old.filter(|old| old.contains('#')) {
-                let kept = format!("{}.bak", paths::CHECKS_FILE);
+                let kept = free_name(root, &format!("{}.bak", paths::CHECKS_FILE));
                 state::write_atomic(&root.join(&kept), old.as_bytes()).with_context(|| format!("cannot write {kept}"))?;
                 outln!(
                     "{} {} was written anew, without the comments it may have had. {kept} is the file as it was.",

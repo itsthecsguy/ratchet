@@ -117,6 +117,15 @@ fn a_checks_yaml_that_is_written_anew_leaves_a_copy() {
     assert!(said.contains(".ratchet/checks.yaml.bak is the file as it was"), "{said}");
     assert_eq!(repo.read(".ratchet/checks.yaml.bak"), empty);
     assert!(repo.ok(&["test"]).contains("no-env-edits"));
+    // A copy that is there stays: it may be all that is left of a file.
+    for (n, name) in [(2, "checks.yaml.bak.2"), (3, "checks.yaml.bak.3")] {
+        let old = format!("# {n}\n{empty}");
+        repo.write(".ratchet/checks.yaml", &old);
+        let said = repo.ok(&["add", "secrets", "--no-hooks"]);
+        assert!(said.contains(&format!(".ratchet/{name} is the file as it was")), "{said}");
+        assert_eq!(repo.read(&format!(".ratchet/{name}")), old);
+    }
+    assert_eq!(repo.read(".ratchet/checks.yaml.bak"), empty);
 }
 
 #[test]
