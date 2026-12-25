@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::types::{ChangeSet, ChangedLine, FileChange, FileStatus};
@@ -69,12 +69,21 @@ impl Output {
 
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
+    run_on_index(root, args, None, deadline)
+}
+
+/// `run` with `index` in place of the repository's own index.
+fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
     let now = Instant::now();
     if now >= deadline {
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
     }
     let name = args.first().copied().unwrap_or("");
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = command
         .arg("-c")
         .arg("core.quotepath=off")
         .arg("-C")
@@ -898,6 +907,252 @@ fn untracked_files(root: &Path, deadline: Instant) -> Result<Vec<String>> {
     }
 }
 
+/// Bytes of tracked files that every `git diff` reads again, from which a
+/// settled copy of the index is worth making.
+const MIN_UNSETTLED_BYTES: u64 = 1024 * 1024;
+/// An index of fewer files than this is not worth a look.
+const MIN_SETTLED_INDEX_BYTES: u64 = 4096;
+const SETTLED_PREFIX: &str = "git-index-";
+/// Followed by the time in seconds and the process id.
+const SETTLED_TMP_PREFIX: &str = "git-index-tmp-";
+/// A copy still being made after this long was left by a hook that was ended,
+/// and so was the lock.
+const SETTLED_TMP_SECS: u64 = 60;
+/// Held by the one call that makes a copy. It is left there when git could not
+/// make or read one, so that the next calls do not all try again.
+const SETTLED_LOCK_FILE: &str = "git-index.lock";
+/// Index extensions a copy may have: the cached trees, resolved conflicts,
+/// the untracked cache, and the two that say where things are. Others tie
+/// the index to a second file or to a running process.
+const SETTLED_EXTENSIONS: [&[u8]; 5] = [b"TREE", b"REUC", b"UNTR", b"EOIE", b"IEOT"];
+
+/// How many bytes of tracked files have an mtime in the second the index was
+/// written in (`written`), or later. git cannot tell from their `stat` that
+/// they are unchanged, so it reads and hashes them on every `git diff` until
+/// a command that writes the index has run: in a fresh clone or worktree that
+/// is every file written in the last second of the checkout. `None` when the
+/// index (with SHA-1 ids) is not in a form this reads.
+fn unsettled_bytes(index: &[u8], written: u32) -> Option<u64> {
+    const ID: usize = 20;
+    let be32 = |at: usize| Some(u32::from_be_bytes(index.get(at..at + 4)?.try_into().ok()?));
+    if index.get(..4)? != b"DIRC" {
+        return None;
+    }
+    let (version, count) = (be32(4)?, be32(8)?);
+    if !(2..=4).contains(&version) {
+        return None;
+    }
+    let (mut at, mut total) = (12usize, 0u64);
+    for _ in 0..count {
+        let (mtime, size) = (be32(at + 8)?, be32(at + 36)?);
+        if mtime >= written {
+            total += u64::from(size);
+        }
+        let flags = u16::from_be_bytes(index.get(at + 40 + ID..at + 42 + ID)?.try_into().ok()?);
+        let extended = if version >= 3 && flags & 0x4000 != 0 { 2 } else { 0 };
+        let mut name = at + 42 + ID + extended;
+        if version == 4 {
+            // How much of the name before it to drop, as a varint.
+            while index.get(name)? & 0x80 != 0 {
+                name += 1;
+            }
+            name += 1;
+        }
+        let short = usize::from(flags & 0x0fff);
+        let end = if version != 4 && short < 0x0fff {
+            name + short
+        } else {
+            name + index.get(name..)?.iter().position(|b| *b == 0)?
+        };
+        if *index.get(end)? != 0 {
+            return None;
+        }
+        at = if version == 4 { end + 1 } else { at + ((end - at) / 8 + 1) * 8 };
+    }
+    while at + ID < index.len() {
+        if !SETTLED_EXTENSIONS.contains(&index.get(at..at + 4)?) {
+            return None;
+        }
+        at = at.checked_add(8)?.checked_add(usize::try_from(be32(at + 4)?).ok()?)?;
+    }
+    (at + ID == index.len()).then_some(total)
+}
+
+/// The index of a repository, and where in the state directory its settled
+/// copy is or would be. That is an index git has looked through and written
+/// again: it gives the same diff, without the reads that `unsettled_bytes`
+/// counts. The index of the repository is neither written nor locked: that is
+/// for the user's own commands. A copy is named after the state of the index it
+/// was made from and never made again while it is there, so calls side by side
+/// can all read it.
+struct Settled {
+    git_dir: PathBuf,
+    own: PathBuf,
+    modified: SystemTime,
+    secs: u64,
+    copy: PathBuf,
+}
+
+impl Settled {
+    fn of(root: &Path, keep_in: &Path) -> Option<Settled> {
+        if std::env::var_os("GIT_INDEX_FILE").is_some() {
+            return None;
+        }
+        let git_dir = git_dir(root)?;
+        let own = git_dir.join("index");
+        let meta = std::fs::metadata(&own).ok()?;
+        if meta.len() < MIN_SETTLED_INDEX_BYTES {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
+        let since = modified.duration_since(UNIX_EPOCH).ok()?;
+        let name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
+        // git runs in `root`, so the path must not depend on the folder.
+        let copy = std::path::absolute(keep_in).ok()?.join(name);
+        Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
+    }
+
+    /// Makes the copy, unless it is not worth it or another call is at it.
+    fn make(&self, root: &Path, deadline: Instant) -> Option<()> {
+        // Written this second it can be written again without a new time, and
+        // git would be left with the same doubt.
+        let now = crate::state::now_secs();
+        if now <= self.secs {
+            return None;
+        }
+        let bytes = std::fs::read(&self.own).ok()?;
+        if unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? < MIN_UNSETTLED_BYTES {
+            return None;
+        }
+        // SHA-256 ids are longer.
+        let config = std::fs::read_to_string(common_dir(&self.git_dir).join("config")).ok()?;
+        if config.to_ascii_lowercase().contains("objectformat") {
+            return None;
+        }
+        let lock = self.copy.with_file_name(SETTLED_LOCK_FILE);
+        if !take_settled_lock(&lock) {
+            return None;
+        }
+        // Another call may have made it since this one looked for it.
+        if !self.copy.is_file() {
+            let keep_in = self.copy.parent()?;
+            remove_settled(keep_in, now);
+            let tmp = keep_in.join(format!("{SETTLED_TMP_PREFIX}{now}-{}", std::process::id()));
+            if self.write(root, &bytes, &tmp, deadline).is_none() {
+                let _ = std::fs::remove_file(&tmp);
+                // git's lock on the copy, when it was ended at the deadline.
+                let mut git_lock = tmp.into_os_string();
+                git_lock.push(".lock");
+                let _ = std::fs::remove_file(git_lock);
+                return None;
+            }
+        }
+        std::fs::remove_file(&lock).ok()
+    }
+
+    fn write(&self, root: &Path, bytes: &[u8], tmp: &Path, deadline: Instant) -> Option<()> {
+        let mut file = std::fs::File::options().write(true).create_new(true).open(tmp).ok()?;
+        file.write_all(bytes).ok()?;
+        // git takes the time of the index file for the time it was written:
+        // with a later one it would trust the entries it has to look at.
+        file.set_modified(self.modified).ok()?;
+        drop(file);
+        // A hook of the repository for a written index is not for this one.
+        let args = [
+            "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
+            "update-index", "-q", "--refresh", "--force-write-index",
+        ];
+        run_on_index(root, &args, Some(tmp), deadline).ok()?;
+        // Not written: this git does not know the option, or gave up. The
+        // exit code says only whether some file has changed.
+        if std::fs::metadata(tmp).and_then(|m| m.modified()).ok()? == self.modified {
+            return None;
+        }
+        std::fs::rename(tmp, &self.copy).ok()
+    }
+}
+
+/// Whether this call is the one to make a copy (`SETTLED_LOCK_FILE`).
+fn take_settled_lock(lock: &Path) -> bool {
+    let take = || std::fs::File::options().write(true).create_new(true).open(lock).is_ok();
+    if take() {
+        return true;
+    }
+    let left_behind = std::fs::metadata(lock).and_then(|meta| meta.modified()).is_ok_and(|taken| {
+        // A time in the future, after the clock was set back, never gets old.
+        let age = SystemTime::now().duration_since(taken).unwrap_or_else(|e| e.duration());
+        age.as_secs() >= SETTLED_TMP_SECS
+    });
+    left_behind && std::fs::remove_file(lock).is_ok() && take()
+}
+
+/// Removes the copies of earlier states of the index from `dir`, except the
+/// newest, which a call that began before the index changed may be reading,
+/// and what a hook that was ended while it made one left there.
+fn remove_settled(dir: &Path, now: u64) {
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(rest) = name.strip_prefix(SETTLED_TMP_PREFIX) {
+            let made = rest.split('-').next().and_then(|secs| secs.parse::<u64>().ok());
+            if made.is_none_or(|made| made.saturating_add(SETTLED_TMP_SECS) < now) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        } else if name.starts_with(SETTLED_PREFIX) {
+            copies.push((entry.metadata().and_then(|meta| meta.modified()).ok(), entry.path()));
+        }
+    }
+    copies.sort();
+    copies.pop();
+    for (_, copy) in copies {
+        let _ = std::fs::remove_file(copy);
+    }
+}
+
+/// `git diff` with `args`, on a settled copy of the index where `keep_in` has
+/// one, else on the repository's own. Then this call may make the copy for
+/// those after it, which takes about as long as the diff did. It has its own
+/// diff by then, and gives the copy half of the time it has left, if that looks
+/// enough: a copy costs no call its answer, even one that needs a second diff.
+fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: Instant) -> Result<Output> {
+    let Some(settled) = keep_in.and_then(|dir| Settled::of(root, dir)) else {
+        return run(root, args, deadline);
+    };
+    if settled.copy.is_file() {
+        return diff_on_copy(root, args, &settled.copy, deadline);
+    }
+    let started = Instant::now();
+    let diff = run(root, args, deadline)?;
+    let now = Instant::now();
+    let half = deadline.saturating_duration_since(now) / 2;
+    if diff.ok() && half > (now - started) * 6 / 5 {
+        settled.make(root, now + half);
+    }
+    Ok(diff)
+}
+
+/// `git diff` with `args` on `copy`, or on the repository's own index when git
+/// cannot read the copy or the copy did not stay in place: one that is gone is
+/// an empty index to git, in which every file was deleted.
+fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> Result<Output> {
+    let written = || std::fs::metadata(copy).and_then(|m| m.modified()).ok();
+    let before = written();
+    let diff = run_on_index(root, args, Some(copy), deadline);
+    let stayed = before.is_some() && written() == before;
+    if stayed && !diff.as_ref().is_ok_and(|diff| !diff.ok()) {
+        return diff;
+    }
+    let own = run(root, args, deadline)?;
+    // Only the copy was at fault. Without the lock the next call would make
+    // it again at once, and may fail on it in the same way.
+    if stayed && own.ok() {
+        let _ = std::fs::write(copy.with_file_name(SETTLED_LOCK_FILE), "");
+        let _ = std::fs::remove_file(copy);
+    }
+    Ok(own)
+}
+
 /// Whether `FileChange::lines` of a path will be looked at.
 pub type WantLines<'a> = &'a (dyn Fn(&str) -> bool + Sync);
 
@@ -921,17 +1176,19 @@ pub fn session_changes(
     session_started_at: Option<u64>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    session_changes_with(root, base, session_started_at, &|_| true, deadline)
+    session_changes_with(root, base, session_started_at, &|_| true, None, deadline)
 }
 
 /// `session_changes` with `FileChange::lines` left empty for every path
 /// `want_lines` is false for: of all a change holds, the lines cost the most.
-/// Hashes and everything else are the same.
+/// Hashes and everything else are the same. With `keep_in`, the state
+/// directory, a copy of the index may be kept there (`Settled`).
 pub fn session_changes_with(
     root: &Path,
     base: &str,
     session_started_at: Option<u64>,
     want_lines: WantLines<'_>,
+    keep_in: Option<&Path>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
     let base_rev = if base.is_empty() { EMPTY_TREE } else { base };
@@ -946,7 +1203,7 @@ pub fn session_changes_with(
     // output while untracked discovery completes so CPU work overlaps with git IO.
     let (diff_res, others_res) = std::thread::scope(|s| {
         let others_handle = s.spawn(|| untracked_files(root, deadline));
-        let parsed_diff = run(root, &args, deadline).and_then(|diff| {
+        let parsed_diff = worktree_diff(root, &args, keep_in, deadline).and_then(|diff| {
             if !diff.ok() {
                 bail!("git diff {base_rev}: exit {:?}", diff.code);
             }
@@ -1930,6 +2187,180 @@ index 587be6b..0000000
 -x
 ";
 
+    /// A repository of 20 files of 100 KB whose index was written in the same
+    /// second as they were, some time ago.
+    fn unsettled_repo(name: &str) -> (PathBuf, PathBuf, std::time::SystemTime) {
+        let dir = repo(name);
+        for i in 0..20 {
+            write(&dir, &format!("{}-{i}.txt", "long-name-".repeat(16)), &format!("line {i}\n").repeat(12_000));
+        }
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "init"]);
+        let then = UNIX_EPOCH + Duration::from_secs(crate::state::now_secs() - 100);
+        for entry in std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()) {
+            touch(&entry.path(), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        let keep_in = temp_dir(&format!("{name}-state"));
+        (dir, keep_in, then)
+    }
+
+    fn touch(path: &Path, time: std::time::SystemTime) {
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_settled_copy_of_the_index_gives_the_same_changes() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled");
+        let own = dir.join(".git/index");
+        let file = |i: u32| format!("{}-{i}.txt", "long-name-".repeat(16));
+        // An edit git can only find by reading the file: same size, same time.
+        let mut text = std::fs::read(dir.join(file(3))).unwrap();
+        text[0] = b'L';
+        std::fs::write(dir.join(file(3)), &text).unwrap();
+        touch(&dir.join(file(3)), then);
+        write(&dir, "new.txt", "n\n");
+        let hook = dir.join(".git/hooks/post-index-change");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\necho ran >> hook-ran.txt\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // What hooks that were ended left behind, and one still at work.
+        let now = crate::state::now_secs();
+        let at_work = format!("git-index-tmp-{now}-1");
+        for name in ["git-index-tmp-1000-7", "git-index-tmp-1000-7.lock", "git-index-1-2", "git-index-3-4", &at_work, "other"] {
+            std::fs::write(keep_in.join(name), "x").unwrap();
+        }
+        touch(&keep_in.join("git-index-1-2"), then);
+        let lock = keep_in.join(SETTLED_LOCK_FILE);
+
+        let before = std::fs::read(&own).unwrap();
+        let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+        assert_eq!(plain.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file(3), "new.txt".to_owned()]);
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        assert_eq!(kept(), plain);
+        let copy = format!("git-index-{}-{}", then.duration_since(UNIX_EPOCH).unwrap().as_nanos(), before.len());
+        // Of the older copies the last one stays: a call may be reading it.
+        assert_eq!(names_in(&keep_in), [copy.clone(), "git-index-3-4".to_owned(), at_work.clone(), "other".to_owned()]);
+        assert_eq!(unsettled_bytes(&std::fs::read(keep_in.join(&copy)).unwrap(), now as u32 - 50), Some(0));
+        assert_eq!(kept(), plain, "and once more, on the copy");
+        // The repository's own index is as it was, and no hook of it ran.
+        assert_eq!(std::fs::read(&own).unwrap(), before);
+        assert_eq!(std::fs::metadata(&own).unwrap().modified().unwrap(), then);
+        assert!(!dir.join(".git/index.lock").exists());
+
+        // A copy git cannot read is thrown away, and not made again at once.
+        std::fs::write(keep_in.join(&copy), "").unwrap();
+        for _ in 0..2 {
+            assert_eq!(kept(), plain);
+            assert!(!keep_in.join(&copy).exists() && lock.exists());
+        }
+        touch(&lock, then);
+        assert_eq!(kept(), plain);
+        assert!(keep_in.join(&copy).exists() && !lock.exists());
+
+        // An edit after the copy was made is seen, and a new index is a new copy.
+        text[1] = b'I';
+        std::fs::write(dir.join(file(3)), &text).unwrap();
+        assert_ne!(kept(), plain);
+        assert_eq!(kept(), session_changes(&dir, "HEAD", None, far()).unwrap());
+        git(&dir, &["add", "-A"]);
+        assert_eq!(kept(), session_changes(&dir, "HEAD", None, far()).unwrap());
+    }
+
+    /// Calls side by side: one makes the copy, no other waits for it, replaces
+    /// it or removes it, and all of them see the same changes.
+    #[test]
+    fn calls_side_by_side_make_one_copy_of_the_index() {
+        let (dir, keep_in, _) = unsettled_repo("git-settled-many");
+        write(&dir, "new.txt", "n\n");
+        let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        // Another call is at it.
+        let lock = keep_in.join(SETTLED_LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(kept(), plain);
+        assert_eq!(names_in(&keep_in), [SETTLED_LOCK_FILE]);
+        std::fs::remove_file(&lock).unwrap();
+
+        std::thread::scope(|scope| {
+            let calls: Vec<_> = (0..8).map(|_| scope.spawn(kept)).collect();
+            for call in calls {
+                assert_eq!(call.join().unwrap(), plain);
+            }
+        });
+        let names = names_in(&keep_in);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let made = || std::fs::metadata(keep_in.join(&names[0])).unwrap().modified().unwrap();
+        let first = made();
+        // A call that did not see the copy when it began.
+        remove_settled(&keep_in, crate::state::now_secs());
+        assert_eq!(kept(), plain);
+        assert_eq!((names_in(&keep_in), made()), (names, first));
+    }
+
+    /// A copy that goes away under a diff is an empty index to git: that diff
+    /// says every file was deleted, and is not used.
+    #[test]
+    fn a_diff_on_a_copy_that_is_gone_is_made_again() {
+        let (dir, keep_in, _) = unsettled_repo("git-settled-gone");
+        write(&dir, "new.txt", "n\n");
+        git(&dir, &["add", "new.txt"]);
+        let mut args = DIFF_ARGS.to_vec();
+        args.extend(["HEAD", "--"]);
+        let own = run(&dir, &args, far()).unwrap();
+        assert_eq!(parse_diff(&own.stdout).len(), 1);
+        let copy = keep_in.join("git-index-1-2");
+        let on_nothing = run_on_index(&dir, &args, Some(&copy), far()).unwrap();
+        assert!(on_nothing.ok() && parse_diff(&on_nothing.stdout).len() == 20);
+        assert_eq!(diff_on_copy(&dir, &args, &copy, far()).unwrap().stdout, own.stdout);
+        assert_eq!(names_in(&keep_in), Vec::<String>::new());
+
+        // The base is what git cannot read, not the copy: that one stays.
+        std::fs::copy(dir.join(".git/index"), &copy).unwrap();
+        let mut args = DIFF_ARGS.to_vec();
+        args.extend(["1234567890123456789012345678901234567890", "--"]);
+        assert!(!diff_on_copy(&dir, &args, &copy, far()).unwrap().ok());
+        assert_eq!(names_in(&keep_in), ["git-index-1-2"]);
+    }
+
+    #[test]
+    fn an_index_that_is_not_plain_is_not_copied() {
+        let (dir, keep_in, then) = unsettled_repo("git-unsettled");
+        let own = dir.join(".git/index");
+        let written = then.duration_since(UNIX_EPOCH).unwrap().as_secs() as u32;
+        let plain = std::fs::read(&own).unwrap();
+        let bytes: u64 = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| e.metadata().unwrap().len()).sum();
+        assert_eq!(unsettled_bytes(&plain, written), Some(bytes));
+        assert_eq!(unsettled_bytes(&plain, written + 1), Some(0));
+        for cut in [0, 3, 11, 40, 90, 400, plain.len() / 2, plain.len() - 1] {
+            assert_eq!(unsettled_bytes(&plain[..cut], written), None, "{cut}");
+        }
+        git(&dir, &["update-index", "--index-version", "4"]);
+        assert_eq!(unsettled_bytes(&std::fs::read(&own).unwrap(), written), Some(bytes));
+        git(&dir, &["update-index", "--index-version", "2"]);
+        git(&dir, &["update-index", "--split-index"]);
+        assert_eq!(unsettled_bytes(&std::fs::read(&own).unwrap(), written), None);
+        git(&dir, &["update-index", "--no-split-index"]);
+
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        // Written this second: it may change again without a new time.
+        touch(&own, std::time::SystemTime::now() + Duration::from_secs(5));
+        kept();
+        assert_eq!(names_in(&keep_in), Vec::<String>::new());
+        touch(&own, then);
+        kept();
+        assert_eq!(names_in(&keep_in).len(), 1);
+    }
+
     #[test]
     fn parses_every_section_shape() {
         let files = parse_diff(SAMPLE.as_bytes());
@@ -2097,7 +2528,7 @@ index 587be6b..0000000
         assert!(all.files[contents.len()].binary);
 
         for asked in ["", "new/f001.txt", "tracked.txt"] {
-            let some = session_changes_with(&dir, &base, None, &|path| path == asked, far()).unwrap();
+            let some = session_changes_with(&dir, &base, None, &|path| path == asked, None, far()).unwrap();
             let mut want = all.clone();
             want.files.iter_mut().filter(|f| f.path != asked).for_each(|f| f.lines.clear());
             assert_eq!(some, want, "lines asked for: {asked:?}");
