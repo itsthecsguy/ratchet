@@ -72,15 +72,46 @@ pub(super) fn compile_re(pattern: &str) -> BytesRegex {
 #[inline]
 pub(super) fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     let h = haystack.as_bytes();
-    if needle.len() > h.len() {
-        return false;
-    }
-    h.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    let Some((first, rest)) = needle.split_first() else { return true };
+    let Some(last) = h.len().checked_sub(needle.len()) else { return false };
+    // Most places are ruled out by one byte.
+    let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    h[..=last]
+        .iter()
+        .enumerate()
+        .any(|(i, b)| (*b == lower || *b == upper) && h[i + 1..i + needle.len()].eq_ignore_ascii_case(rest))
 }
 
 #[inline]
 pub(super) fn any_ascii_ci(haystack: &str, needles: &[&[u8]]) -> bool {
     needles.iter().any(|n| contains_ascii_ci(haystack, n))
+}
+
+/// Which pairs of neighbouring bytes a text holds, by their low five bits (the
+/// same for both cases of a letter). A text without one of the pairs of a word
+/// does not hold the word, so most sentences need no search at all.
+pub(super) struct Pairs([u64; 16]);
+
+impl Pairs {
+    pub(super) fn of(text: &str) -> Self {
+        let mut bits = [0; 16];
+        for (at, bit) in Self::places(text.as_bytes()) {
+            bits[at] |= bit;
+        }
+        Self(bits)
+    }
+
+    /// `false`: `word` is not in the text, in any ASCII case.
+    pub(super) fn may_hold(&self, word: &[u8]) -> bool {
+        Self::places(word).all(|(at, bit)| self.0[at] & bit != 0)
+    }
+
+    fn places(bytes: &[u8]) -> impl Iterator<Item = (usize, u64)> + '_ {
+        bytes.windows(2).map(|w| {
+            let pair = usize::from(w[0] & 31) << 5 | usize::from(w[1] & 31);
+            (pair >> 6, 1 << (pair & 63))
+        })
+    }
 }
 
 pub(super) fn strs(items: &[&str]) -> Vec<String> {
@@ -227,6 +258,46 @@ mod tests {
     use crate::detect::Language;
     use ratchet_core::types::{Fixtures, Kind, Level};
     use regex::Regex;
+    use std::collections::BTreeSet;
+
+    /// The two shortcuts in front of the templates against a plain search.
+    #[test]
+    fn a_keyword_is_found_in_any_case_and_place() {
+        let texts = [
+            "",
+            "n",
+            "Never use NPM; `pnpm install` only.",
+            "npnpm",
+            "pnpnpm run Pre-Commit",
+            "Do not `git push -f`, go.sum",
+            "`[HOOKS]` {hooks} @GO\u{2e}SUM lock\u{17f}",
+            "ロックファイルは手で編集しない (Pnpm-Lock.yaml)",
+        ];
+        let mut words: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for text in texts {
+            let bytes = text.as_bytes();
+            for at in 0..bytes.len() {
+                for len in 1..=(bytes.len() - at).min(9) {
+                    words.insert(bytes[at..at + len].to_vec());
+                    words.insert(bytes[at..at + len].to_ascii_uppercase());
+                    // The same low bits, another byte.
+                    words.insert(bytes[at..at + len].iter().map(|b| b ^ 0x40).collect());
+                }
+            }
+        }
+        let mut found = 0;
+        for text in texts {
+            let pairs = Pairs::of(text);
+            for word in &words {
+                let expected = text.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word));
+                assert_eq!(contains_ascii_ci(text, word), expected, "{word:?} in {text}");
+                assert!(!expected || pairs.may_hold(word), "{word:?} in {text}");
+                found += usize::from(expected);
+            }
+        }
+        assert!(found > 500, "{found}");
+        assert!(!Pairs::of("Never edit the docs").may_hold(b"pnpm"));
+    }
 
     /// The bans most guidance files hold, and the sentences next to them
     /// that a rule must not be made from.

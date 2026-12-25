@@ -290,14 +290,14 @@ fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() 
     assert_eq!(dir.run(&["try", "tmux new 'pnpm install'"]).code, Some(0));
 }
 
+/// A rule about the lines of `src/*.txt`, for `.ratchet/checks.yaml`.
+const NO_TODO: &str = "ratchet: 1\nchecks:\n  - id: no-todo\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Never commit TODO markers.\" }\n    level: warn\n    scope: { paths: [\"src/*.txt\"] }\n    check: { line: { pattern: \"TODO\" } }\n    message: \"{{file}}:{{line}} adds a TODO.\"\n    tests: { invalid: [\"TODO fix\"], valid: [\"done\"] }\n";
+
 #[test]
 fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
     let dir = Dir::repo("audit-counts");
     dir.git(&["commit", "--allow-empty", "-qm", "init"]);
-    dir.write(
-        ".ratchet/checks.yaml",
-        "ratchet: 1\nchecks:\n  - id: no-todo\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Never commit TODO markers.\" }\n    level: warn\n    scope: { paths: [\"src/*.txt\"] }\n    check: { line: { pattern: \"TODO\" } }\n    message: \"{{file}}:{{line}} adds a TODO.\"\n    tests: { invalid: [\"TODO fix\"], valid: [\"done\"] }\n",
-    );
+    dir.write(".ratchet/checks.yaml", NO_TODO);
     dir.write("AGENTS.md", "Never commit TODO markers.\n");
     dir.commit("rules");
     for i in 1..=6 {
@@ -319,6 +319,40 @@ fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
     assert_eq!(text.code, Some(0), "{}{}", text.stdout, text.stderr);
     assert!(text.stdout.contains("across 3 commits: 3 historical violations found."), "{}", text.stdout);
     assert!(!text.stdout.contains("Note:"), "{}", text.stdout);
+}
+
+/// The files whose lines a rule reads are named to git with `:(top,literal)`.
+/// `GIT_LITERAL_PATHSPECS` makes that a part of the name: no patch was found,
+/// and each commit was read again by a git of its own.
+#[test]
+fn audit_starts_no_git_per_commit_with_literal_pathspecs_in_the_environment() {
+    let dir = Dir::repo("audit-literal");
+    dir.write(".ratchet/checks.yaml", NO_TODO);
+    dir.write("AGENTS.md", "Never commit TODO markers.\n");
+    dir.commit("rules");
+    for i in 1..=6 {
+        dir.write("src/a.txt", &format!("TODO {i}\n"));
+        dir.write("data/a.txt", &format!("{i}\n"));
+        dir.write("data/b.txt", &format!("{i}\n"));
+        dir.commit(&format!("commit {i}"));
+    }
+    let audit = |literal: bool| {
+        // On Windows `base` starts with `\\?\`, and git opens no trace there.
+        let base = dir.base.to_str().unwrap();
+        let trace = PathBuf::from(base.strip_prefix(r"\\?\").unwrap_or(base)).join(format!("trace-{literal}"));
+        let mut cmd = dir.command(&["audit", "--no-sessions", "--json"]);
+        cmd.env("GIT_TRACE", &trace).env_remove("GIT_LITERAL_PATHSPECS");
+        if literal {
+            cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let ran = Ran::of(cmd.output().unwrap());
+        let v: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap_or_else(|e| panic!("{e}: {}", ran.stdout));
+        assert_eq!(v["total_hits"], 6, "{}", ran.stdout);
+        let trace = std::fs::read_to_string(trace).unwrap();
+        trace.lines().filter(|line| line.contains("git log ")).count()
+    };
+    // The changed files, and the patches.
+    assert_eq!((audit(false), audit(true)), (2, 2));
 }
 
 /// The binary under test panics on request only in a debug build.

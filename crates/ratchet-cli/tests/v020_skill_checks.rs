@@ -136,6 +136,26 @@ fn an_instruction_the_rules_deny_is_reported_once_for_the_file() {
     assert!(found[0].1.contains("the rule at AGENTS.md:7"), "{}", found[0].1);
 }
 
+/// Enough files for them to be read side by side: the rule that is named for
+/// a command two of them deny is still the first one, and the order of the
+/// files stays.
+#[test]
+fn many_files_name_the_first_rule_that_denies_the_command() {
+    let dir = Dir::repo("blocked-many");
+    let rule = |name: &str, on: &str| format!("## {name}\n\n```rule\nwhen: run\nlevel: enforce\n{on}\nok: npm test\nbad: npm publish --tag next\n```\n\n");
+    let rules = [rule("Tagged", "pattern: npm publish .*--tag"), rule("Any", "deny: npm publish *")].concat();
+    dir.write("AGENTS.md", &format!("# Project\n\n{rules}"));
+    let mut want = Vec::new();
+    for n in 10..34 {
+        let (command, rule) = if n % 2 == 0 { ("npm publish --tag next", "tagged") } else { ("npm publish --otp 1", "any") };
+        let path = format!(".claude/skills/s{n}/SKILL.md");
+        dir.write(&path, &format!("---\nname: s{n}\ndescription: Publishes part {n} when asked to.\n---\n\n# Release\n\nUse `{command}` to publish.\n"));
+        want.push(format!("{path}:8:6: `{command}` is denied by rule `{rule}`"));
+    }
+    let found: Vec<String> = dir.found("W110", &[]).into_iter().map(|(message, _)| message).collect();
+    assert_eq!(found, want);
+}
+
 #[test]
 fn the_rule_in_prose_is_not_a_conflict_with_the_rule() {
     let dir = Dir::repo("blocked-quiet");

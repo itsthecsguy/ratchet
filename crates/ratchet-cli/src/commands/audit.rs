@@ -205,7 +205,11 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
     }
 
     if hit_rules.is_empty() {
-        outln!("{}", style::ok("No historical violations found."));
+        if report.commits_out_of_time {
+            outln!("No historical violations found in the part that was read.");
+        } else {
+            outln!("{}", style::ok("No historical violations found."));
+        }
         if !configured {
             outln!(
                 "{} run `ratchet init` to install the {} proposed checks (enforced by default; pass `--level ask|warn|shadow` to start softer).",
