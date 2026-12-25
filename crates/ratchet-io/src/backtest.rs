@@ -262,7 +262,9 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
         let deadline = Instant::now() + opts.timeout;
         // One part of the log in memory at a time: a commit is evaluated
         // and dropped.
+        let mut read = 0usize;
         let mut each = |commit: git::CommitDiff| {
+            read += 1;
             if commit.files.is_empty() {
                 return;
             }
@@ -277,9 +279,17 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
                 report.record(&finding.rule_id, BacktestSource::Git, where_str, sample);
             }
         };
-        match git::scan_recent_commits(root, opts.max_commits, deadline, &mut each) {
+        let scan = if compiled_artifacts.reads_lines_everywhere() {
+            git::scan_recent_commits(root, opts.max_commits, deadline, &mut each)
+        } else {
+            let of_file = |path: &str| compiled_artifacts.reads_lines_of(path);
+            let reads_lines: Option<&dyn Fn(&str) -> bool> = if compiled_artifacts.reads_lines() { Some(&of_file) } else { None };
+            git::scan_recent_commits_reading(root, opts.max_commits, deadline, reads_lines, &mut each)
+        };
+        // Also of a scan that failed on the way: its hits are in the report.
+        report.commits_scanned = read;
+        match scan {
             Ok(scan) => {
-                report.commits_scanned = scan.read;
                 report.commits_too_large = scan.too_large;
                 report.commits_out_of_time = scan.out_of_time;
                 if scan == git::CommitScan::default() && git::is_shallow_repo(root) {
@@ -298,7 +308,7 @@ mod tests {
     use super::*;
     use crate::testutil::{git as run_git, temp_dir, write};
     use ratchet_core::types::{
-        ActionMatch, ActionSpec, ArtifactCheck, Fixtures, Kind, Level, LineCheck, Provenance, RuleSpec, Scope,
+        ActionMatch, ActionSpec, ArtifactCheck, DiffCheck, Fixtures, Kind, Level, LineCheck, Provenance, RuleSpec, Scope,
     };
 
     fn cmd_rule(id: &str, programs: &[&str]) -> Rule {
@@ -489,6 +499,37 @@ mod tests {
         opts.timeout = Duration::from_secs(60);
         let report = run_backtest(&root, &rules, &opts);
         assert_eq!((report.commits_scanned, report.commits_out_of_time, report.total_hits()), (1, false, 1));
+    }
+
+    /// The history is read in three ways: the changed files alone, those
+    /// and the patches of some, and whole patches.
+    #[test]
+    fn a_rule_finds_the_same_whatever_the_rules_next_to_it_read() {
+        let root = temp_dir("backtest-reads");
+        run_git(&root, &["init", "-q", "-b", "main"]);
+        for n in 1..=4 {
+            write(&root, "src/api.ts", &format!("// @ts-ignore {n}\n"));
+            write(&root, "docs/a.md", &format!("@ts-ignore {n}\n"));
+            write(&root, "docs/b.md", &format!("{n}\n"));
+            write(&root, "db/1.sql", &format!("{n}\n"));
+            run_git(&root, &["add", "."]);
+            run_git(&root, &["commit", "-qm", "commit"]);
+        }
+        let mut shipped = line_rule("shipped", &["db/*.sql"], "");
+        shipped.spec = RuleSpec::Artifact(ArtifactCheck::Diff(DiffCheck { modified_or_deleted: true, ..DiffCheck::default() }));
+        let scoped = line_rule("scoped", &["**/*.ts"], "@ts-ignore");
+        let every = line_rule("every", &[], "@ts-ignore");
+        let hits = |rules: &[&Rule]| {
+            let rules: Vec<Rule> = rules.iter().map(|r| (*r).clone()).collect();
+            let report = run_backtest(&root, &rules, &BacktestOptions { scan_sessions: false, ..BacktestOptions::default() });
+            assert_eq!(report.commits_scanned, 3);
+            report.hits_by_rule
+        };
+        let all = hits(&[&shipped, &scoped, &every]);
+        assert_eq!(all.iter().map(|(id, h)| (id.as_str(), h.count)).collect::<Vec<_>>(), [("every", 6), ("scoped", 3), ("shipped", 3)]);
+        let some = hits(&[&shipped, &scoped]);
+        assert_eq!((some.len(), &some["shipped"], &some["scoped"]), (2, &all["shipped"], &all["scoped"]));
+        assert_eq!(hits(&[&shipped])["shipped"], all["shipped"]);
     }
 
     #[test]
