@@ -132,10 +132,11 @@ pub fn accent(text: &str) -> String {
     paint("1;36", text)
 }
 
-/// Styles `text` and right-pads with plain spaces to `width` visible columns
-/// so ANSI escape codes never disturb tabular alignment.
+/// Styles `text` and right-pads with plain spaces to `width` characters, as
+/// `{:width$}` counts them, so ANSI escape codes never disturb tabular
+/// alignment.
 pub fn styled_pad(text: &str, width: usize, f: fn(&str) -> String) -> String {
-    let pad = width.saturating_sub(text.len());
+    let pad = width.saturating_sub(text.chars().count());
     let styled = f(text);
     if pad == 0 {
         styled
@@ -307,6 +308,17 @@ pub(crate) fn document(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a part of the output is lost: a full disk, not a closed pipe.
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Says once that the output is not whole. The command goes on, since what
+/// it writes to the repository does not depend on it.
+fn write_failed(e: &std::io::Error) {
+    if !WRITE_FAILED.swap(true, Ordering::Relaxed) {
+        err_str(&format!("ratchet: cannot write the output: {e}\n"));
+    }
+}
+
 fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
     if text.is_empty() {
         return;
@@ -315,6 +327,7 @@ fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
+        write_failed(&e);
     }
     LINE_START.store(text.ends_with('\n'), Ordering::Relaxed);
 }
@@ -387,11 +400,18 @@ pub(crate) fn annotation(command: &str) {
 }
 
 /// Ends the guarded report. Called before the process exits, so that the
-/// steps and commands after Ratchet are read as usual.
-pub(crate) fn finish() {
+/// steps and commands after Ratchet are read as usual. False when a part of
+/// the output could not be written: a cut report or JSON document must not
+/// pass for a whole one.
+pub(crate) fn finish() -> bool {
     let mut stdout = std::io::stdout().lock();
     resume_commands(&mut stdout);
-    let _ = stdout.flush();
+    if let Err(e) = stdout.flush() {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            write_failed(&e);
+        }
+    }
+    !WRITE_FAILED.load(Ordering::Relaxed)
 }
 
 /// Writes to stderr, with control characters made visible and, in GitHub
@@ -529,6 +549,7 @@ mod tests {
             assert_eq!(warn("wn "), "wn ");
             assert_eq!(err("!! "), "!! ");
             assert_eq!(styled_pad("ok", 5, ok), "ok   ");
+            assert_eq!(styled_pad("éé", 5, ok), "éé   ");
             assert_eq!(level_padded(Level::Enforce, 7), "enforce");
             assert_eq!(level_padded(Level::Warn, 7), "warn   ");
             assert_eq!(level_padded(Level::Ask, 7), "ask    ");

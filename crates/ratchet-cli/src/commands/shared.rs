@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
-use ratchet_core::types::{EventKind, Level, Plan, Rule};
+use ratchet_core::types::{Event, EventKind, Level, Plan, Rule};
 use ratchet_io::{backtest, paths, plan as plan_io, skills, state};
 use ratchet_syntax::{checks, skill};
 
@@ -148,7 +148,7 @@ pub(crate) fn parse_duration_secs(spec: &str) -> Result<u64> {
     if s.len() < 2 {
         bail!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)");
     }
-    let (num, unit) = s.split_at(s.len() - 1);
+    let (num, unit) = s.split_at(s.char_indices().next_back().map_or(0, |(at, _)| at));
     let n: u64 = num
         .parse()
         .map_err(|_| anyhow!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)"))?;
@@ -595,48 +595,136 @@ pub(crate) fn write_inline_proposals(root: &Path, rules: &[Rule]) -> Result<Inli
     Ok((written, fallback))
 }
 
-/// Merges `new_rules` into `.ratchet/checks.yaml` (preserving any existing
-/// sidecar rules), validating before atomic write.
+/// `old`, the text of a checks.yaml with the rules `had`, with `added` put
+/// after its last rule and nothing else changed: the comments and the layout
+/// someone gave the file stay.
+///
+/// `None` where that does not give a file of `had` followed by `added`: the
+/// list is written as `[ ... ]`, it is empty, or the like.
+fn with_rules_added(old: &str, had: &[Rule], added: &[Rule]) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let is_comment = |line: &str| line.trim_start().starts_with('#');
+    let is_content = |line: &str| !line.trim().is_empty() && !is_comment(line);
+
+    let lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let list = lines.iter().position(|l| l.starts_with("checks:"))? + 1;
+    let first = list + lines[list..].iter().position(|l| is_content(l))?;
+    let item_indent = indent(lines[first]);
+    let is_item = |line: &str| line[indent(line)..].starts_with('-');
+    if !is_item(lines[first]) {
+        return None;
+    }
+    let ends_list = |line: &str| is_content(line) && indent(line) <= item_indent && !(indent(line) == item_indent && is_item(line));
+    let end = lines[first..].iter().position(|l| ends_list(l)).map_or(lines.len(), |n| first + n);
+    let mut at = first + lines[first..end].iter().rposition(|l| is_content(l))? + 1;
+    // A comment right below the last rule and as deep as its keys is its own.
+    while at < end && is_comment(lines[at]) && indent(lines[at]) > item_indent {
+        at += 1;
+    }
+
+    let eol = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let rendered = checks::render_checks(added, &[]);
+    let (_, items) = rendered.split_once("checks:\n")?;
+    let mut text = lines[..at].concat();
+    if !text.ends_with('\n') {
+        text.push_str(eol);
+    }
+    text.push_str(eol);
+    for line in items.lines() {
+        if let Some(line) = line.strip_prefix("  ") {
+            text.push_str(&" ".repeat(item_indent));
+            text.push_str(line);
+        }
+        text.push_str(eol);
+    }
+    text.push_str(&lines[at..].concat());
+
+    let rules_of = |text: &str| Some(checks::parse_checks(text.as_bytes()).ok()?.plan.rules);
+    let want = [had, rules_of(&rendered)?.as_slice()].concat();
+    (rules_of(&text)? == want).then_some(text)
+}
+
+/// `rel`, or `rel.2`, `rel.3` and so on: the first that nothing in the
+/// repository at `root` is called, so that a copy never takes the place of
+/// another one.
+fn free_name(root: &Path, rel: &str) -> String {
+    let mut name = rel.to_owned();
+    let mut n = 2;
+    while fs::symlink_metadata(root.join(&name)).is_ok() {
+        name = format!("{rel}.{n}");
+        n += 1;
+    }
+    name
+}
+
+/// Merges `new_rules` into `.ratchet/checks.yaml` (the rules it has stay, and
+/// so do its comments), validating before atomic write. `comments` are for a
+/// new file.
 pub(crate) fn write_or_merge_checks_yaml(root: &Path, new_rules: &[Rule], comments: &[String]) -> Result<usize> {
     let checks_file = paths::checks_path(root);
-    let mut existing: Vec<Rule> = if checks_file.exists() {
-        let bytes = fs::read(&checks_file).with_context(|| format!("cannot read {}", checks_file.display()))?;
-        checks::parse_checks(&bytes)
-            .map_err(|errs| {
-                anyhow!(
-                    "{} does not parse: {}",
-                    paths::CHECKS_FILE,
-                    errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
-                )
-            })?
-            .plan
-            .rules
+    let old = if checks_file.exists() {
+        Some(fs::read_to_string(&checks_file).with_context(|| format!("cannot read {}", checks_file.display()))?)
     } else {
-        Vec::new()
+        None
     };
-    let mut seen: BTreeSet<String> = existing.iter().map(|r| r.id.clone()).collect();
-    let mut added = 0usize;
-    for r in new_rules {
-        if seen.insert(r.id.clone()) {
-            existing.push(r.clone());
-            added += 1;
+    let had: Vec<Rule> = match &old {
+        Some(text) => {
+            checks::parse_checks(text.as_bytes())
+                .map_err(|errs| {
+                    anyhow!(
+                        "{} does not parse: {}",
+                        paths::CHECKS_FILE,
+                        errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
+                    )
+                })?
+                .plan
+                .rules
         }
-    }
-    if added == 0 {
+        None => Vec::new(),
+    };
+    let mut seen: BTreeSet<&str> = had.iter().map(|r| r.id.as_str()).collect();
+    let added: Vec<Rule> = new_rules.iter().filter(|r| seen.insert(&r.id)).cloned().collect();
+    if added.is_empty() {
         return Ok(0);
     }
-    let text = checks::render_checks(&existing, comments);
-    if let Err(errors) = checks::parse_checks(text.as_bytes()) {
-        let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        bail!("internal error: the generated checks.yaml does not validate ({}); nothing written", list.join("; "));
-    }
     paths::refuse_link_out(root, paths::CHECKS_FILE)?;
+    let text = match old.as_deref().and_then(|old| with_rules_added(old, &had, &added)) {
+        Some(text) => text,
+        None => {
+            let text = checks::render_checks(&[had, added.clone()].concat(), comments);
+            if let Err(errors) = checks::parse_checks(text.as_bytes()) {
+                let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+                bail!("internal error: the generated checks.yaml does not validate ({}); nothing written", list.join("; "));
+            }
+            // Written anew: its comments would be gone without a word.
+            if let Some(old) = old.filter(|old| old.contains('#')) {
+                let kept = free_name(root, &format!("{}.bak", paths::CHECKS_FILE));
+                state::write_atomic(&root.join(&kept), old.as_bytes()).with_context(|| format!("cannot write {kept}"))?;
+                outln!(
+                    "{} {} was written anew, without the comments it may have had. {kept} is the file as it was.",
+                    style::yellow("note:"),
+                    paths::CHECKS_FILE
+                );
+            }
+            text
+        }
+    };
     if let Some(dir) = checks_file.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     state::write_through_link(&checks_file, text.as_bytes())
         .with_context(|| format!("cannot write {}", checks_file.display()))?;
-    Ok(added)
+    Ok(added.len())
+}
+
+/// The recorded events, for a report that has more to say than them. A file
+/// that cannot be read is told: the report would read as if nothing had ever
+/// happened here.
+pub(crate) fn events_or_note(state_dir: &Path) -> Vec<Event> {
+    state::read_events(state_dir).unwrap_or_else(|e| {
+        style::errln!("ratchet: the recorded events in {} cannot be read, so none are counted: {e:#}", state_dir.display());
+        Vec::new()
+    })
 }
 
 /// Lines `ensure_exclude` may have added for `file`.
@@ -794,6 +882,55 @@ mod tests {
         assert!(ids("# Guide\n\nKeep functions small.\n").0);
     }
 
+    /// Rules go below the last one whatever the indentation of the list, the
+    /// line ends and what comes after it; a file they cannot be put into is
+    /// left to be written anew.
+    #[test]
+    fn rules_are_put_below_the_last_one() {
+        let rules = |text: &str| checks::parse_checks(text.as_bytes()).unwrap_or_else(|e| panic!("{e:?}\n{text}")).plan.rules;
+        let tc = Toolchain {
+            package_manager: None,
+            lockfile: None,
+            test_command: None,
+            test_runner: None,
+            language: Language::Unknown,
+            migration_dirs: vec![],
+        };
+        let added = catalogue::build_starter_pack("secrets", &tc).unwrap();
+        let item = "- id: a\n  kind: artifact\n  from: { source: \"pack:x\", quote: \"x\" }\n  level: warn\n  \
+                    check: { line: { pattern: \"x\" } }\n  tests: { invalid: [\"x\"], valid: [\"y\"] }\n  message: |\n    m\n    # no comment\n";
+        let indented = |n: usize| item.lines().map(|l| format!("{}{l}\n", " ".repeat(n))).collect::<String>();
+        for (before, after) in [
+            (format!("ratchet: 1\nchecks:\n{}", indented(2)), ""),
+            (format!("ratchet: 1\nchecks:\n{item}"), "\n# after\n"),
+            (format!("# top\nchecks: # c\n\n{}      # of a\n", indented(4)), "\n    # not of a\nratchet: 1 # last\n"),
+            (format!("---\nratchet: 1\nchecks:\n{}\n{}", indented(2), indented(2).replace("id: a", "id: b")), ""),
+        ] {
+            for crlf in [false, true] {
+                let of = |text: &str| if crlf { text.replace('\n', "\r\n") } else { text.to_owned() };
+                let (before, after) = (of(&before), of(after));
+                let old = format!("{before}{after}");
+                let had = rules(&old);
+                let new = with_rules_added(&old, &had, &added).unwrap_or_else(|| panic!("{old}"));
+                assert!(new.starts_with(&before) && new.ends_with(&after), "{new}");
+                assert_eq!(rules(&new).len(), had.len() + added.len());
+                assert_eq!(new.contains("\r\n"), crlf);
+                assert!(!crlf || !new.replace("\r\n", "").contains('\n'), "{new:?}");
+            }
+        }
+        // The last line has no end.
+        let old = format!("ratchet: 1\nchecks:\n{}", item.replace("|\n    m\n    # no comment\n", "m"));
+        let old = old.as_str();
+        assert!(with_rules_added(old, &rules(old), &added).unwrap().starts_with(&format!("{old}\n")));
+        for old in [
+            "ratchet: 1\nchecks: []\n",
+            "ratchet: 1\nchecks: [ { id: a, kind: artifact, from: { source: \"pack:x\", quote: x }, level: shadow, check: { line: { pattern: x } }, message: m } ]\n",
+            "{ ratchet: 1, checks: [] }\n",
+        ] {
+            assert_eq!(with_rules_added(old, &rules(old), &added), None, "{old}");
+        }
+    }
+
     #[test]
     fn duration_utc_and_event_kind_helpers() {
         assert_eq!(parse_duration_secs("30s").unwrap(), 30);
@@ -803,6 +940,10 @@ mod tests {
         assert_eq!(parse_duration_secs("2w").unwrap(), 14 * 86_400);
         assert!(parse_duration_secs("7x").is_err());
         assert!(parse_duration_secs("d").is_err());
+        for odd in ["7é", "é", "7日", "日7", " é ", ""] {
+            let err = parse_duration_secs(odd).unwrap_err().to_string();
+            assert!(err.contains("invalid duration"), "{odd}: {err}");
+        }
         assert_eq!(format_utc_ts(0), "1970-01-01 00:00:00Z");
         assert_eq!(format_utc_ts(1_700_000_000), "2023-11-14 22:13:20Z");
         // The last second of an era, the first of the next, a leap day,

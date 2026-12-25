@@ -41,6 +41,19 @@ fn extract_w102_quote(msg: &str) -> Option<&str> {
     rest.strip_suffix('"')
 }
 
+/// The sentence of `file` that `claim`, the quote of a `W102` at `line`,
+/// names. Lint cuts a long one for its message, and a rule must quote the
+/// text of the file: what is cut is looked up, or at least ends where the
+/// cut is.
+fn whole_claim(guidance_files: &[(String, String)], file: &str, line: u32, claim: &str) -> String {
+    let Some(start) = claim.strip_suffix("...") else { return claim.to_owned() };
+    let text = guidance_files.iter().find(|(rel, _)| rel == file).map_or("", |(_, text)| text);
+    guidance::split_sentences(file, text)
+        .into_iter()
+        .find(|s| s.line == line && s.text.trim().starts_with(start))
+        .map_or_else(|| start.to_owned(), |s| s.text.trim().to_owned())
+}
+
 /// Generates a compact, self-contained, pipe-ready LLM prompt for turning
 /// unchecked prose guidance into fixture-verified Ratchet rule blocks.
 /// Works out of the box with zero API keys:
@@ -98,8 +111,9 @@ fn propose_prompt(root: &Path) -> Result<i32> {
         for d in &report.diagnostics {
             if d.code == ratchet_core::skill::Code::W102 {
                 let quote = extract_w102_quote(&d.message).unwrap_or(&d.message).trim();
+                let quote = whole_claim(&guidance_files, &d.file, d.line, quote);
                 if !quote.is_empty() && !existing_quotes.contains(&quote.to_ascii_lowercase()) {
-                    let key = (d.file.clone(), d.line, quote.to_string());
+                    let key = (d.file.clone(), d.line, quote);
                     if seen_claims.insert(key.clone()) {
                         claims.push(key);
                     }

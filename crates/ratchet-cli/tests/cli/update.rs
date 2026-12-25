@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 #[cfg(unix)]
@@ -221,7 +221,7 @@ fn update_check_install_up_to_date_and_force() {
     assert_eq!(code, 0, "stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["version"], 1);
-    assert_eq!(v["latest"], current_tag);
+    assert_eq!(v["latest"], if by_name.is_empty() { json!(current_tag) } else { Value::Null });
     assert_eq!(v["target_version"], current_tag);
     assert_eq!(v["update_available"], false);
     assert_eq!(v["up_to_date"], true);

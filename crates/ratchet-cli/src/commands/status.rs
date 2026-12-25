@@ -11,7 +11,7 @@ use ratchet_io::{paths, settings, state};
 use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
 use crate::commands::harness::{detect_harnesses, resync_if_stale, Manifest};
 use crate::commands::shared::{
-    find_root, load, origin_label_or_sidecar, parse_duration_secs, personal_badge, plural, print_warnings,
+    events_or_note, find_root, load, origin_label_or_sidecar, parse_duration_secs, personal_badge, plural, print_warnings,
     SESSION_MAX_AGE_DAYS,
 };
 use crate::style::{self, outln};
@@ -357,7 +357,7 @@ pub(crate) fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<
         resync_if_stale(&root, plan, json)?;
     }
     let _ = state::prune_sessions(&state_dir, SESSION_MAX_AGE_DAYS);
-    let all_events = state::read_events(&state_dir).unwrap_or_default();
+    let all_events = events_or_note(&state_dir);
     let cutoff = match since {
         Some(spec) => {
             let secs = parse_duration_secs(spec)?;

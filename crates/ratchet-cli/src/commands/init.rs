@@ -79,6 +79,7 @@ pub(crate) struct ScreenOpts<'a> {
     pub ci: bool,
     pub harnesses: &'a DetectedHarnesses,
     pub from_starter_packs: bool,
+    checks_exist: bool,
     dry_run: bool,
 }
 
@@ -90,6 +91,8 @@ pub(crate) struct WriteTargetOpts<'a> {
     pub git_hook: bool,
     pub ci: bool,
     pub harnesses: &'a DetectedHarnesses,
+    /// `.ratchet/checks.yaml` is there and gets the rules added.
+    pub checks_exist: bool,
 }
 
 /// Describes the files that will be written by `init` or `setup`.
@@ -121,7 +124,8 @@ pub(crate) fn describe_write_targets(proposals: &[Proposal], opts: &WriteTargetO
                 targets_desc.push(format!("{} (fallback)", paths::CHECKS_FILE));
             }
         } else {
-            targets_desc.push(format!("{} (new, commit this)", paths::CHECKS_FILE));
+            let state = if opts.checks_exist { "updated" } else { "new" };
+            targets_desc.push(format!("{} ({state}, commit this)", paths::CHECKS_FILE));
         }
     }
     if !opts.no_hooks {
@@ -319,6 +323,7 @@ pub(crate) fn render_screen(
                 git_hook: opts.git_hook,
                 ci: opts.ci,
                 harnesses: opts.harnesses,
+                checks_exist: opts.checks_exist,
             },
         );
         out.push_str(&format!(" Writes: {}\n", targets_desc.join(" · ")));
@@ -500,6 +505,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
                 ci: opts.ci,
                 harnesses: &det,
                 from_starter_packs,
+                checks_exist: checks_file.exists(),
                 dry_run: opts.dry_run,
             },
             bt.as_ref(),
@@ -702,6 +708,7 @@ mod tests {
                 ci: false,
                 harnesses: &claude_det,
                 from_starter_packs: false,
+                checks_exist: false,
                 dry_run: false,
             },
             None,
@@ -741,11 +748,13 @@ Harnesses: claude (.claude/)
                 ci: false,
                 harnesses: &agy_det,
                 from_starter_packs: false,
+                checks_exist: true,
                 dry_run: false,
             },
             None,
         );
         assert!(agy_screen.contains(".agents/hooks.json"));
+        assert!(agy_screen.contains(" Writes: .ratchet/checks.yaml (updated, commit this) "), "{agy_screen}");
         assert!(agy_screen.contains("SHADOW (observed in the background"));
         assert!(!agy_screen.contains(".claude/settings.local.json"));
     }
