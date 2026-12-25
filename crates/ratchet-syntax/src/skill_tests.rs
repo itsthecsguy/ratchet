@@ -1112,7 +1112,7 @@ fn junk_input_never_panics() {
             }
             for r in &compiled.rules {
                 assert!(checks::valid_id(&r.rule.id));
-                assert!(checks::rule_problems(&r.rule).is_empty(), "{:?} in {text:?}", r.rule);
+                assert!(checks::rule_problems(&r.rule, false).is_empty(), "{:?} in {text:?}", r.rule);
             }
             for b in &file.blocks {
                 assert!(b.open_line >= 1 && b.close_line >= b.open_line && b.close_line <= total);
