@@ -136,3 +136,17 @@ fn a_name_that_starts_with_a_dollar_sign_is_found() {
     assert!(out.contains("src/db.ts:1") && out.contains("src/db.ts:3"), "{out}");
     assert!(!out.contains("src/db.ts:2") && !out.contains("src/db.ts:4"), "{out}");
 }
+
+#[test]
+fn the_package_manager_pack_enforces_only_a_detected_manager() {
+    for (tag, file, text) in [("go", "go.mod", "module x\n"), ("rust", "Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"), ("node", "package.json", "{}\n")] {
+        let repo = TestRepo::new("v071", &format!("pm-{tag}"));
+        repo.write(file, text);
+        let out = repo.ok(&["add", "package-manager", "--no-hooks"]);
+        assert!(out.contains("Added 1 check from `package-manager`") && out.contains("no-lockfile-edits"), "{out}");
+        assert!(out.contains("names one package manager"), "{out}");
+        assert!(repo.run(&["try", "npm install"]).stdout.contains("allow"), "{tag}");
+    }
+    let out = node("pm-pnpm", &[]).ok(&["add", "package-manager", "--no-hooks"]);
+    assert!(out.contains("pnpm-only, no-second-lockfile, no-lockfile-edits") && !out.contains("note:"), "{out}");
+}

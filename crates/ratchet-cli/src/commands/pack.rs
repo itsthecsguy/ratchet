@@ -190,6 +190,9 @@ pub(crate) fn add_pack(
     if !skipped.is_empty() {
         outln!("Skipped already-present checks: {}.", skipped.join(", "));
     }
+    if pack_name == "package-manager" && !added_ids.iter().chain(&skipped).any(|id| id.ends_with("-only")) {
+        outln!("note: no lockfile or `packageManager` field names one package manager this pack knows, so no check says which one to use.");
+    }
     if !no_hooks {
         if let Ok(Some(loaded)) = plan_io::load_plan(&root) {
             sync_now(&root, &loaded.plan, &det.targets(), None, false)?;
