@@ -44,9 +44,7 @@ const AUDIT_GIT_SECS: u64 = 15;
 pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
     let root = find_root()?;
     let guidance_texts = discover_audit_guidance(&root);
-    let maybe_configured = paths::checks_path(&root).is_file()
-        || guidance_texts.iter().any(|(_, t)| t.contains("```rule") || t.contains("~~~rule"));
-    let existing = if maybe_configured { plan_io::load_repo_plan(&root)? } else { None };
+    let existing = plan_io::load_repo_plan(&root)?;
 
     let mut rules: Vec<Rule> = Vec::new();
     let mut existing_levels: BTreeMap<String, Level> = BTreeMap::new();
@@ -238,6 +236,8 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         }
     }
 
+    // As far as `ratchet promote` takes a rule.
+    let highest = |r: &Rule| r.max_level.unwrap_or(Level::Enforce);
     if !configured {
         let top = &hit_rules[0].0.id;
         outln!(
@@ -246,9 +246,9 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         );
     } else if let Some((r, _)) = hit_rules
         .iter()
-        .find(|(r, _)| existing_levels.get(&r.id).is_some_and(|l| *l < Level::Enforce))
+        .find(|(r, _)| existing_levels.get(&r.id).is_some_and(|l| *l < highest(r)))
     {
-        let target = r.max_level.unwrap_or(Level::Enforce).as_str();
+        let target = highest(r).as_str();
         outln!("{} `ratchet promote {} --to {target}`.", style::cyan("Next:"), r.id);
     } else if let Some((r, _)) = hit_rules.iter().find(|(r, _)| !existing_levels.contains_key(&r.id)) {
         outln!(
