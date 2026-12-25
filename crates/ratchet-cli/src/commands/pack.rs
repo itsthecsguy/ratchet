@@ -11,7 +11,7 @@ use ratchet_syntax::{checks, skill};
 
 use crate::catalogue;
 use crate::commands::harness::{resolve_targets, sync_now};
-use crate::commands::shared::{apply_starting_level, detect_toolchain_fast, find_root, parse_level, plural};
+use crate::commands::shared::{apply_starting_level, detect_toolchain_fast, find_root, parse_level, plural, write_or_merge_checks_yaml};
 use crate::style::outln;
 
 fn default_inline_guidance_file(root: &Path) -> String {
@@ -107,7 +107,7 @@ pub(crate) fn add_pack(
     apply_starting_level(&mut pack_rules, level);
 
     let checks_file = paths::checks_path(&root);
-    let mut existing_sidecar: Vec<Rule> = if checks_file.exists() {
+    let existing_sidecar: Vec<Rule> = if checks_file.exists() {
         let bytes = fs::read(&checks_file).with_context(|| format!("cannot read {}", checks_file.display()))?;
         checks::parse_checks(&bytes)
             .map_err(|errs| {
@@ -166,18 +166,7 @@ pub(crate) fn add_pack(
         }
         dest_label = target_rel;
     } else {
-        existing_sidecar.extend(added);
-        let text = checks::render_checks(&existing_sidecar, &[]);
-        if let Err(errors) = checks::parse_checks(text.as_bytes()) {
-            let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-            bail!("internal error: generated checks.yaml does not validate ({}); nothing written", list.join("; "));
-        }
-        paths::refuse_link_out(&root, paths::CHECKS_FILE)?;
-        if let Some(dir) = checks_file.parent() {
-            fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        }
-        state::write_atomic(&checks_file, text.as_bytes())
-            .with_context(|| format!("cannot write {}", checks_file.display()))?;
+        write_or_merge_checks_yaml(&root, &added, &[])?;
         dest_label = paths::CHECKS_FILE.to_string();
     }
 

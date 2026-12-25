@@ -74,6 +74,64 @@ fn an_odd_duration_is_an_argument_error() {
     }
 }
 
+/// `add`, `init --merge` and `propose` put rules into a file someone wrote
+/// comments in.
+#[test]
+fn rules_are_added_to_checks_yaml_and_its_comments_stay() {
+    let repo = repo("comments");
+    let own = "# Why: ask @team first.\nratchet: 1\nchecks: # ours\n  # the one rule\n  - id: no-dbg\n    kind: artifact   # not a command\n    \
+               from: { source: \"pack:x\", quote: \"x\" }\n    level: warn\n    check: { line: { pattern: \"dbg_x\" } }\n    message: |\n      no\n      # dbg\n    \
+               tests: { invalid: [\"dbg_x\"], valid: [\"other\"] }\n    # keep this one\n\n# Left as prose (no check): \"Be kind.\"\n";
+    repo.write(".ratchet/checks.yaml", own);
+    let (head, tail) = own.split_once("\n# Left").unwrap();
+    let kept = |after: &str| {
+        let text = repo.read(".ratchet/checks.yaml");
+        assert!(text.starts_with(head) && text.ends_with(&format!("\n# Left{tail}")), "{after}: {text}");
+        assert!(!repo.dir.join(".ratchet/checks.yaml.bak").exists());
+        let out = repo.ok(&["test"]);
+        assert!(out.contains("no-dbg") && out.contains(" 0 failed"), "{after}: {out}");
+        out.lines().count()
+    };
+    let one = kept("nothing");
+    let said = repo.ok(&["add", "secrets", "--no-hooks"]);
+    assert!(said.contains("Added 2 checks"), "{said}");
+    assert_eq!(kept("add"), one + 2);
+    repo.write("AGENTS.md", "# Guide\n\nNever run `terraform apply`.\n");
+    let said = repo.ok(&["init", "--merge", "--dry-run", "--no-hooks"]);
+    assert!(said.contains("Writes: .ratchet/checks.yaml (updated, commit this)"), "{said}");
+    repo.ok(&["init", "--merge", "--yes", "--no-hooks"]);
+    assert_eq!(kept("init"), one + 3);
+    let out = repo.run_stdin(&["propose", "--stdin", "--no-hooks"], &format!("## no-npm\n\nUse pnpm.\n\n```rule\n{BLOCK}```\n"));
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert_eq!(kept("propose"), one + 4);
+}
+
+/// A layout no line can be put into is written anew, as before, and the
+/// output says where the comments are.
+#[test]
+fn a_checks_yaml_that_is_written_anew_leaves_a_copy() {
+    let repo = repo("anew");
+    let empty = "# Rules go here.\nratchet: 1\nchecks: []\n";
+    repo.write(".ratchet/checks.yaml", empty);
+    let said = repo.ok(&["add", "secrets", "--no-hooks"]);
+    assert!(said.contains(".ratchet/checks.yaml.bak is the file as it was"), "{said}");
+    assert_eq!(repo.read(".ratchet/checks.yaml.bak"), empty);
+    assert!(repo.ok(&["test"]).contains("no-env-edits"));
+}
+
+#[test]
+fn init_says_new_only_of_a_file_that_is() {
+    let repo = repo("new");
+    repo.write("AGENTS.md", &format!("# Guide\n\nNever run `terraform apply`.\n\n## no-npm\n\nUse pnpm.\n\n```rule\n{BLOCK}```\n"));
+    for args in [&["init", "--merge", "--dry-run", "--no-hooks"][..], &["setup", "--dry-run", "--yes"]] {
+        assert!(repo.ok(args).contains(".ratchet/checks.yaml (new, commit this)"), "{args:?}");
+    }
+    repo.write(".ratchet/checks.yaml", &line_rules(&[("no-dbg", "dbg_x", "    level: warn\n")]));
+    for args in [&["init", "--merge", "--dry-run", "--no-hooks"][..], &["setup", "--dry-run", "--yes"]] {
+        assert!(repo.ok(args).contains(".ratchet/checks.yaml (updated, commit this)"), "{args:?}");
+    }
+}
+
 /// A log that is there and cannot be read is not an empty one.
 #[test]
 fn an_unreadable_event_log_is_told() {

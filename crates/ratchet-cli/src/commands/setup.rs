@@ -12,7 +12,7 @@ use ratchet_syntax::guidance;
 use crate::catalogue::{self, Proposal};
 use crate::commands::ci::{ci_init_in, git_hook_install};
 use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
-use crate::commands::harness::{resolve_targets, sync_now, DetectedHarnesses};
+use crate::commands::harness::{resolve_targets, sync_now};
 use crate::commands::init::{describe_write_targets, WriteTargetOpts};
 use crate::commands::shared::{
     apply_starting_level, detect_toolchain_fast, effective_starting_level, find_root, format_level_counts,
@@ -32,15 +32,7 @@ pub(crate) struct SetupOptions<'a> {
     pub dry_run: bool,
 }
 
-fn print_setup_preview(
-    kept: &[Proposal],
-    starting_level: Level,
-    inline: bool,
-    git_hook: bool,
-    ci: bool,
-    det: &DetectedHarnesses,
-    from_starter_packs: bool,
-) {
+fn print_setup_preview(kept: &[Proposal], targets: &WriteTargetOpts<'_>, from_starter_packs: bool) {
     if !kept.is_empty() {
         let origin_note = if from_starter_packs { " (from toolchain starter packs)" } else { "" };
         outln!(
@@ -52,7 +44,7 @@ fn print_setup_preview(
         );
         let id_w = kept.iter().map(|p| p.rule.id.len()).max().unwrap_or(2).max(2);
         for p in kept {
-            let eff = effective_starting_level(&p.rule, starting_level);
+            let eff = effective_starting_level(&p.rule, targets.level);
             outln!(
                 "  {}  {:9}  {}  {}",
                 style::styled_pad(&p.rule.id, id_w, style::bold),
@@ -62,18 +54,7 @@ fn print_setup_preview(
             );
         }
     }
-    let targets = describe_write_targets(
-        kept,
-        &WriteTargetOpts {
-            selected: None,
-            level: starting_level,
-            inline,
-            no_hooks: false,
-            git_hook,
-            ci,
-            harnesses: det,
-        },
-    );
+    let targets = describe_write_targets(kept, targets);
     if !targets.is_empty() {
         outln!("Writes: {}", targets.join(" · "));
     }
@@ -173,7 +154,20 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     };
 
     if opts.dry_run || !opts.yes {
-        print_setup_preview(&kept, starting_level, opts.inline, opts.git_hook, opts.ci, &det, from_starter_packs);
+        print_setup_preview(
+            &kept,
+            &WriteTargetOpts {
+                selected: None,
+                level: starting_level,
+                inline: opts.inline,
+                no_hooks: false,
+                git_hook: opts.git_hook,
+                ci: opts.ci,
+                harnesses: &det,
+                checks_exist: checks_file.exists(),
+            },
+            from_starter_packs,
+        );
     }
 
     if opts.dry_run {
