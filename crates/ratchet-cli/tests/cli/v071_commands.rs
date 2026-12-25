@@ -256,3 +256,17 @@ fn init_reads_the_guidance_the_hooks_read() {
     let checks = repo.read(".ratchet/checks.yaml");
     assert!(checks.contains("pack:proposed") && !checks.contains("sample"), "{checks}");
 }
+
+#[test]
+fn the_messages_of_check_stand_in_one_column() {
+    let repo = repo("column");
+    repo.write(".ratchet/checks.yaml", &line_rules(&[("no-dbg", "dbg_x", "    level: enforce\n")]));
+    repo.commit("rules");
+    repo.write("src/aaaa.rs", "dbg_x\n");
+    repo.write("src/éééé.rs", "dbg_x\n");
+    repo.git(&["add", "-A"]);
+    let out = repo.run(&["check", "--staged"]).stdout;
+    for file in ["aaaa", "éééé"] {
+        assert!(out.contains(&format!("\n  enforce  no-dbg  src/{file}.rs:1  no no-dbg\n")), "{file}: {out}");
+    }
+}

@@ -118,7 +118,7 @@ fn finding_place(f: &Finding) -> String {
 
 fn print_findings(findings: &[Finding], annotate: bool) {
     let id_w = findings.iter().map(|f| f.rule_id.len()).max().unwrap_or(0);
-    let place_w = findings.iter().map(|f| finding_place(f).len()).max().unwrap_or(0);
+    let place_w = findings.iter().map(|f| finding_place(f).chars().count()).max().unwrap_or(0);
     for f in findings {
         let place = finding_place(f);
         let message = f.message.replace('\n', " ");

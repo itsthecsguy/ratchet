@@ -132,10 +132,11 @@ pub fn accent(text: &str) -> String {
     paint("1;36", text)
 }
 
-/// Styles `text` and right-pads with plain spaces to `width` visible columns
-/// so ANSI escape codes never disturb tabular alignment.
+/// Styles `text` and right-pads with plain spaces to `width` characters, as
+/// `{:width$}` counts them, so ANSI escape codes never disturb tabular
+/// alignment.
 pub fn styled_pad(text: &str, width: usize, f: fn(&str) -> String) -> String {
-    let pad = width.saturating_sub(text.len());
+    let pad = width.saturating_sub(text.chars().count());
     let styled = f(text);
     if pad == 0 {
         styled
@@ -529,6 +530,7 @@ mod tests {
             assert_eq!(warn("wn "), "wn ");
             assert_eq!(err("!! "), "!! ");
             assert_eq!(styled_pad("ok", 5, ok), "ok   ");
+            assert_eq!(styled_pad("éé", 5, ok), "éé   ");
             assert_eq!(level_padded(Level::Enforce, 7), "enforce");
             assert_eq!(level_padded(Level::Warn, 7), "warn   ");
             assert_eq!(level_padded(Level::Ask, 7), "ask    ");
