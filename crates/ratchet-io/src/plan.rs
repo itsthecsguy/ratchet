@@ -1149,7 +1149,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
             }
             let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
             let updated = checks::set_level(&text, id, level, reason).map_err(|d| anyhow!("{d}"))?;
-            state::write_atomic(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+            state::write_through_link(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
             Ok(paths::CHECKS_FILE.to_owned())
         }
     }
@@ -2238,19 +2238,37 @@ bad: yarn add ms
             paths,
             [
                 ".",
+                ".agent/AGENTS.md",
                 ".agent/rules",
                 ".agent/skills",
+                ".agents/AGENTS.md",
                 ".agents/rules",
                 ".agents/skills",
+                ".amp/rules",
+                ".amp/skills",
+                ".claude/CLAUDE.md",
                 ".claude/rules",
                 ".claude/skills",
+                ".clinerules",
+                ".codex/skills",
                 ".cursor/rules",
+                ".cursor/skills",
                 ".cursorrules",
+                ".gemini/GEMINI.md",
+                ".gemini/skills",
                 ".github/copilot-instructions.md",
                 ".github/instructions",
+                ".github/skills",
+                ".opencode/skills",
                 ".ratchet/checks.yaml",
                 ".ratchet/ignore",
+                ".windsurf/rules",
+                ".windsurf/skills",
+                ".windsurfrules",
+                "AGENT.md",
                 "AGENTS.md",
+                "AGENTS.override.md",
+                "CLAUDE.local.md",
                 "CLAUDE.md",
                 "GEMINI.md",
                 "skills",
@@ -2663,6 +2681,22 @@ bad: yarn add ms
         assert_eq!(format!("{:#}", set_rule_level(&blocks_only, "nope", Level::Warn, None).unwrap_err()), "no check named `nope`");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_level_is_set_in_the_checks_file_a_link_leads_to() {
+        let root = temp_dir("plan-set-level-link");
+        crate::testutil::git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "config/checks.yaml", SIDECAR);
+        let link = root.join(CHECKS_FILE);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../config/checks.yaml", &link).unwrap();
+        set_rule_level(&root, "no-verify", Level::Enforce, None).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let written = std::fs::read_to_string(root.join("config/checks.yaml")).unwrap();
+        assert_eq!(written, SIDECAR.replace("level: warn", "level: enforce"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     // ---- a commit's plan and the no-weaken check --------------------------
 
     fn commit(root: &Path, message: &str) {
@@ -2955,6 +2989,78 @@ bad: yarn add ms
         write(&root, "packages/web/AGENTS.md", bun);
         assert!(read_cache(&root, &state_dir).is_none(), "packages/web/AGENTS.md is new");
         assert!(ids(&ready(&root, &state_dir).0).contains(&"web-no-bun"));
+    }
+
+    /// Every place a hook reads rules from is watched from the start, whether
+    /// or not its harness directory is there already.
+    #[test]
+    fn a_first_guidance_file_anywhere_is_seen_by_the_next_hook() {
+        const PLACES: [&str; 32] = [
+            "AGENTS.md",
+            "AGENT.md",
+            "AGENTS.override.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".agent/AGENTS.md",
+            ".agents/AGENTS.md",
+            ".claude/CLAUDE.md",
+            ".cursorrules",
+            ".gemini/GEMINI.md",
+            ".github/copilot-instructions.md",
+            ".windsurfrules",
+            ".clinerules",
+            ".agent/rules/x.md",
+            ".amp/rules/x.md",
+            ".claude/rules/x.md",
+            ".cursor/rules/x.mdc",
+            ".github/instructions/x.instructions.md",
+            ".windsurf/rules/x.md",
+            ".clinerules/x.md",
+            ".amp/skills/x/SKILL.md",
+            ".codex/skills/x/SKILL.md",
+            ".cursor/skills/x/SKILL.md",
+            ".github/skills/x/SKILL.md",
+            ".opencode/skills/x/SKILL.md",
+            ".other/skills/x/SKILL.md",
+            "skills/x/SKILL.md",
+            "pkg/AGENTS.md",
+            "pkg/.claude/CLAUDE.md",
+            "pkg/.claude/rules/x.md",
+            "pkg/.agents/skills/x/SKILL.md",
+            "pkg/.gemini/GEMINI.md",
+        ];
+        let yarn = "# no-yarn\n```rule\nid: no-yarn\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n";
+        let root = temp_dir("plan-first-guidance");
+        let state_dir = temp_dir("plan-first-guidance-state");
+        write(&root, "CLAUDE.md", PNPM);
+        write(&root, "pkg/index.ts", "export {};\n");
+        for harness_dir_exists in [false, true] {
+            for place in PLACES {
+                let top = place.split_once("/x").map_or(place, |(dir, _)| dir);
+                if let Some((dir, _)) = top.rsplit_once('/').filter(|_| harness_dir_exists) {
+                    std::fs::create_dir_all(root.join(dir)).unwrap();
+                }
+                assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+                assert!(read_cache(&root, &state_dir).is_some(), "{place}");
+                past_the_timestamp_granularity();
+                write(&root, place, yarn);
+                assert!(read_cache(&root, &state_dir).is_none(), "{place} is new (its directory was there: {harness_dir_exists})");
+                assert!(ids(&ready(&root, &state_dir).0).contains(&"no-yarn"), "{place}");
+                let made = if harness_dir_exists { top } else { place.split_once('/').filter(|(d, _)| *d != "pkg").map_or(top, |(d, _)| d) };
+                let made = root.join(made);
+                if made.is_dir() { std::fs::remove_dir_all(made).unwrap() } else { std::fs::remove_file(made).unwrap() }
+            }
+        }
+
+        // A root with too many entries for a listing looks for each by name.
+        for n in 0..=skills::MAX_LISTED_ENTRIES {
+            write(&root, &format!("n{n}.txt"), "");
+        }
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+        write(&root, "CLAUDE.local.md", yarn);
+        assert!(read_cache(&root, &state_dir).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Repeated, because a cache that is stale the moment it is written shows

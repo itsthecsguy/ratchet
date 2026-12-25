@@ -12,6 +12,7 @@ use ratchet_core::types::MAX_APPEND_BYTES;
 use serde::de::DeserializeOwned;
 
 use crate::git::text_lines;
+use crate::paths;
 
 pub(super) const SESSIONS_DIR: &str = "sessions";
 /// Log files larger than this are not read (they are append-only and tiny
@@ -159,6 +160,26 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
 /// (`checks.yaml`, harness settings, `overrides.json`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, true)
+}
+
+/// `write_atomic` for a file of the user's, which may be a symbolic link to
+/// another file of the same repository (`CLAUDE.md -> AGENTS.md`): that file
+/// is written and the link stays. The rename would put a regular file in the
+/// place of the link, and the two would go their own ways. A link that leads
+/// out of the repository is not followed: it is replaced, and nothing is
+/// written outside.
+pub fn write_through_link(path: &Path, bytes: &[u8]) -> Result<()> {
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = linked.then(|| linked_file(path)).flatten();
+    write_atomic(target.as_deref().unwrap_or(path), bytes)
+}
+
+/// The file the link `path` leads to, when it is one of the repository the
+/// link is in.
+fn linked_file(path: &Path) -> Option<PathBuf> {
+    let root = paths::repo_root(path.parent()?)?;
+    let file = fs::canonicalize(path).ok()?;
+    (file.is_file() && file.starts_with(paths::canonical_root(&root)?)).then_some(file)
 }
 
 /// Writes `bytes` to `path` through a temporary file and an atomic rename

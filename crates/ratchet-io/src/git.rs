@@ -1,7 +1,7 @@
 //! Read-only `git` children.
 //!
-//! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`,
-//! `-c core.quotepath=off`, stdin null, killed at `deadline`. Stop runs at
+//! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
+//! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
 //! most four of them.
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
@@ -10,6 +10,7 @@
 //! the function context after `@@`, so the same content gives the same hash
 //! whether the file is untracked, staged or committed.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,8 +28,10 @@ use sha2::{Digest, Sha256};
 use crate::paths::hex;
 
 /// The empty tree object, which git knows without it being in the object
-/// database. Used as the base of a repo without commits.
+/// database. Used as the base of a repo without commits: see `empty_tree`.
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+/// The same in a repository made with `git init --object-format=sha256`.
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 /// A child printing more than this is treated as a failure.
 const MAX_CHILD_OUTPUT: u64 = 64 * 1024 * 1024;
 /// Untracked files larger than this are not read (`binary: true`).
@@ -68,6 +71,29 @@ impl Output {
     }
 }
 
+/// `git <args>` in `root`, with what every child of this file has in common.
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.quotepath=off"])
+        // The value git has when none is set. With `all` in the user's
+        // configuration a submodule that moved is not a change. As an option
+        // of `git diff` it would win over `submodule.<name>.ignore` too, which
+        // is how a repository keeps git out of a large submodule.
+        .args(["-c", "diff.ignoreSubmodules=untracked"])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        // With it `:(top,literal)` would be part of the name of a file.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        // It wins over `-U0`.
+        .env_remove("GIT_DIFF_OPTS");
+    command
+}
+
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     run_on_index(root, args, None, deadline)
@@ -80,19 +106,11 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
     }
     let name = args.first().copied().unwrap_or("");
-    let mut command = Command::new("git");
+    let mut command = git_command(root, args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
     let mut child = command
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -166,15 +184,7 @@ fn run_reading<T: Send + 'static>(
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
     }
     let name = args.first().copied().unwrap_or("");
-    let mut child = Command::new("git")
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
+    let mut child = git_command(root, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -404,9 +414,27 @@ fn read_tail(path: &Path, max: u64) -> Option<String> {
     Some(if start == 0 { text.into_owned() } else { text.split_once('\n')?.1.to_owned() })
 }
 
-const DIFF_ARGS: [&str; 8] = [
+/// The empty tree of `root`'s object format.
+fn empty_tree(root: &Path) -> &'static str {
+    let config = git_dir(root).and_then(|gd| std::fs::read_to_string(common_dir(&gd).join("config")).ok());
+    let sha256 = config.is_some_and(|text| {
+        text.lines().filter_map(|line| line.split_once('=')).any(|(key, value)| {
+            key.trim().eq_ignore_ascii_case("objectformat") && value.trim().eq_ignore_ascii_case("sha256")
+        })
+    });
+    if sha256 { EMPTY_TREE_SHA256 } else { EMPTY_TREE }
+}
+
+/// `parse_diff_impl` reads one form of the output, so what the user's
+/// configuration would change in it is asked for here. With
+/// `diff.interHunkContext` git joins hunks and prints the lines between them,
+/// and with `diff.submodule` a submodule that moved is not a file. See
+/// `git_command` for what has no option of its own.
+const DIFF_ARGS: [&str; 10] = [
     "diff",
     "-U0",
+    "--inter-hunk-context=0",
+    "--submodule=short",
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",
@@ -624,6 +652,13 @@ fn parse_ls_files_z(stdout: &[u8]) -> Vec<String> {
     untracked.sort_unstable();
     untracked.dedup();
     untracked
+}
+
+/// `path` as an argument that git reads as this path: one that begins with
+/// `:` is pathspec magic (`:!name` leaves `name` out, `:(top)name` is
+/// `name`), and `./:!name` is not.
+fn as_pathspec(path: &str) -> Cow<'_, str> {
+    if path.starts_with(':') { Cow::Owned(format!("./{path}")) } else { Cow::Borrowed(path) }
 }
 
 /// Direct `git ls-files --others --exclude-standard -z`.
@@ -868,11 +903,11 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
             + untracked_dirs.iter().map(|s| s.len() + 2).sum::<usize>(),
     );
     for f in &untracked_files {
-        stdin_buf.extend_from_slice(f.as_bytes());
+        stdin_buf.extend_from_slice(as_pathspec(f).as_bytes());
         stdin_buf.push(0);
     }
     for d in &untracked_dirs {
-        stdin_buf.extend_from_slice(d.as_bytes());
+        stdin_buf.extend_from_slice(as_pathspec(d).as_bytes());
         stdin_buf.push(b'/');
         stdin_buf.push(0);
     }
@@ -882,14 +917,15 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     }
     let ignored: HashSet<&[u8]> = check.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
 
-    untracked_files.retain(|f| !ignored.contains(f.as_bytes()));
+    // git names what it ignores as it was asked.
+    untracked_files.retain(|f| !ignored.contains(as_pathspec(f).as_bytes()));
 
     let mut dir_key = Vec::new();
     let live_dirs: Vec<String> = untracked_dirs
         .into_iter()
         .filter(|d| {
             dir_key.clear();
-            dir_key.extend_from_slice(d.as_bytes());
+            dir_key.extend_from_slice(as_pathspec(d).as_bytes());
             dir_key.push(b'/');
             !ignored.contains(dir_key.as_slice())
         })
@@ -901,7 +937,8 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
         }
         let mut args: Vec<&str> = Vec::with_capacity(5 + live_dirs.len());
         args.extend_from_slice(&["ls-files", "--others", "--exclude-standard", "-z", "--"]);
-        args.extend(live_dirs.iter().map(String::as_str));
+        let specs: Vec<Cow<'_, str>> = live_dirs.iter().map(|d| as_pathspec(d)).collect();
+        args.extend(specs.iter().map(|spec| spec.as_ref()));
         let expanded = run(root, &args, deadline)?;
         if !expanded.ok() {
             bail!("git ls-files: exit {:?}", expanded.code);
@@ -1206,7 +1243,7 @@ pub fn session_changes_with(
     keep_in: Option<&Path>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    let base_rev = if base.is_empty() { EMPTY_TREE } else { base };
+    let base_rev = if base.is_empty() { empty_tree(root) } else { base };
     check_rev(base_rev)?;
     let head_id = head(root, deadline)?.unwrap_or_default();
 
@@ -1265,7 +1302,7 @@ pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifa
 /// For the caller that only evaluates `rules`: see `changes_for`.
 pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet> {
     let head_id = head(root, deadline)?.unwrap_or_default();
-    let sides: &[&str] = if head_id.is_empty() { &["--cached", EMPTY_TREE] } else { &["--cached"] };
+    let sides: &[&str] = if head_id.is_empty() { &["--cached", empty_tree(root)] } else { &["--cached"] };
     let files = changes_for(root, sides, rules, deadline)?;
     Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
 }
@@ -1433,17 +1470,7 @@ fn run_bounded(root: &Path, args: &[&str], input: Option<Vec<u8>>, max_bytes: u6
         return at_deadline(Vec::new());
     }
     let name = args.first().copied().unwrap_or("");
-    let mut child = Command::new("git")
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        // With it `:(top,literal)` would be part of the name of a file.
-        .env_remove("GIT_LITERAL_PATHSPECS")
+    let mut child = git_command(root, args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1833,6 +1860,7 @@ fn patches_log(
         COMMIT_FORMAT,
         "-p",
         "-U0",
+        "--inter-hunk-context=0",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -1953,6 +1981,7 @@ fn commit_log_batch(
         COMMIT_FORMAT,
         "-p",
         "-U0",
+        "--inter-hunk-context=0",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -2133,7 +2162,7 @@ pub fn fetch_missing(root: &Path, rev: &str, paths: &[&str], deadline: Instant) 
             .count();
         let (group, after) = rest.split_at(fits.max(1));
         rest = after;
-        let mut args = vec!["diff", "--dirstat=files", "--no-renames", "--no-ext-diff", "--no-textconv", EMPTY_TREE, rev, "--"];
+        let mut args = vec!["diff", "--dirstat=files", "--no-renames", "--no-ext-diff", "--no-textconv", empty_tree(root), rev, "--"];
         args.extend(group.iter().map(String::as_str));
         if !run(root, &args, deadline).is_ok_and(|out| out.ok()) {
             return;
@@ -3718,19 +3747,121 @@ index 587be6b..0000000
     #[test]
     fn a_submodule_that_moved_is_a_changed_file_whatever_the_configuration() {
         let dir = repo("git-scan-submodule");
+        let mut tips = Vec::new();
         for n in 1..=2 {
             git(&dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{n:040x},vendor/lib")]);
             git(&dir, &["commit", "-qm", &format!("commit {n}")]);
+            tips.push(head(&dir, far()).unwrap().unwrap());
         }
-        for how in ["short", "log", "diff"] {
-            git(&dir, &["config", "diff.submodule", how]);
+        const CONFIGS: [(&str, &str); 4] =
+            [("submodule", "short"), ("submodule", "log"), ("submodule", "diff"), ("ignoreSubmodules", "all")];
+        for (key, how) in CONFIGS {
+            git(&dir, &["config", &format!("diff.{key}"), how]);
             let mut seen = Vec::new();
             scan_recent_commits(&dir, 10, far(), &mut |c| seen.extend(c.files)).unwrap();
             scan_recent_commits_reading(&dir, 10, far(), None, &mut |c| seen.extend(c.files)).unwrap();
             let seen: Vec<_> = seen.iter().map(|f| (f.path.as_str(), f.status)).collect();
-            assert_eq!(seen, [("vendor/lib", FileStatus::Modified); 2], "{how}");
+            assert_eq!(seen, [("vendor/lib", FileStatus::Modified); 2], "{key}={how}");
+            // The same of the checks that look at the work in hand.
+            for files in [
+                session_changes(&dir, &tips[0], None, far()).unwrap().files,
+                range_changes(&dir, &tips[0], &tips[1], &rules(&[]), far()).unwrap().files,
+                diff_files(&dir, &["--cached", &tips[0]], &[], far()).unwrap(),
+            ] {
+                assert!(files.iter().any(|f| f.path == "vendor/lib"), "{key}={how}: {files:?}");
+            }
+            git(&dir, &["config", "--unset", &format!("diff.{key}")]);
+        }
+        // What is set for one submodule alone is the choice of who has it.
+        git(&dir, &["config", "-f", ".gitmodules", "submodule.lib.path", "vendor/lib"]);
+        git(&dir, &["config", "submodule.lib.ignore", "all"]);
+        assert_eq!(range_changes(&dir, &tips[0], &tips[1], &rules(&[]), far()).unwrap().files, []);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With `diff.interHunkContext` git prints the lines between two hunks
+    /// too, and what came after them was not read.
+    #[test]
+    fn hunks_joined_by_the_configuration_are_read_whole() {
+        let dir = repo("git-joined-hunks");
+        let numbered = |five: &str, eight: &str| {
+            (1..=20)
+                .map(|n| match n {
+                    5 => format!("{five}\n"),
+                    8 => format!("{eight}\n"),
+                    n => format!("{n}\n"),
+                })
+                .collect::<String>()
+        };
+        write(&dir, "a.txt", &numbered("5", "8"));
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        let base = head(&dir, far()).unwrap().unwrap();
+        write(&dir, "a.txt", &numbered("five", "eight"));
+        let plain = session_changes(&dir, &base, None, far()).unwrap();
+        git(&dir, &["config", "diff.interHunkContext", "5"]);
+        assert_eq!(session_changes(&dir, &base, None, far()).unwrap(), plain, "the hash is the same too");
+
+        git(&dir, &["commit", "-qam", "change"]);
+        let mut seen = Vec::new();
+        scan_recent_commits(&dir, 1, far(), &mut |c| seen.extend(c.files)).unwrap();
+        scan_recent_commits_reading(&dir, 1, far(), Some(&|_: &str| true), &mut |c| seen.extend(c.files)).unwrap();
+        seen.push(plain.files[0].clone());
+        for file in seen {
+            let lines: Vec<(u32, &str)> = file.lines.iter().map(|l| (l.line, l.text.as_str())).collect();
+            assert_eq!(lines, [(5, "five"), (8, "eight")]);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The empty tree has another name in a repository of SHA-256 objects.
+    #[test]
+    fn a_sha256_repository_without_commits_is_diffed() {
+        let dir = temp_dir("git-sha256");
+        let init = std::process::Command::new("git").arg("-C").arg(&dir).args(["init", "-q", "--object-format=sha256"]).output().unwrap();
+        if !init.status.success() {
+            return; // a git older than 2.29
+        }
+        write(&dir, "a.txt", "one\n");
+        git(&dir, &["add", "."]);
+        let empty = run_with_stdin(&dir, &["hash-object", "-t", "tree", "--stdin"], Vec::new(), far()).unwrap();
+        assert_eq!(empty.text(), empty_tree(&dir));
+        let session = session_changes(&dir, "", None, far()).unwrap();
+        let staged = staged_changes(&dir, &rules(&[]), far()).unwrap();
+        for files in [session.files, staged.files] {
+            assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.txt"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One request for all that is missing, in a clone of either format.
+    #[test]
+    fn what_a_partial_clone_does_not_have_is_fetched() {
+        for format in ["sha1", "sha256"] {
+            let origin = temp_dir("git-fetch-origin");
+            let made = Command::new("git").arg("-C").arg(&origin).args(["init", "-q", "--object-format", format]).output().unwrap();
+            if !made.status.success() {
+                continue; // a git older than 2.29
+            }
+            write(&origin, "docs/AGENTS.md", "one\n");
+            write(&origin, "src/a.txt", "two\n");
+            git(&origin, &["add", "."]);
+            git(&origin, &["commit", "-qm", "base"]);
+            git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            let dir = temp_dir("git-fetch-clone");
+            let url = format!("file://{}", origin.display());
+            git(&dir, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
+            let missing = || {
+                let out = run(&dir, &["rev-list", "--objects", "--missing=print", "HEAD"], far()).unwrap().text();
+                out.lines().filter(|line| line.starts_with('?')).count()
+            };
+            assert_eq!(missing(), 2, "{format}");
+            fetch_missing(&dir, "HEAD", &["docs/AGENTS.md"], far());
+            assert_eq!(missing(), 1, "{format}");
+            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&origin).unwrap();
+        }
     }
 
     /// The list of the changed files is enough where no rule reads a line:
@@ -3837,7 +3968,7 @@ index 587be6b..0000000
     #[test]
     fn indexed_untracked_scan_matches_git_ls_files_on_all_edge_cases() {
         let dir = repo("git-untracked-parity");
-        write(&dir, ".gitignore", "ignored_dir/\nignored_nodir\n*.log\n!keep.log\nforced_ignored/\n");
+        write(&dir, ".gitignore", "ignored_dir/\nignored_nodir\n*.log\n!keep.log\nforced_ignored/\n:gone.txt\n:gone/\n");
         write(&dir, "tracked.txt", "t\n");
         write(&dir, "src/a.ts", "export const a = 1;\n");
         write(&dir, "src/deep/b.ts", "export const b = 2;\n");
@@ -3875,6 +4006,11 @@ index 587be6b..0000000
         git(&dir, &["rm", "-q", "--cached", "tracked.txt"]);
         // 9. Empty untracked directory.
         std::fs::create_dir_all(dir.join("empty_dir")).unwrap();
+        // 10. Names git reads as pathspec magic when it gets them bare.
+        #[cfg(unix)]
+        for odd in [":odd/y.txt", ":!not/y.txt", ":(top)src/y.txt", ":(top)ignored_dir/y.txt", ":^file.txt", "src/:!x.txt", "g[ab]/y.txt", ":gone.txt", ":gone/y.txt"] {
+            write(&dir, odd, "odd\n");
+        }
 
         let expected = untracked_files_git(&dir, far()).unwrap();
         let actual = untracked_files_indexed(&dir, far()).unwrap();
@@ -3884,7 +4020,9 @@ index 587be6b..0000000
         assert!(actual.contains(&"keep.log".to_owned()));
         assert!(actual.contains(&"replace_me/child.txt".to_owned()));
         assert!(actual.contains(&"tracked.txt".to_owned()));
-        assert!(!actual.iter().any(|p| p.contains("ignored_dir") || p.contains("ignored_nodir")));
+        assert!(!actual.iter().any(|p| p.starts_with("ignored_dir") || p.contains("ignored_nodir")));
+        #[cfg(unix)]
+        assert_eq!(actual.iter().filter(|p| p.starts_with(':')).count(), 5, "{actual:?}");
         assert!(!actual.iter().any(|p| p.contains("drop.log") || p.contains("forced_ignored")));
         assert!(!actual.iter().any(|p| p.contains("embedded_repo")));
 

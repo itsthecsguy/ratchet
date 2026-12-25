@@ -64,4 +64,5 @@ mod v071_hook;
 #[cfg(unix)]
 mod v071_modeltest;
 mod v071_lint;
+mod v071_io;
 mod v3_ux;

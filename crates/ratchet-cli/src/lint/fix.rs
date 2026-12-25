@@ -310,7 +310,7 @@ pub fn apply_safe_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
             continue;
         }
         if !dry_run {
-            ratchet_io::state::write_atomic(&abs_path, updated.as_bytes())
+            ratchet_io::state::write_through_link(&abs_path, updated.as_bytes())
                 .with_context(|| format!("failed to write {}", abs_path.display()))?;
         }
         file_details.sort_unstable();
@@ -650,7 +650,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
             continue;
         }
         if !dry_run {
-            ratchet_io::state::write_atomic(&plan.abs_path, updated.as_bytes())
+            ratchet_io::state::write_through_link(&plan.abs_path, updated.as_bytes())
                 .with_context(|| format!("failed to write {}", plan.abs_path.display()))?;
         }
         result.files_modified += 1;

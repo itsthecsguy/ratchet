@@ -577,7 +577,7 @@ pub(crate) fn write_inline_proposals(root: &Path, rules: &[Rule]) -> Result<Inli
         }
         match skill::insert_rule_blocks(&text, &insertions) {
             Ok(updated) => {
-                state::write_atomic(&abs, updated.as_bytes())
+                state::write_through_link(&abs, updated.as_bytes())
                     .with_context(|| format!("cannot write {}", abs.display()))?;
                 written.push((rel, file_rules.len()));
             }
@@ -634,7 +634,7 @@ pub(crate) fn write_or_merge_checks_yaml(root: &Path, new_rules: &[Rule], commen
     if let Some(dir) = checks_file.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    state::write_atomic(&checks_file, text.as_bytes())
+    state::write_through_link(&checks_file, text.as_bytes())
         .with_context(|| format!("cannot write {}", checks_file.display()))?;
     Ok(added)
 }

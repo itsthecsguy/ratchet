@@ -68,7 +68,7 @@ fn append_inline_pack_rules(root: &Path, target_rel: &str, rules: &[Rule]) -> Re
     if let Some(dir) = abs.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    state::write_atomic(&abs, updated.as_bytes())
+    state::write_through_link(&abs, updated.as_bytes())
         .with_context(|| format!("cannot write {}", abs.display()))?;
     Ok(())
 }
@@ -189,7 +189,7 @@ pub(crate) fn add_pack(
         if let Some(dir) = checks_file.parent() {
             fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
         }
-        state::write_atomic(&checks_file, text.as_bytes())
+        state::write_through_link(&checks_file, text.as_bytes())
             .with_context(|| format!("cannot write {}", checks_file.display()))?;
         dest_label = paths::CHECKS_FILE.to_string();
     }
