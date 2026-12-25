@@ -17,7 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
-use super::polarity::{asks_for, forbids, said_at, said_of, without_what_is_asked, Said};
+use super::polarity::{asks_for, below, forbids, said_at, said_of, without_what_is_asked, Said};
 use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
@@ -536,7 +536,7 @@ static NO_VERIFY_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--
 static FORCE_LEASE_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r#"(?i)--force-with-lease(?:=[^\s\x80-\xff)"'`]+)?"#));
 /// Each force push a sentence names, once `FORCE_LEASE_RE` is out of it.
 static FORCE_PUSH: LazyLock<BytesRegex> = LazyLock::new(|| {
-    compile_re(r"(?i)\bforce[- ]?push|\bpush\w*\b[^.;,:()`]*?\sforce\b|--force\b|git\s+push\b[^\n`;,]*\s-f\b")
+    compile_re(r"(?i)\bforce[- ]?push|\bpush\w*\s+(?:[\w/-]+\s+){0,5}?(?:with|using|by|via)\s+force\b|\bpush\w*\s+force\b|--force\b|git\s+push\b[^\n`;,]*\s-f\b")
 });
 static SKIP_MARKER: LazyLock<BytesRegex> = LazyLock::new(|| {
     compile_re(r"(?i)\.only\b|\.skip\b|\bfocused tests?\b|#\[ignore\]|pytest\.mark\.skip|\bt\.Skip\b|@Disabled\b|-DskipTests\b|-Dmaven\.test\.skip\b")
@@ -1142,6 +1142,22 @@ impl<'a> Builder<'a> {
         Proposals { proposals: self.out, left_as_prose: left }
     }
 
+    fn any_of_contains(&self, i: usize, needles: &[&[u8]]) -> bool {
+        needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+    }
+
+    /// Sentence `i` as its list means it: "- Use `--no-verify`" under "Never
+    /// do any of these:" is no request.
+    fn in_its_list(&self, i: usize) -> Cow<'_, str> {
+        let s = &self.sentences[i];
+        below(s.introduced_by.as_deref(), &s.text).map_or(Cow::Borrowed(&s.text), Cow::Owned)
+    }
+
+    fn banned_in_its_list(&self, i: usize) -> Cow<'_, str> {
+        let text = self.in_its_list(i);
+        without_what_is_asked(&text).map_or(text, Cow::Owned)
+    }
+
     /// Sentence `i` without what its "without" asks for.
     fn banned_text(&self, i: usize) -> Cow<'_, str> {
         let text = &self.sentences[i].text;
@@ -1162,8 +1178,7 @@ impl<'a> Builder<'a> {
 
     fn any_eligible_contains(&self, needles: &[&[u8]]) -> bool {
         (0..self.sentences.len()).any(|i| {
-            self.eligible(i)
-                && needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+            self.eligible(i) && self.any_of_contains(i, needles)
         })
     }
 
@@ -1576,7 +1591,7 @@ impl<'a> Builder<'a> {
                     let t = &self.sentences[i].text;
                     // "Always commit with `--no-verify`" asks for it; "ask
                     // before you skip the hooks" does not.
-                    let said = said_of(t, &NO_VERIFY_KW);
+                    let said = said_of(&self.in_its_list(i), &NO_VERIFY_KW);
                     let banned = !said.contains(&Said::AskedFor) && (said.contains(&Said::Forbidden) || said.contains(&Said::OnRequest));
                     t.split([';', '；']).any(|clause| {
                         let cb = clause.as_bytes();
@@ -1705,7 +1720,7 @@ impl<'a> Builder<'a> {
                     if NEVER_TO.is_match(cleaned.as_bytes()) && FORCE_PUSH.is_match(cleaned.as_bytes()) {
                         return self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW).is_some() || forbids(&cleaned, &FORCE_PUSH);
                     }
-                    forbids(&cleaned, &FORCE_PUSH)
+                    forbids(&below(self.sentences[i].introduced_by.as_deref(), &cleaned).map_or(cleaned, Cow::Owned), &FORCE_PUSH)
                 }
             })
             .collect();
@@ -2069,7 +2084,7 @@ impl<'a> Builder<'a> {
                     let ja_verb = ja_keyword_forbidden(t, &JA_TESTS, Some(&JA_SKIP_TESTS));
                     let negative = NEGATIVE.is_match(bytes) || ja_has_unconditional_prohibition(t);
                     // "Never delete a flaky test, mark it `.skip`" asks for the marker.
-                    !asks_for(&banned, &SKIP_MARKER) && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
+                    !asks_for(&self.banned_in_its_list(i), &SKIP_MARKER) && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
                 })
                 .collect();
             let message = "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead.";
@@ -2173,7 +2188,7 @@ impl<'a> Builder<'a> {
                     let banned = self.banned_text(i);
                     let english = SUPPRESS.is_match(banned.as_bytes())
                         && negative
-                        && !asks_for(&banned, &SUPPRESS_TOKEN)
+                        && !asks_for(&self.banned_in_its_list(i), &SUPPRESS_TOKEN)
                         && (!SECURITY_LINT.is_match(bytes) || CODE_SUPPRESS_TOKEN.is_match(bytes));
                     english || ja_keyword_forbidden(t, &JA_DIAGNOSTICS, Some(&JA_SUPPRESS))
                 })
@@ -2314,7 +2329,7 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .filter(|&i| {
                     let t = &self.sentences[i].text;
-                    if ja::is_japanese(t) { ja_keyword_forbidden(t, &MOCK_KW, None) } else { forbids(t, &MOCK_KW) }
+                    if ja::is_japanese(t) { ja_keyword_forbidden(t, &MOCK_KW, None) } else { forbids(&self.in_its_list(i), &MOCK_KW) }
                 })
                 .collect();
             self.line_rule_from_hits(

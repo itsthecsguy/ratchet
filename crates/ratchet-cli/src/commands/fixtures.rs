@@ -466,7 +466,7 @@ mod tests {
     }
 
     fn sentence(line: u32, text: &str) -> guidance::Sentence {
-        guidance::Sentence { source: "CLAUDE.md".into(), line, text: text.into(), heading: None, normative: true, hedged: false, advice: false }
+        guidance::Sentence { source: "CLAUDE.md".into(), line, text: text.into(), heading: None, introduced_by: None, normative: true, hedged: false, advice: false }
     }
 
     fn all_toolchain_proposals() -> Vec<(&'static str, catalogue::Proposals)> {

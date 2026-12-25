@@ -134,6 +134,7 @@ fn pack_sentence(pack: &str, text: &str) -> Sentence {
         line: 1,
         text: text.to_string(),
         heading: None,
+        introduced_by: None,
         normative: true,
         hedged: false,
         advice: false,

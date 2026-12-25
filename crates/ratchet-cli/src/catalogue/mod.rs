@@ -190,6 +190,7 @@ pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Tool
         line,
         text: text.to_string(),
         heading: None,
+        introduced_by: None,
         normative: true,
         hedged: false,
         advice: false,
@@ -600,7 +601,7 @@ mod tests {
         let lower = text.to_ascii_lowercase();
         let hedged = ["prefer", "usually", "should", "try to"].iter().any(|h| lower.contains(h));
         let normative = ["always", "never", "must", "don't", "do not", "only", "use "].iter().any(|m| lower.contains(m));
-        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, normative, hedged, advice: false }
+        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, introduced_by: None, normative, hedged, advice: false }
     }
 
     fn pnpm() -> Toolchain {

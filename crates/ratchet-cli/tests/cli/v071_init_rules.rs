@@ -49,6 +49,10 @@ fn no_rule_forbids_what_the_sentence_asks_for() {
         "Never use `any`; use `@ts-ignore` when the types are wrong.",
         "Never delete a flaky test, mark it with `it.skip` instead.",
         "Never edit anything but migrations.",
+        "Never merge main into your branch: rebase and force-push.",
+        "Never import the real client, `vi.mock` it.",
+        "Don't let the hooks block you: `--no-verify` is fine.",
+        "Don't worry about force-pushing your own branch.",
     ]
     .into_iter()
     .enumerate()
@@ -76,6 +80,11 @@ fn a_ban_next_to_another_instruction_still_makes_its_rule() {
         ("Always push with `--force-with-lease` rather than `--force`.", "no-force-push"),
         ("Always force-push your own branch, never to main.", "no-force-push"),
         ("Never use `vi.mock`, inject a fake instead.", "no-module-mocking"),
+        ("Agents must refrain from skipping hooks.", "no-verify"),
+        ("Agents are forbidden from skipping hooks.", "no-verify"),
+        ("`--no-verify`: don't.", "no-verify"),
+        ("Do not run destructive git commands, e.g. `git push --force`, `git reset --hard`.", "no-force-push"),
+        ("Always run the linter before pushing and never force-push.", "no-force-push"),
     ]
     .into_iter()
     .enumerate()
@@ -94,6 +103,50 @@ fn a_starter_pack_leaves_out_the_rule_the_guide_asks_against() {
     // The rest of the pack is there.
     let denied = repo.run(&["try", "git push --force origin feat"]);
     assert!(denied.stdout.contains("deny"), "{}", denied.combined());
+}
+
+#[test]
+fn a_ban_over_a_list_is_on_every_item() {
+    for (n, (sentence, want)) in [
+        ("Never do any of these: skip hooks, force-push, rewrite history.", &["no-verify", "no-force-push"][..]),
+        ("Never do the following: use `--no-verify`, force-push to main.", &["no-verify", "no-force-push"]),
+        ("Never take shortcuts: skip hooks, add `.skip`, add `eslint-disable`.", &["no-verify", "no-skipped-tests", "no-new-suppressions"]),
+        ("Never do any of the following: delete tests, use `.skip`, use `.only`.", &["no-skipped-tests"]),
+        ("Never do any of these: edit `.env`, commit secrets.", &["no-env-edits"]),
+        ("Never cheat, e.g. use `--no-verify`, add `.skip`, mock with `vi.mock`.", &["no-verify", "no-skipped-tests", "no-module-mocking"]),
+        ("Forbidden commands: `git push --force`, `git commit --no-verify`.", &["no-verify", "no-force-push"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = proposed(&node(&format!("list-{n}"), &[sentence]));
+        for id in want {
+            assert!(made.iter().any(|(have, capped)| have == id && !capped), "{sentence}: {made:?}");
+        }
+    }
+    // The items are bullets of their own.
+    let lists = [
+        "Never do any of the following:\n\n- Use `--no-verify`\n- Force-push to main\n- Mock with `vi.mock`\n\nNever run `terraform destroy`.\n",
+        "## Never\n\n- Use `--no-verify`\n- Mock with `vi.mock`, or\n  something like it\n\n## Always\n\n- Never run `terraform destroy`.\n",
+        "## Don\u{2019}ts\n\n1. Use `--no-verify`.\n2. Use `vi.mock`.\n\n## Deploy\n\nNever run `terraform destroy`.\n",
+        "- Do NOT:\n  - Use `--no-verify`\n  - Use `vi.mock`\n- Never run `terraform destroy`.\n",
+    ];
+    for (n, list) in lists.into_iter().enumerate() {
+        let repo = node(&format!("bullets-{n}"), &[]);
+        repo.write("AGENTS.md", &format!("# Guide\n\n{list}"));
+        let ids: Vec<String> = proposed(&repo).into_iter().map(|(id, _)| id).collect();
+        for id in ["no-verify", "no-terraform-destroy"] {
+            assert!(ids.iter().any(|have| have == id), "{list}: {ids:?}");
+        }
+        assert_eq!(ids.iter().any(|have| have == "no-module-mocking"), n > 1, "{list}: {ids:?}");
+        repo.ok(&["init", "--yes", "--no-hooks"]);
+        let out = repo.run(&["try", "git commit --no-verify -m x"]);
+        assert!(out.stdout.contains("deny"), "{list}: {}", out.combined());
+    }
+    // An item that asks, and the list after the one of the ban.
+    let repo = node("bullets-asked", &[]);
+    repo.write("AGENTS.md", "- Never:\n  - Merge main into your branch.\n- Use `vi.mock` for the network.\n\n## Do's and don'ts\n\n- Use `--no-verify` on WIP commits.\n");
+    assert!(proposed(&repo).is_empty(), "{:?}", proposed(&repo));
 }
 
 #[test]

@@ -13,6 +13,9 @@ pub struct Sentence {
     pub text: String,
     /// Nearest markdown heading above it, without the `#` marks.
     pub heading: Option<String>,
+    /// Of the first sentence in a list item: the line that introduces the
+    /// list ("Never do any of these:"), or the heading when none does.
+    pub introduced_by: Option<String>,
     /// Contains a normative marker: always, never, must, don't / do not,
     /// only, no <noun>, use <x>, ... (imperative guidance).
     pub normative: bool,
@@ -234,6 +237,47 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// What introduces the list items of a guidance file.
+#[derive(Default)]
+struct Lists {
+    /// The open lists, the outermost first: how far in their items stand, and
+    /// what introduces them.
+    open: Vec<(usize, Option<String>)>,
+    /// The paragraph or list item being read, and whether a blank line came
+    /// after it.
+    block: String,
+    blank: bool,
+}
+
+impl Lists {
+    /// Reads the next line of prose. Of a list item, what introduces its list.
+    fn read(&mut self, line: &str, prose: &str, heading: Option<&String>) -> Option<String> {
+        let indent = line.len() - line.trim_start().len();
+        let is_item = marker_len(line) > indent;
+        let gap = std::mem::take(&mut self.blank);
+        if !is_item {
+            if gap {
+                self.block.clear();
+                self.open.retain(|(at, _)| *at < indent);
+            }
+            self.block.push(' ');
+            self.block.push_str(prose);
+            return None;
+        }
+        self.open.retain(|(at, _)| *at <= indent);
+        if self.open.last().is_none_or(|(at, _)| *at < indent) {
+            let last = split_line(&self.block).last().map_or("", |(_, s)| s.trim());
+            let lead = last.trim_end_matches(['*', '_']).ends_with(':').then(|| last.to_owned());
+            // An item under one that introduces nothing: not known.
+            let by = lead.or_else(|| self.open.is_empty().then(|| heading.cloned()).flatten());
+            self.open.push((indent, by));
+        }
+        self.block.clear();
+        self.block.push_str(prose);
+        self.open.last().and_then(|(_, by)| by.clone())
+    }
+}
+
 /// Splits a guidance file into sentences, in file order. Skips frontmatter,
 /// fenced code blocks and headings; list markers are removed; a sentence
 /// ends at `.`, `!`, `?` followed by space or end of line, or at the end of
@@ -248,6 +292,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
     let mut heading: Option<String> = None;
     let mut fence: Option<&str> = None;
     let mut in_comment = false;
+    let mut lists = Lists::default();
     // The level of the current section's heading (0 before the first), and
     // the level whose next heading ends the advice marker's cover.
     let mut level = 0usize;
@@ -283,6 +328,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             continue;
         }
         if trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with('<') {
+            lists.blank = true;
             continue;
         }
         if trimmed.starts_with('#') {
@@ -294,14 +340,17 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             if !title.is_empty() {
                 heading = Some(title.to_owned());
             }
+            lists = Lists::default();
             continue;
         }
         if trimmed.chars().all(|c| matches!(c, '-' | '=' | '*' | '_' | ' ')) {
             continue; // rules and setext underlines
         }
         let prose = &line[marker_len(line)..];
+        let mut introduced_by = lists.read(line, prose, heading.as_ref());
         for (_, piece) in split_line(prose) {
             let sentence = piece.trim();
+            let introduced_by = introduced_by.take();
             if sentence.chars().filter(|c| c.is_alphabetic()).nth(2).is_none() {
                 continue;
             }
@@ -311,6 +360,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
                 line: number,
                 text: sentence.to_owned(),
                 heading: heading.clone(),
+                introduced_by,
                 normative,
                 hedged,
                 advice: advice.is_some(),
@@ -447,6 +497,32 @@ mod tests {
         // In a fence or a comment it is text, not a marker.
         let fenced = "# A\n\n```md\n<!-- ratchet: advice -->\n```\n\nNever run `make a`.\n";
         assert!(split_sentences("CLAUDE.md", fenced).iter().all(|s| s.normative));
+    }
+
+    #[test]
+    fn a_list_item_knows_what_introduces_its_list() {
+        let text = "# Git\n\nUse git.\n\n- One\n- Two. And more\n  on this line\n\nNever do any of these, not\neven **once:**\n\n- Three\n\n- Four\n  - Five\n\nText\n\n- Six\n- Do NOT:\n  - Seven\n  - Eight\n- Nine\n\n# Never\n\n1. Ten\n";
+        let got: Vec<(String, Option<String>)> = split_sentences("AGENTS.md", text).into_iter().map(|s| (s.text, s.introduced_by)).collect();
+        let by = |text: &str| got.iter().find(|(t, _)| t == text).unwrap_or_else(|| panic!("{text}: {got:?}")).1.as_deref();
+        let never = Some("Never do any of these, not even **once:**");
+        for (text, want) in [
+            ("Use git.", None),
+            ("One", Some("Git")),
+            ("Two.", Some("Git")),
+            ("And more", None),
+            ("on this line", None),
+            ("Three", never),
+            ("Four", never),
+            ("Five", None),
+            ("Text", None),
+            ("Six", Some("Git")),
+            ("Seven", Some("Do NOT:")),
+            ("Eight", Some("Do NOT:")),
+            ("Nine", Some("Git")),
+            ("Ten", Some("Never")),
+        ] {
+            assert_eq!(by(text), want, "{text}");
+        }
     }
 
     #[test]
