@@ -25,7 +25,7 @@ use ratchet_core::artifact::CompiledArtifactSet;
 use ratchet_core::types::{ChangeSet, ChangedLine, FileChange, FileStatus};
 use sha2::{Digest, Sha256};
 
-use crate::paths::hex;
+use crate::paths::{self, hex};
 
 /// The empty tree object, which git knows without it being in the object
 /// database. Used as the base of a repo without commits: see `empty_tree`.
@@ -108,7 +108,7 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
     let name = args.first().copied().unwrap_or("");
     let mut command = git_command(root, args);
     if let Some(index) = index {
-        command.env("GIT_INDEX_FILE", index);
+        command.env("GIT_INDEX_FILE", paths::for_git(index).as_os_str());
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -2649,12 +2649,13 @@ index 587be6b..0000000
 -x
 ";
 
-    /// A repository of 20 files of 100 KB whose index was written in the same
-    /// second as they were, some time ago.
+    /// A repository of 40 files of 45 KB whose index was written in the same
+    /// second as they were, some time ago. The names make the index large
+    /// enough, and are no longer: on Windows a whole path has 260 characters.
     fn unsettled_repo(name: &str) -> (PathBuf, PathBuf, std::time::SystemTime) {
         let dir = repo(name);
-        for i in 0..20 {
-            write(&dir, &format!("{}-{i}.txt", "long-name-".repeat(16)), &format!("line {i}\n").repeat(12_000));
+        for i in 0..40 {
+            write(&dir, &long_name(i), &format!("line {i}\n").repeat(6_000));
         }
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-qm", "init"]);
@@ -2666,6 +2667,10 @@ index 587be6b..0000000
         touch(&dir.join(".git/index"), then);
         let keep_in = temp_dir(&format!("{name}-state"));
         (dir, keep_in, then)
+    }
+
+    fn long_name(i: u32) -> String {
+        format!("{}-{i}.txt", "long-name-".repeat(8))
     }
 
     fn touch(path: &Path, time: std::time::SystemTime) {
@@ -2683,7 +2688,7 @@ index 587be6b..0000000
     fn a_settled_copy_of_the_index_gives_the_same_changes() {
         let (dir, keep_in, then) = unsettled_repo("git-settled");
         let own = dir.join(".git/index");
-        let file = |i: u32| format!("{}-{i}.txt", "long-name-".repeat(16));
+        let file = long_name;
         // An edit git can only find by reading the file: same size, same time.
         let mut text = std::fs::read(dir.join(file(3))).unwrap();
         text[0] = b'L';
@@ -2760,7 +2765,7 @@ index 587be6b..0000000
             }
         });
         let names = names_in(&keep_in);
-        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names.len() == 1 && names[0].starts_with(SETTLED_PREFIX), "{names:?}");
         let made = || std::fs::metadata(keep_in.join(&names[0])).unwrap().modified().unwrap();
         let first = made();
         // A call that did not see the copy when it began.
@@ -2782,7 +2787,7 @@ index 587be6b..0000000
         assert_eq!(parse_diff(&own.stdout).len(), 1);
         let copy = keep_in.join("git-index-1-2");
         let on_nothing = run_on_index(&dir, &args, Some(&copy), far()).unwrap();
-        assert!(on_nothing.ok() && parse_diff(&on_nothing.stdout).len() == 20);
+        assert!(on_nothing.ok() && parse_diff(&on_nothing.stdout).len() == 40);
         assert_eq!(diff_on_copy(&dir, &args, &copy, far()).unwrap().stdout, own.stdout);
         assert_eq!(names_in(&keep_in), Vec::<String>::new());
 
@@ -2820,7 +2825,8 @@ index 587be6b..0000000
         assert_eq!(names_in(&keep_in), Vec::<String>::new());
         touch(&own, then);
         kept();
-        assert_eq!(names_in(&keep_in).len(), 1);
+        let names = names_in(&keep_in);
+        assert!(names.len() == 1 && names[0].starts_with(SETTLED_PREFIX), "{names:?}");
     }
 
     #[test]
@@ -3850,7 +3856,8 @@ index 587be6b..0000000
             git(&origin, &["config", "uploadpack.allowFilter", "true"]);
             git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
             let dir = temp_dir("git-fetch-clone");
-            let url = format!("file://{}", origin.display());
+            // `file://C:/...` on Windows, as in git's own tests.
+            let url = format!("file://{}", paths::for_git(&origin).display()).replace('\\', "/");
             git(&dir, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
             let missing = || {
                 let out = run(&dir, &["rev-list", "--objects", "--missing=print", "HEAD"], far()).unwrap().text();
