@@ -2734,6 +2734,9 @@ struct ReaderArgs {
     /// argument is it (`grep .env README.md`, `jq .env file.json`).
     expression_shorts: &'static str,
     expression_longs: &'static [&'static str],
+    /// Long flags without a value that are the start of one above: written
+    /// in full, they are themselves (`grep --binary`, not `--binary-files`).
+    bare_longs: &'static [&'static str],
     first_plain_is_expression: bool,
     /// `cp -t DIR SRC...`: with it, every plain argument is a source.
     target_dir_short: Option<char>,
@@ -2755,6 +2758,7 @@ fn reader_args(program: &str) -> ReaderArgs {
         file_longs: &["--file", "--exclude-from"],
         expression_shorts: "ef",
         expression_longs: &["--regexp", "--file"],
+        bare_longs: &["--binary"],
         first_plain_is_expression: true,
         target_dir_short: None,
         target_dir_long: None,
@@ -2850,7 +2854,7 @@ impl ReaderArgs {
     /// start of exactly one that this table knows.
     fn full_name<'a>(&self, program: &str, name: &'a str) -> &'a str {
         let known = || {
-            [self.value_longs, self.two_value_longs, self.file_longs, self.expression_longs]
+            [self.value_longs, self.two_value_longs, self.file_longs, self.expression_longs, self.bare_longs]
                 .into_iter()
                 .flatten()
                 .copied()
@@ -3559,6 +3563,46 @@ mod tests {
         ] {
             let r = rule("no", Level::Enforce, programs(&[program]));
             assert_eq!(rule_matches_commands(&r, &[cmd(program, args)]), runs, "{program} {args:?}");
+        }
+    }
+
+    /// Every long option without a value that these programs have, written in
+    /// full: none is read as the start of another, which would take the next
+    /// word for its value and lose the file.
+    #[test]
+    fn a_reader_option_in_full_is_itself() {
+        const GREP: &str = "basic-regexp binary byte-offset color colour count dereference-recursive extended-regexp files-with-matches \
+            files-without-match fixed-strings help ignore-case initial-tab invert-match line-buffered line-number line-regexp \
+            no-filename no-ignore-case no-messages null null-data only-matching perl-regexp quiet recursive silent text \
+            unix-byte-offsets version with-filename word-regexp";
+        const GAWK: &str = "bignum characters-as-bytes copyright csv debug dump-variables gen-pot help interactive lint lint-old \
+            no-optimize non-decimal-data optimize posix pretty-print profile re-interval sandbox traditional trace use-lc-numeric version";
+        for (program, longs) in [
+            ("grep", GREP),
+            ("egrep", GREP),
+            ("fgrep", GREP),
+            ("awk", GAWK),
+            ("gawk", GAWK),
+            (
+                "sed",
+                "debug follow-symlinks help in-place null-data posix quiet regexp-extended sandbox separate silent unbuffered version \
+                 zero-terminated",
+            ),
+            (
+                "sort",
+                "check debug dictionary-order general-numeric-sort help human-numeric-sort ignore-case ignore-leading-blanks \
+                 ignore-nonprinting merge month-sort numeric-sort random-sort reverse stable unique version version-sort zero-terminated",
+            ),
+            (
+                "cp",
+                "archive attributes-only backup copy-contents debug dereference force help interactive keep-directory-symlink link \
+                 no-clobber no-dereference no-target-directory one-file-system parents preserve recursive reflink \
+                 remove-destination strip-trailing-slashes symbolic-link update verbose version",
+            ),
+        ] {
+            for long in longs.split_whitespace().map(|name| format!("--{name}")) {
+                assert_eq!(reader_args(program).full_name(program, &long), long, "{program}");
+            }
         }
     }
 
@@ -4774,6 +4818,9 @@ mod tests {
         // In full, or the start of two: as written.
         assert_eq!(targets("grep", &["--exclude=x", "KEY", ".env"]), [".env"]);
         assert_eq!(targets("sed", &["--in-place", "s/a/b/", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary-files", "text", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary-f", "text", "KEY", ".env"]), [".env"]);
         // ripgrep takes no short form; `--ignore` is an option of its own.
         assert_eq!(targets("rg", &["--ignore", "KEY", ".env"]), [".env"]);
         assert_eq!(targets("jq", &["--slurp", ".a", "x.json"]), ["x.json"]);
