@@ -941,17 +941,17 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
 }
 
 /// Segment-level glob matching with `**` (zero or more segments), `*`, `?`, `[...]`.
-fn glob_match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
+fn glob_match_segments(pat_segs: &[Segment], path_segs: &[&str]) -> bool {
     let (mut pi, mut si) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_si = 0usize;
 
     while si < path_segs.len() {
-        if pi < pat_segs.len() && pat_segs[pi] == "**" {
+        if matches!(pat_segs.get(pi), Some(Segment::AnyDepth)) {
             star_pi = Some(pi);
             star_si = si;
             pi += 1;
-        } else if pi < pat_segs.len() && glob_match_segment(pat_segs[pi], path_segs[si]) {
+        } else if pi < pat_segs.len() && pat_segs[pi].matches(path_segs[si]) {
             pi += 1;
             si += 1;
         } else if let Some(sp) = star_pi {
@@ -962,15 +962,70 @@ fn glob_match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
             return false;
         }
     }
-    while pi < pat_segs.len() && pat_segs[pi] == "**" {
+    while matches!(pat_segs.get(pi), Some(Segment::AnyDepth)) {
         pi += 1;
     }
     pi == pat_segs.len()
 }
 
+/// One segment of a glob, by what it takes to match it.
+enum Segment {
+    /// `**`: any number of path segments.
+    AnyDepth,
+    /// Text and `*`, compared byte by byte. In UTF-8 that is the same as
+    /// character by character, and nothing is copied for it.
+    Stars(String),
+    /// With a `?` or a `[...]` (`glob_match_segment`).
+    Classes(String),
+}
+
+impl Segment {
+    fn new(text: &str) -> Segment {
+        if text == "**" {
+            Segment::AnyDepth
+        } else if text.contains(['?', '[']) {
+            Segment::Classes(text.to_owned())
+        } else {
+            Segment::Stars(text.to_owned())
+        }
+    }
+
+    /// Does it match this one path segment?
+    fn matches(&self, seg: &str) -> bool {
+        match self {
+            Segment::AnyDepth => true,
+            Segment::Stars(pat) => stars_match(pat.as_bytes(), seg.as_bytes()),
+            Segment::Classes(pat) => glob_match_segment(pat, seg),
+        }
+    }
+}
+
+/// `glob_match_segment` for a pattern of text and `*` only.
+fn stars_match(pat: &[u8], seg: &[u8]) -> bool {
+    let (mut pi, mut si) = (0usize, 0usize);
+    // The last `*`, and where in `seg` the text after it is tried.
+    let mut star: Option<(usize, usize)> = None;
+    while si < seg.len() {
+        if pat.get(pi) == Some(&b'*') {
+            star = Some((pi, si));
+            pi += 1;
+        } else if pat.get(pi) == Some(&seg[si]) {
+            pi += 1;
+            si += 1;
+        } else if let Some((at, from)) = star {
+            star = Some((at, from + 1));
+            pi = at + 1;
+            si = from + 1;
+        } else {
+            return false;
+        }
+    }
+    pat[pi..].iter().all(|b| *b == b'*')
+}
+
 /// Precompiled glob variants (brace-expanded) for fast matching against many files.
 pub(super) struct CompiledGlob {
-    variants: Vec<Vec<String>>,
+    variants: Vec<Vec<Segment>>,
     /// Literal path when the normalized pattern has no glob metacharacters.
     literal: Option<String>,
 }
@@ -990,18 +1045,28 @@ impl CompiledGlob {
         }
         let variants = expanded
             .into_iter()
-            .map(|e| e.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+            .map(|e| e.split('/').filter(|s| !s.is_empty()).map(Segment::new).collect())
             .collect();
         CompiledGlob { variants, literal }
     }
 
     pub(super) fn matches(&self, path: &str) -> bool {
         let path = path.strip_prefix("./").unwrap_or(path);
-        let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        self.variants.iter().any(|v| {
-            let pat_segs: Vec<&str> = v.iter().map(String::as_str).collect();
-            glob_match_segments(&pat_segs, &path_segs)
-        })
+        let segs = || path.split('/').filter(|s| !s.is_empty());
+        let (first, last) = (segs().next(), segs().next_back());
+        // The first segment of the glob matches the first one of the path,
+        // and the last one the last (`**` matches either). A glob is compared
+        // with every file of a repository, and nearly all of them end here.
+        let fits = |glob: Option<&Segment>, seg: Option<&str>| match (glob, seg) {
+            (Some(glob), Some(seg)) => glob.matches(seg),
+            _ => true,
+        };
+        let mut possible = self.variants.iter().filter(|v| fits(v.last(), last) && fits(v.first(), first)).peekable();
+        if possible.peek().is_none() {
+            return false;
+        }
+        let path_segs: Vec<&str> = segs().collect();
+        possible.any(|v| glob_match_segments(v, &path_segs))
     }
 }
 
@@ -1254,3 +1319,60 @@ fn rule_scope_pos(file: &SkillFile, rule: &BlockRule) -> Pos {
     block_pos(file, rule)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `CompiledGlob` sorts the segments of a glob and rules a path out by
+    /// its ends. Comparing each segment character by character, in order,
+    /// gives the same answer.
+    #[test]
+    fn a_compiled_glob_matches_what_its_segments_match_one_by_one() {
+        fn segments(pat: &[&str], path: &[&str]) -> bool {
+            match (pat.split_first(), path.split_first()) {
+                (None, None) => true,
+                (Some((&"**", rest)), None) => segments(rest, path),
+                (Some((&"**", rest)), Some((_, below))) => segments(rest, path) || segments(pat, below),
+                (Some((p, rest)), Some((s, below))) => glob_match_segment(p, s) && segments(rest, below),
+                _ => false,
+            }
+        }
+        fn split(s: &str) -> Vec<&str> {
+            s.split('/').filter(|s| !s.is_empty()).collect()
+        }
+        fn one_by_one(glob: &str, bare: bool, path: &str) -> bool {
+            let mut glob = glob.trim_start_matches('/').to_owned();
+            if glob.ends_with('/') {
+                glob.push_str("**");
+            }
+            let mut variants = expand_glob_braces(&glob);
+            if bare && !glob.contains('/') {
+                variants.extend(variants.clone().iter().map(|v| format!("**/{v}")));
+            }
+            let path = split(path.strip_prefix("./").unwrap_or(path));
+            variants.iter().any(|v| segments(&split(v), &path))
+        }
+        const GLOB: [&str; 22] = [
+            "**", "**", "*", "a", "b", "ab", "a*", "*b", "*.ts", "a*b*", "?", "a?", "[ab]", "[!a]*", "[", "é", "*é", "{a,b}", "*.{ts,é}", "", "a**b", "日*",
+        ];
+        const PATH: [&str; 14] = ["a", "b", "ab", "aab", "abb", "x.ts", "a.ts", "é", "aé", "日本", "", ".", "[", "*"];
+        let mut seed = 5u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut join = |from: &[&str], most: usize| (0..=roll(most)).map(|_| from[roll(from.len())]).collect::<Vec<_>>().join("/");
+        let (mut hits, mut misses) = (0, 0);
+        for round in 0..20_000 {
+            let (glob, path, bare) = (join(&GLOB, 4), join(&PATH, 5), round % 2 == 0);
+            let want = one_by_one(&glob, bare, &path);
+            assert_eq!(CompiledGlob::new(&glob, bare).matches(&path), want, "{glob:?} on {path:?}, bare {bare}");
+            if want {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(hits > 1_000 && misses > 1_000, "{hits} {misses}");
+    }
+}

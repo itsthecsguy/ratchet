@@ -838,6 +838,8 @@ pub(super) struct Cached<'a> {
     toolchains: Mutex<BTreeMap<PathBuf, Toolchain>>,
     migration_dirs: Mutex<BTreeMap<PathBuf, Vec<String>>>,
     repo_files: Mutex<BTreeMap<PathBuf, Option<Arc<RepoFileIndex>>>>,
+    /// Held while the files of a repository are listed (`repo_files`).
+    listing_files: Mutex<()>,
     source_files: Mutex<SourceFileCache>,
     env_examples: Mutex<BTreeMap<PathBuf, Option<Arc<EnvExampleInfo>>>>,
     ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
@@ -857,6 +859,7 @@ impl<'a> Cached<'a> {
             toolchains: Mutex::default(),
             migration_dirs: Mutex::default(),
             repo_files: Mutex::default(),
+            listing_files: Mutex::default(),
             source_files: Mutex::default(),
             env_examples: Mutex::default(),
             ignored: Mutex::default(),
@@ -1028,19 +1031,26 @@ impl<'a> Cached<'a> {
         self.dirs.lock().unwrap().entry(key).or_insert(listed).clone()
     }
 
+    /// `RepoFacts::repo_files`, remembered.
     pub(super) fn repo_files(&self, root: &Path) -> Option<Arc<RepoFileIndex>> {
-        {
-            let guard = self.repo_files.lock().unwrap();
-            if let Some(hit) = guard.get(root) {
-                return hit.clone();
-            }
+        let known = || self.repo_files.lock().unwrap().get(root).cloned();
+        if let Some(hit) = known() {
+            return hit;
+        }
+        // One thread lists the files, and the others that need the list wait
+        // for it. The lock is one of its own: `some_file` looks into
+        // `repo_files` before its short look on disk, and a glob that this
+        // look settles must not wait for the list and then search all of it.
+        let _listing = self.listing_files.lock().unwrap();
+        if let Some(hit) = known() {
+            return hit;
         }
         let computed = self.inner.repo_files(root).map(|files| {
             let has_source_files = files.iter().any(|f| !is_guidance_or_meta_file(f));
             Arc::new(RepoFileIndex { files, has_source_files })
         });
-        let mut guard = self.repo_files.lock().unwrap();
-        guard.entry(root.to_path_buf()).or_insert_with(|| computed).clone()
+        self.repo_files.lock().unwrap().insert(root.to_path_buf(), computed.clone());
+        computed
     }
 
     /// Is there a file in the repository that `wanted` accepts? Every such
@@ -1395,6 +1405,54 @@ mod tests {
         assert_eq!(cached.some_file(&root, &packages, &|f| f.ends_with(".ts")), Some(true));
         assert_eq!(cached.some_file(&root, &[], &|f| f == "README.md"), Some(true));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two threads need the list of the files at once and one makes it. A
+    /// third, whose glob matches near the top, has its answer while the list
+    /// is still being made.
+    #[test]
+    fn one_thread_lists_the_files_and_a_short_look_does_not_wait_for_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        struct Slow {
+            lists: AtomicUsize,
+            started: std::sync::Mutex<mpsc::Sender<()>>,
+            go_on: std::sync::Mutex<mpsc::Receiver<()>>,
+        }
+        impl RepoFacts for Slow {
+            fn path_exists(&self, _root: &std::path::Path, _rel: &str) -> bool {
+                false
+            }
+            fn package_scripts(&self, _root: &std::path::Path) -> Option<std::collections::BTreeSet<String>> {
+                None
+            }
+            fn makefile(&self, _root: &std::path::Path, _dir: &str) -> super::Makefile {
+                super::Makefile::Absent
+            }
+            fn repo_files(&self, _root: &std::path::Path) -> Option<Vec<String>> {
+                self.lists.fetch_add(1, Ordering::SeqCst);
+                self.started.lock().unwrap().send(()).unwrap();
+                self.go_on.lock().unwrap().recv_timeout(std::time::Duration::from_secs(60)).expect("the short look had to wait");
+                Some(vec!["src/a.ts".to_owned()])
+            }
+            fn probe_files(&self, _root: &std::path::Path, _dir: &str, _limit: &mut usize, wanted: &dyn Fn(&str) -> bool) -> Option<bool> {
+                wanted("src/a.ts").then_some(true)
+            }
+        }
+        let (started, wait_for_start) = mpsc::channel();
+        let (go_on, wait_to_go_on) = mpsc::channel();
+        let facts = Slow { lists: AtomicUsize::new(0), started: started.into(), go_on: wait_to_go_on.into() };
+        let cached = Cached::new(&facts);
+        let root = std::path::Path::new("/repo");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| assert_eq!(cached.some_file(root, &[], &|f| f.ends_with(".prisma")), Some(false)));
+            }
+            wait_for_start.recv().unwrap();
+            assert_eq!(cached.some_file(root, &[], &|f| f.ends_with(".ts")), Some(true));
+            go_on.send(()).unwrap();
+        });
+        assert_eq!(facts.lists.load(Ordering::SeqCst), 1);
     }
 
     #[test]
