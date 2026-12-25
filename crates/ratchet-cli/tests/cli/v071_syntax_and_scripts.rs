@@ -51,6 +51,40 @@ fn a_rule_with_an_apostrophe_in_its_quoted_reason_can_be_demoted() {
     assert!(after.contains("    level: shadow\n    reason: \"why\"\n    match:"), "{after}");
 }
 
+/// `check --ci` compares the globs of read and tool rules and the
+/// `pattern:` of a write rule as it does the rest of a rule.
+#[test]
+fn check_ci_reports_a_read_tool_or_write_rule_that_covers_less() {
+    let weakenings = |tag: &str, base: &str, head: &str| {
+        let guide = |rule: &str| format!("# Guide\n\n## a-rule\n\nKeep out.\n\n```rule\nlevel: enforce\n{rule}\n```\n");
+        let repo = pnpm_repo(tag, &guide(base));
+        repo.git(&["checkout", "-q", "-b", "change"]);
+        repo.write("AGENTS.md", &guide(head));
+        repo.commit("change the rule");
+        let out = repo.run(&["check", "--ci", "--base", "main"]);
+        (out.code, out.combined())
+    };
+    let read = "when: read\nok: README.md\nbad: .env\ndeny: ";
+    let tool = "when: tool\nok: mcp__docs__read\nbad: mcp__prod__drop\ndeny: ";
+    let write = "when: write\nok: docs/a.ts\nbad: src/a.ts\ndeny: src/**";
+    for (tag, base, head) in [
+        ("read", format!("{read}.env, secrets/**"), format!("{read}.env")),
+        ("tool", format!("{tool}mcp__prod__*, mcp__billing__*"), format!("{tool}mcp__prod__*")),
+        ("write", write.to_owned(), format!("{}\npattern: AKIA", write.replace("src/a.ts", "src/a.ts <- AKIA"))),
+    ] {
+        let (code, out) = weakenings(tag, &base, &head);
+        assert!(code == 1 && out.contains("a-rule") && out.contains("scope narrowed"), "{tag}: {code}\n{out}");
+    }
+    for (tag, base, head) in [
+        ("read-more", format!("{read}.env"), format!("{read}.env, secrets/**")),
+        ("read-wider", format!("{read}.env"), format!("{read}**/.env*")),
+        ("tool-wider", format!("{tool}mcp__prod__*"), format!("{tool}mcp__*").replace("mcp__docs__read", "Read")),
+    ] {
+        let (code, out) = weakenings(tag, &base, &head);
+        assert!(code == 0 && out.contains("0 undeclared weakenings"), "{tag}: {code}\n{out}");
+    }
+}
+
 /// A guide that ends inside an HTML comment takes no rule block: the rule
 /// goes where it is read, and holds.
 #[test]
