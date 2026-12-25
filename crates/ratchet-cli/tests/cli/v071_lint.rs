@@ -221,3 +221,54 @@ fn a_key_lint_does_not_take_is_not_called_malformed() {
         assert!(found.len() == 1 && !found[0].0.contains("unsupported"), "{line}: {found:?}");
     }
 }
+
+/// A repository with one frontmatter glob and one `after:` of a finish rule,
+/// both `glob`, and these files; the W108 of each.
+fn w108(glob: &str, files: &[&str]) -> usize {
+    let repo = TestRepo::new("v071-lint", "globs");
+    repo.write("src/lib.rs", "");
+    for file in files {
+        repo.write(file, "");
+    }
+    repo.write(".claude/rules/g.md", &format!("---\npaths: '{glob}'\n---\n\nText.\n"));
+    repo.write("AGENTS.md", &format!("# A\n\n## r1\n\n```rule\nwhen: finish\nrequire: cargo test\nafter: {glob}\n```\n"));
+    let found = messages(&repo, "W108");
+    assert!(found.len() != 1, "the two differ: {found:?}");
+    assert_eq!(messages(&repo, "E001"), Vec::<String>::new(), "{glob}");
+    found.len() / 2
+}
+
+#[test]
+fn a_glob_into_a_directory_the_index_skips_is_not_called_dead() {
+    let files = ["packages/web/dist/app.js", "src/build/plan.ts"];
+    for glob in ["packages/web/dist/**", "**/dist/**", "src/build/**", "src/{build,gen}/**", "packages/*/dist/*.js", "dist/**"] {
+        assert_eq!(w108(glob, &files), 0, "{glob}");
+    }
+    // A file of such a name is in the index, and a directory that is not
+    // there holds none.
+    for glob in ["src/gen/**", "src/dist", "packages/gone/dist/**"] {
+        assert_eq!(w108(glob, &files), 1, "{glob}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_glob_with_escapes_or_classes_is_read_as_the_rules_read_it() {
+    let files = ["app/[id]/page.tsx", "app/ab.ts"];
+    for glob in ["app/\\[id\\]/**", "app/[[:alpha:]]b.ts", "app/\\[*\\]/*.tsx", "**/\\[id\\]/{page,layout}.tsx"] {
+        assert_eq!(w108(glob, &files), 0, "{glob}");
+    }
+    for glob in ["app/\\[slug\\]/**", "app/[[:digit:]]b.ts"] {
+        assert_eq!(w108(glob, &files), 1, "{glob}");
+    }
+}
+
+#[test]
+fn every_alternative_of_a_glob_counts() {
+    let ext = |from: usize, to: usize| (from..=to).map(|n| format!("e{n}")).collect::<Vec<_>>().join(",");
+    for to in [31, 32, 33, 40] {
+        let glob = format!("src/*.{{{}}}", ext(1, to));
+        assert_eq!(w108(&glob, &[&format!("src/a.e{to}")]), 0, "{glob}");
+        assert_eq!(w108(&glob, &["src/a.e41"]), 1, "{glob}");
+    }
+}

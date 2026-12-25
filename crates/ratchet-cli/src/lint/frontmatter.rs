@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ratchet_core::glob::FastGlob;
 use ratchet_core::skill::{BlockRule, Code, Diagnostic, Pos, SkillFile, SKILL_FILE_NAME};
 
 use super::facts::{Cached, REPO_INDEX_SKIP_DIRS};
@@ -851,13 +852,15 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
     FrontmatterData { errors, globs }
 }
 
-/// Expands up to `MAX_GLOB_EXPANSIONS` top-level `{a,b}` brace alternatives.
+/// Most patterns `expand_glob_braces` makes of one.
 const MAX_GLOB_EXPANSIONS: usize = 32;
 
-fn expand_glob_braces(pattern: &str) -> Vec<String> {
+/// The patterns the `{a,b}` alternatives of `pattern` stand for; `None` when
+/// there are more than `MAX_GLOB_EXPANSIONS`.
+fn expand_glob_braces(pattern: &str) -> Option<Vec<String>> {
     let mut results = vec![pattern.to_owned()];
     let mut idx = 0;
-    while idx < results.len() && results.len() < MAX_GLOB_EXPANSIONS {
+    while idx < results.len() {
         let cur = results[idx].clone();
         let Some((open, close)) = find_brace_group(&cur) else {
             idx += 1;
@@ -888,12 +891,12 @@ fn expand_glob_braces(pattern: &str) -> Vec<String> {
         results.remove(idx);
         for alt in alts {
             if results.len() >= MAX_GLOB_EXPANSIONS {
-                break;
+                return None;
             }
             results.push(format!("{prefix}{alt}{suffix}"));
         }
     }
-    results
+    Some(results)
 }
 
 fn find_brace_group(s: &str) -> Option<(usize, usize)> {
@@ -1090,6 +1093,10 @@ fn stars_match(pat: &[u8], seg: &[u8]) -> bool {
 
 /// Precompiled glob variants (brace-expanded) for fast matching against many files.
 pub(super) struct CompiledGlob {
+    /// The rule engine's own matcher, for what the variants cannot say: a
+    /// backslash escape, a POSIX class, or too many alternatives. The
+    /// variants are empty then.
+    engine: Vec<FastGlob>,
     variants: Vec<Vec<Segment>>,
     /// Literal path when the normalized pattern has no glob metacharacters.
     literal: Option<String>,
@@ -1101,10 +1108,25 @@ impl CompiledGlob {
         if pat.ends_with('/') {
             pat.push_str("**");
         }
-        let is_literal = !pat.contains(['*', '?', '[', '{']);
+        let is_literal = !pat.contains(GLOB_CHARS);
         let literal = is_literal.then(|| pat.clone());
-        let mut expanded = expand_glob_braces(&pat);
-        if bare_matches_anywhere && !pat.contains('/') {
+        let bare = bare_matches_anywhere && !pat.contains('/');
+        let expanded = if pat.contains('\\') || pat.contains("[:") { None } else { expand_glob_braces(&pat) };
+        let mut expanded = match expanded {
+            Some(expanded) => expanded,
+            None => {
+                let mut engine: Vec<FastGlob> = FastGlob::new(&pat).into_iter().collect();
+                if bare {
+                    engine.extend(FastGlob::new(&format!("**/{pat}")));
+                }
+                if !engine.is_empty() {
+                    return CompiledGlob { engine, variants: Vec::new(), literal };
+                }
+                // Not a glob for the engine either: its text.
+                vec![pat.clone()]
+            }
+        };
+        if bare {
             let extra: Vec<String> = expanded.iter().map(|e| format!("**/{e}")).collect();
             expanded.extend(extra);
         }
@@ -1112,11 +1134,14 @@ impl CompiledGlob {
             .into_iter()
             .map(|e| e.split('/').filter(|s| !s.is_empty()).map(Segment::new).collect())
             .collect();
-        CompiledGlob { variants, literal }
+        CompiledGlob { engine: Vec::new(), variants, literal }
     }
 
     pub(super) fn matches(&self, path: &str) -> bool {
         let path = path.strip_prefix("./").unwrap_or(path);
+        if !self.engine.is_empty() {
+            return self.engine.iter().any(|g| g.is_match(path));
+        }
         let segs = || path.split('/').filter(|s| !s.is_empty());
         let (first, last) = (segs().next(), segs().next_back());
         // The first segment of the glob matches the first one of the path,
@@ -1135,6 +1160,9 @@ impl CompiledGlob {
     }
 }
 
+/// Characters that make a glob, or a segment of one, more than its text.
+const GLOB_CHARS: [char; 5] = ['*', '?', '[', '{', '\\'];
+
 /// Extracts a concrete static directory prefix before the first wildcard, if any
 /// (e.g. `src/legacy/**` -> `Some("src/legacy")`, `**/*.ts` -> `None`).
 fn explicit_dir_prefix(raw: &str) -> Option<String> {
@@ -1144,7 +1172,7 @@ fn explicit_dir_prefix(raw: &str) -> Option<String> {
         if seg.is_empty() {
             continue;
         }
-        if seg.contains(['*', '?', '[', '{']) {
+        if seg.contains(GLOB_CHARS) {
             break;
         }
         parts.push(seg);
@@ -1163,9 +1191,20 @@ fn explicit_dir_prefix(raw: &str) -> Option<String> {
     }
 }
 
-fn targets_skipped_dir(raw: &str) -> bool {
+/// Is it files of a directory the index skips, at any depth, that the glob
+/// is after? The index cannot say whether there are any. When the directory
+/// that would hold the skipped one is missing too (`exists`), there are none.
+fn targets_skipped_dir(raw: &str, exists: &dyn Fn(&str) -> bool) -> bool {
     let pat = raw.trim().trim_start_matches("./").trim_start_matches('/');
-    pat.split('/').next().is_some_and(|first| REPO_INDEX_SKIP_DIRS.contains(&first))
+    let variants = expand_glob_braces(pat).unwrap_or_else(|| vec![pat.to_owned()]);
+    variants.iter().any(|glob| {
+        let segs: Vec<&str> = glob.split('/').collect();
+        // The last segment names files, unless it is all there is.
+        let dirs = &segs[..segs.len().max(2) - 1];
+        let Some(at) = dirs.iter().position(|seg| REPO_INDEX_SKIP_DIRS.contains(seg)) else { return false };
+        let above = &dirs[..at];
+        above.is_empty() || above.iter().any(|seg| seg.contains(GLOB_CHARS)) || exists(&above.join("/"))
+    })
 }
 
 fn format_glob_list(patterns: &[&str]) -> String {
@@ -1282,7 +1321,7 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
     // 1. Frontmatter `globs:`, `paths:`, `applyTo:`.
     for (key, list) in fm_groups {
         let patterns: Vec<&str> = list.iter().map(|g| g.pattern.trim()).collect();
-        if patterns.iter().any(|p| targets_skipped_dir(p)) {
+        if patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
             continue;
         }
         let compiled: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, true)).collect();
@@ -1328,7 +1367,7 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
             .map(String::as_str)
             .filter(|p| !p.trim().is_empty() && !p.trim().starts_with('!'))
             .collect();
-        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p)) {
+        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
             continue;
         }
         let includes: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, false)).collect();
@@ -1410,7 +1449,7 @@ mod tests {
             if glob.ends_with('/') {
                 glob.push_str("**");
             }
-            let mut variants = expand_glob_braces(&glob);
+            let mut variants = expand_glob_braces(&glob).unwrap();
             if bare && !glob.contains('/') {
                 variants.extend(variants.clone().iter().map(|v| format!("**/{v}")));
             }
