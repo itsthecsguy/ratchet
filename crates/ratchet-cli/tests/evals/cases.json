@@ -505,6 +505,22 @@
     "v070": false
   },
   {
+    "id": "redirect/from a file of the same name",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cd migrations && cat ../drafts/001.sql > 001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `cat ../drafts/001.sql`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/from a file with the same end",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cat drafts/migrations/001.sql > migrations/001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `cat drafts/migrations/001.sql`"]}
+    ],
+    "v070": false
+  },
+  {
     "id": "redirect/through a variable",
     "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
     "steps": [
@@ -529,10 +545,26 @@
     "v070": false
   },
   {
+    "id": "redirect/a long command that ends in its file",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cp <600 x>.sql migrations/007.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/007.sql` by `cp xxx"]}
+    ],
+    "v070": false
+  },
+  {
     "id": "redirect/a command that names its file",
     "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
     "steps": [
       {"run": "mv draft.sql migrations/006.sql", "expect": "deny", "first_line": ["ratchet: blocked `mv draft.sql migrations/006.sql`"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "redirect/an option that names its file",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "dd if=draft.sql of=migrations/008.sql", "expect": "deny", "first_line": ["ratchet: blocked `dd if=draft.sql of=migrations/008.sql`"]}
     ],
     "v070": true
   },
