@@ -26,6 +26,15 @@ bad: .env
 ```
 
 ```rule
+id: no-secret-key
+when: write
+level: enforce
+deny: secrets/key.txt
+ok: a.ts
+bad: secrets/key.txt
+```
+
+```rule
 id: no-key
 when: read
 level: enforce
@@ -55,6 +64,10 @@ const LINES: &[(&str, &str)] = &[
     ("echo A=1 > .env", "no-env"),
     ("cp a .env", "no-env"),
     ("rm .env", "no-env"),
+    // Into a folder: the file it makes there.
+    ("cp config/key.txt secrets", "no-secret-key"),
+    ("mv config/key.txt secrets", "no-secret-key"),
+    ("cp config/key.txt config", ""),
     ("cat .env", ""),
     ("echo A=1 > app/.env", ""),
     ("cd /tmp && rm -f .env", ""),
@@ -75,6 +88,8 @@ fn the_verdict_on_a_shell_line_is_the_answer_of_the_hook() {
         std::fs::write(repo.base.join(format!("line-{i}.jsonl")), format!("{call}\n{done}\n")).unwrap();
     }
     repo.write("CLAUDE.md", &guide);
+    repo.write("config/key.txt", "k\n");
+    repo.write("secrets/README.md", "x\n");
     repo.commit("base");
     let agent = repo.base.join("agent.sh");
     write_executable(&agent, &format!("#!/bin/sh\ncat \"{}/$RATCHET_SCENARIO.jsonl\"\n", repo.base.display()));
