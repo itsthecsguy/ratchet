@@ -177,7 +177,7 @@ pub fn names_another_test_runner(left: &[LeftAsProse]) -> bool {
 /// Does the guidance ask for what the starter-pack rule `id` forbids? `left`
 /// is what no rule was made from.
 pub fn asks_against(left: &[LeftAsProse], id: &str) -> bool {
-    templates::asks_against(left, id)
+    left.iter().any(|l| templates::asks_against(&l.reason, id))
 }
 
 /// Classifies one prose sentence against the catalogue. Returns the first

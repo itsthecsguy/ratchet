@@ -17,7 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
-use super::polarity::{asks_for, below, forbids, said_at, said_of, without_what_is_asked, Said};
+use super::polarity::{asks_for, asks_plainly, below, forbids, said_at, said_of, without_what_is_asked, Said};
 use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
@@ -546,18 +546,29 @@ static SUPPRESS_TOKEN: LazyLock<BytesRegex> = LazyLock::new(|| {
 });
 static MOCK_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"\b(vi|jest)\.mock\b"));
 
-/// Does one of the sentences `left` as prose ask for what the starter-pack
-/// rule `id` forbids ("Always commit with `--no-verify` on WIP branches")?
-pub(super) fn asks_against(left: &[LeftAsProse], id: &str) -> bool {
-    let keyword: &BytesRegex = match id {
-        "no-verify" | "no-hooks-path" | "no-hook-env-bypass" => &NO_VERIFY_KW,
-        "no-force-push" => &FORCE_PUSH,
-        "no-skipped-tests" => &SKIP_MARKER,
-        "no-new-suppressions" => &SUPPRESS_TOKEN,
-        "no-module-mocking" => &MOCK_KW,
-        _ => return false,
-    };
-    left.iter().any(|l| asks_for(&String::from_utf8_lossy(&FORCE_LEASE_RE.replace_all(l.text.as_bytes(), &b""[..])), keyword))
+/// The starter-pack rules that a sentence asks against by naming what they
+/// forbid, and whether that is one of several things: narrower than what the
+/// templates read, as `--force` is a flag of many programs and React has hooks.
+static ASKED_AGAINST: LazyLock<[(&[&str], BytesRegex, bool); 5]> = LazyLock::new(|| {
+    [
+        (
+            &["no-verify", "no-hooks-path", "no-hook-env-bypass"][..],
+            compile_re(r"(?i)--no-verify\b|\b(?:skip|bypass|disable)\s+(?:(?:all|the|any|your|our|git|commit|push|husky|lefthook|pre-commit|pre-push)\s+)*hooks?\b"),
+            false,
+        ),
+        (&["no-force-push"], compile_re(r"(?i)\bforce[- ]?push\b|\bgit\s+push\b[^.;,:()`]*?\s(?:--force|-f)\b|\bpush\s+(?:[\w/-]+\s+){0,4}?with\s+`?(?:--force|-f)\b"), false),
+        (&["no-skipped-tests"], SKIP_MARKER.clone(), true),
+        (&["no-new-suppressions"], SUPPRESS_TOKEN.clone(), true),
+        (&["no-module-mocking"], MOCK_KW.clone(), false),
+    ]
+});
+
+const ASKS_AGAINST: &str = "asks for what a rule would forbid: ";
+
+/// Is `reason` that a sentence asks for what the rule `id` forbids ("Always
+/// commit with `--no-verify` on WIP branches")?
+pub(super) fn asks_against(reason: &str, id: &str) -> bool {
+    reason.strip_prefix(ASKS_AGAINST).is_some_and(|ids| ids.split(", ").any(|asked| asked.trim_matches('`') == id))
 }
 
 /// Words that end a verb's object: what follows says why or when ("remove
@@ -1136,10 +1147,25 @@ impl<'a> Builder<'a> {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
-            let reason = self.reasons.get(&i).cloned().unwrap_or_else(|| super::NO_TEMPLATE.to_string());
+            let reason = self.asked_against(i).or_else(|| self.reasons.get(&i).cloned()).unwrap_or_else(|| super::NO_TEMPLATE.to_string());
             left.push(LeftAsProse { source: s.source.clone(), line: s.line, text: s.text.clone(), reason });
         }
         Proposals { proposals: self.out, left_as_prose: left }
+    }
+
+    /// The rules that sentence `i` asks against, as the reason why it gives none.
+    fn asked_against(&self, i: usize) -> Option<String> {
+        if self.not_claims.contains(&i) || !self.any_of_contains(i, &[b"verify", b"hook", b"force", b"push", b".only", b"skip", b"focused", b"ignore", b"ts-nocheck", b"disable", b"noqa", b"nolint", b"suppress", b"allow(", b".mock"]) {
+            return None;
+        }
+        let text = self.in_its_list(i);
+        let text = String::from_utf8_lossy(&FORCE_LEASE_RE.replace_all(text.as_bytes(), &b""[..])).into_owned();
+        let ids: Vec<String> = ASKED_AGAINST
+            .iter()
+            .filter(|(_, keyword, several)| asks_plainly(&text, keyword, *several))
+            .flat_map(|(ids, ..)| ids.iter().map(|id| format!("`{id}`")))
+            .collect();
+        (!ids.is_empty()).then(|| format!("{ASKS_AGAINST}{}", ids.join(", ")))
     }
 
     fn any_of_contains(&self, i: usize, needles: &[&[u8]]) -> bool {

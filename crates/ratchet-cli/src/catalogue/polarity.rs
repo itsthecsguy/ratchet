@@ -38,6 +38,28 @@ pub(super) fn asks_for(text: &str, keyword: &BytesRegex) -> bool {
     said_of(text, keyword).contains(&Said::AskedFor)
 }
 
+/// Does `text` tell the reader to use what `keyword` matches, in so many
+/// words, and forbid it nowhere? "Always check for `.only`" and "announce
+/// force-pushes" do not. Of a keyword with `several` things in it, only a ban
+/// on the same one counts: "never use `.only`, mark it `.skip`" asks for one.
+pub(super) fn asks_plainly(text: &str, keyword: &BytesRegex, several: bool) -> bool {
+    static USE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(concat!(
+            r"(?i)\b(?:use|using|pass|add|with|via|put|set|mark|run|commit|push)\b[^\w]*(?:[^\s]+\s+){0,3}[`'\x22(*\w]*$",
+            // The keyword is the verb: "always force-push", "then skip the hooks".
+            r"|(?:^|[,:(]|\b(?:always|must|should|can|may|to|then|and|please|just|only|simply|instead))\W*$",
+        ))
+    });
+    let bytes = text.as_bytes();
+    let said: Vec<(Range<usize>, Said)> = keyword.find_iter(bytes).map(|m| (m.range(), said_at(text, m.range()))).collect();
+    let banned = |at: &Range<usize>| {
+        said.iter().any(|(other, said)| *said == Said::Forbidden && (!several || bytes[other.clone()].eq_ignore_ascii_case(&bytes[at.clone()])))
+    };
+    said.iter().any(|(at, said)| {
+        *said == Said::AskedFor && !banned(at) && USE.is_match(&bytes[at.start.saturating_sub(REACH)..at.start])
+    })
+}
+
 /// How many bytes on each side of a word are read for what is said of it: a
 /// line of a megabyte full of keywords takes time in proportion to its length.
 const REACH: usize = 600;
@@ -450,6 +472,23 @@ mod tests {
         ] {
             let said = said_of(text, &keyword);
             assert!(!said.is_empty() && said.iter().all(|s| *s == want), "{text}: {said:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_request_counts_against_a_starter_pack() {
+        let keyword = compile_re(r"(?i)\bforce[- ]?push\w*|\.only\b|\.skip\b");
+        for (text, want) in [
+            ("After a rebase, always force-push.", true),
+            ("Force-push your branch after a rebase.", true),
+            ("Never use `.only`, mark the test with `it.skip`.", true),
+            ("Always check for `.only` before pushing.", false),
+            ("Always announce force-pushes in the channel.", false),
+            ("If you have to force-push, tell the team.", false),
+            ("You may force-push your branch, but never force-push others.", false),
+            ("Use `.skip` on slow tests, never use `.skip` on fast ones.", false),
+        ] {
+            assert_eq!(asks_plainly(text, &keyword, text.contains('.')), want, "{text}");
         }
     }
 

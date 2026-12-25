@@ -184,6 +184,36 @@ fn a_force_push_allowed_on_some_branches_stays_banned_on_the_rest() {
 }
 
 #[test]
+fn a_starter_pack_keeps_a_rule_that_no_sentence_asks_against() {
+    for (n, (sentence, command)) in [
+        ("Always run `pnpm install --force` when the store is corrupt.", "git push --force origin main"),
+        ("Always run `docker compose up --force-recreate`.", "git push --force origin main"),
+        ("Always announce force-pushes in the channel.", "git push --force origin main"),
+        ("Always skip rendering in React hooks when the data is stale.", "git commit --no-verify -m x"),
+        ("Always disable analytics in the `useTracking` hook.", "git commit --no-verify -m x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = node(&format!("pack-kept-{n}"), &[sentence]);
+        repo.ok(&["init", "--yes", "--no-hooks"]);
+        let out = repo.run(&["try", command]);
+        assert!(out.stdout.contains("deny"), "{sentence}: {}", out.combined());
+    }
+    for (n, (sentence, id)) in [
+        ("Always check for `.only` before pushing.", "no-skipped-tests"),
+        ("Always explain `@ts-ignore` with a comment.", "no-new-suppressions"),
+        ("You must clean up `jest.mock` after each test.", "no-module-mocking"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = node(&format!("pack-line-{n}"), &[sentence]).ok(&["init", "--dry-run"]);
+        assert!(out.contains(id), "{sentence}: {out}");
+    }
+}
+
+#[test]
 fn a_repeated_ban_leaves_the_other_rules_as_they_are() {
     // The third sentence says nothing new; the cap was put on the rule before it.
     let made = proposed(&node("repeat", &["Never run `make deploy`.", "Never run `terraform destroy`.", "Never run `make deploy` in staging."]));
