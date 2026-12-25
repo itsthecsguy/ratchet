@@ -738,25 +738,23 @@ pub(crate) fn extract_write_content_from_value(src: &Value) -> Option<String> {
     if let Some(s) = first_non_empty_str(src, &["content", "Content", "CodeContent", "code"]) {
         return Some(s);
     }
-    if let Some(s) = first_non_empty_str(
-        src,
-        &["new_string", "newString", "new_str", "newText", "ReplacementContent", "Replacement"],
-    ) {
+    if let Some(s) = first_non_empty_str(src, &NEW_TEXT_KEYS) {
         return Some(s);
     }
     if let Some(s) = non_empty_str(src, "new_source") {
         return Some(s);
     }
-    if let Some(edits) = src.get("edits").and_then(Value::as_array) {
-        let joined: Vec<&str> = edits
-            .iter()
-            .filter_map(|e| e.get("new_string").and_then(Value::as_str))
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined.join("\n"));
-        }
-    }
-    None
+    let joined: Vec<String> = edits_of(src)?.iter().filter_map(|e| first_non_empty_str(e, &NEW_TEXT_KEYS)).collect();
+    (!joined.is_empty()).then(|| joined.join("\n"))
+}
+
+/// What the harnesses call the new text of an edit.
+const NEW_TEXT_KEYS: [&str; 6] = ["new_string", "newString", "new_str", "newText", "ReplacementContent", "Replacement"];
+
+/// The edits of a call that makes several: `edits`, or Antigravity's
+/// `ReplacementChunks`.
+fn edits_of(src: &Value) -> Option<&Vec<Value>> {
+    ["edits", "ReplacementChunks"].iter().find_map(|key| src.get(*key).and_then(Value::as_array))
 }
 
 /// Copies write-content fields (`content`, `new_string`, `new_source`, `edits`)
@@ -768,14 +766,11 @@ pub(crate) fn copy_write_content(dst: &mut Value, src: &Value) {
         ("Content", "content"),
         ("CodeContent", "content"),
         ("code", "content"),
-        ("new_string", "new_string"),
-        ("newString", "new_string"),
-        ("new_str", "new_string"),
-        ("newText", "new_string"),
-        ("ReplacementContent", "new_string"),
-        ("Replacement", "new_string"),
         ("new_source", "new_source"),
-    ] {
+    ]
+    .into_iter()
+    .chain(NEW_TEXT_KEYS.map(|key| (key, "new_string")))
+    {
         if !dst_obj.contains_key(dst_key) {
             if let Some(s) = src.get(src_key).and_then(Value::as_str) {
                 if !s.is_empty() {
@@ -785,8 +780,15 @@ pub(crate) fn copy_write_content(dst: &mut Value, src: &Value) {
         }
     }
     if !dst_obj.contains_key("edits") {
-        if let Some(edits @ Value::Array(_)) = src.get("edits") {
-            dst_obj.insert("edits".to_owned(), edits.clone());
+        if let Some(edits) = edits_of(src) {
+            let mut edits = edits.clone();
+            for edit in &mut edits {
+                let text = first_non_empty_str(edit, &NEW_TEXT_KEYS);
+                if let (Some(edit), Some(text)) = (edit.as_object_mut(), text) {
+                    edit.insert("new_string".to_owned(), Value::String(text));
+                }
+            }
+            dst_obj.insert("edits".to_owned(), Value::Array(edits));
         }
     }
 }

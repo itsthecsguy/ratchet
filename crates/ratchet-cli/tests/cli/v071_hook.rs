@@ -66,3 +66,18 @@ fn each_file_of_a_patch_is_checked_against_its_own_added_lines() {
     // A line of the file that looks like a header does not end its section.
     assert!(denied(&format!("{sql} *** Update File: notes.md\n+DROP TABLE t;")));
 }
+
+#[test]
+fn the_new_text_of_every_edit_in_a_call_is_read() {
+    let repo = repo("many-edits", NO_DROP);
+    for (text, denied) in [("DROP TABLE t;", true), ("SELECT 1;", false)] {
+        let opencode = json!({ "sessionID": "s", "cwd": repo.dir, "tool": "multiedit", "args": {
+            "filePath": "db/a.sql", "edits": [{ "oldString": "a", "newString": "b" }, { "oldString": "DROP TABLE", "newString": text }]
+        } });
+        assert_eq!(blocked(&repo, "opencode", "tool.execute.before", opencode), denied, "{text}");
+        let antigravity = json!({ "conversationId": "s", "cwd": repo.dir, "toolCall": { "id": "1", "name": "multi_replace_file_content", "args": {
+            "TargetFile": "db/a.sql", "ReplacementChunks": [{ "ReplacementContent": "b" }, { "TargetContent": "DROP TABLE", "ReplacementContent": text }]
+        } } });
+        assert_eq!(blocked(&repo, "antigravity", "PreToolUse", antigravity), denied, "{text}");
+    }
+}
