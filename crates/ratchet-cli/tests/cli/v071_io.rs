@@ -1,7 +1,7 @@
 //! Fixes of 0.7.1 in what Ratchet reads from and writes to a repository,
 //! each driven through the binary.
 
-use crate::common::TestRepo;
+use crate::common::{Out, TestRepo};
 
 /// A guidance file with one enforced `when: run` rule that denies `program`.
 fn denies(program: &str) -> String {
@@ -31,13 +31,17 @@ fn a_finding_does_not_depend_on_the_users_diff_configuration() {
     dir.write("a.txt", &numbered(false));
     dir.commit("base");
     dir.write("a.txt", &numbered(true));
-    dir.git(&["config", "diff.interHunkContext", "5"]);
     dir.git(&["add", "a.txt"]);
-    for args in [&["check"][..], &["check", "--staged"]] {
-        let out = dir.run(args);
-        assert_eq!(out.code, 1, "{args:?}: {}", out.combined());
-        assert!(out.stdout.contains("a.txt:8"), "{args:?}: {}", out.stdout);
-    }
+    let refused = |by: &str, opts: &str| {
+        for args in [&["check"][..], &["check", "--staged"]] {
+            let out = Out::from_output(dir.cmd(args).env("GIT_DIFF_OPTS", opts).output().unwrap());
+            assert_eq!(out.code, 1, "{by}, {args:?}: {}", out.combined());
+            assert!(out.stdout.contains("a.txt:8"), "{by}, {args:?}: {}", out.stdout);
+        }
+    };
+    refused("the environment", "--unified=5");
+    dir.git(&["config", "diff.interHunkContext", "5"]);
+    refused("the configuration", "");
 }
 
 /// The plan is compiled once and kept; a file of rules added to the root or

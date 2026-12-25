@@ -1,7 +1,7 @@
 //! Read-only `git` children.
 //!
-//! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`,
-//! `-c core.quotepath=off`, stdin null, killed at `deadline`. Stop runs at
+//! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
+//! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
 //! most four of them.
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
@@ -71,6 +71,29 @@ impl Output {
     }
 }
 
+/// `git <args>` in `root`, with what every child of this file has in common.
+fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["-c", "core.quotepath=off"])
+        // The value git has when none is set. With `all` in the user's
+        // configuration a submodule that moved is not a change. As an option
+        // of `git diff` it would win over `submodule.<name>.ignore` too, which
+        // is how a repository keeps git out of a large submodule.
+        .args(["-c", "diff.ignoreSubmodules=untracked"])
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        // With it `:(top,literal)` would be part of the name of a file.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        // It wins over `-U0`.
+        .env_remove("GIT_DIFF_OPTS");
+    command
+}
+
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     run_on_index(root, args, None, deadline)
@@ -83,19 +106,11 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
     }
     let name = args.first().copied().unwrap_or("");
-    let mut command = Command::new("git");
+    let mut command = git_command(root, args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
     let mut child = command
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -169,15 +184,7 @@ fn run_reading<T: Send + 'static>(
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
     }
     let name = args.first().copied().unwrap_or("");
-    let mut child = Command::new("git")
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
+    let mut child = git_command(root, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -418,10 +425,11 @@ fn empty_tree(root: &Path) -> &'static str {
     if sha256 { EMPTY_TREE_SHA256 } else { EMPTY_TREE }
 }
 
-/// Every form of the output that the user's configuration can change is
-/// asked for here: `parse_diff_impl` reads one form. With
+/// `parse_diff_impl` reads one form of the output, so what the user's
+/// configuration would change in it is asked for here. With
 /// `diff.interHunkContext` git joins hunks and prints the lines between them,
-/// and with `diff.submodule` a submodule that moved is not a file.
+/// and with `diff.submodule` a submodule that moved is not a file. See
+/// `git_command` for what has no option of its own.
 const DIFF_ARGS: [&str; 10] = [
     "diff",
     "-U0",
@@ -1462,17 +1470,7 @@ fn run_bounded(root: &Path, args: &[&str], input: Option<Vec<u8>>, max_bytes: u6
         return at_deadline(Vec::new());
     }
     let name = args.first().copied().unwrap_or("");
-    let mut child = Command::new("git")
-        .arg("-c")
-        .arg("core.quotepath=off")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        // With it `:(top,literal)` would be part of the name of a file.
-        .env_remove("GIT_LITERAL_PATHSPECS")
+    let mut child = git_command(root, args)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -3755,25 +3753,29 @@ index 587be6b..0000000
             git(&dir, &["commit", "-qm", &format!("commit {n}")]);
             tips.push(head(&dir, far()).unwrap().unwrap());
         }
-        for how in ["short", "log", "diff"] {
-            git(&dir, &["config", "diff.submodule", how]);
+        const CONFIGS: [(&str, &str); 4] =
+            [("submodule", "short"), ("submodule", "log"), ("submodule", "diff"), ("ignoreSubmodules", "all")];
+        for (key, how) in CONFIGS {
+            git(&dir, &["config", &format!("diff.{key}"), how]);
             let mut seen = Vec::new();
             scan_recent_commits(&dir, 10, far(), &mut |c| seen.extend(c.files)).unwrap();
             scan_recent_commits_reading(&dir, 10, far(), None, &mut |c| seen.extend(c.files)).unwrap();
             let seen: Vec<_> = seen.iter().map(|f| (f.path.as_str(), f.status)).collect();
-            assert_eq!(seen, [("vendor/lib", FileStatus::Modified); 2], "{how}");
-        }
-        // The same of the checks that look at the work in hand.
-        for how in ["short", "log", "diff"] {
-            git(&dir, &["config", "diff.submodule", how]);
+            assert_eq!(seen, [("vendor/lib", FileStatus::Modified); 2], "{key}={how}");
+            // The same of the checks that look at the work in hand.
             for files in [
                 session_changes(&dir, &tips[0], None, far()).unwrap().files,
                 range_changes(&dir, &tips[0], &tips[1], &rules(&[]), far()).unwrap().files,
                 diff_files(&dir, &["--cached", &tips[0]], &[], far()).unwrap(),
             ] {
-                assert!(files.iter().any(|f| f.path == "vendor/lib"), "{how}: {files:?}");
+                assert!(files.iter().any(|f| f.path == "vendor/lib"), "{key}={how}: {files:?}");
             }
+            git(&dir, &["config", "--unset", &format!("diff.{key}")]);
         }
+        // What is set for one submodule alone is the choice of who has it.
+        git(&dir, &["config", "-f", ".gitmodules", "submodule.lib.path", "vendor/lib"]);
+        git(&dir, &["config", "submodule.lib.ignore", "all"]);
+        assert_eq!(range_changes(&dir, &tips[0], &tips[1], &rules(&[]), far()).unwrap().files, []);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
