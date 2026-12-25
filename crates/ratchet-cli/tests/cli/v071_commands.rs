@@ -61,3 +61,13 @@ fn audit_names_a_promotion_that_can_be_made() {
     assert_eq!(next(&to_warn).as_deref(), Some("Next: `ratchet promote no-dbg --to warn`."));
     assert_eq!(next(&both[..1]), None);
 }
+
+#[test]
+fn an_odd_duration_is_an_argument_error() {
+    let repo = repo("duration");
+    repo.write(".ratchet/checks.yaml", &line_rules(&[("no-dbg", "dbg_x", "    level: warn\n")]));
+    for args in [&["log", "--since", "7é"][..], &["status", "--since", "7é"], &["approve", "--ttl", "é", "ls"]] {
+        let out = repo.run(args);
+        assert!(out.code == 2 && out.stderr.contains("invalid duration"), "{args:?}: {} {}", out.code, out.stderr);
+    }
+}

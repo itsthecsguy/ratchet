@@ -148,7 +148,7 @@ pub(crate) fn parse_duration_secs(spec: &str) -> Result<u64> {
     if s.len() < 2 {
         bail!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)");
     }
-    let (num, unit) = s.split_at(s.len() - 1);
+    let (num, unit) = s.split_at(s.char_indices().next_back().map_or(0, |(at, _)| at));
     let n: u64 = num
         .parse()
         .map_err(|_| anyhow!("invalid duration `{spec}` (expected e.g. 30m, 24h, 7d, 2w)"))?;
@@ -802,6 +802,10 @@ mod tests {
         assert_eq!(parse_duration_secs("2w").unwrap(), 14 * 86_400);
         assert!(parse_duration_secs("7x").is_err());
         assert!(parse_duration_secs("d").is_err());
+        for odd in ["7é", "é", "7日", "日7", " é ", ""] {
+            let err = parse_duration_secs(odd).unwrap_err().to_string();
+            assert!(err.contains("invalid duration"), "{odd}: {err}");
+        }
         assert_eq!(format_utc_ts(0), "1970-01-01 00:00:00Z");
         assert_eq!(format_utc_ts(1_700_000_000), "2023-11-14 22:13:20Z");
         // The last second of an era, the first of the next, a leap day,
