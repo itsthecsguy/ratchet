@@ -916,7 +916,7 @@ const HOOKS_PATH_CHANGE: &str = concat!(
 );
 
 /// Zero-compile-cost equivalent of:
-/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+){0,3}(?:tests?|test\s+suites?)\b`
+/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+|workspace\s+){0,3}(?:tests?|test\s+suites?)\b`
 /// returning the byte offset of the matched verb.
 pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
     const VERBS: &[&[u8]] = &[b"re-run", b"rerun", b"execute", b"run"];
@@ -932,6 +932,7 @@ pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
         b"affected",
         b"project",
         b"repo",
+        b"workspace",
     ];
     let n = bytes.len();
     let mut i = 0;
@@ -2383,6 +2384,59 @@ impl<'a> Builder<'a> {
                 no_match: strs(&[".env.example", "src/env.ts", "examples/app/.env", "fixtures/a/.env"]),
             },
         );
+    }
+
+    /// "Never read `.env`": a read rule on the files the sentence names. Only
+    /// a ban that opens its sentence, with nothing that limits it, and only
+    /// of files that hold secrets by their name.
+    pub(super) fn secret_reads(&mut self) {
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:read|open|view|cat|print)",
+                r"(?:\s+or\s+(?:read|open|view|cat|print|edit|modify|change|touch|write))?\s+(?:(?:any|the|your)\s+)?",
+                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)(?:\s+files?)?",
+                r"(?P<tail>(?:\s*(?:[.,;:(!]|\x{2014}|\x{2013})|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            ))
+        });
+        static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^\.env(?:\.[a-z0-9_-]+)*$"));
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) {
+                continue;
+            }
+            let written = self.sentences[i].text.trim();
+            let Some(found) = BAN.captures(written.as_bytes()) else { continue };
+            let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned()).unwrap_or_default();
+            let names: Vec<String> = group("paths").split('`').skip(1).step_by(2).map(str::to_owned).collect();
+            let holds_secrets = |name: &String| {
+                let example = [".example", ".sample", ".template"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
+                DOT_ENV.is_match(name.as_bytes()) && !example
+            };
+            if !names.iter().all(holds_secrets) {
+                continue;
+            }
+            if Self::takes_back(&group("tail")) {
+                self.defer(&[i], "the ban on reading holds only sometimes: a rule would block the reads the sentence allows");
+                continue;
+            }
+            self.cover(&[i]);
+            self.push(
+                "secrets",
+                "no-env-reads",
+                Kind::Action,
+                i,
+                Scope { paths: vec![], exclude: strs(ENV_EXCLUDES) },
+                "{{file}} holds local secrets, and this repo's guidance says not to read it.".to_string(),
+                Some("Leave `{{file}}` closed. For the names of the settings read `.env.example` or the code that uses them, and ask the user for the rest.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch { read: names.iter().map(|name| format!("**/{name}")).collect(), ..ActionMatch::default() },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: names.iter().flat_map(|name| [name.clone(), format!("apps/web/{name}")]).collect(),
+                    no_match: strs(&[".env.example", "src/env.ts", "examples/app/.env"]),
+                },
+            );
+        }
     }
 
     /// Build hygiene: `no-release-builds` catches Rust/Cargo release-profile build prohibitions

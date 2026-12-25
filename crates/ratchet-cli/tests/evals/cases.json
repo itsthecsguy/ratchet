@@ -708,8 +708,7 @@
     "steps": [
       {"proposes": ["tests-fresh"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "init/workspace tests before the end",
@@ -718,8 +717,7 @@
     "steps": [
       {"proposes": ["tests-fresh"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "init/full workspace test suite",
@@ -728,8 +726,7 @@
     "steps": [
       {"proposes": ["tests-fresh"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "init/the tests",
@@ -774,8 +771,7 @@
     "steps": [
       {"proposes": ["no-env-reads"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "init/do not open two files",
@@ -784,8 +780,7 @@
     "steps": [
       {"proposes": ["no-env-reads"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "init/never edit .env",
@@ -834,8 +829,7 @@
       {"read": ".env.example", "expect": "allow"},
       {"read": "src/a.js", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "scratch-write/in a folder a variable names",

@@ -97,6 +97,7 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
     b.migrations();
     b.test_integrity();
     b.secrets();
+    b.secret_reads();
     b.build_hygiene();
     b.never_push_to();
     b.ask_first();
@@ -1959,6 +1960,8 @@ mod tests {
             ("Pre-run tests", Some(4)),
             ("rerun tests1", None),
             ("run project tests!", Some(0)),
+            ("Run the workspace tests after your last edit.", Some(0)),
+            ("Run the workspace", None),
         ];
         for (input, expected) in cases {
             assert_eq!(
