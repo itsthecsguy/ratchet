@@ -3,6 +3,7 @@
 //! repos, under the default `on_opaque` policy.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
@@ -107,7 +108,27 @@ fn a_protected_path_after_sixty_four_others_on_one_command_is_denied() {
     assert!(reason.contains("no-env-writes"), "{reason}");
     // Without it, the same line passes.
     let allowed = command.trim_end_matches(" .env");
-    assert_eq!(bash(&dir, allowed), HookOutput::silent());
+    // And in good time. The tests' deadlines are too long to show a slow
+    // resolver, and a clock also counts the wait for a busy machine; so the
+    // whole call's processor time is held to the 40 ms that resolving paths
+    // may take, twenty times over for a debug build. A busy machine makes
+    // that time longer too, so one call in three is enough.
+    let limit = Duration::from_millis(40) * 20;
+    let took: Vec<Duration> = (0..3)
+        .map(|_| {
+            let before = cpu_time();
+            assert_eq!(bash(&dir, allowed), HookOutput::silent());
+            cpu_time() - before
+        })
+        .collect();
+    assert!(took.iter().any(|t| *t < limit), "a 64 KiB rm line took {took:?} of processor time");
+}
+
+/// What this thread has run for. Zero where the system does not say, which
+/// is everywhere but Linux.
+fn cpu_time() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+    Duration::from_nanos(stat.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or(0))
 }
 
 #[test]

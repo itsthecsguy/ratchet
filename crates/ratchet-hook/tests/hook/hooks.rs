@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ratchet_core::types::{
     EventKind, HookEventName, HookOutput, DENY_MAX_BYTES, STOP_MAX_BYTES,
@@ -1112,17 +1112,23 @@ fn corrupt_state_and_odd_payloads_never_fail() {
 /// The `hook_entry` example Cargo built next to this test. `cargo test` for
 /// the whole crate builds it; `cargo test --test <name>` does not, and would
 /// run the tests below against the program an earlier build left behind.
+///
+/// Including the example's source makes it a source of this test program as
+/// well, so an edit to it alone gives this program a new date too, which
+/// `out_of_date` relies on.
 fn entry_binary() -> &'static Path {
     static ENTRY: OnceLock<PathBuf> = OnceLock::new();
+    const _: &[u8] = include_bytes!("../../examples/hook_entry.rs");
     ENTRY.get_or_init(|| {
         let exe = std::env::current_exe().unwrap();
+        let tests_built = exe.metadata().and_then(|m| m.modified()).unwrap();
         let name = if cfg!(windows) { "hook_entry.exe" } else { "hook_entry" };
         // Walk upward from current_exe() so both classic Cargo layout
         // (`target/<profile>/deps/hook-<hash>`) and Cargo 1.94+ build-dir layout
         // (`target/<profile>/build/<pkg>/<hash>/deps/hook-<hash>`) find `examples/hook_entry`.
         let found = exe.ancestors().skip(1).map(|dir| dir.join("examples").join(name)).find(|p| p.is_file());
         let problem = match &found {
-            Some(entry) => out_of_date(entry),
+            Some(entry) => out_of_date(entry, tests_built),
             None => Some(format!("there is no `examples/{name}` above {}", exe.display())),
         };
         if let Some(problem) = problem {
@@ -1132,10 +1138,13 @@ fn entry_binary() -> &'static Path {
     })
 }
 
-/// Why `entry` may not be what its sources say now: one of the files its
-/// Cargo dep-info names (`hook_entry.d`, next to it) is newer or gone. A
-/// change to a `Cargo.toml` alone is not in that file.
-fn out_of_date(entry: &Path) -> Option<String> {
+/// Why `entry` may be older than the test program, which was built at
+/// `tests_built`: one of the files its Cargo dep-info names (`hook_entry.d`,
+/// next to it) was saved after the one and before the other, or is gone. A
+/// file saved later than both says nothing: it is an edit made while the
+/// tests run, or wait for another crate's to end. A change to a `Cargo.toml`
+/// alone is not in that list.
+fn out_of_date(entry: &Path, tests_built: SystemTime) -> Option<String> {
     let deps = entry.with_extension("d");
     let Ok(text) = std::fs::read_to_string(&deps) else {
         return Some(format!("cannot read {}, which names the sources of the example", deps.display()));
@@ -1149,7 +1158,10 @@ fn out_of_date(entry: &Path) -> Option<String> {
         return Some(format!("{} names no source of the example", deps.display()));
     }
     sources
-        .find(|source| !source.metadata().and_then(|m| m.modified()).is_ok_and(|changed| changed <= built))
+        .find(|source| {
+            let changed = source.metadata().and_then(|m| m.modified());
+            !changed.is_ok_and(|changed| changed <= built || changed > tests_built)
+        })
         .map(|source| format!("{} is older than its source {}", entry.display(), source.display()))
 }
 
@@ -1157,15 +1169,17 @@ fn out_of_date(entry: &Path) -> Option<String> {
 fn a_hook_entry_older_than_a_source_or_without_its_list_of_sources_is_not_run() {
     let dir = scratch("entry dep info");
     let (entry, source, other) = (dir.join("hook_entry"), dir.join("lib.rs"), dir.join("main.rs"));
+    let time = |seconds: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + seconds);
     let at = |path: &Path, seconds: u64| {
         let file = std::fs::File::options().write(true).create(true).truncate(false).open(path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + seconds)).unwrap();
+        file.set_modified(time(seconds)).unwrap();
     };
+    let tests_built = time(20);
     at(&entry, 10);
     at(&source, 5);
     at(&other, 10);
     let says = |what: &str| {
-        let problem = out_of_date(&entry);
+        let problem = out_of_date(&entry, tests_built);
         assert!(problem.as_deref().is_some_and(|p| p.contains(what)), "{what}: {problem:?}");
     };
     says("cannot read");
@@ -1173,9 +1187,14 @@ fn a_hook_entry_older_than_a_source_or_without_its_list_of_sources_is_not_run() 
     says("names no source");
     let quoted = |path: &Path| path.display().to_string().replace(' ', "\\ ");
     write(&dir, "hook_entry.d", &format!("{}: {} {}\n", quoted(&entry), quoted(&source), quoted(&other)));
-    assert_eq!(out_of_date(&entry), None);
-    at(&other, 11);
-    says("main.rs");
+    assert_eq!(out_of_date(&entry, tests_built), None);
+    for seconds in [11, 20] {
+        at(&other, seconds);
+        says("main.rs");
+    }
+    // Saved after both programs were built.
+    at(&other, 21);
+    assert_eq!(out_of_date(&entry, tests_built), None);
     std::fs::remove_file(&other).unwrap();
     says("main.rs");
 }

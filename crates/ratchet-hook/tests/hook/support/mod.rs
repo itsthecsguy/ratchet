@@ -90,7 +90,9 @@ pub fn process_root() -> &'static Path {
         std::env::set_var("RATCHET_CONFIG_DIR", root.join("no-user-config"));
         // Debug build, a hundred tests at once: stretch the internal
         // deadlines as far as they go. At 20, a line that names 10,000 files
-        // ran out of its share on a machine with other work.
+        // ran out of its share on a machine with other work. The price: a
+        // path resolver five times slower than that passes too, so that line
+        // has its processor time checked instead (`v040_shell_targets`).
         std::env::set_var("RATCHET_DEADLINE_SCALE", "100");
         std::env::set_var("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG);
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");

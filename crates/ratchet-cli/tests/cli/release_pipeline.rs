@@ -244,7 +244,8 @@ impl FakeGitHub {
     /// `program args` with nothing of this process's environment but PATH and
     /// TMPDIR, so a token of the machine running the tests is not `gh`'s.
     fn run(&self, path: &str, program: &str, args: &[&str], env: &[(String, String)]) -> Out {
-        output(Command::new(program)
+        output(
+            Command::new(program)
                 .args(args)
                 .current_dir(&self.root)
                 .env_clear()
@@ -584,7 +585,8 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     let bash = |script: &str, env: &[(&str, &str)]| {
         let _ = fs::remove_file(dir.join("out"));
         let _ = fs::remove_file(dir.join("gh.log"));
-        let out = output(Command::new("bash")
+        let out = output(
+            Command::new("bash")
                 .args(["-e", script])
                 .current_dir(dir)
                 .env_clear()
