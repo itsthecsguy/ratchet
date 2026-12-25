@@ -151,8 +151,10 @@ pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str, deadline: Inst
 pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<String>;
 pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool>; // HEAD's reflog: commit, amend, reset only
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
-pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<ChangeSet>;
+pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet>; // lines only of the files `rules` reads
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;
+pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>>;
+pub fn show_listed(root: &Path, tree: &[TreeFile], path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>; // None: not in the commit; an error: there, and git cannot read it
 pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 // state.rs
 pub fn now_secs() -> u64;                                   // implemented
@@ -183,7 +185,7 @@ pub fn ensure_local_exclude(root: &Path) -> Result<bool>;
 pub struct Loaded { plan: Plan, warnings: Vec<Diagnostic>, origins, scenarios }   // origins: rule id -> sidecar | block { file, line }
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>>;                     // checks.yaml rules + block rules, strict; refreshes the cache
 pub fn load_sidecar(root: &Path) -> Result<Option<Loaded>>;                             // checks.yaml rules only (for lint)
-pub fn load_plan_at(root, rev, read_at_head, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
+pub fn load_plan_at(root, rev, tree, read_source, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
 pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan>; // hooks: from the cache; Missing | Invalid(why) | Ready { plan, skipped }
 pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>) -> Result<String>;                                                // promote / demote: edits checks.yaml or the block
 pub fn warm_cache(root: &Path, state_dir: &Path) -> Result<()>;
@@ -215,7 +217,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 - PostToolUse / PostToolUseFailure (Bash): `ratchet_shell::parse` -> `git::session_changes` -> `freshness::evidence_with_output` (streams: `tool_response.stdout`, `stderr`; none on failure), or `freshness::evidence_with_unknown_exit` when an adapter set `ratchet_exit_status_unknown` on the translated response (Codex, a `PostToolUse` with neither an error nor an exit status) -> `state::append_session(Evidence)`.
 - Stop: `state::load_session` -> `git::session_changes` -> `artifact::evaluate_artifacts` + `freshness::evaluate_freshness` -> `stop::decide_stop` (digest = `freshness::scope_digest(changes, &[], &[])`) -> `HookOutput`, then `append_session(Stop)`.
 - Every hook: `plan::load_session_plan` reads `<state_dir>/plan.cache.json`, stats each recorded input, and rebuilds (discover, scan, compile leniently) only when one changed; then `overrides.json` is applied (`ratchet wrong`, `force_level`).
-- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git show`); `git::range_changes(merge_base, head)` -> `artifact::evaluate_artifacts` with the base plan; `weaken::weakenings(base, head)`.
+- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git cat-file`); `git::range_changes(merge_base, head)` -> `CompiledArtifactSet::evaluate_changes` with the base plan (a patch of only the files a line rule reads, the rest from `git diff --raw`); `weaken::weakenings(base, head)`.
 - Lint: `skills` discovery (or the path arguments) -> `skill::parse_skill_file` / `compile_file` -> per-rule examples through `commands::example_hit` -> diagnostics sorted by file, line, column, code.
 - Model test: `load_plan` -> for each scenario x model x arm x run: `sandbox::prepare_at` (copy, baseline commit, `setup:`, `force_level`, hooks file) -> `driver::run_agent_guarded` -> `verdict::judge` (events, last Stop record, `evaluate_artifacts` over the sandbox diff) -> `report`.
 
@@ -365,7 +367,7 @@ Contract: `docs/SKILL-FORMAT.md`. Rules may live in ```` ```rule ```` blocks of 
 | `crates/ratchet-io/src/{plan,skills}.rs` | File discovery (`skills::Ignore` reads `.ratchet/ignore`), the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
 | `crates/ratchet-cli/src/lint/` | `ratchet lint`: E001 to E006, W101 to W113. `collect.rs` finds the files, `prose.rs` / `frontmatter.rs` / `contradictions.rs` / `rules.rs` / `skillcheck.rs` hold the checks, `facts.rs` answers questions about the repository (cached for the run), `baseline.rs` is `.ratchet/lint-baseline.json`, `fix.rs` is `--fix [--rules]`, `render.rs` prints text, JSON, SARIF and GitHub annotations |
 | `ratchet-modeltest` | `ratchet test --models`: sandboxes, agent drivers, `.ratchet/models.yaml` registry, verdicts, report |
-| `crates/ratchet-cli/tests/model_test.rs` | Runner tests with the `cmd:` driver |
+| `crates/ratchet-cli/tests/cli/model_test.rs` | Runner tests with the `cmd:` driver |
 
 Mechanisms worth knowing:
 

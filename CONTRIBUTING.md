@@ -50,7 +50,7 @@ The `workspace-tests-fresh` rule in [AGENTS.md](AGENTS.md) asks for `cargo test`
 `cargo test` tries a short series of guidance files and command lines made at random. After a change to a parser, a lint check or an `init` template, run the long one, or `bash scripts/check.sh --long`:
 
 ```sh
-RATCHET_RANDOM_FILES=1500 cargo test --profile quick -p ratchet-cli --test random_input -- --ignored
+RATCHET_RANDOM_FILES=1500 cargo test --profile quick -p ratchet-cli --test cli random_input -- --ignored
 ```
 
 It is split over all processors; `RATCHET_RANDOM_SHARDS=2` leaves some free. A workflow runs it each week from a new seed.
@@ -71,7 +71,7 @@ bash scripts/corpus.sh update target/release/ratchet  # rewrite the snapshot
 bash scripts/corpus.sh recall target/release/ratchet  # list each moved file lint did not report
 ```
 
-Run `check` after a change to a lint check or to the rules lint proposes. A changed count is not a failure in itself: read the output in `~/.cache/ratchet-corpus/results/`, decide whether each new or lost finding is right, and run `update`. A false positive found this way gets a test built from the sentence that caused it (see `crates/ratchet-cli/tests/v020_precision.rs`), and so does a stale reference a change stopped reporting.
+Run `check` after a change to a lint check or to the rules lint proposes. A changed count is not a failure in itself: read the output in `~/.cache/ratchet-corpus/results/`, decide whether each new or lost finding is right, and run `update`. A false positive found this way gets a test built from the sentence that caused it (see `crates/ratchet-cli/tests/cli/v020_precision.rs`), and so does a stale reference a change stopped reporting.
 
 ## Releasing
 

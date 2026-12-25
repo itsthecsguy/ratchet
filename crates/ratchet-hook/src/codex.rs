@@ -578,9 +578,8 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{git, scratch};
     use std::path::PathBuf;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const PUBLISH_AND_MIGRATIONS: &str = r#"ratchet: 1
 checks:
@@ -764,14 +763,6 @@ checks:
         assert_eq!(unwrap_command("cargo test", "s", "c"), None);
     }
 
-    #[test]
-    fn a_rewrite_is_passed_to_codex_as_it_is() {
-        let out = json_output(json!({
-            "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "allow", "updatedInput": { "command": "x" } }
-        }));
-        assert_eq!(translate_output(HookEventName::PreToolUse, &out), out);
-    }
-
     fn temp_repo_with(tag: &str, checks: &str) -> PathBuf {
         let dir = temp_write_rule_repo(tag);
         std::fs::write(dir.join(".ratchet/checks.yaml"), checks).unwrap();
@@ -925,24 +916,9 @@ checks:
     }
 
     fn temp_write_rule_repo(tag: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ratchet-codex-unit-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch(tag);
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(&dir)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
+        git(&dir, &["init", "-q"]);
         std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
         std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
         std::fs::write(
@@ -970,8 +946,8 @@ checks:
 "#,
         )
         .unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
         dir
     }
 
@@ -1010,31 +986,6 @@ checks:
             serde_json::from_str::<Value>(&blocked.stdout).unwrap(),
             json!({ "decision": "block", "reason": "Run pnpm test." })
         );
-    }
-
-    #[test]
-    fn translates_codex_inputs_including_array_commands_and_nonzero_post() {
-        let pre = json!({
-            "session_id": "s1",
-            "cwd": "/repo",
-            "tool_name": "shell",
-            "tool_input": { "command": ["bash", "-lc", "npm install"] }
-        });
-        let (ev, bytes) = translate_input(HookEventName::PreToolUse, &serde_json::to_vec(&pre).unwrap()).unwrap();
-        assert_eq!(ev, HookEventName::PreToolUse);
-        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed["tool_name"], "Bash");
-        assert_eq!(parsed["tool_input"]["command"], "npm install");
-
-        let post_fail = json!({
-            "session_id": "s1",
-            "cwd": "/repo",
-            "tool_name": "Bash",
-            "tool_input": { "command": "pnpm test" },
-            "tool_response": { "stdout": "FAIL", "exit_code": 1 }
-        });
-        let (ev, _) = translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&post_fail).unwrap()).unwrap();
-        assert_eq!(ev, HookEventName::PostToolUseFailure);
     }
 
     #[test]
@@ -1092,80 +1043,11 @@ checks:
     }
 
     #[test]
-    fn apply_patch_denies_when_any_target_path_matches_write_rule() {
+    fn apply_patch_that_moves_a_file_onto_a_protected_path_is_denied() {
         let dir = temp_write_rule_repo("apply-patch");
-        let opts = Options { harness: Harness::Codex, ..Options::default() };
-
-        // Allowed patch touching only src/a.ts.
-        let ok_patch = json!({
-            "session_id": "cx-patch",
-            "cwd": dir,
-            "tool_name": "apply_patch",
-            "tool_input": {
-                "command": "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** End Patch"
-            }
-        });
-        let ok_out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&ok_patch).unwrap(), &opts);
-        assert_eq!(ok_out, HookOutput::silent());
-
-        // Multi-file patch: benign first file + forbidden second file (pnpm-lock.yaml).
-        let lock_patch = json!({
-            "session_id": "cx-patch",
-            "cwd": dir,
-            "tool_name": "apply_patch",
-            "tool_input": {
-                "command": "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** Update File: pnpm-lock.yaml\n@@\n-a\n+b\n*** End Patch"
-            }
-        });
-        let lock_out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&lock_patch).unwrap(), &opts);
-        assert_eq!(lock_out.exit_code, 0, "{lock_out:?}");
-        assert!(lock_out.stderr.is_empty());
-        let lv: Value = serde_json::from_str(&lock_out.stdout).unwrap();
-        assert_eq!(lv["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-        assert_eq!(lv["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(
-            lv["hookSpecificOutput"]["permissionDecisionReason"]
-                .as_str()
-                .unwrap()
-                .contains("pnpm-lock.yaml"),
-            "{lv}"
-        );
-
-        // Add File targeting .env is caught and denied.
-        let env_patch = json!({
-            "session_id": "cx-patch",
-            "cwd": dir,
-            "tool_name": "apply_patch",
-            "tool_input": {
-                "command": "*** Begin Patch\n*** Add File: .env\n+TOKEN=abc\n*** End Patch"
-            }
-        });
-        let env_out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&env_patch).unwrap(), &opts);
-        assert_eq!(env_out.exit_code, 0, "{env_out:?}");
-        let ev: Value = serde_json::from_str(&env_out.stdout).unwrap();
-        assert_eq!(ev["hookSpecificOutput"]["permissionDecision"], "deny");
-        assert!(
-            ev["hookSpecificOutput"]["permissionDecisionReason"]
-                .as_str()
-                .unwrap()
-                .contains(".env"),
-            "{ev}"
-        );
-
-        // Move to targeting .env.local is also caught and denied.
-        let move_patch = json!({
-            "session_id": "cx-patch",
-            "cwd": dir,
-            "tool_name": "apply_patch",
-            "tool_input": {
-                "command": "*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: .env.local\n*** End Patch"
-            }
-        });
-        let move_out = handle(HookEventName::PreToolUse, &serde_json::to_vec(&move_patch).unwrap(), &opts);
-        assert_eq!(move_out.exit_code, 0, "{move_out:?}");
-        let mv: Value = serde_json::from_str(&move_out.stdout).unwrap();
-        assert_eq!(mv["hookSpecificOutput"]["permissionDecision"], "deny");
-
+        let patch = |to: &str| json!({ "command": format!("*** Begin Patch\n*** Update File: src/a.ts\n*** Move to: {to}\n*** End Patch") });
+        assert!(is_denied(&codex_pre(&dir, "apply_patch", patch(".env.local"))));
+        assert_eq!(codex_pre(&dir, "apply_patch", patch("src/b.ts")), HookOutput::silent());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use ratchet_core::artifact::CompiledArtifactSet;
 use ratchet_core::types::{ArtifactCheck, ChangeSet, Finding, Kind, Level, Plan, Rule};
 use ratchet_core::{artifact, render};
 use ratchet_io::{git, paths, plan as plan_io};
@@ -394,6 +395,34 @@ fn report_baseline_weakenings(items: &[(String, bool)], json: bool, annotate: bo
     undeclared
 }
 
+/// A commit whose rules are read, with the list of its files: a file that is
+/// in the list and cannot be read is an error, not a file that is not there.
+struct Commit<'a> {
+    root: &'a Path,
+    rev: &'a str,
+    tree: Vec<git::TreeFile>,
+    deadline: Instant,
+}
+
+impl<'a> Commit<'a> {
+    fn new(root: &'a Path, rev: &'a str, deadline: Instant) -> Result<Self> {
+        Ok(Self { root, rev, tree: git::list_tree(root, rev, &[], deadline)?, deadline })
+    }
+
+    fn read(&self, path: &str) -> Result<Option<String>> {
+        Ok(git::show_listed(self.root, &self.tree, path, self.deadline)?.and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    fn load_plan(&self) -> Result<Option<plan_io::Loaded>> {
+        // The text a rule quotes, by whatever path the rule gives. Without
+        // it there is a note; the rule stays as it is.
+        let read_source = |path: &str| {
+            git::show_file(self.root, self.rev, path, self.deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
+        };
+        plan_io::load_plan_at(self.root, self.rev, &self.tree, &read_source, self.deadline)
+    }
+}
+
 fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -431,15 +460,15 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         bail!("no base revision found (tried {}); pass --base <rev>{shallow_hint}", tried.join(", "));
     };
 
-    let read_at_base = |path: &str| -> Option<String> {
-        git::show_file(&root, &mb, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
-    };
-    let read_at_head = |path: &str| -> Option<String> {
-        git::show_file(&root, head, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
-    };
-    let baseline_items = baseline_weakenings(read_at_base(BASELINE_FILE).as_deref(), read_at_head(BASELINE_FILE).as_deref());
-    let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
-    let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
+    let base_commit = Commit::new(&root, &mb, deadline).context("the rules at the base commit")?;
+    let base_loaded = base_commit.load_plan().context("the rules at the base commit")?;
+    let head_commit = Commit::new(&root, head, deadline).context("the rules at the head commit")?;
+    let head_loaded = head_commit.load_plan();
+    // After the plans: loading one fetches what a partial clone lacks of
+    // `.ratchet`, and this would fetch each file by itself.
+    let baseline_at_base = base_commit.read(BASELINE_FILE).context("the lint baseline at the base commit")?;
+    let baseline_at_head = head_commit.read(BASELINE_FILE).context("the lint baseline at the head commit")?;
+    let baseline_items = baseline_weakenings(baseline_at_base.as_deref(), baseline_at_head.as_deref());
 
     // A branch cut before the base had rules has none at its merge-base.
     // The rules it is held to are then the ones the base has now: taking
@@ -453,10 +482,8 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
             if !known {
                 continue;
             }
-            let read_at_tip = |path: &str| -> Option<String> {
-                git::show_file(&root, &tip, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
-            };
-            let loaded = plan_io::load_plan_at(&root, &tip, &read_at_tip, deadline)
+            let loaded = Commit::new(&root, &tip, deadline)
+                .and_then(|commit| commit.load_plan())
                 .with_context(|| format!("the rules at the tip of {tip}"))?;
             if let Some(loaded) = loaded {
                 tip_loaded = Some((tip, loaded));
@@ -517,7 +544,8 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
     };
 
-    let changes = git::range_changes(&root, &mb, head, deadline)?;
+    let rules = CompiledArtifactSet::new(&plan);
+    let changes = git::range_changes(&root, &mb, head, &rules, deadline)?;
     if !json {
         outln!(
             "{} {}..{} (base {}) · {} from the {} · {} changed",
@@ -534,7 +562,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
     }
 
-    let mut findings = artifact::evaluate_artifacts(&plan, &changes);
+    let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(&root, &plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     if !json {
@@ -707,8 +735,9 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
         }
         return Ok(EXIT_CLEAN);
     };
-    let changes = git::staged_changes(root, deadline)?;
-    let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    let rules = CompiledArtifactSet::new(&loaded.plan);
+    let changes = git::staged_changes(root, &rules, deadline)?;
+    let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
