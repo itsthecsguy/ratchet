@@ -150,3 +150,37 @@ fn the_package_manager_pack_enforces_only_a_detected_manager() {
     let out = node("pm-pnpm", &[]).ok(&["add", "package-manager", "--no-hooks"]);
     assert!(out.contains("pnpm-only, no-second-lockfile, no-lockfile-edits") && !out.contains("note:"), "{out}");
 }
+
+#[test]
+fn the_hygiene_packs_of_two_languages_stand_side_by_side() {
+    let repo = node("two-packs", &[]);
+    repo.ok(&["add", "ts-hygiene", "--no-hooks"]);
+    let out = repo.ok(&["add", "py-hygiene", "--no-hooks"]);
+    assert!(out.contains("no-skipped-tests-py, no-new-suppressions-py"), "{out}");
+    repo.write("test_a.py", "@pytest.mark.skip\ndef test_a():\n    pass\n");
+    repo.write("a.test.ts", "it.skip('a', () => {});\n");
+    repo.git(&["add", "-A"]);
+    let found = repo.run(&["check", "--staged"]).stdout;
+    assert!(found.contains("test_a.py:1") && found.contains("a.test.ts:1"), "{found}");
+    for pack in ["ts-hygiene", "py-hygiene"] {
+        let again = repo.ok(&["add", pack, "--no-hooks"]);
+        assert!(again.starts_with(&format!("All checks from pack `{pack}` are already present")), "{again}");
+    }
+    // A rule someone has edited is still that rule.
+    let yaml = repo.read(".ratchet/checks.yaml");
+    let edited = yaml.replace("(?:only|skip)", "skip");
+    assert_ne!(yaml, edited, "{yaml}");
+    repo.write(".ratchet/checks.yaml", &edited);
+    let again = repo.ok(&["add", "ts-hygiene", "--no-hooks"]);
+    assert!(again.starts_with("All checks from pack `ts-hygiene` are already present"), "{again}");
+}
+
+#[test]
+fn add_stops_at_a_rule_file_that_does_not_load() {
+    let repo = TestRepo::new("v071", "broken");
+    let block = |level: &str| format!("```rule\nwhen: run\nlevel: {level}\ndeny: git commit --no-verify\nok: git status\nbad: git commit --no-verify\n```\n");
+    repo.write("CLAUDE.md", &format!("# Guide\n\n## no-verify\n\n{}\n## other\n\n{}", block("enforce"), block("bogus")));
+    let out = repo.run(&["add", "git-hygiene"]);
+    assert!(out.code == 2 && out.stderr.contains("unknown level `bogus`"), "{}", out.combined());
+    assert!(!repo.path().join(".ratchet/checks.yaml").exists(), "nothing is written");
+}
