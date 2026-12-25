@@ -46,9 +46,12 @@ impl<'a> Checkouts<'a> {
     }
 }
 
-/// True for a name that can be looked up as a file under `refs/`.
+/// True for a name that can be looked up as a file under `refs/`. `HEAD` is
+/// no branch, though `git clone` writes a file `refs/remotes/origin/HEAD`:
+/// `git checkout HEAD` stays where it is.
 fn plain_ref_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "HEAD"
         && !name.starts_with('-')
         && !name.contains(['\\', ':'])
         && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && part != "..")
@@ -150,6 +153,8 @@ mod tests {
         commit(&dir);
         git(&dir, &["branch", "topic/a"]);
         git(&dir, &["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+        // As `git clone` leaves it.
+        git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/theirs"]);
         let check = || {
             let at = Checkouts::new(&dir, soon());
             for (name, want) in [
@@ -157,6 +162,7 @@ mod tests {
                 ("topic/a", true),
                 ("theirs", true),
                 ("topic", false),
+                ("HEAD", false),
                 ("a.txt", false),
                 ("../HEAD", false),
                 ("", false),

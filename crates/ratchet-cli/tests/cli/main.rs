@@ -59,4 +59,5 @@ mod v070_init_says_what_it_skipped;
 mod v071_syntax_and_scripts;
 mod v071_init_rules;
 mod v071_shell;
+mod v071_core;
 mod v3_ux;

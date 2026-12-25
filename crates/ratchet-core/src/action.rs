@@ -330,7 +330,8 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///
 /// - a long flag matches itself, `--flag=value`, and an abbreviation of at
 ///   least five characters (`--no-verif` for `--no-verify`, as getopt
-///   accepts);
+///   accepts), unless that start is an option of its own
+///   (`COMPLETE_OPTIONS`);
 /// - a single-letter flag (`-n`) matches itself and inside a cluster of
 ///   short options (`-anm`), up to the first option that takes a value
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
@@ -537,6 +538,29 @@ fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
     flag_in_abbreviated(flag, cmd, opts, 5)
 }
 
+/// Long options that are complete although a longer one starts with them.
+/// An option written in full is that option and never a short form of the
+/// longer one: `git push --force` is not `--force-with-lease`. Only pairs
+/// where a program that has the longer one has the shorter one too, so that
+/// `pip install --force` still is `--force-reinstall`.
+const COMPLETE_OPTIONS: &[(&str, &[&str])] = &[
+    // cargo, kubectl
+    ("--all", &["--all-features", "--all-namespaces", "--all-targets"]),
+    // rsync
+    ("--delete", &["--delete-after", "--delete-before", "--delete-delay", "--delete-during", "--delete-excluded"]),
+    // git push
+    ("--force", &["--force-if-includes", "--force-with-lease"]),
+    // npm, pnpm
+    ("--save", &["--save-bundle", "--save-dev", "--save-exact", "--save-optional", "--save-peer", "--save-prod"]),
+    // npm
+    ("--workspace", &["--workspaces"]),
+];
+
+/// True when `name`, a start of the long option `flag`, stands for it.
+fn abbreviates(name: &str, flag: &str) -> bool {
+    flag.starts_with(name) && !COMPLETE_OPTIONS.iter().any(|(short, longer)| *short == name && longer.contains(&flag))
+}
+
 /// `flag_in`, where a long flag also matches a start of it at least
 /// `shortest` bytes long (`--no-verif` for `--no-verify` at 5).
 fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, shortest: usize) -> bool {
@@ -559,7 +583,7 @@ fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, sho
         if arg.starts_with("--") {
             if long {
                 let name = arg.split('=').next().unwrap_or(arg);
-                if name == flag || (name.len() >= shortest && flag.starts_with(name)) {
+                if name == flag || (name.len() >= shortest && abbreviates(name, flag)) {
                     return true;
                 }
             }
@@ -601,10 +625,46 @@ fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, sho
 /// Arguments that only ask a program about itself.
 const INFO_FLAGS: [&str; 5] = ["--help", "--version", "-V", "-h", "-v"];
 
+/// Programs that do their work with no other argument, and where this one
+/// makes them say more while they do it: `pytest -v` runs every test.
+const VERBOSE_RUNS: &[(&str, &str)] = &[
+    ("behave", "-v"),
+    ("ctest", "-V"),
+    ("ninja", "-v"),
+    ("nosetests", "-v"),
+    ("nox", "-v"),
+    ("phpunit", "-v"),
+    ("py.test", "-v"),
+    ("pytest", "-v"),
+    ("rake", "-v"),
+    ("tox", "-v"),
+];
+
 /// `npm --version`, `terraform apply --help`: nothing is run.
 fn info_only(cmd: &SimpleCommand) -> bool {
-    cmd.args.iter().any(|a| a == "--help")
-        || (!cmd.args.is_empty() && cmd.args.iter().all(|a| INFO_FLAGS.contains(&a.as_str())))
+    let asks = |a: &String| INFO_FLAGS.contains(&a.as_str()) && !VERBOSE_RUNS.contains(&(cmd.program.as_str(), a.as_str()));
+    asks_for_help(cmd) || (cmd.args.iter().any(asks) && cmd.args.iter().all(|a| INFO_FLAGS.contains(&a.as_str())))
+}
+
+/// True for a `--help` that the program itself reads: not one after `--`
+/// (`cargo run -- --help` runs the program), not the value of an option
+/// (`git commit -m --help`), and not one of the command a container is told
+/// to run (`docker run alpine cat --help`).
+fn asks_for_help(cmd: &SimpleCommand) -> bool {
+    let Some(at) = cmd.args.iter().position(|a| a == "--help") else { return false };
+    flag_in_abbreviated("--help", cmd, &value_options(&cmd.program, subcommand(cmd)), usize::MAX) && !in_container(cmd, at)
+}
+
+/// True when the word at `at` belongs to the command that `docker run` or
+/// `docker exec` starts: a plain word, the image or the container, stands
+/// before it. A word right after an option may be its value (`--name x`)
+/// and says nothing.
+fn in_container(cmd: &SimpleCommand, at: usize) -> bool {
+    if !matches!(cmd.program.as_str(), "docker" | "podman") || !matches!(subcommand(cmd), Some("exec" | "run")) {
+        return false;
+    }
+    let Some(sub) = subcommand_index(cmd) else { return false };
+    (sub + 1..at).any(|i| !cmd.args[i].starts_with('-') && (i == sub + 1 || !cmd.args[i - 1].starts_with('-')))
 }
 
 /// Programs that print their arguments; a rule with only a `pattern` does
@@ -622,6 +682,74 @@ const PROSE_VALUE_FLAGS: &[&str] = &[
     "--description",
     "--comment",
 ];
+
+/// `python3` of `/usr/bin/python3`.
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// True for a Python interpreter by name (`python`, `python3.12`, `pypy3`, `py`).
+fn is_python(word: &str) -> bool {
+    let name = basename(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(name, "py" | "pypy" | "python")
+}
+
+/// Options with a value in the next word, for a program that runs a module
+/// with `-m`: an interpreter, or the `run` of `uv run` and `coverage run`,
+/// where `before` is the word before it. `None` for any other word.
+fn module_runner(before: &str, word: &str) -> Option<&'static [&'static str]> {
+    if is_python(word) {
+        return Some(&["--check-hash-based-pycs", "-Q", "-W", "-X"]);
+    }
+    match (basename(before), basename(word)) {
+        ("coverage" | "coverage3", "run") => {
+            Some(&["--concurrency", "--context", "--data-file", "--debug", "--include", "--omit", "--rcfile", "--source"])
+        }
+        (_, "java") => Some(&[
+            "--add-exports", "--add-modules", "--add-opens", "--add-reads", "--class-path", "--module-path", "-classpath", "-cp", "-p",
+        ]),
+        ("uv", "run") => Some(&[
+            "--directory", "--env-file", "--extra", "--group", "--index", "--package", "--project", "--python", "--with",
+            "--with-editable", "--with-requirements", "-p",
+        ]),
+        _ => None,
+    }
+}
+
+/// True when the `-m` at `args[at]` names a module to run, not a message:
+/// `python -m pip install x`, `uv run python -m pytest`, `coverage run -m
+/// pytest`. Only the program's own `-m` does, before any script, module or
+/// command it runs: in `python manage.py makemigrations -m x`, `python -m
+/// alembic revision -m x` and `uv run cz commit -m x` it is a message. So is
+/// a value with a blank in it, which names no module.
+fn is_module_flag(cmd: &SimpleCommand, at: usize) -> bool {
+    if cmd.args[at] != "-m" || cmd.args.get(at + 1).is_none_or(|value| value.contains(char::is_whitespace)) {
+        return false;
+    }
+    // An earlier `-m` has its own value and whatever that runs.
+    let earlier = cmd.args[..at].iter().rposition(|a| a == "-m");
+    let program = earlier.is_none().then_some(cmd.program.as_str());
+    let mut words = program.into_iter().chain(cmd.args[earlier.map_or(0, |i| i + 1)..at].iter().map(String::as_str));
+    // The options with a value of the program whose arguments these are,
+    // until the first word that is not one of its options.
+    let mut runner: Option<&[&str]> = None;
+    let mut before = "";
+    while let Some(word) = words.next() {
+        // `git commit python -m x`: a file, and a message.
+        if matches!(word, "git" | "hg" | "jj" | "svn") {
+            return false;
+        }
+        if let Some(options) = module_runner(before, word) {
+            runner = Some(options);
+        } else if word.len() < 2 || word == "--" || !word.starts_with('-') {
+            runner = None;
+        } else if runner.is_some_and(|options| options.contains(&word)) {
+            words.next();
+        }
+        before = word;
+    }
+    runner.is_some()
+}
 
 /// True when `prev` is a flag whose next argument is human-written prose.
 fn is_prose_value_flag(program: &str, prev: &str) -> bool {
@@ -679,7 +807,7 @@ fn pattern_hits(pattern: &Pattern, raw: &str, cmd: &SimpleCommand, prefix: &str)
     for (idx, arg) in cmd.args.iter().enumerate() {
         let start = offset + 1;
         offset = start + arg.len();
-        if is_printer || (idx > 0 && is_prose_value_flag(&cmd.program, &cmd.args[idx - 1])) {
+        if is_printer || (idx > 0 && is_prose_value_flag(&cmd.program, &cmd.args[idx - 1]) && !is_module_flag(cmd, idx - 1)) {
             prose.push((prefix.len() + start, prefix.len() + offset));
         } else if let Some(val_off) = attached_prose_value_offset(&cmd.program, arg) {
             prose.push((prefix.len() + start + val_off, prefix.len() + offset));
@@ -858,7 +986,8 @@ impl<'a> PrefilterParser<'a> {
                         return Err(());
                     };
                     match esc {
-                        'b' | 'B' | 'A' | 'z' => {
+                        // Zero-width, `\<` and `\>` (start and end of a word) too.
+                        'b' | 'B' | 'A' | 'z' | '<' | '>' => {
                             if esc == 'b' && self.peek_char() == Some('{') {
                                 self.skip_braced()?;
                             }
@@ -887,10 +1016,10 @@ impl<'a> PrefilterParser<'a> {
                         _ => return Err(()),
                     }
                 }
-                '{' => {
-                    self.next_char();
-                    flush_run(&mut run, &mut candidates);
-                }
+                // A repetition `parse_quantifier` does not read (`a{ 0 }`), or
+                // one of what has just been repeated (`a{2}{0}`): what is
+                // before it may not occur at all.
+                '{' => return Err(()),
                 c => {
                     self.next_char();
                     if c.is_ascii() {
@@ -2605,6 +2734,9 @@ struct ReaderArgs {
     /// argument is it (`grep .env README.md`, `jq .env file.json`).
     expression_shorts: &'static str,
     expression_longs: &'static [&'static str],
+    /// Long flags without a value that are the start of one above: written
+    /// in full, they are themselves (`grep --binary`, not `--binary-files`).
+    bare_longs: &'static [&'static str],
     first_plain_is_expression: bool,
     /// `cp -t DIR SRC...`: with it, every plain argument is a source.
     target_dir_short: Option<char>,
@@ -2626,6 +2758,7 @@ fn reader_args(program: &str) -> ReaderArgs {
         file_longs: &["--file", "--exclude-from"],
         expression_shorts: "ef",
         expression_longs: &["--regexp", "--file"],
+        bare_longs: &["--binary"],
         first_plain_is_expression: true,
         target_dir_short: None,
         target_dir_long: None,
@@ -2709,6 +2842,35 @@ fn reader_args(program: &str) -> ReaderArgs {
         // Everything else: every plain argument is a candidate file. A number
         // after `-n` or a separator after `-d` names no protected file.
         _ => ReaderArgs::default(),
+    }
+}
+
+/// Programs that take any start of a long option which no other option has
+/// (GNU getopt): `sed --expr=p` is `sed --expression=p`.
+const ABBREVIATING_READERS: &[&str] = &["awk", "cp", "egrep", "fgrep", "gawk", "grep", "sed", "sort"];
+
+impl ReaderArgs {
+    /// The full name of the long option `name`, when it is written as the
+    /// start of exactly one that this table knows.
+    fn full_name<'a>(&self, program: &str, name: &'a str) -> &'a str {
+        let known = || {
+            [self.value_longs, self.two_value_longs, self.file_longs, self.expression_longs, self.bare_longs]
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(self.target_dir_long)
+        };
+        if name.len() < 3 || !ABBREVIATING_READERS.contains(&program) || known().any(|long| long == name) {
+            return name;
+        }
+        let mut full: Option<&'static str> = None;
+        for long in known().filter(|long| long.starts_with(name)) {
+            if full.is_some_and(|other| other != long) {
+                return name;
+            }
+            full = Some(long);
+        }
+        full.unwrap_or(name)
     }
 }
 
@@ -2828,7 +2990,7 @@ pub fn shell_read_targets(cmd: &SimpleCommand) -> Vec<String> {
                 Some((n, v)) => (format!("--{n}"), Some(v)),
                 None => (arg.to_owned(), None),
             };
-            let name = name.as_str();
+            let name = spec.full_name(program, &name);
             has_expression_flag |= spec.expression_longs.contains(&name);
             has_target_dir |= spec.target_dir_long == Some(name);
             let is_file = spec.file_longs.contains(&name);
@@ -3343,6 +3505,174 @@ mod tests {
         // A multi-letter single-dash flag must be equal.
         assert!(flag_present("-exec", &args(&["-exec"])));
         assert!(!flag_present("-exec", &args(&["-execdir"])));
+    }
+
+    #[test]
+    fn an_option_written_in_full_is_no_abbreviation() {
+        let except_lease = ActionMatch { unless: strs(&["--force-with-lease"]), ..programs(&["git"]) };
+        let r = rule("no-force", Level::Enforce, except_lease);
+        for (args, caught) in [
+            (&["push", "--force", "origin", "main"][..], true),
+            (&["push", "--force-with-lease", "origin", "main"], false),
+            (&["push", "--force-with-lease=main:abc"], false),
+            // Short forms git takes.
+            (&["push", "--force-with", "origin", "main"], false),
+            (&["push", "--force-w"], false),
+        ] {
+            assert_eq!(rule_matches_commands(&r, &[cmd("git", args)]), caught, "{args:?}");
+        }
+        for (flag, word, present) in [
+            ("--force-with-lease", "--force", false),
+            ("--force-if-includes", "--force", false),
+            ("--save-dev", "--save", false),
+            ("--all-features", "--all", false),
+            ("--delete-excluded", "--delete", false),
+            ("--workspaces", "--workspace", false),
+            ("--save-dev", "--save-d", true),
+            // pip has no `--force`: it is the start of this one.
+            ("--force-reinstall", "--force", true),
+            ("--dry-run", "--dry", true),
+        ] {
+            assert_eq!(flag_present(flag, &cmd("tool", &["x", word])), present, "{word} for {flag}");
+        }
+    }
+
+    #[test]
+    fn only_a_question_about_the_program_itself_runs_nothing() {
+        for (program, args, runs) in [
+            ("pytest", &["-v"][..], true),
+            ("pytest", &["-v", "-v"], true),
+            ("ctest", &["-V"], true),
+            ("pytest", &["--version", "-v"], false),
+            ("pytest", &["-h"], false),
+            ("ctest", &["--version"], false),
+            ("npx", &["-v"], false),
+            ("make", &["-v"], false),
+            ("cargo", &["run", "--", "--help"], true),
+            ("cargo", &["run", "--help"], false),
+            ("npm", &["install", "--help"], false),
+            ("git", &["commit", "-m", "--help"], true),
+            ("git", &["commit", "--message", "--help"], true),
+            ("git", &["commit", "-m", "x", "--help"], false),
+            ("docker", &["run", "alpine", "cat", "--help"], true),
+            ("docker", &["run", "--rm", "-it", "alpine", "sh", "--help"], true),
+            ("docker", &["exec", "web", "ls", "--help"], true),
+            ("docker", &["run", "--help"], false),
+            ("docker", &["run", "--name", "x", "--help"], false),
+            ("docker", &["compose", "up", "--help"], false),
+        ] {
+            let r = rule("no", Level::Enforce, programs(&[program]));
+            assert_eq!(rule_matches_commands(&r, &[cmd(program, args)]), runs, "{program} {args:?}");
+        }
+    }
+
+    /// Every long option without a value that these programs have, written in
+    /// full: none is read as the start of another, which would take the next
+    /// word for its value and lose the file.
+    #[test]
+    fn a_reader_option_in_full_is_itself() {
+        const GREP: &str = "basic-regexp binary byte-offset color colour count dereference-recursive extended-regexp files-with-matches \
+            files-without-match fixed-strings help ignore-case initial-tab invert-match line-buffered line-number line-regexp \
+            no-filename no-ignore-case no-messages null null-data only-matching perl-regexp quiet recursive silent text \
+            unix-byte-offsets version with-filename word-regexp";
+        const GAWK: &str = "bignum characters-as-bytes copyright csv debug dump-variables gen-pot help interactive lint lint-old \
+            no-optimize non-decimal-data optimize posix pretty-print profile re-interval sandbox traditional trace use-lc-numeric version";
+        for (program, longs) in [
+            ("grep", GREP),
+            ("egrep", GREP),
+            ("fgrep", GREP),
+            ("awk", GAWK),
+            ("gawk", GAWK),
+            (
+                "sed",
+                "debug follow-symlinks help in-place null-data posix quiet regexp-extended sandbox separate silent unbuffered version \
+                 zero-terminated",
+            ),
+            (
+                "sort",
+                "check debug dictionary-order general-numeric-sort help human-numeric-sort ignore-case ignore-leading-blanks \
+                 ignore-nonprinting merge month-sort numeric-sort random-sort reverse stable unique version version-sort zero-terminated",
+            ),
+            (
+                "cp",
+                "archive attributes-only backup copy-contents debug dereference force help interactive keep-directory-symlink link \
+                 no-clobber no-dereference no-target-directory one-file-system parents preserve recursive reflink \
+                 remove-destination strip-trailing-slashes symbolic-link update verbose version",
+            ),
+        ] {
+            for long in longs.split_whitespace().map(|name| format!("--{name}")) {
+                assert_eq!(reader_args(program).full_name(program, &long), long, "{program}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_module_after_dash_m_is_no_prose() {
+        let pip = |c: SimpleCommand| {
+            let m = ActionMatch { pattern: Some(r"\bpip3? install\b".into()), ..ActionMatch::default() };
+            rule_matches_commands(&rule("no-pip", Level::Enforce, m), &[c])
+        };
+        assert!(pip(cmd("pip", &["install", "x"])));
+        assert!(pip(cmd("python", &["-m", "pip", "install", "x"])));
+        assert!(pip(cmd("python3.12", &["-B", "-m", "pip", "install", "x"])));
+        assert!(pip(cmd("uv", &["run", "python", "-m", "pip", "install", "x"])));
+        assert!(pip(cmd("docker", &["exec", "web", "/usr/bin/python3", "-m", "pip", "install", "x"])));
+        // A message still is one.
+        assert!(!pip(cmd("git", &["commit", "-m", "pip install x"])));
+        assert!(!pip(cmd("git", &["commit", "python", "-m", "pip install x"])));
+        assert!(!pip(cmd("hg", &["commit", "-m", "pip install x"])));
+        assert!(!pip(cmd("alembic", &["revision", "-m", "pip install x"])));
+        assert!(!pip(cmd("python", &["tool.py", "--message", "pip install x"])));
+
+        // One word after `-m`, where a blank cannot tell the two apart.
+        for (line, module) in [
+            ("python -m pytest", true),
+            ("python3 -B -W ignore -Xdev -X dev -m pytest", true),
+            ("py -3.12 -m pytest", true),
+            (".venv/bin/python -m pytest", true),
+            ("uv run -m pytest", true),
+            ("uv run --with x --python python3.12 -m pytest", true),
+            ("uv run -p python3.12 python -m pytest", true),
+            ("uv run -- python -m pytest", true),
+            ("docker exec -w /srv/python web python -m pytest", true),
+            ("docker compose exec python python -m pytest", true),
+            ("coverage run --source src --branch -m pytest", true),
+            ("python -m coverage run -m pytest", true),
+            ("poetry run coverage run -m pytest", true),
+            ("java -cp lib -m pytest", true),
+            // The `-m` of what is run.
+            ("python manage.py makemigrations -m pytest", false),
+            ("python -W ignore scripts/release.py -m pytest", false),
+            ("python - -m pytest", false),
+            ("python -c code -m pytest", false),
+            ("python -m commitizen commit -m pytest", false),
+            ("python -m mypkg -m pytest", false),
+            ("python run -m pytest", false),
+            ("uv run alembic revision -m pytest", false),
+            ("uv run --with x cz commit -m pytest", false),
+            ("uv run python manage.py makemigrations -m pytest", false),
+            ("uv run git commit python -m pytest", false),
+            ("uv version -m pytest", false),
+            ("docker compose exec web python manage.py note -m pytest", false),
+            ("coverage run manage.py makemigrations -m pytest", false),
+            ("java -jar app.jar -m pytest", false),
+            ("hg commit python -m pytest", false),
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            let c = cmd(words[0].rsplit('/').next().unwrap(), &words[1..]);
+            let at = c.args.iter().rposition(|a| a == "-m").unwrap();
+            assert_eq!(is_module_flag(&c, at), module, "{line}");
+        }
+        for args in [
+            &["python", "manage.py", "makemigrations", "-m", "pip install x"][..],
+            &["python3", "-m", "commitizen", "commit", "-m", "docs: pip install x"],
+            &["uv", "run", "alembic", "revision", "-m", "note: pip install x is gone"],
+            &["uv", "run", "git", "commit", "-m", "docs: pip install x"],
+            &["docker", "compose", "exec", "web", "python", "manage.py", "note", "-m", "pip install x"],
+            &["python", "-m", "pip install x"],
+        ] {
+            assert!(!pip(cmd(args[0], &args[1..])), "{args:?}");
+        }
     }
 
     /// Review finding: attached and separate option values were read as
@@ -3965,6 +4295,126 @@ mod tests {
     }
 
     #[test]
+    fn a_word_boundary_and_a_repetition_with_blanks_are_not_literal_text() {
+        for (pattern, text) in [
+            (r"\<npm\>|yarn add", "npm install"),
+            (r"\<npm\>", "npm install"),
+            ("np{ 1 }m i", "npm i"),
+            ("npm{ 0 , 1 }x i", "npx i"),
+            ("(?:ab){2}{2}", "foo abababab"),
+            ("npm(?: ci){2}{0}", "npm install"),
+            (r"npm\b{2} i", "npm i"),
+        ] {
+            let m = ActionMatch { pattern: Some(pattern.into()), ..ActionMatch::default() };
+            assert!(Pattern::new().is_match(pattern, text), "{pattern} is meant to match");
+            assert!(CommandMatcher::new(&m).unwrap().matches(&cmd(text, &[])), "{pattern}");
+        }
+        // The boundary costs the prefilter nothing.
+        assert_eq!(extract_required_literals(r"\<npm\>"), Some(strs(&["npm"])));
+    }
+
+    /// Patterns made at random, each with texts made to match it: what the
+    /// regex finds, the prefilter lets through.
+    #[test]
+    fn the_prefilter_never_hides_a_match_of_a_random_pattern() {
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 16) as usize % n
+            }
+            fn of<T: Copy>(&mut self, all: &[T]) -> T {
+                all[self.below(all.len())]
+            }
+        }
+        // (as written, texts it takes)
+        const ATOMS: &[(&str, &[&str])] = &[
+            ("a", &["a"]), ("b", &["b"]), ("k", &["k", "K"]), ("S", &["S", "s"]), ("npm", &["npm"]), ("git", &["git"]),
+            ("yarn", &["yarn"]), ("--no-v", &["--no-v"]), ("push", &["push"]), ("rm -rf", &["rm -rf"]),
+            ("-", &["-"]), (" ", &[" "]), ("=0", &["=0"]), (r"\.", &["."]), (r"\-", &["-"]), (r"\{", &["{"]), ("}", &["}"]),
+            (".", &["x", "{"]), (r"\d", &["7"]), (r"\s+", &[" "]), (r"\S*", &["", "ab"]), (r"\w", &["n"]), (r"\t", &["\t"]),
+            ("[ab]", &["a", "b"]), ("[^a]", &["b"]), ("[]a]", &["]", "a"]), ("[[:digit:]x]", &["1", "x"]), (r"[\]b]", &["]", "b"]),
+            (r"\x41", &["A"]), (r"\pL", &["q"]), (r"\p{L}", &["q"]),
+        ];
+        const NO_WIDTH: &[&str] =
+            &["^", "$", r"\b", r"\B", r"\<", r"\>", r"\b{start}", r"\b{end}", r"\b{start-half}", r"\A", r"\z", "(?i)", "(?s-i)", "(?:)"];
+        const REPEATS: &[(&str, &[usize])] = &[
+            ("?", &[0, 1]), ("*", &[0, 1, 3]), ("+", &[1, 2, 9]), ("??", &[0, 1]), ("*?", &[0, 2]), ("+?", &[1, 2]),
+            ("{2}", &[2]), ("{0}", &[0]), ("{9}", &[9]), ("{1,3}", &[1, 2, 3]), ("{0,1}", &[0, 1]), ("{2,}", &[2, 4]),
+            ("{ 2 }", &[2]), ("{ 0 }", &[0]), ("{1 , 2}", &[1, 2]), ("{ 0,}", &[0, 1]),
+            ("{2}{2}", &[4]), ("{2}{0}", &[0]), ("{2}?", &[2]), ("{1}{ 0 }", &[0]), ("+{2}", &[2, 3]), ("{2}*", &[0, 2]),
+        ];
+        const GROUPS: &[&str] = &["(", "(?:", "(?i:", "(?<n>", "(?P<n>", "(?s-u:"];
+
+        /// Writes a branch of a pattern and, beside it, a text for it.
+        fn branch(random: &mut Random, depth: usize, pattern: &mut String, text: &mut String) {
+            for _ in 0..1 + random.below(4) {
+                let (mut atom, mut taken) = (String::new(), String::new());
+                match random.below(12) {
+                    0 => atom.push_str(random.of(NO_WIDTH)),
+                    2 | 3 if depth < 3 => {
+                        atom.push_str(random.of(GROUPS));
+                        alternation(random, depth + 1, &mut atom, &mut taken);
+                        atom.push(')');
+                    }
+                    _ => {
+                        let (written, texts) = random.of(ATOMS);
+                        atom.push_str(written);
+                        taken.push_str(random.of(texts));
+                    }
+                }
+                if random.below(5) == 0 {
+                    let (written, counts) = random.of(REPEATS);
+                    atom.push_str(written);
+                    let count = random.of(counts);
+                    // `npm{2}` repeats the `m` only.
+                    if atom.starts_with(|c: char| c.is_ascii_alphanumeric()) && taken.len() > 1 {
+                        let last = taken.pop().unwrap_or_default();
+                        taken.extend(std::iter::repeat_n(last, count));
+                    } else {
+                        taken = taken.repeat(count);
+                    }
+                }
+                pattern.push_str(&atom);
+                text.push_str(&taken);
+            }
+        }
+        fn alternation(random: &mut Random, depth: usize, pattern: &mut String, text: &mut String) {
+            let branches = 1 + random.below(3);
+            let chosen = random.below(branches);
+            for at in 0..branches {
+                if at > 0 {
+                    pattern.push('|');
+                }
+                let mut other = String::new();
+                branch(random, depth, pattern, if at == chosen { &mut *text } else { &mut other });
+            }
+        }
+
+        let mut random = Random(0x5eed_0071);
+        let (mut matched, mut filtered) = (0, 0);
+        for _ in 0..12_000 {
+            let (mut pattern, mut text) = (String::new(), String::new());
+            alternation(&mut random, 0, &mut pattern, &mut text);
+            let regex = Pattern::new();
+            let Some(literals) = extract_required_literals(&pattern) else { continue };
+            filtered += 1;
+            for text in [text.clone(), format!("git {text} x"), text.to_ascii_uppercase(), format!("a{text}7")] {
+                if regex.is_match(&pattern, &text) {
+                    matched += 1;
+                    assert!(
+                        literals.iter().any(|literal| contains_ascii_case_insensitive(&text, literal)),
+                        "`{pattern}` matches `{text}`, and none of {literals:?} is in it"
+                    );
+                }
+            }
+        }
+        assert!(filtered > 1000 && matched > 2000, "{filtered} patterns with literals, {matched} matches");
+    }
+
+    #[test]
     fn compiled_action_set_matches_one_shot_evaluation() {
         let mut r1 = rule("pnpm-only", Level::Enforce, programs(&["npm", "yarn"]));
         if let RuleSpec::Action(spec) = &mut r1.spec {
@@ -4359,6 +4809,21 @@ mod tests {
         let mut redirected = cmd("python3", &["-"]);
         redirected.input_files = strs(&[".env"]);
         assert_eq!(shell_read_targets(&redirected), [".env"]);
+        // A long option by the start of its name, as GNU getopt takes it.
+        assert_eq!(targets("sed", &["--expr=p", ".env"]), [".env"]);
+        assert_eq!(targets("sed", &["-n", "--expr", "p", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--regex=KEY", ".env"]), [".env"]);
+        assert_eq!(targets("sort", &["--out", "sorted", ".env"]), [".env"]);
+        assert_eq!(targets("cp", &["--target=out", "a", ".env"]), ["a", ".env"]);
+        // In full, or the start of two: as written.
+        assert_eq!(targets("grep", &["--exclude=x", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("sed", &["--in-place", "s/a/b/", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary-files", "text", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("grep", &["--binary-f", "text", "KEY", ".env"]), [".env"]);
+        // ripgrep takes no short form; `--ignore` is an option of its own.
+        assert_eq!(targets("rg", &["--ignore", "KEY", ".env"]), [".env"]);
+        assert_eq!(targets("jq", &["--slurp", ".a", "x.json"]), ["x.json"]);
     }
 
     #[test]

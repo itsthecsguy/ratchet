@@ -149,7 +149,7 @@ deny: npm install, yarn *                       E001: not a cross product (split
 
 `pattern` and `use` are not valid here.
 
-**`when: commit`** (or `diff`) gives `kind: artifact` with a line check (`ArtifactCheck::Line`): the regex is applied to each added line of each changed file in scope, at finish and in `ratchet check --ci`.
+**`when: commit`** (or `diff`) gives `kind: artifact` with a line check (`ArtifactCheck::Line`): the regex is applied to each added line of each changed file in scope, at finish and in `ratchet check --ci`. A line that is only a comment is skipped, unless the pattern itself names a comment (`#`, `//`) or a directive that stands in one (`noqa`, `eslint-disable`, `todo`). A line that starts with `#` is a comment except in the languages where it is code (C, JavaScript and TypeScript, CSS, Markdown and the like, by the file's extension).
 
 | Key | Times | Maps to |
 |---|---|---|

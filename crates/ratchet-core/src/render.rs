@@ -266,7 +266,7 @@ fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, Str
         };
         return (prefix, code(subject));
     }
-    if let Some(tool) = obs.and_then(|o| o.strip_prefix("tool:").or_else(|| o.strip_prefix("tool "))) {
+    if let Some(tool) = obs.and_then(|o| o.strip_prefix("tool:")) {
         let prefix = if ask {
             "ratchet: approval required for tool `"
         } else {
@@ -968,6 +968,10 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
         tool_f.observed = Some("tool:mcp__prod__drop_db".into());
         assert!(render_deny(&tool_f).starts_with("ratchet: blocked tool `mcp__prod__drop_db`\n"));
         assert!(render_ask(&tool_f).starts_with("ratchet: approval required for tool `mcp__prod__drop_db`\n"));
+        // A shell command whose program is named `tool`.
+        tool_f.observed = Some("tool install x".into());
+        assert!(render_deny(&tool_f).starts_with("ratchet: blocked `tool install x`\n"));
+        tool_f.observed = Some("tool:mcp__prod__drop_db".into());
 
         let opaque_f = crate::action::opaque_finding(Level::Enforce, "$CMD install", "DynamicProgram");
         assert!(render_deny(&opaque_f).starts_with("ratchet: blocked opaque command `$CMD install`\n"));

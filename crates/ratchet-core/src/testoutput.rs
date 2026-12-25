@@ -286,7 +286,13 @@ fn scan_line(line: &str, seen: &mut Seen) {
     if line.strip_prefix("Errors ").is_some_and(|rest| leading_number(rest.trim()).is_some_and(|(n, _)| n > 0)) {
         seen.fail = true;
     }
-    if lower.contains("coverage threshold") && lower.contains("not met") {
+    // Coverage below its threshold fails the run after every test passed:
+    // jest, then vitest, c8 and nyc (`ERROR: Coverage for lines (61%) does not
+    // meet global threshold (80%)`, `ERROR: Uncovered lines (12) exceed global
+    // threshold (5)`).
+    let below = line.starts_with("ERROR: Coverage for ") && line.contains(" does not meet ")
+        || line.starts_with("ERROR: Uncovered ") && line.contains(" exceed ");
+    if (lower.contains("coverage threshold") && lower.contains("not met")) || (below && line.contains(" threshold ")) {
         seen.fail = true;
     }
     // jest / vitest failed file, go failed package, go's last line.
@@ -532,6 +538,18 @@ mod tests {
         assert_eq!(one(fail, Tail), Fail);
         assert_eq!(one(&tail_of(fail, 3), Tail), Fail);
         assert_eq!(one(&grep(fail, &["Tests:"]), Filtered), Fail);
+        for line in [
+            "ERROR: Coverage for lines (61%) does not meet global threshold (80%)",
+            "ERROR: Coverage for branches (61%) does not meet \"src/**\" threshold (80%) for src/a.ts",
+            "\u{1b}[31mERROR: Uncovered lines (12) exceed global threshold (5)\u{1b}[39m",
+        ] {
+            for capture in [Capture::Tail, Capture::Filtered] {
+                assert_eq!(one(&format!("{pass}{line}\n"), capture), OutputVerdict::Fail, "{line}");
+            }
+        }
+        // A test about it is no failure.
+        let named = format!("{pass}  ok says Coverage for lines (61%) does not meet global threshold (80%)\n");
+        assert_eq!(one(&named, Capture::Tail), OutputVerdict::Pass);
         let threshold = format!("{pass}Jest: \"global\" coverage threshold for lines (80%) not met: 61%\n");
         assert_eq!(one(&threshold, Tail), Fail);
     }
