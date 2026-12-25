@@ -259,7 +259,7 @@ before: git commit, gh pr create
 
 ## Pre-commit, CI & Anti-Weakening
 
-- **`ratchet git-hook install`** adds a non-destructive pre-commit block running `ratchet check --staged`, plus `ratchet lint` whenever a guidance file or `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E006`). A hook that is there keeps its lines and its exit status; one in another language than shell is left as it is, with an error.
+- **`ratchet git-hook install`** adds a non-destructive pre-commit block running `ratchet check --staged`, plus `ratchet lint` whenever a guidance file or `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E006`). A hook that is there keeps its lines and its exit status: when the command before the block fails, the commit stops and the hook says so; one in another language than shell is left as it is, with an error.
 - **`pre-commit` / `prek` (`.pre-commit-hooks.yaml`)**: projects using [`pre-commit`](https://pre-commit.com) or [`prek`](https://github.com/j178/prek) can reference Ratchet directly by release tag with `ratchet-check` (defaults to `--staged`, configurable via `args`) and `ratchet-lint` (configurable via `args`, e.g. `--strict`):
   ```yaml
   repos:

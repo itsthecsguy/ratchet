@@ -53,10 +53,12 @@ pub enum InstallOutcome {
     SkippedOtherLanguage { message: String },
 }
 
-/// First line of the block where the hook would have ended with the status of
-/// the command before it: without this, a failing `npm test` of the user's
-/// would let the commit through because Ratchet's check passed.
-const KEEP_STATUS: &str = "ratchet_before=$?; [ \"$ratchet_before\" -eq 0 ] || exit \"$ratchet_before\"\n";
+/// Start of the block where the hook would have ended with the status of the
+/// command before it: without this, a failing `npm test` of the user's would
+/// let the commit through because Ratchet's check passed. That command can be
+/// one that fails without a word (`[ -t 1 ] && echo ok`), so this says what
+/// stopped the commit.
+const KEEP_STATUS: &str = "ratchet_before=$?\nif [ \"$ratchet_before\" -ne 0 ]; then\n  echo \"$0: the last command before Ratchet's block ended with status $ratchet_before, so this hook stops the commit.\" >&2\n  exit \"$ratchet_before\"\nfi\n";
 
 fn managed_block(keep_status: bool) -> String {
     let status = if keep_status { KEEP_STATUS } else { "" };
@@ -130,18 +132,41 @@ fn last_command(lines: &[&str]) -> Option<usize> {
 }
 
 /// The argument of a line that is `exit` and nothing more (`exit 0`,
-/// `exit "$rc"`, `exit`), not indented.
+/// `exit "$rc"`, `exit $((a + b))`, `exit`).
 fn exit_argument(line: &str) -> Option<&str> {
-    let rest = line.trim_end().strip_prefix("exit")?;
-    let rest = rest.split(" #").next().unwrap_or(rest);
-    let code = rest.trim().trim_end_matches(';').trim_end();
-    let ends_the_word = rest.is_empty() || rest.starts_with([' ', '\t', ';']);
+    let rest = line.trim().strip_prefix("exit")?;
+    if !(rest.is_empty() || rest.starts_with([' ', '\t', ';'])) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    // One word, up to where the shell ends it.
+    let (mut quote, mut depth, mut end) = (None, 0usize, rest.len());
+    let mut chars = rest.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => drop(chars.next()?),
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ' ' | '\t' | ';' | ')' | '&' | '|' | '<' | '>' if depth == 0 => {
+                end = at;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (code, after) = if rest.starts_with('#') { ("", rest) } else { rest.split_at(end) };
     // `exit 1; }` and `exit 1 )` close something that began above.
-    (ends_the_word && !code.contains([' ', '\t', ';', ')'])).then_some(code)
+    let after = after.trim_start_matches([' ', '\t', ';']);
+    let alone = quote.is_none() && depth == 0 && (after.is_empty() || after.starts_with('#'));
+    alone.then_some(code)
 }
 
 /// Where the script ends on its own: the index of its last command when that
-/// is a top-level `exec ...` or `exit`, after which nothing is run. Not one a
+/// is a top-level `exec ...` or `exit`, after which nothing is run. An `exit`
+/// may be indented: what would hold it is closed by a line below. Not one a
 /// line above continues onto (`test -f x ||`).
 fn final_exit(lines: &[&str]) -> Option<usize> {
     let last = last_command(lines)?;
@@ -190,12 +215,14 @@ fn upsert_block(existing: &str) -> String {
 /// The first line of `text` when it names an interpreter that is not a POSIX
 /// shell. A hook without a `#!` line is run by `sh`.
 fn foreign_interpreter(text: &str) -> Option<&str> {
-    const SHELLS: [&str; 9] = ["sh", "bash", "dash", "ash", "ksh", "mksh", "zsh", "yash", "oksh"];
-    // `#!/usr/bin/env -S bash -e`, `#!C:/Git/bin/sh.exe`; `nix-shell` says
-    // `-i bash` in a second such line.
+    // Not `rbash`: it refuses the block's `>/dev/null`.
+    const SHELLS: [&str; 12] = ["sh", "bash", "dash", "ash", "ksh", "mksh", "pdksh", "lksh", "zsh", "yash", "oksh", "posh"];
+    // `#!/usr/bin/env -S bash -e`, `#!"C:/Program Files/Git/bin/SH.EXE"`,
+    // `#!/usr/bin/ksh93`; `nix-shell` says `-i bash` in a second such line.
     let is_shell = |word: &str| {
-        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        SHELLS.contains(&name.strip_suffix(".exe").unwrap_or(name))
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word).trim_matches(['"', '\'']).to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        SHELLS.contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-')))
     };
     let mut lines = text.lines().take_while(|l| l.starts_with("#!")).peekable();
     let first = lines.peek().copied()?;
@@ -458,16 +485,16 @@ mod tests {
     }
 
     /// Runs the hook `script` where `ratchet` answers `ratchet`, and returns
-    /// its exit status and whether Ratchet was asked. `ratchet` is a shell
+    /// its exit status, whether Ratchet was asked, and stderr. `ratchet` is a shell
     /// function: a program just written can still be open in a child another
     /// test started, and is then "busy".
     #[cfg(unix)]
-    fn run_hook(script: &str, ratchet: i32) -> (i32, bool) {
+    fn run_hook(script: &str, ratchet: i32) -> (i32, bool, String) {
         let dir = temp_dir("githook-run");
         write(&dir, "hook", script);
         let run = format!("ratchet() {{ echo asked >> log; return {ratchet}; }}\n. ./hook");
         let out = Command::new("sh").args(["-c", &run]).current_dir(&dir).env_remove("RATCHET").output().unwrap();
-        (out.status.code().unwrap_or(-1), dir.join("log").exists())
+        (out.status.code().unwrap_or(-1), dir.join("log").exists(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
     #[cfg(unix)]
@@ -480,6 +507,15 @@ mod tests {
             ("#!/bin/sh\necho mine\nexit 0;  # done\n\n# end\n", 0),
             ("#!/bin/sh\nfalse\nexit 0\n", 0),
             ("#!/bin/sh\nfalse\nrc=$?\nexit \"$rc\"\n", 1),
+            ("#!/bin/sh\nrc=0\nexit $((rc))\n", 0),
+            ("#!/bin/sh\nrc=2\nexit $(( rc + 1 )) # sum\n", 3),
+            ("#!/bin/sh\nexit $(echo 4; echo ')' >&2)\n", 4),
+            ("#!/bin/sh\nfalse\nexit \"$(echo $?)\"\n", 1),
+            ("#!/bin/sh\nif false; then\n  exit 1\nfi\n  exit 0\n", 0),
+            ("#!/bin/sh\nexit # as it is\n", 0),
+            ("#!/bin/sh\nif false; then\n  exit 5; fi\n", 0),
+            ("#!/bin/sh\n(\n  exit 5 )\n", 5),
+            ("#!/bin/sh\n[ -f no-such-file ] && echo careful\n", 1),
             ("#!/bin/sh\nfalse\nexit $?\n", 1),
             ("#!/bin/sh\nfalse\nexit\n", 1),
             ("#!/bin/sh\ntrue\nexit $?\n", 0),
@@ -494,7 +530,7 @@ mod tests {
         ] {
             let hook = upsert_block(script);
             assert_eq!(run_hook(&hook, 0).0, own, "{hook}");
-            let (refused, asked) = run_hook(&hook, 3);
+            let (refused, asked, _) = run_hook(&hook, 3);
             assert_ne!(refused, 0, "Ratchet's no stands:\n{hook}");
             // A hook that has failed already need not ask.
             assert!(asked || own != 0, "{hook}");
@@ -504,14 +540,27 @@ mod tests {
         }
     }
 
+    /// `[ -t 1 ] && echo ok` fails without a word, and git prints none either.
+    #[cfg(unix)]
+    #[test]
+    fn a_commit_the_hook_itself_stops_says_so() {
+        let quiet = upsert_block("#!/bin/sh\n[ -f no-such-file ] && echo careful\n");
+        let (code, asked, said) = run_hook(&quiet, 0);
+        assert_eq!((code, asked), (1, false));
+        assert!(said.contains("the last command before Ratchet's block ended with status 1") && said.lines().count() == 1, "{said}");
+        // Nothing is said where nothing is stopped, or by a hook without lines of its own.
+        assert_eq!(run_hook(&upsert_block("#!/bin/sh\ntrue\n"), 0), (0, true, String::new()));
+        assert!(!upsert_block("#!/bin/sh\n").contains("ratchet_before"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_block_an_older_version_put_after_the_exit_is_moved_and_another_stays() {
         let block = managed_block(false);
         let dead = format!("#!/bin/sh\necho mine\nexit 0\n{block}");
-        assert_eq!(run_hook(&dead, 3), (0, false), "it was never reached");
+        assert_eq!(run_hook(&dead, 3), (0, false, String::new()), "it was never reached");
         let moved = upsert_block(&dead);
-        assert_eq!(run_hook(&moved, 3), (3, true), "{moved}");
+        assert_eq!(run_hook(&moved, 3), (3, true, String::new()), "{moved}");
         assert_eq!(moved.matches(SENTINEL_START).count(), 1);
         // One the user put in a place of their own is updated there.
         let own_place = format!("#!/bin/sh\n{block}echo mine\nexit 0\n");
@@ -532,6 +581,10 @@ mod tests {
             ("#!/usr/bin/env -S bash -eu", true),
             ("#!C:/Program\\ Files/Git/usr/bin/sh.exe", true),
             ("#!/bin/zsh", true),
+            ("#!/usr/bin/ksh93", true),
+            ("#!/usr/local/bin/bash-5.2", true),
+            ("#!\"C:/Program Files/Git/bin/SH.EXE\"", true),
+            ("#!/usr/bin/rbash", false),
             ("echo mine", true),
         ] {
             let root = repo("githook-language");
