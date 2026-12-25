@@ -114,3 +114,23 @@ fn the_new_text_of_every_edit_in_a_call_is_read() {
         assert_eq!(blocked(&repo, "antigravity", "PreToolUse", antigravity), denied, "{text}");
     }
 }
+
+/// The check's shell starts a program and is not replaced by it.
+#[cfg(unix)]
+#[test]
+fn a_command_check_that_times_out_leaves_nothing_running() {
+    let repo = repo("timeout", "Keep the build green.\n");
+    repo.write(
+        ".ratchet/checks.yaml",
+        "ratchet: 1\nchecks:\n  - id: slow\n    kind: artifact\n    from: { source: AGENTS.md, quote: \"Keep the build green.\" }\n    level: enforce\n    check: { command: { run: 'sh -c \"sleep 3; touch late\"; true', timeout_secs: 1 } }\n    message: \"The build is red.\"\n",
+    );
+    let payload = json!({ "session_id": "s", "cwd": repo.dir });
+    repo.hook("SessionStart", &[], &payload);
+    repo.write("src/a.ts", "export const a = 2;\n");
+    let out = repo.hook("Stop", &[], &payload);
+    assert_eq!(out.code, 0, "{out:?}");
+    let events = std::fs::read_to_string(repo.state_subdir().join("events.jsonl")).unwrap();
+    assert!(events.contains("timed out after 1s"), "{events}");
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    assert!(!repo.dir.join("late").exists());
+}

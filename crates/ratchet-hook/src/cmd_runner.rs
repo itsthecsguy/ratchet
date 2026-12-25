@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -59,11 +59,36 @@ fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
 }
 
+/// Ends a command check that ran out of time, and what it started: killing
+/// the shell alone would leave `npm` or `tsc` running after the hook has
+/// answered. On Unix the shell leads a process group of its own (see
+/// `run_bounded_command`), so the hook is not in it, and a `kill` run by
+/// another shell reaches all of it; on Windows `taskkill` ends the tree.
+/// The child is not waited for yet, so its id is still its own.
+fn kill_with_children(child: &mut Child) {
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -s KILL -- \"-$1\"", "sh", &child.id().to_string()]);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        c
+    };
+    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdCheckOutcome {
     #[cfg(unix)]
     let mut cmd = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c
     };
     #[cfg(not(unix))]
@@ -90,13 +115,11 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_with_children(&mut child);
                 return CmdCheckOutcome::TimedOut(timeout_secs);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_with_children(&mut child);
                 return CmdCheckOutcome::SpawnError(e.to_string());
             }
         }
