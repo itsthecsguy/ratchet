@@ -1,6 +1,8 @@
 //! Guidance prose: frontmatter and normative sentence splitting, used by
 //! `ratchet init`. Guidance files are never modified.
 
+use crate::skill::{fence_close, fence_open};
+
 /// One sentence of a guidance file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sentence {
@@ -246,7 +248,8 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
     let (_, body, first_line) = split_frontmatter(text);
     let mut out = Vec::new();
     let mut heading: Option<String> = None;
-    let mut fence: Option<&str> = None;
+    // The character and the length of the open fence.
+    let mut fence: Option<(char, usize)> = None;
     let mut in_comment = false;
     // The level of the current section's heading (0 before the first), and
     // the level whose next heading ends the advice marker's cover.
@@ -256,18 +259,15 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
         let number = first_line + n as u32;
         let line = raw.trim_end();
         let trimmed = line.trim_start();
-        if let Some(mark) = fence {
-            if trimmed.starts_with(mark) {
+        if let Some((ch, len)) = fence {
+            if fence_close(trimmed, ch, len) {
                 fence = None;
             }
             continue;
         }
-        if trimmed.starts_with("```") {
-            fence = Some("```");
-            continue;
-        }
-        if trimmed.starts_with("~~~") {
-            fence = Some("~~~");
+        // At any indentation: a fence in a list item stands further in.
+        if let Some(open) = fence_open(trimmed) {
+            fence = Some((open.ch, open.len));
             continue;
         }
         if in_comment {
@@ -447,6 +447,28 @@ mod tests {
         // In a fence or a comment it is text, not a marker.
         let fenced = "# A\n\n```md\n<!-- ratchet: advice -->\n```\n\nNever run `make a`.\n";
         assert!(split_sentences("CLAUDE.md", fenced).iter().all(|s| s.normative));
+    }
+
+    /// A fence is closed by one of its own character at least as long, with
+    /// nothing after it: the text inside a longer one is an example, however
+    /// many fences it holds.
+    #[test]
+    fn a_fence_ends_at_its_own_closing_fence() {
+        for example in [
+            "````markdown\n```text\nNever run `a`.\n```\nNever run `b`.\n````",
+            "~~~~\n~~~\nNever run `a`.\n~~~\nNever run `b`.\n~~~~~",
+            "```\n~~~\nNever run `a`.\n~~~\nNever run `b`.\n```",
+            "```sh\n```text\nNever run `a`.\n```",
+            "1. Step\n\n      ```sh\n      Never run `a`.\n      ```",
+        ] {
+            let text = format!("# A\n\n{example}\n\nNever run `make c`.\n");
+            let sentences = split_sentences("AGENTS.md", &text);
+            let got: Vec<&str> = sentences.iter().map(|s| s.text.as_str()).filter(|s| s.starts_with("Never")).collect();
+            assert_eq!(got, ["Never run `make c`."], "{text}");
+        }
+        // Inline code in three backticks opens nothing.
+        let got = split_sentences("AGENTS.md", "```npm``` is not used.\nNever run `a`.\n");
+        assert_eq!(got.len(), 2, "{got:?}");
     }
 
     #[test]

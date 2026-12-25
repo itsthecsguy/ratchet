@@ -56,4 +56,5 @@ mod v060_before_and_branches;
 mod v061_plain_imperatives;
 mod v070_dash_before_a_name;
 mod v070_init_says_what_it_skipped;
+mod v071_syntax_and_scripts;
 mod v3_ux;

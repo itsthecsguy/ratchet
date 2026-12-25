@@ -105,7 +105,7 @@ try {
     # the download is whole, not who built it. The attestation says that.
     $Attested = $false
     try {
-        $Attested = ([version](($Version.TrimStart('v')) -replace '-.*$', '')) -ge ([version]"0.2.1")
+        $Attested = ([version](($Version.TrimStart('v')) -replace '[-+].*$', '')) -ge ([version]"0.2.1")
     } catch {
         $Attested = $false
     }
@@ -183,7 +183,9 @@ try {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $UserEntries = @()
     if ($UserPath) {
-        $UserEntries = $UserPath -split ';' | Where-Object { $_ -and $_.Trim() }
+        # One entry comes out of a pipeline as a string, and `+` would then
+        # join the install directory to it without a separator.
+        $UserEntries = @($UserPath -split ';' | Where-Object { $_ -and $_.Trim() })
     }
     $AlreadyOnUserPath = $false
     foreach ($entry in $UserEntries) {

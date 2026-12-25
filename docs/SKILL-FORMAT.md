@@ -190,7 +190,7 @@ Use the `kind:` escape hatch for any of these; it covers everything checks.yaml 
 
 - Artifact diff checks (`check.diff`: `modified_or_deleted`, `added`, `existed_at`) and their diff fixtures. "Migrations are append-only" is a `kind:` block.
 - `deny` items that are not a full cross product in one rule, or a command that must carry two flags at once (except switches of `rm`, `git clean` and `git rm` written as one cluster: `deny: git clean -fd` needs both `-f` and `-d`, in any spelling).
-- Check types this build parses but does not evaluate (`ast`, `command`) and the `ci:` key.
+- Command checks (`check: { command: .. }`), check types this build parses but does not evaluate (`ast`), and the `ci:` key.
 - A `from` that points somewhere other than the prose above the block.
 - Trace steps with an exit status other than 0 or 1.
 
@@ -287,7 +287,7 @@ This is the existing rule: fail open in session, fail closed in CI.
 
 `Plan.source_hash` (its first 16 hex characters are the hooks stamp): when no scanned file has a rule block it is the SHA-256 of the checks.yaml bytes, exactly as before. Otherwise it is the SHA-256 of the concatenation of: the checks.yaml hash in hex (64 zeros when there is no file), then for each file with at least one rule block, in path order, `path`, a NUL byte, and the hex SHA-256 of the file.
 
-**No-weaken in CI.** `ratchet check --ci` loads the plan of the base commit and the plan of the head commit with `plan_io::load_plan_at(rev)`: checks.yaml at that commit plus the rule blocks of the scanned files at that commit (listed with `git ls-tree`, read with `git cat-file`). `weaken::weakenings(base, head)` then works on plans and does not know where a rule lives, so removing a block, deleting its file, lowering its `level:`, narrowing its `deny`/`in`/`after`, adding an `unless` flag, adding or narrowing `on_branch`, dropping a `before` command or dropping a `bad:` example is reported exactly as for checks.yaml, and a `reason:` in the block declares a demotion. Moving a rule between checks.yaml and a block with the same id and content is not a weakening.
+**No-weaken in CI.** `ratchet check --ci` loads the plan of the base commit and the plan of the head commit with `plan_io::load_plan_at(rev)`: checks.yaml at that commit plus the rule blocks of the scanned files at that commit (listed with `git ls-tree`, read with `git cat-file`). `weaken::weakenings(base, head)` then works on plans and does not know where a rule lives, so removing a block, deleting its file, lowering its `level:`, narrowing its `deny`/`in`/`after`, adding an `unless` flag, adding or narrowing `on_branch`, dropping a `before` command or dropping a `bad:` example is reported exactly as for checks.yaml, and a `reason:` in the block declares a demotion. A `pattern:` where the rule had none is reported; one regex changed into another is not compared, because two regexes cannot be put in order. Moving a rule between checks.yaml and a block with the same id and content is not a weakening.
 
 ## 6. Plan cache: no markdown on the hook path
 
