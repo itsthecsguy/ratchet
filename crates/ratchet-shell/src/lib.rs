@@ -635,6 +635,15 @@ fn scan_closer(b: &[u8], start: usize, initial: St, mut misses: Option<&mut usiz
 /// closer that is not there.
 const MAX_SCAN_MISSES: usize = 16;
 
+/// Where the expression of an arithmetic expansion ends whose `$((` ends
+/// before `from`: at its `)`, with the `)` of the `$(` right after it. None
+/// when they do not stand so: the shell then runs what is in the `$(`, a
+/// command group first (`$((npm i); ls)`).
+fn arithmetic_end(b: &[u8], from: usize, misses: &mut usize) -> Option<usize> {
+    let (end, ok) = scan_balanced(b, from, St::Arith, misses);
+    (ok && b.get(end + 1) == Some(&b')')).then_some(end)
+}
+
 /// Whether the `#` at `at`, among commands that start at `start`, starts a
 /// comment: it starts a word. `in_subst` when the innermost opener is a
 /// `$(` or a `<(`. After a parenthesis that is part of a word (`*(#qN)` in
@@ -884,22 +893,23 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
         match b[i] {
             b'\\' => i += 2,
             b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
-                let arith = b.get(i + 1) == Some(&b'(') && b.get(i + 2) == Some(&b'(');
-                let (from, kind) = match (arith, b[i + 1]) {
-                    (true, _) => (i + 3, St::Arith),
-                    (false, b'(') => (i + 2, St::Subst),
-                    _ => (i + 2, St::Brace),
+                let arith = if b[i + 1] == b'(' && b.get(i + 2) == Some(&b'(') { arithmetic_end(b, i + 3, &mut misses) } else { None };
+                let kind = if b[i + 1] == b'(' { St::Subst } else { St::Brace };
+                let (inner, next) = match arith {
+                    Some(end) => (body.get(i + 3..end), end + 2),
+                    None => {
+                        let (end, ok) = scan_balanced(b, i + 2, kind, &mut misses);
+                        if !ok {
+                            opaque.insert(Opaque::Unterminated);
+                        }
+                        (body.get(i + 2..end.min(b.len())), end + 1)
+                    }
                 };
-                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind, &mut misses);
-                if !ok {
-                    opaque.insert(Opaque::Unterminated);
-                }
-                let inner = body.get(from..end.min(b.len())).unwrap_or("");
-                let inner = if arith { inner.strip_suffix(')').unwrap_or(inner) } else { inner };
-                if kind == St::Subst || inner.contains("$(") || inner.contains('`') {
+                let inner = inner.unwrap_or("");
+                if (arith.is_none() && kind == St::Subst) || inner.contains("$(") || inner.contains('`') {
                     subs.push(inner.to_owned());
                 }
-                i = end + 1;
+                i = next;
             }
             b'`' => {
                 let mut inner: Vec<u8> = Vec::new();
@@ -1091,29 +1101,64 @@ struct Tokenizer<'a> {
     parens: Option<ParenMemo>,
     /// For `scan_balanced` and `read_heredocs`.
     scan_misses: usize,
+    /// `src` is the list of an array (`array_substitutions`).
+    in_array: bool,
+    /// The parentheses of a pattern open in that list (`@(a|b)`).
+    in_pattern: usize,
+    /// That list has an operator or a parenthesis on its own.
+    broken_array: bool,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
 fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>) {
-    let mut t = Tokenizer {
-        src,
-        b: src.as_bytes(),
-        i: 0,
-        toks: Vec::new(),
-        heredocs: Vec::new(),
-        pending: Vec::new(),
-        w: None,
-        redir: None,
-        arith_until: 0,
-        parens: None,
-        scan_misses: 0,
-        opaque,
-    };
+    let mut t = Tokenizer::new(src, opaque);
     t.run();
     (t.toks, t.heredocs)
 }
 
+/// The scripts of the substitutions in `list`, the text between the
+/// parentheses of `name=( ... )`: the shell runs them to make the elements,
+/// which are data. An array has no array in it, so this does not call itself.
+///
+/// With an operator among the elements (`name=(a && b`), bash refuses the
+/// line and goes on with the next one, which may be in the list. The list
+/// is then read as a script, and the line is opaque.
+fn array_substitutions(list: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
+    if !list.contains(['(', '`', '&', '|', ';', '<', '>']) {
+        return Vec::new();
+    }
+    let mut t = Tokenizer { in_array: true, ..Tokenizer::new(list, opaque) };
+    t.run();
+    let (toks, broken) = (t.toks, t.broken_array);
+    if broken {
+        opaque.insert(Opaque::Syntax);
+        return vec![list.to_owned()];
+    }
+    let subs = toks.into_iter().map(|tok| if let Tok::Word(w) = tok { w.subs } else { Vec::new() });
+    subs.flatten().collect()
+}
+
 impl<'a> Tokenizer<'a> {
+    fn new(src: &'a str, opaque: &'a mut BTreeSet<Opaque>) -> Tokenizer<'a> {
+        Tokenizer {
+            src,
+            b: src.as_bytes(),
+            i: 0,
+            toks: Vec::new(),
+            heredocs: Vec::new(),
+            pending: Vec::new(),
+            w: None,
+            redir: None,
+            arith_until: 0,
+            parens: None,
+            scan_misses: 0,
+            in_array: false,
+            in_pattern: 0,
+            broken_array: false,
+            opaque,
+        }
+    }
+
     fn word(&mut self) -> &mut WordBuf {
         self.w.get_or_insert_with(|| WordBuf { name_ok: true, ..WordBuf::default() })
     }
@@ -1189,6 +1234,7 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn op(&mut self, op: Operator, width: usize) {
+        self.broken_array = self.in_array;
         self.flush();
         self.redir = None;
         self.toks.push(Tok::Op(op));
@@ -1316,22 +1362,21 @@ impl<'a> Tokenizer<'a> {
     fn dollar(&mut self, in_dq: bool) {
         let i = self.i;
         match self.b.get(i + 1).copied() {
-            Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
-                // Arithmetic expansion `$(( ... ))`: not a command substitution,
-                // so do not emit arithmetic operands as fake commands.
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.scan_misses);
-                if !ok {
-                    self.opaque.insert(Opaque::Unterminated);
-                }
-                let inner = self.slice(i + 3, end.saturating_sub(1));
-                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
-                self.raw_dynamic(i, end + 1);
-                if let Some(sub) = sub {
-                    self.word().subs.push(sub);
-                }
-                self.i = (end + 1).min(self.b.len());
-            }
             Some(b'(') => {
+                if self.b.get(i + 2) == Some(&b'(') {
+                    if let Some(end) = arithmetic_end(self.b, i + 3, &mut self.scan_misses) {
+                        // Arithmetic expansion `$(( ... ))`: not a command
+                        // substitution, so do not emit arithmetic operands as
+                        // fake commands.
+                        let inner = self.slice(i + 3, end);
+                        self.raw_dynamic(i, end + 2);
+                        if inner.contains("$(") || inner.contains('`') {
+                            self.word().subs.push(inner.to_owned());
+                        }
+                        self.i = end + 2;
+                        return;
+                    }
+                }
                 let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
@@ -1434,6 +1479,7 @@ impl<'a> Tokenizer<'a> {
             self.process_substitution();
             return;
         }
+        self.broken_array = self.in_array;
         if c == b'<' && n1 == Some(b'<') && self.i < self.arith_until {
             // A shift in `(( x = 1 << 2 ))`. The words of the arithmetic are
             // read as a command, as before, and the line is opaque, since
@@ -1505,6 +1551,26 @@ impl<'a> Tokenizer<'a> {
                 b'#' if self.w.is_none() => {
                     self.i = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
                 }
+                b'(' if self.in_array && self.w.as_ref().is_some_and(|w| w.bytes == b"=") => {
+                    // zsh's `=(cmd)`: the file `cmd` prints to.
+                    self.i -= 1;
+                    self.process_substitution();
+                }
+                // Part of a pattern (`@(a|b)`, `*(#qN)`).
+                b'(' if self.in_array && self.w.is_some() => {
+                    self.in_pattern += 1;
+                    self.lit(self.i, self.i + 1);
+                    self.i += 1;
+                }
+                b'(' | b')' | b'|' | b'&' | b';' if self.in_pattern > 0 => {
+                    match c {
+                        b'(' => self.in_pattern += 1,
+                        b')' => self.in_pattern -= 1,
+                        _ => {}
+                    }
+                    self.lit(self.i, self.i + 1);
+                    self.i += 1;
+                }
                 b';' => {
                     let width = if matches!(next, Some(b';' | b'&')) { 2 } else { 1 };
                     self.op(Operator::Seq, width);
@@ -1531,9 +1597,12 @@ impl<'a> Tokenizer<'a> {
                         if !ok {
                             self.opaque.insert(Opaque::Unterminated);
                         }
+                        let subs = array_substitutions(self.slice(self.i + 1, end), self.opaque);
                         self.lit(self.i, end + 1);
+                        self.word().subs.extend(subs);
                         self.i = (end + 1).min(self.b.len());
                     } else {
+                        self.broken_array = self.in_array;
                         self.flush();
                         if next == Some(b'(') && self.i >= self.arith_until {
                             // `(( ... ))`, when the second parenthesis closes
@@ -4215,18 +4284,25 @@ fn copy_value_letters(program: &str) -> &'static str {
 /// The `-t` directory and the plain operands of `cp`, `mv`, `ln` or
 /// `install`, each read with its own options that take a value.
 fn copy_operands<'a>(program: &str, args: &'a [String]) -> (Option<&'a str>, Vec<&'a str>) {
+    // `--context[=CTX]`, `--backup[=CONTROL]` and their kind take a value
+    // only after `=`.
     let val_long: &[&str] = match program {
-        "install" => &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"],
-        _ => &["--suffix"],
+        "install" => &["--target-directory", "--mode", "--owner", "--group", "--suffix", "--strip-program"],
+        "cp" => &["--target-directory", "--suffix", "--no-preserve", "--sparse"],
+        _ => &["--target-directory", "--suffix"],
     };
-    parse_copy_args(args, copy_value_letters(program), val_long)
+    parse_copy_args(program, args, copy_value_letters(program), val_long)
 }
 
 /// The `-t` directory and the plain operands of a command that copies its
 /// operands to the last of them (`cp`, `mv`, `ln`, `install`).
-/// `val_short` (with `t`) and `val_long` (without `--target-directory`) are
-/// its options that take a value.
-fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -> (Option<&'a str>, Vec<&'a str>) {
+/// `val_short` and `val_long` are its options that take a value.
+fn parse_copy_args<'a>(
+    program: &str,
+    args: &'a [String],
+    val_short: &str,
+    val_long: &[&str],
+) -> (Option<&'a str>, Vec<&'a str>) {
     let mut after_dd = false;
     let mut target_dir: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
@@ -4239,20 +4315,16 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 i += 1;
                 continue;
             }
-            if let Some(dir) = arg.strip_prefix("--target-directory=") {
-                target_dir = Some(dir);
-                i += 1;
-                continue;
-            }
-            if arg == "--target-directory" {
-                if let Some(dir) = args.get(i + 1) {
-                    target_dir = Some(dir.as_str());
-                }
-                i += 2;
-                continue;
-            }
             if arg.starts_with("--") {
-                i += if !arg.contains('=') && val_long.contains(&arg) { 2 } else { 1 };
+                let full = full_long_option(program, val_long, arg);
+                let attached = arg.split_once('=').map(|(_, value)| value);
+                if attached.is_none() && val_long.contains(&full.as_ref()) {
+                    i += 1;
+                }
+                if full.split('=').next() == Some("--target-directory") {
+                    target_dir = attached.or_else(|| args.get(i).map(String::as_str)).or(target_dir);
+                }
+                i += 1;
                 continue;
             }
             if arg.len() > 1 && arg.starts_with('-') {
@@ -4428,14 +4500,15 @@ fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
     }
 }
 
-/// True when one of `args` before `--` is the long option `long` or a
-/// cluster of short options with one of `short` in it. (A value that is the
-/// next word, `-o -d`, is read as an option.)
+/// True when one of `args` before `--` is one of the long options `long`, in
+/// full or by its start (`rm --recurs`), or a cluster of short options with
+/// one of `short` in it. (A value that is the next word, `-o -d`, is read
+/// as an option.)
 fn has_option(program: &str, args: &[String], short: &str, long: &[&str]) -> bool {
     let valued = copy_value_letters(program);
     args.iter().take_while(|a| *a != "--").any(|a| {
         if a.starts_with("--") {
-            long.contains(&a.as_str())
+            starts_long_option(long, a)
         } else {
             a.len() > 1 && a.starts_with('-') && a[1..].chars().take_while(|c| !valued.contains(*c)).any(|c| short.contains(c))
         }
@@ -4976,7 +5049,7 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                         i += 1;
                         continue;
                     }
-                    let full = full_long_option("sed", arg);
+                    let full = full_long_option("sed", &[], arg);
                     let arg = full.as_ref();
                     if arg == "--in-place" || arg.starts_with("--in-place=") {
                         in_place = true;
@@ -5261,7 +5334,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("command", "", &[], 0, false),
     launcher("coproc", "", &[], 0, false),
     launcher("doas", "uC", &[], 0, false),
-    launcher("env", "auC", &["--argv0", "--unset", "--chdir"], 0, true),
+    launcher("env", "auC", &["--argv0", "--unset", "--chdir", "--env0-from"], 0, true),
     launcher("exec", "a", &[], 0, false),
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
@@ -5472,19 +5545,12 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("watch", "nqs", &["--interval", "--equexit", "--shotsdir"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
     launcher("x86_64", "", &[], 0, false),
+    // `--eof[=END]`, `--max-lines[=N]` and `--replace[=R]` take a value only
+    // after `=`.
     launcher(
         "xargs",
         "IEnPLsda",
-        &[
-            "--max-args",
-            "--max-procs",
-            "--max-lines",
-            "--max-chars",
-            "--delimiter",
-            "--arg-file",
-            "--eof",
-            "--process-slot-var",
-        ],
+        &["--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
         0,
         false,
     ),
@@ -5505,10 +5571,9 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
-/// Every long option of the launchers that read them with getopt_long, and
-/// of `sed`, which writes files with one of them. getopt_long takes an
-/// option by any start that is unique among them (`env --ch dir` is `env
-/// --chdir dir`). Sorted.
+/// Every long option of the programs that are read with more than the options
+/// that take a value. getopt_long takes an option by any start that is
+/// unique among them (`env --ch dir` is `env --chdir dir`). Sorted.
 const GETOPT_LONG: &[(&str, &[&str])] = &[
     (
         "env",
@@ -5518,6 +5583,7 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
             "--chdir",
             "--debug",
             "--default-signal",
+            "--env0-from",
             "--help",
             "--ignore-environment",
             "--ignore-signal",
@@ -5588,26 +5654,53 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// `word` (`--ch`, `--ch=dir`) with the long option it names in full, when
-/// `program` reads its options with getopt_long and exactly one of them
-/// starts so. Anything else is returned as it is: an option in full, one
-/// that no option starts with, or a start several share (getopt_long
-/// refuses it, and nothing runs). O(options) for a long option of such a
-/// launcher; nothing for any other word.
-fn full_long_option<'w>(program: &str, word: &'w str) -> Cow<'w, str> {
-    let Some((_, options)) = GETOPT_LONG.iter().find(|(p, _)| *p == program) else { return Cow::Borrowed(word) };
+/// Options that take no value, or one only after `=`, and that an option
+/// with a value starts with (`--strip`, `--strip-program`): getopt_long takes
+/// an option in full before any longer one.
+const COMPLETE_FLAGS: &[(&str, &str)] = &[
+    ("install", "--strip"),
+    ("parallel", "--compress"),
+    ("parallel", "--group"),
+    ("parallel", "--semaphore"),
+    ("parallel", "--tag"),
+    ("parallel", "--transfer"),
+    ("strace", "--stack-trace"),
+    ("strace", "--summary"),
+];
+
+/// `word` (`--ch`, `--ch=dir`) with the long option it names in full.
+///
+/// For a program of `GETOPT_LONG` that is the one option that starts so. For
+/// any other it is the first of `valued`, its options that take a value,
+/// that starts so and is not a flag in full (`COMPLETE_FLAGS`): where a flag
+/// starts so too, getopt_long refuses the word and nothing runs.
+///
+/// Anything else is returned as it is: an option in full, one that no option
+/// starts with, or a start several of `GETOPT_LONG` share. O(options).
+fn full_long_option<'w>(program: &str, valued: &[&str], word: &'w str) -> Cow<'w, str> {
     let (name, value) = match word.split_once('=') {
         Some((name, _)) => (name, &word[name.len()..]),
         None => (word, ""),
     };
-    if name.len() < 3 || !name.starts_with("--") || options.contains(&name) {
+    if name.len() < 3 || !name.starts_with("--") {
         return Cow::Borrowed(word);
     }
-    let mut starting = options.iter().filter(|o| o.starts_with(name));
-    match (starting.next(), starting.next()) {
-        (Some(full), None) => Cow::Owned(format!("{full}{value}")),
-        _ => Cow::Borrowed(word),
+    let table = GETOPT_LONG.iter().find(|(p, _)| *p == program).map(|(_, options)| *options);
+    if table.unwrap_or(valued).contains(&name) || COMPLETE_FLAGS.contains(&(program, name)) {
+        return Cow::Borrowed(word);
     }
+    let mut starting = table.unwrap_or(valued).iter().filter(|o| o.starts_with(name));
+    match (starting.next(), starting.next()) {
+        (Some(_), Some(_)) if table.is_some() => Cow::Borrowed(word),
+        (Some(full), _) => Cow::Owned(format!("{full}{value}")),
+        (None, _) => Cow::Borrowed(word),
+    }
+}
+
+/// Whether `word`, in full or by a start of it, is one of the long options
+/// `options`.
+fn starts_long_option(options: &[&str], word: &str) -> bool {
+    word.len() > 2 && options.iter().any(|o| o.starts_with(word))
 }
 
 /// Launchers read since 0.4.0. A rule with `on_opaque: ask` or `deny`
@@ -5694,7 +5787,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             // only among runuser's own options, before any `--`.
             let own = args.iter().position(|w| w.text == "--").map_or(args, |dashes| &args[..dashes]);
             let names_user = program == "runuser"
-                && own.iter().any(|w| w.text.starts_with("--user") || is_short_cluster_with(&w.text, 'u'));
+                && own.iter().any(|w| {
+                    starts_long_option(&["--user"], w.text.split('=').next().unwrap_or("")) || is_short_cluster_with(&w.text, 'u')
+                });
             if !names_user {
                 // `su [options] [-] [user [argument ...]]`: the arguments
                 // go to the user's shell, so `-c` counts wherever it stands.
@@ -5730,11 +5825,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     // is kept as one that may not run: the one that does not take an
     // abbreviated long option for the option it starts (the first 0.4.0 build), and
     // the one with the table 0.3.0 had for this launcher.
-    let plain = GETOPT_LONG
-        .iter()
-        .any(|(p, _)| *p == program)
-        .then(|| launcher_reading(program, l, args, false).ok())
-        .flatten();
+    let plain = launcher_reading(program, l, args, false).ok();
     let old = OLD_LAUNCHERS.iter().find(|o| o.name == program).and_then(|o| launcher_reading(program, o, args, false).ok());
     let mut others: Vec<Range> = Vec::new();
     for o in plain.into_iter().chain(old) {
@@ -5760,8 +5851,8 @@ fn argv_assignment(text: &str) -> Option<(String, String)> {
 /// Where the command of launcher `l` starts among `args`, with the
 /// assignments and the directory its options give it; or, as `Err`, what
 /// the launcher does instead (`env -S '...'`, `command -v`, nothing).
-/// With `abbrev`, a long option of a launcher of `GETOPT_LONG` is read as
-/// the option it starts (`full_long_option`).
+/// With `abbrev`, a long option is read as the one it starts
+/// (`full_long_option`).
 fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) -> Result<Range, Unwrap> {
     // The option that starts the command in a directory.
     let chdir_short = match program {
@@ -5788,7 +5879,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
                 continue;
             }
         }
-        let full = if abbrev && t.starts_with("--") { full_long_option(program, t) } else { Cow::Borrowed(t) };
+        let full = if abbrev && t.starts_with("--") { full_long_option(program, l.val_long, t) } else { Cow::Borrowed(t) };
         if let Some(long) = full.strip_prefix("--") {
             let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
@@ -5893,11 +5984,12 @@ fn watch_command(args: &[Word]) -> Unwrap {
             break;
         }
         if let Some(long) = t.strip_prefix("--") {
-            match long {
-                "exec" => exec = true,
-                // `--differences[=permanent]` takes a value only after `=`.
-                "interval" | "equexit" | "shotsdir" => i += 1,
-                _ => {}
+            // `--differences[=permanent]` takes a value only after `=`.
+            // `--e` could be `--equexit`, `--errexit` or `--exec`.
+            if long.len() > 1 && "exec".starts_with(long) {
+                exec = true;
+            } else if starts_long_option(&["--interval", "--equexit", "--shotsdir"], t) {
+                i += 1;
             }
             i += 1;
             continue;
@@ -6091,7 +6183,7 @@ fn script_command(args: &[Word]) -> Unwrap {
                 let t = args[i].text.as_str();
                 if t.len() > 1 && t.starts_with('-') {
                     let separate = if t.starts_with("--") {
-                        !t.contains('=') && (VAL_LONG.contains(&t) || t == "--command")
+                        starts_long_option(VAL_LONG, t) || starts_long_option(&["--command"], t)
                     } else {
                         let cluster = &t[1..];
                         let takes = cluster.chars().position(|c| c == 'c' || VAL_SHORT.contains(c));
@@ -6132,16 +6224,16 @@ fn command_option(args: &[Word], val_short: &str, val_long: &[&str], command_lon
         let t = args[i].text.as_str();
         if let Some(long) = t.strip_prefix("--") {
             if let Some((name, value)) = long.split_once('=') {
-                if command_long.iter().any(|c| c[2..] == *name) {
+                if starts_long_option(command_long, &t[..name.len() + 2]) {
                     return Some(value.to_owned());
                 }
                 i += 1;
                 continue;
             }
-            if command_long.contains(&t) {
+            if starts_long_option(command_long, t) {
                 return args.get(i + 1).map(|w| w.text.clone());
             }
-            i += if val_long.contains(&t) { 2 } else { 1 };
+            i += if starts_long_option(val_long, t) { 2 } else { 1 };
             continue;
         }
         if t.len() > 1 && t.starts_with('-') {
@@ -6246,32 +6338,40 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
         "--workdir",
     ];
     let is_source = |t: &str| t.starts_with(":::");
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "--" {
-            i += 1;
-            break;
-        }
-        if is_source(t) {
-            break;
-        }
-        if t.starts_with("--") {
-            if matches!(t, "--help" | "--version" | "--citation") {
-                return Unwrap::None;
+    // Where the command starts. With `abbrev`, a long option is read by its
+    // start too, as Getopt::Long takes it.
+    let command = |abbrev: bool| {
+        let mut i = 0;
+        while let Some(t) = args.get(i).map(|w| w.text.as_str()) {
+            if t == "--" {
+                return Some(i + 1);
             }
-            i += if VAL_LONG.contains(&t) || more_val_long.contains(&t) { 2 } else { 1 };
-            continue;
+            if is_source(t) {
+                break;
+            }
+            if t.starts_with("--") {
+                if matches!(t, "--help" | "--version" | "--citation") {
+                    return None;
+                }
+                let takes = [VAL_LONG, more_val_long].iter().any(|valued| {
+                    valued.contains(&t)
+                        || (abbrev && !COMPLETE_FLAGS.contains(&("parallel", t)) && starts_long_option(valued, t))
+                });
+                i += if takes { 2 } else { 1 };
+                continue;
+            }
+            if t.len() > 1 && t.starts_with('-') {
+                let cluster = &t[1..];
+                let takes = cluster.chars().position(|c| VAL_SHORT.contains(c));
+                let last = cluster.chars().count().saturating_sub(1);
+                i += if takes == Some(last) { 2 } else { 1 };
+                continue;
+            }
+            break;
         }
-        if t.len() > 1 && t.starts_with('-') {
-            let cluster = &t[1..];
-            let takes = cluster.chars().position(|c| VAL_SHORT.contains(c));
-            let last = cluster.chars().count().saturating_sub(1);
-            i += if takes == Some(last) { 2 } else { 1 };
-            continue;
-        }
-        break;
-    }
+        Some(i)
+    };
+    let Some(i) = command(true) else { return Unwrap::None };
     let end = args[i.min(args.len())..].iter().position(|w| is_source(&w.text)).map_or(args.len(), |p| i + p);
     if i >= end {
         // Arguments but no command (`parallel ::: 'npm i'`) run each
@@ -6288,7 +6388,12 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
         };
     }
     let script: Vec<&str> = args[i..end].iter().map(|w| w.text.as_str()).collect();
-    Unwrap::Script { script: script.join(" "), pipefail: false }
+    let script = script.join(" ");
+    if let Some(plain) = command(false).filter(|plain| *plain < i) {
+        // The reading before 0.7.1 is kept, as `unwrap_command` keeps one.
+        return Unwrap::Mixed { script, ranges: vec![Range { maybe: true, ..Range::new(plain, end, Vec::new()) }] };
+    }
+    Unwrap::Script { script, pipefail: false }
 }
 
 /// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags). From Git
@@ -6539,7 +6644,12 @@ fn shell_script(args: &[Word]) -> Unwrap {
 /// lines of one script. With no script and no file, the shell reads
 /// standard input.
 fn other_shell_script(shell: &OtherShell, args: &[Word]) -> Unwrap {
-    let named = |list: &[&str], name: &str| list.iter().any(|l| l.trim_start_matches('-') == name);
+    // fish and xonsh take a long option by its start.
+    let named = |list: &[&str], name: &str| {
+        list.iter().map(|l| l.trim_start_matches('-')).any(|l| {
+            l == name || (shell.style == OptionStyle::Getopt && !name.is_empty() && l.starts_with(name))
+        })
+    };
     let mut scripts: Vec<String> = Vec::new();
     // csh: `-c` was among the flags, and the script is the next argument.
     let mut next_is_script = false;

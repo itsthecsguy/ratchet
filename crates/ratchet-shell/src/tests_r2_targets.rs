@@ -95,11 +95,11 @@ fn env_and_sudo_take_a_long_option_by_a_unique_start() {
     // `--ch` is `--chdir` or `--chroot` for sudo: refused, read as before.
     assert_eq!(programs("sudo --ch migrations rm 001.sql"), ["sudo", "migrations"]);
     // A start no option has, and the options in full, are as they were.
-    assert_eq!(full_long_option("env", "--zz"), "--zz");
-    assert_eq!(full_long_option("env", "--chdir=a"), "--chdir=a");
-    assert_eq!(full_long_option("env", "--i"), "--i");
-    assert_eq!(full_long_option("env", "--ch=a=b"), "--chdir=a=b");
-    assert_eq!(full_long_option("nice", "--adj"), "--adj");
+    assert_eq!(full_long_option("env", &[], "--zz"), "--zz");
+    assert_eq!(full_long_option("env", &[], "--chdir=a"), "--chdir=a");
+    assert_eq!(full_long_option("env", &[], "--i"), "--i");
+    assert_eq!(full_long_option("env", &[], "--ch=a=b"), "--chdir=a=b");
+    assert_eq!(full_long_option("nice", &[], "--adj"), "--adj");
 }
 
 #[test]
