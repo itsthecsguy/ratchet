@@ -384,9 +384,64 @@ fn distance(a: &str, b: &str) -> usize {
 
 /// The candidate closest to `name`, when it is close enough to be a typo.
 pub(crate) fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> Option<&'a String> {
-    let limit = ((name.chars().count() + 1) / 3).clamp(1, 3);
     let lower = name.to_lowercase();
-    candidates.map(|c| (distance(&lower, &c.to_lowercase()), c)).filter(|(d, _)| *d <= limit).min().map(|(_, c)| c)
+    // The distance a candidate may have: at first what still is a typo, and
+    // then that of the best one so far.
+    let mut limit = ((name.chars().count() + 1) / 3).clamp(1, MAX_TYPOS);
+    let mut best: Option<(usize, &String)> = None;
+    for candidate in candidates {
+        let near = if lower.is_ascii() && candidate.is_ascii() {
+            distance_within(lower.as_bytes(), candidate.as_bytes(), limit)
+        } else {
+            Some(distance(&lower, &candidate.to_lowercase())).filter(|d| *d <= limit)
+        };
+        let Some(d) = near else { continue };
+        if best.is_none_or(|have| (d, candidate) < have) {
+            best = Some((d, candidate));
+            limit = d;
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// The largest edit distance that `nearest` takes for a typo.
+const MAX_TYPOS: usize = 3;
+
+/// `distance` of `a`, ASCII in lower case, and `b`, ASCII in any case, when
+/// it is at most `limit`. `nearest` asks this of every file of a directory,
+/// and nearly all of them end at the first line or after a few letters: only
+/// the cells `limit` away from the diagonal can hold a distance that small.
+fn distance_within(a: &[u8], b: &[u8], limit: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > limit {
+        return None;
+    }
+    let far = limit + 1;
+    // `row[k]` is the distance of the first `i` letters of `a` and the first
+    // `i + k - limit` of `b`, or `far` for anything above `limit`.
+    let mut row = [far; 2 * MAX_TYPOS + 1];
+    let row = &mut row[..2 * limit + 1];
+    for (k, cell) in row[limit..].iter_mut().enumerate() {
+        *cell = k;
+    }
+    for i in 1..=a.len() {
+        for k in 0..row.len() {
+            let Some(j) = (i + k).checked_sub(limit) else { continue };
+            row[k] = if j == 0 {
+                i
+            } else if j > b.len() {
+                far
+            } else {
+                let changed = row[k] + usize::from(a[i - 1] != b[j - 1].to_ascii_lowercase());
+                let added = if k > 0 { row[k - 1] + 1 } else { far };
+                let left_out = row.get(k + 1).map_or(far, |d| d + 1);
+                changed.min(added).min(left_out).min(far)
+            };
+        }
+        if row.iter().all(|d| *d > limit) {
+            return None;
+        }
+    }
+    Some(row[b.len() + limit - a.len()]).filter(|d| *d <= limit)
 }
 
 fn has_placeholder(token: &str) -> bool {
@@ -797,7 +852,7 @@ fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagn
 /// `stale_path`, or with `asks` its first half: the path it would ask git
 /// about is noted there and nothing is reported, so that a file's paths
 /// can be asked about together before they are checked one by one.
-fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Option<&mut Vec<String>>) -> Option<Diagnostic> {
+fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Option<&mut StaleAsks>) -> Option<Diagnostic> {
     let facts = cached.inner;
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
@@ -861,9 +916,11 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
         let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
         // Only a neighbour with an entry of the path's first name can hold
         // it. A path that starts with `./` or `../` is tried at each.
-        let found = match token.split('/').next() {
-            Some(first) if !matches!(first, "" | "." | "..") => cached.neighbours_with(root, &parent, first).iter().any(neighbour),
-            _ => cached.list_dir(root, &parent).iter().any(neighbour),
+        let dots = |part: &&str| matches!(*part, "." | "..");
+        let found = match lead[0] {
+            "" | "." | ".." => cached.list_dir(root, &parent).iter().any(neighbour),
+            first if lead.iter().any(dots) => cached.neighbours_with(root, &parent, first).iter().any(neighbour),
+            _ => cached.neighbour_has(root, &parent, token.trim_end_matches('/')),
         };
         if found {
             return None;
@@ -874,7 +931,8 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
     let as_written = |p: String| if token.ends_with('/') { format!("{p}/") } else { p };
     let asked = join_rel(base, token).map(as_written);
     if let Some(asks) = asks {
-        asks.extend(asked);
+        asks.tokens.insert(token.to_owned());
+        asks.paths.extend(asked);
         return None;
     }
     if asked.is_some_and(|p| cached.is_ignored(root, &p)) {
@@ -1609,17 +1667,36 @@ pub(super) fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], 
     let Some(root) = file.root.as_deref() else { return Vec::new() };
     // One question to git for the file's missing paths, not one for each.
     let asks = stale_reference_asks(file, prose, cached);
-    if asks.len() > 1 {
-        cached.learn_ignored(root, &asks);
+    if asks.paths.len() > 1 {
+        cached.learn_ignored(root, &asks.paths);
     }
-    stale_references_asked(file, prose, cached)
+    stale_references_asked(file, prose, &asks.tokens, cached)
+}
+
+/// The references of a file that are stale unless git ignores them
+/// (`stale_reference_asks`).
+#[derive(Default)]
+pub(super) struct StaleAsks {
+    /// The paths to ask git about.
+    pub(super) paths: Vec<String>,
+    /// The references they are from, as they are written. Any other one in
+    /// the file is there, or is not reported whatever git says.
+    pub(super) tokens: BTreeSet<String>,
+}
+
+impl StaleAsks {
+    fn add(&mut self, file: &LintFile, cached: &Cached<'_>, token: &str) {
+        if !self.tokens.contains(token) {
+            stale_path_asking(file, cached, token, Some(self));
+        }
+    }
 }
 
 /// The paths `stale_references_asked` will ask git about: the ones a file
 /// names that are not on disk. `lint` collects them for every file of a
 /// repository and asks once.
-pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<String> {
-    let mut asks = Vec::new();
+pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> StaleAsks {
+    let mut asks = StaleAsks::default();
     let Some(rel) = file.rel.as_deref() else { return asks };
     if file.root.is_none() || is_specimen(rel) {
         return asks;
@@ -1635,7 +1712,7 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
             }
             if span.trim().contains(char::is_whitespace) {
                 for (_, token) in command_script_paths(span) {
-                    stale_path_asking(file, cached, token, Some(&mut asks));
+                    asks.add(file, cached, token);
                 }
             } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
                 .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
@@ -1643,7 +1720,7 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
                 if listed.contains(&line.line) || put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token) {
                     continue;
                 }
-                stale_path_asking(file, cached, token, Some(&mut asks));
+                asks.add(file, cached, token);
             }
         }
     }
@@ -1651,9 +1728,10 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
 }
 
 /// `stale_references_with_prose` after git has been asked about the file's
-/// missing paths (`stale_reference_asks`): a path it was not asked about
-/// costs a question of its own here.
-pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cached: &Cached<'_>) -> Vec<Diagnostic> {
+/// missing paths. `asked` are the references those are from
+/// (`StaleAsks::tokens`), the only ones that can be stale.
+pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked: &BTreeSet<String>, cached: &Cached<'_>) -> Vec<Diagnostic> {
+    let stale_path = |token: &str| if asked.contains(token) { stale_path(file, cached, token) } else { None };
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };
@@ -1688,7 +1766,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
                 }
                 if !sense.illustrative(at.saturating_sub(1)) {
                     for (tok_offset, token) in command_script_paths(span) {
-                        if let Some(mut d) = stale_path(file, cached, token) {
+                        if let Some(mut d) = stale_path(token) {
                             d.line = line.line;
                             d.col = col_at(&line.text, at + tok_offset);
                             out.push(d);
@@ -1710,7 +1788,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
                     && !listed.contains(&line.line)
                     && !put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token)
                 {
-                    if let Some(mut d) = stale_path(file, cached, token) {
+                    if let Some(mut d) = stale_path(token) {
                         d.line = pos.line;
                         d.col = pos.col;
                         out.push(d);
@@ -1726,8 +1804,10 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], cache
         let mut masked_sense: Option<LineSense> = None;
 
         // Gap 4a: a symbol the prose says is in an existing local source
-        // file (`claims_symbol_in_file`), which that file does not have.
-        if !source_files.is_empty() {
+        // file (`claims_symbol_in_file`), which that file does not have. The
+        // file is read only for a line that names a symbol.
+        let names_symbol = |(at, span): &(usize, &str)| !path_span_offsets.contains(at) && extract_symbol_candidate(span).is_some();
+        if !source_files.is_empty() && spans.iter().any(names_symbol) {
             let loaded: Vec<LoadedSource<'_>> = source_files
                 .iter()
                 .map(|(range, tok, resolved)| (range, *tok, cached.source_file(root, resolved)))

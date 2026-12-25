@@ -1,6 +1,7 @@
 //! `checks.yaml`: strict parsing and validation into the core `Plan`, the
 //! deterministic writer, and level edits.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ratchet_core::glob::FastGlob;
@@ -764,6 +765,8 @@ const COMMON_KEYS: [&str; 12] = [
     "locked",
 ];
 
+/// A condition added here, or in what it calls, belongs in `surely_accepted`
+/// too.
 fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
     let Value::Mapping(raw) = item else {
         p.error(format!("each check must be a mapping, found {}", type_name(item)));
@@ -1015,7 +1018,21 @@ pub fn parse_rule_text(text: &str, default_id: Option<&str>) -> Result<ParsedRul
 /// The problems `parse_checks` would report for `rule` if it were written
 /// in `checks.yaml` (its `from` is not looked at). Used for rules compiled
 /// from shorthand blocks, so that both forms pass the same validation.
-pub fn rule_problems(rule: &Rule) -> Vec<String> {
+///
+/// `patterns_compile`: the caller has compiled the patterns of the rule
+/// (`regex_problem`, `action_pattern_problem`), which takes longer than the
+/// rest of this.
+pub(crate) fn rule_problems(rule: &Rule, patterns_compile: bool) -> Vec<String> {
+    // Nearly every rule is accepted, and the rule itself shows that. Only
+    // one that may not be is written out and read back, for the messages.
+    if surely_accepted(rule, patterns_compile) {
+        return Vec::new();
+    }
+    problems_when_written(rule)
+}
+
+/// `rule_problems` from the text of the rule.
+fn problems_when_written(rule: &Rule) -> Vec<String> {
     let mut probe = rule.clone();
     probe.from = Provenance { source: String::from("x.md"), quote: String::from("x"), line: None };
     let text = render_checks(std::slice::from_ref(&probe), &[]);
@@ -1023,6 +1040,119 @@ pub fn rule_problems(rule: &Rule) -> Vec<String> {
         Ok(_) => Vec::new(),
         Err(errors) => errors.into_iter().map(|d| d.message).collect(),
     }
+}
+
+/// Does `parse_checks` accept `rule` when it is written in `checks.yaml`?
+/// `false` when it does not or when this cannot tell. The conditions are
+/// those of `parse_rule`, and each text has to be one that YAML reads back as
+/// it was written.
+fn surely_accepted(rule: &Rule, patterns_compile: bool) -> bool {
+    // Every field is named here and below: a new one has to be looked at.
+    let Rule { id, kind, level, from: _, scope, message, fix, spec, tests, demote_reason, max_level, fail_closed: _, on_opaque: _, locked: _ } = rule;
+
+    // What the texts take when written: each character twice at most (`quoted`
+    // escapes it), and what is around a text.
+    let written = Cell::new(0usize);
+    let any_text = |s: &str| {
+        written.set(written.get() + 2 * s.len() + 32);
+        reads_back(s)
+    };
+    let text = |s: &str| any_text(s) && !s.trim().is_empty();
+    let optional = |s: &Option<String>| s.as_deref().is_none_or(text);
+    let any_texts = |list: &[String]| list.iter().all(|s| any_text(s));
+    let texts = |list: &[String]| list.iter().all(|s| text(s));
+    let globs = |list: &[String]| texts(list) && list.iter().all(|glob| FastGlob::validate(glob).is_ok());
+
+    let is_command_check = matches!(spec, RuleSpec::Artifact(ArtifactCheck::Command(_)));
+    let spec_ok = match spec {
+        RuleSpec::Action(ActionSpec { matcher, suggest }) => {
+            let ActionMatch { program, subcommand, flags, pattern, write, read, tool, content_pattern, unless, on_branch } = matcher;
+            let words = !program.is_empty() || !subcommand.is_empty() || !flags.is_empty();
+            let on_paths = !write.is_empty() || !read.is_empty();
+            let on_commands = !on_paths && tool.is_empty();
+            let one_kind = match (!write.is_empty(), !read.is_empty(), !tool.is_empty()) {
+                (true, false, false) | (false, true, false) => !words && pattern.is_none(),
+                (false, false, true) => !words,
+                (false, false, false) => words || pattern.is_some(),
+                _ => false,
+            };
+            let compiles = |p: &Option<String>| p.as_deref().is_none_or(|p| patterns_compile || action_pattern_problem(p).is_none());
+            *kind == Kind::Action
+                && one_kind
+                && (content_pattern.is_none() || !write.is_empty())
+                && (on_commands || (unless.is_empty() && on_branch.is_empty() && suggest.is_empty()))
+                && (on_paths || (scope.paths.is_empty() && scope.exclude.is_empty()))
+                && [program, subcommand, flags, unless].into_iter().all(|list| texts(list))
+                && [write, read, tool, on_branch, &scope.paths, &scope.exclude].into_iter().all(|list| globs(list))
+                && flags.iter().all(|flag| flag.starts_with('-'))
+                && unless.iter().all(|flag| unless_problem(flag).is_none())
+                && [pattern, content_pattern].into_iter().all(|p| optional(p) && compiles(p))
+                // YAML has a limit of 1,024 characters for a key.
+                && suggest.iter().all(|(key, value)| key.len() < 256 && text(key) && text(value))
+                && match tests {
+                    Fixtures::None => true,
+                    Fixtures::Action { matching, no_match } => any_texts(matching) && any_texts(no_match),
+                    _ => false,
+                }
+        }
+        RuleSpec::Artifact(check) => {
+            *kind == Kind::Artifact
+                && globs(&scope.paths)
+                && globs(&scope.exclude)
+                && match (check, tests) {
+                    (ArtifactCheck::Line(LineCheck { pattern }), Fixtures::None | Fixtures::Snippets { .. }) => {
+                        text(pattern)
+                            && (patterns_compile || regex_problem(pattern).is_none())
+                            && match tests {
+                                Fixtures::Snippets { invalid, valid } => any_texts(invalid) && any_texts(valid),
+                                _ => true,
+                            }
+                    }
+                    (ArtifactCheck::Command(CommandCheck { command, timeout_secs }), Fixtures::None) => text(command) && *timeout_secs != Some(0),
+                    // No shorthand block gives one of the others.
+                    _ => false,
+                }
+        }
+        RuleSpec::Freshness(FreshnessSpec { changed, commands, accept_scoped: _, capture_exit: _, max_blocks, before }) => {
+            let step_ok = |step: &TraceStep| match step {
+                TraceStep::Edit { path } => text(path),
+                TraceStep::Run { command, exit } => text(command) && (0..=255).contains(exit),
+                TraceStep::Stop => any_text(""),
+            };
+            *kind == Kind::Freshness
+                && !changed.is_empty()
+                && globs(changed)
+                && !commands.is_empty()
+                && texts(commands)
+                && texts(before)
+                && before.iter().all(|item| before_problem(item).is_none())
+                && max_blocks.is_none_or(|n| MAX_BLOCKS_RANGE.contains(&n))
+                && match tests {
+                    Fixtures::None => true,
+                    Fixtures::Trace(fixtures) => fixtures.iter().all(|fixture| any_text("") && fixture.trace.iter().all(step_ok)),
+                    _ => false,
+                }
+        }
+    };
+    spec_ok
+        && valid_id(id)
+        && max_level.is_none_or(|cap| *level <= cap)
+        && optional(fix)
+        && optional(demote_reason)
+        && (text(message) || (message.is_empty() && is_command_check))
+        && (is_command_check || *level == Level::Shadow || tests.has_both_polarities())
+        // The keys take less than the other half.
+        && written.get() < MAX_CHECKS_BYTES / 2
+}
+
+/// Does YAML read `s` back as `scalar` or `quoted` writes it? `false` also
+/// for some it does: the characters are those the parser calls printable, and
+/// `..` at the start may be the beginning of a document marker.
+fn reads_back(s: &str) -> bool {
+    !s.starts_with("..")
+        && s.chars().all(|c| {
+            matches!(c, ' '..='~' | '\n' | '\t' | '\u{a0}'..='\u{2027}' | '\u{202a}'..='\u{d7ff}' | '\u{e000}'..='\u{fefe}' | '\u{ff00}'..='\u{fffd}' | '\u{10000}'..)
+        })
 }
 
 /// Parses and validates `checks.yaml`.
@@ -1711,6 +1841,156 @@ mod tests {
     fn assert_error(text: &str, needle: &str) {
         let got = errors(text);
         assert!(got.iter().any(|m| m.contains(needle)), "no error containing {needle:?} in {got:#?}");
+    }
+
+    /// Parts of random rules: `odd` in a hundred are strange ones.
+    struct Parts {
+        seed: u64,
+        odd: usize,
+    }
+
+    impl Parts {
+        fn roll(&mut self, n: usize) -> usize {
+            self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.seed >> 33) as usize % n
+        }
+
+        fn text(&mut self, plain: &[&str]) -> String {
+            const ODD: [&str; 92] = [
+                "", " ", "  x", "x ", "true", "null", "~", "y", "no", "1", "1.5", "0x1f", "0o7", "+1", ".inf", ".5", ".e5", "inf", "e5", "2001-01-01", "..", "...", "---", "../a",
+                "./a", ".env", "/abs", "a: b", "a #b", "#c", "- x", "-", "--", "? x", "&a", "*a", "*", "**", "**/*.ts", "a{b,c}", "a{b", "[", "[a", "]", "{", "}", "'", "\"",
+                "\\", "a\\", "\n", "a\nb", "\t", "\r", "a\u{7f}", "\u{85}", "\u{a0}", "\u{2028}", "\u{200b}", "\u{feff}", "\u{fffe}", "\u{ffff}", "\u{0}", "\u{1b}[0m", "\u{e000}",
+                "日本", "\u{1f600}", "\u{10ffff}", "|", ">", "%", "@a", "`a`", "!t", "a,b", ",", ":", "::", "a:", "=", "<<", "(", "(a", "a|b", "\\bfoo\\b", "a*", "+", "e.g. x",
+                "src/**", "-f", "--force", "git commit *",
+            ];
+            if self.roll(100) >= self.odd {
+                return plain[self.roll(plain.len())].to_owned();
+            }
+            match self.roll(ODD.len() + 2) {
+                0 => "k".repeat(1100),
+                1 => "a word \" ".repeat(1500),
+                n => ODD[n - 2].to_owned(),
+            }
+        }
+
+        fn texts(&mut self, plain: &[&str], least: usize, most: usize) -> Vec<String> {
+            let n = least + self.roll(most - least + 1);
+            (0..n).map(|_| self.text(plain)).collect()
+        }
+
+        /// `make` for one in `n`, else the default.
+        fn one_in<T: Default>(&mut self, n: usize, make: impl FnOnce(&mut Self) -> T) -> T {
+            if self.roll(n) == 0 {
+                make(self)
+            } else {
+                T::default()
+            }
+        }
+
+        fn rule(&mut self) -> Rule {
+            let mut scope = self.one_in(4, |p| Scope { paths: p.texts(&["src/**", "a/*.ts"], 0, 2), exclude: p.texts(&["src/gen/**"], 0, 1) });
+            let examples = (self.texts(&["npm i x", "a b"], 0, 3), self.texts(&["pnpm add x", "c d"], 0, 3));
+            let (kind, spec, tests) = match self.roll(6) {
+                0..=2 => {
+                    let mut m = ActionMatch::default();
+                    match self.roll(8) {
+                        0 => m.write = self.texts(&["dist/**", "*.lock"], 0, 2),
+                        1 => m.read = self.texts(&[".env", "secrets/**"], 0, 2),
+                        2 => m.tool = self.texts(&["mcp__x__*"], 0, 2),
+                        _ => m.program = self.texts(&["npm", "yarn"], 0, 2),
+                    }
+                    if m.write.is_empty() && m.read.is_empty() {
+                        scope = self.one_in(20, |_| scope);
+                    }
+                    let on_commands = !m.program.is_empty();
+                    let rare = if on_commands { 3 } else { 20 };
+                    m.subcommand = self.one_in(rare, |p| p.texts(&["install", "add"], 0, 2));
+                    m.flags = self.one_in(rare, |p| p.texts(&["-f", "--force"], 0, 1));
+                    m.pattern = self.one_in(rare, |p| Some(p.text(&["npm\\s+i", "push"])));
+                    m.unless = self.one_in(rare, |p| p.texts(&["-s", "--dry-run"], 0, 2));
+                    m.on_branch = self.one_in(rare, |p| p.texts(&["main", "release/*"], 0, 2));
+                    m.content_pattern = self.one_in(if m.write.is_empty() { 40 } else { 2 }, |p| Some(p.text(&["password"])));
+                    let suggest = self.one_in(rare, |p| (0..2).map(|_| (p.text(&["npm", "*"]), p.text(&["pnpm {{args}}"]))).collect());
+                    (Kind::Action, RuleSpec::Action(ActionSpec { matcher: m, suggest }), Fixtures::Action { matching: examples.0, no_match: examples.1 })
+                }
+                3 => {
+                    let check = LineCheck { pattern: self.text(&["foo\\(", "bar"]) };
+                    (Kind::Artifact, RuleSpec::Artifact(ArtifactCheck::Line(check)), Fixtures::Snippets { invalid: examples.0, valid: examples.1 })
+                }
+                4 => {
+                    let timeout_secs = [None, None, Some(30), Some(0)][self.roll(4)];
+                    let check = CommandCheck { command: self.text(&["eslint .", "ruff check"]), timeout_secs };
+                    (Kind::Artifact, RuleSpec::Artifact(ArtifactCheck::Command(check)), Fixtures::None)
+                }
+                _ => {
+                    let fixtures = [Expect::Fail, Expect::Pass].map(|expect| {
+                        let exit = if self.roll(40) == 0 { [-1, 256][self.roll(2)] } else { [0, 1, 255][self.roll(3)] };
+                        let run = TraceStep::Run { command: self.text(&["pnpm test"]), exit };
+                        TraceFixture { trace: vec![TraceStep::Edit { path: self.text(&["src/a.ts"]) }, run, TraceStep::Stop], expect }
+                    });
+                    let spec = FreshnessSpec {
+                        changed: self.texts(&["src/**", "**"], usize::from(self.odd == 0), 2),
+                        commands: self.texts(&["pnpm test", "make test"], usize::from(self.odd == 0), 2),
+                        accept_scoped: self.roll(2) == 0,
+                        capture_exit: self.roll(2) == 0,
+                        max_blocks: [None, Some(1), Some(5), Some(0), Some(6)][self.roll(5)],
+                        before: self.one_in(3, |p| p.texts(&["git push", "git commit *"], 0, 2)),
+                    };
+                    (Kind::Freshness, RuleSpec::Freshness(spec), Fixtures::Trace(fixtures.into()))
+                }
+            };
+            let levels = [Level::Shadow, Level::Warn, Level::Ask, Level::Enforce];
+            Rule {
+                id: self.text(&["a-rule", "b2"]),
+                kind,
+                level: levels[self.roll(4)],
+                from: Provenance { source: String::from("A.md"), quote: String::from("q"), line: None },
+                scope,
+                message: self.text(&["Use pnpm: it is what CI runs."]),
+                fix: self.one_in(3, |p| Some(p.text(&["pnpm add x"]))),
+                spec,
+                tests: if self.roll(9) == 0 { Fixtures::None } else { tests },
+                demote_reason: self.one_in(4, |p| Some(p.text(&["hedged"]))),
+                max_level: self.one_in(4, |p| Some(levels[p.roll(4)])),
+                fail_closed: self.roll(2) == 0,
+                on_opaque: [OpaquePolicy::Allow, OpaquePolicy::Ask, OpaquePolicy::Deny][self.roll(3)],
+                locked: self.roll(2) == 0,
+            }
+        }
+    }
+
+    /// `rule_problems` does not write out a rule that it can see is accepted.
+    /// Whatever the rule is made of, `parse_checks` accepts each of those.
+    #[test]
+    fn a_rule_accepted_as_it_is_is_accepted_when_written() {
+        let mut parts = Parts { seed: 11, odd: 0 };
+        let (mut accepted, mut refused, mut unsure) = (0, 0, 0);
+        for round in 0..4_000 {
+            parts.odd = [0, 3, 12][round % 3];
+            let rule = parts.rule();
+            let problems = problems_when_written(&rule);
+            match (surely_accepted(&rule, false), problems.is_empty()) {
+                (true, true) => accepted += 1,
+                (true, false) => panic!("{problems:?} in {rule:?}"),
+                (false, false) => refused += 1,
+                (false, true) => unsure += 1,
+            }
+        }
+        // And few that it accepts are left to the text.
+        assert!(accepted > 1_000 && refused > 1_000 && unsure < accepted / 10, "{accepted} {refused} {unsure}");
+    }
+
+    /// One large rule is written out, as its text may be over the limit.
+    #[test]
+    fn a_rule_that_may_be_too_large_is_written_out() {
+        let mut parts = Parts { seed: 3, odd: 0 };
+        let mut rule = parts.rule();
+        while !surely_accepted(&rule, false) {
+            rule = parts.rule();
+        }
+        rule.message = "\"".repeat(MAX_CHECKS_BYTES / 2);
+        assert!(!surely_accepted(&rule, false));
+        assert!(rule_problems(&rule, false)[0].contains("the limit is"), "{:?}", rule_problems(&rule, false));
     }
 
     /// A valid action rule with the given extra lines.
