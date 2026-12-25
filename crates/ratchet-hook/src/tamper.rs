@@ -124,6 +124,13 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
     if !ratchet_shell::normalize_program(&cmd.program).eq_ignore_ascii_case("xargs") {
         return None;
     }
+    xargs_reading(cmd, sets_hook_binary, false).or_else(|| xargs_reading(cmd, sets_hook_binary, true))
+}
+
+/// `xargs_ratchet_tamper` for one reading of `--eof` and `--max-lines`: GNU
+/// `xargs` takes their value after a `=` or not at all, and 0.7.0 read the
+/// next word as one (`values_apart`).
+fn xargs_reading<'a>(cmd: &'a SimpleCommand, sets_hook_binary: bool, values_apart: bool) -> Option<HumanOnly> {
     let args = &cmd.args;
     let mut replace_str: Option<&str> = None;
     let mut i = 0;
@@ -134,28 +141,16 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
-            if long == "replace" {
-                replace_str = Some("{}");
-                i += 1;
-                continue;
+            // A long option may be cut to any start that is unique
+            // (`--max-a 1`).
+            const WITH_VALUE: [&str; 6] = ["arg-file", "delimiter", "max-args", "max-chars", "max-procs", "process-slot-var"];
+            let (name, val) = long.split_once('=').map_or((long, None), |(name, val)| (name, Some(val)));
+            if "replace".starts_with(name) {
+                replace_str = Some(val.filter(|v| !v.is_empty()).unwrap_or("{}"));
             }
-            if let Some(val) = long.strip_prefix("replace=") {
-                replace_str = Some(if val.is_empty() { "{}" } else { val });
-                i += 1;
-                continue;
-            }
-            let takes_val = !arg.contains('=')
-                && matches!(
-                    arg,
-                    "--max-args"
-                        | "--max-procs"
-                        | "--max-lines"
-                        | "--max-chars"
-                        | "--delimiter"
-                        | "--arg-file"
-                        | "--eof"
-                );
-            i += if takes_val { 2 } else { 1 };
+            let takes_next = WITH_VALUE.iter().any(|option| option.starts_with(name))
+                || (values_apart && matches!(name, "eof" | "max-lines"));
+            i += if val.is_none() && takes_next { 2 } else { 1 };
             continue;
         }
         if arg.len() > 1 && arg.starts_with('-') {
@@ -194,12 +189,12 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
     }
 
     // Walk past any intermediate launchers (`xargs env - ratchet`, `xargs sudo ratchet`, etc.).
-    let mut rest = &args[i..];
-    let ratchet_args: &[String] = 'find_ratchet: {
+    let walk = |words: &'a [String]| {
+        let mut rest = words;
         for _ in 0..8 {
             let first = rest.first()?;
             if is_ratchet_program(first) {
-                break 'find_ratchet &rest[1..];
+                return Some(&rest[1..]);
             }
             let prog = ratchet_shell::normalize_program(first).to_ascii_lowercase();
             let (val_short, positional, assigns) = match prog.as_str() {
@@ -218,7 +213,7 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
                 // is looked for among the words that follow.
                 _ if ratchet_shell::is_launcher(&prog) || is_package_runner(&prog) => {
                     let at = rest[1..].iter().position(|w| is_ratchet_program(w))?;
-                    break 'find_ratchet &rest[at + 2..];
+                    return Some(&rest[at + 2..]);
                 }
                 _ => return None,
             };
@@ -256,8 +251,19 @@ fn xargs_ratchet_tamper(cmd: &SimpleCommand, sets_hook_binary: bool) -> Option<H
             }
             rest = &rest[j..];
         }
-        return None;
+        None
     };
+    // An option of a launcher the walk does not know (`sudo --user root
+    // ratchet`), the lexer does. `xargs` puts its words at the end, so only
+    // a `ratchet` whose arguments end the command gets them.
+    let as_lexed = |words: &'a [String]| {
+        ratchet_shell::parse(&crate::codex::command_line(words)).iter().find_map(|cmd| {
+            let (before, args) = words.split_at(words.len().checked_sub(cmd.args.len())?);
+            (is_ratchet_program(&cmd.program) && is_ratchet_program(before.last()?) && args == cmd.args).then_some(args)
+        })
+    };
+    let words = args.get(i..).filter(|words| words.iter().any(|w| is_ratchet_program(w)))?;
+    let ratchet_args = walk(words).or_else(|| as_lexed(words))?;
 
     if sets_hook_binary {
         return Some(HumanOnly::HookBinary);

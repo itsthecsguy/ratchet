@@ -1254,14 +1254,18 @@ struct Ran {
 }
 
 fn run_entry(args: &[&str], stdin: &[u8], env: &[(&str, &str)], state: &Path) -> Ran {
-    // At the deadline the watchdog looks for the repository from the
-    // directory of the process, which is not always the one it was given.
+    // Before it has read the payload, the hook looks for the repository from
+    // the directory of the process, which is not always the one it was given.
     let cwd = serde_json::from_slice::<Value>(stdin)
         .ok()
         .and_then(|v| v["cwd"].as_str().map(PathBuf::from))
         .filter(|dir| dir.is_dir())
         .unwrap_or_else(|| crate::support::process_root().to_path_buf());
-    let mut cmd = entry(&cwd, state);
+    run_entry_in(&cwd, args, stdin, env, state)
+}
+
+fn run_entry_in(cwd: &Path, args: &[&str], stdin: &[u8], env: &[(&str, &str)], state: &Path) -> Ran {
+    let mut cmd = entry(cwd, state);
     cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
@@ -1710,6 +1714,21 @@ fn a_deny_given_after_the_deadline_is_not_counted_as_a_fail_open() {
         assert!(reason.contains("pnpm-only"), "call {i}: the rule answers: {reason}");
         assert_eq!(fail_bytes(&state), 0, "call {i} is not a fail-open");
     }
+}
+
+/// The harness may start the hook outside the repository: at the deadline
+/// the payload's `cwd` says whose strictness counts, as for the call itself.
+#[test]
+fn a_late_deny_stands_when_the_hook_was_started_outside_the_repository() {
+    let dir = npm_repo("late-outside", "");
+    let state = scratch("late-outside-state");
+    let outside = scratch("late-outside-cwd");
+    let slow = [("RATCHET_DEADLINE_SCALE", "10"), ("RATCHET_TEST_PLAN_BUILD_DELAY_MS", "1500")];
+    let payload = with(common(&dir, "late", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }));
+    let (d, reason) = decision(&run_entry_in(&outside, &["PreToolUse"], &payload, &slow, &state));
+    assert_eq!(d, "deny", "{reason}");
+    assert!(reason.contains("pnpm-only"), "{reason}");
+    assert_eq!(fail_bytes(&state), 0);
 }
 
 #[test]

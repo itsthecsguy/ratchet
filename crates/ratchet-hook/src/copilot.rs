@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::translate::{
     extract_exit_code, extract_system_message, first_non_empty_str, json_output, non_empty_error,
     non_empty_str, normalize_event_name, normalize_tool, parse_claude_pre_tool_output,
-    run_adapter_entry, take_tool_input_field, translate_input_bytes, EventMeta, HookTranslator,
+    pre_tool_translation, run_adapter_entry, take_tool_input_field, translate_input_bytes, EventMeta, HookTranslator,
     PreToolDecision, ToolMap, Translation,
 };
 use crate::{Harness, Options};
@@ -146,7 +146,7 @@ impl HookTranslator for CopilotTranslator {
             HookEventName::PreToolUse => {
                 let tool_name = first_non_empty_str(payload, &["toolName", "tool_name"])?;
                 let args = take_tool_input_field(payload, &["toolArgs", "tool_input", "toolInput"]);
-                meta.pre_tool(normalize_tool(&tool_name, args, &TOOL_MAP)?)
+                return pre_tool_translation(meta, &tool_name, args, &TOOL_MAP);
             }
             HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
                 let tool_name = first_non_empty_str(payload, &["toolName", "tool_name"])?;

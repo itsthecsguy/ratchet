@@ -60,4 +60,5 @@ mod v071_syntax_and_scripts;
 mod v071_init_rules;
 mod v071_shell;
 mod v071_core;
+mod v071_hook;
 mod v3_ux;

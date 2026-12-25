@@ -4,7 +4,9 @@
 //! - `SessionStart`: `{session_id, transcript_path, cwd, hook_event_name}`
 //! - `BeforeTool`: `{session_id, cwd, tool_name, tool_input, ...}`
 //!   (`run_shell_command` -> `tool_input.command`; `write_file`/`replace` -> `tool_input.file_path`)
-//! - `AfterTool`: `{session_id, cwd, tool_name, tool_input, tool_response, error?, ...}`
+//! - `AfterTool`: `{session_id, cwd, tool_name, tool_input, tool_response, error?, ...}`;
+//!   `tool_response` is `{llmContent, returnDisplay, error?}`, and a command's
+//!   exit status is only in the text of `llmContent` (see `shell_result`)
 //! - `AfterAgent`: `{session_id, cwd, prompt_response?, stop_hook_active?, ...}`
 //!
 //! Out (ALWAYS exit 0 + strict JSON on stdout; never plain text):
@@ -28,6 +30,7 @@ use crate::translate::{
     parse_claude_pre_tool_output, run_adapter_entry, take_post_response, translate_input_bytes,
     EventMeta, HookTranslator, PreToolDecision, ToolMap, Translation,
 };
+use crate::stop::EXIT_STATUS_UNKNOWN;
 use crate::{Harness, Options};
 
 pub const HARNESS_ARG: &str = "gemini";
@@ -60,6 +63,63 @@ pub fn parse_event(event: &str) -> Option<HookEventName> {
         "posttoolusefailure" => Some(HookEventName::PostToolUseFailure),
         "afteragent" | "stop" => Some(HookEventName::Stop),
         _ => HookEventName::parse(event),
+    }
+}
+
+/// The text of `llmContent`: a string, one part, or a list of parts.
+fn llm_text(content: &Value) -> Option<String> {
+    let part = |v: &Value| v.as_str().or_else(|| v.get("text").and_then(Value::as_str)).map(str::to_owned);
+    match content {
+        Value::Array(parts) => Some(parts.iter().filter_map(part).collect::<Vec<_>>().join("\n")),
+        one => part(one),
+    }
+}
+
+/// What a shell call's `llmContent` says of the command.
+#[derive(Debug, PartialEq, Eq)]
+enum ShellResult<'a> {
+    /// It ran to its end and passed; its output.
+    Passed(&'a str),
+    /// It failed: the line that says so.
+    Failed(&'a str),
+    /// It was stopped before its end.
+    Cancelled,
+    /// The text does not say; the text.
+    Unknown(&'a str),
+}
+
+/// Reads the text Gemini CLI's shell tool gives the model: `Output: ` and
+/// the output, then lines of its own, of which `Exit Code: N` is there only
+/// when N is not 0. (An older version starts with `Command: ` and always has
+/// the line.) A command that was cancelled, or moved to the background, is
+/// told in a sentence instead.
+fn shell_result(text: &str) -> ShellResult<'_> {
+    const TRAILER: [&str; 5] = ["Error: (none)", "Exit Code: ", "Signal: ", "Background PIDs: ", "Process Group PGID: "];
+    if text.starts_with("Command was ") {
+        return ShellResult::Cancelled;
+    }
+    let mut output = text.trim_end();
+    let mut exit = None;
+    loop {
+        let (before, line) = output.rsplit_once('\n').unwrap_or(("", output));
+        if !TRAILER.iter().any(|label| line.starts_with(label)) {
+            break;
+        }
+        output = before.trim_end_matches('\r');
+        let line = line.trim_end();
+        let harmless = line.ends_with(": 0") || line.ends_with(": (none)");
+        if !harmless && (line.starts_with("Exit Code: ") || line.starts_with("Signal: ")) {
+            return ShellResult::Failed(line);
+        }
+        if line.starts_with("Exit Code: ") {
+            exit = Some(line);
+            break;
+        }
+    }
+    match (output.strip_prefix("Output:"), exit) {
+        (Some(output), None | Some("Exit Code: 0")) => ShellResult::Passed(output.strip_prefix(' ').unwrap_or(output)),
+        (None, Some("Exit Code: 0")) => ShellResult::Passed(output),
+        _ => ShellResult::Unknown(output),
     }
 }
 
@@ -129,9 +189,23 @@ impl HookTranslator for GeminiTranslator {
                                 .filter(|ok| !ok)
                                 .map(|_| "tool failed".to_owned())
                         });
-                    match failed_err {
-                        Some(err) => meta.post_tool_failure(norm, Some(err)),
-                        None => meta.post_tool(norm, take_post_response(payload, &["tool_response"])),
+                    if let Some(err) = failed_err {
+                        return Some(Translation::single(meta.post_tool_failure(norm, Some(err))));
+                    }
+                    let reported = extract_exit_code(payload, &["tool_response"]).is_some();
+                    let text = resp.and_then(|r| r.get("llmContent")).and_then(llm_text).filter(|_| !reported);
+                    let Some(text) = text else {
+                        let response = take_post_response(payload, &["tool_response"]);
+                        return Some(Translation::single(meta.post_tool(norm, response)));
+                    };
+                    match shell_result(&text) {
+                        ShellResult::Failed(line) => meta.post_tool_failure(norm, Some(line.to_owned())),
+                        ShellResult::Passed(output) => meta.post_tool(norm, Some(json!({ "stdout": output }))),
+                        ShellResult::Cancelled => meta.post_tool(norm, Some(json!({ "interrupted": true }))),
+                        // Nothing says it passed: the output decides.
+                        ShellResult::Unknown(output) => {
+                            meta.post_tool(norm, Some(json!({ "stdout": output, EXIT_STATUS_UNKNOWN: true })))
+                        }
                     }
                 }
             }
@@ -267,6 +341,32 @@ mod tests {
         let p: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(p["stop_hook_active"], true);
         assert_eq!(p["last_assistant_message"], "All done.");
+    }
+
+    #[test]
+    fn the_shell_tool_text_says_whether_the_command_passed() {
+        let old = |code: &str| format!("Command: make\nDirectory: (root)\nOutput: ok\nError: (none)\nExit Code: {code}\nSignal: (none)\nBackground PIDs: (none)\nProcess Group PGID: 7");
+        let head = "Command: make\nDirectory: (root)\nOutput: ok\nError: (none)";
+        assert_eq!(shell_result("Output: a\nb\nProcess Group PGID: 7"), ShellResult::Passed("a\nb"));
+        assert_eq!(shell_result("Output:"), ShellResult::Passed(""));
+        assert_eq!(shell_result(&old("0")), ShellResult::Passed(head));
+        assert_eq!(shell_result(&old("10")), ShellResult::Failed("Exit Code: 10"));
+        assert_eq!(shell_result(&old("(none)")), ShellResult::Unknown(head));
+        assert_eq!(shell_result("Output: a\nExit Code: 1\nBackground PIDs: 8, 9"), ShellResult::Failed("Exit Code: 1"));
+        assert_eq!(shell_result("Output: a\nSignal: 9"), ShellResult::Failed("Signal: 9"));
+        assert_eq!(shell_result("Command was cancelled by user before it could complete."), ShellResult::Cancelled);
+        assert_eq!(shell_result("A summary."), ShellResult::Unknown("A summary."));
+
+        // The output, without the tool's own lines, is what a piped run is
+        // judged by; without a word on the status, any run is.
+        let response = |content: Value| {
+            let payload = json!({ "session_id": "g1", "cwd": "/repo", "tool_name": "run_shell_command",
+                "tool_input": { "command": "pnpm test | tail -5" }, "tool_response": { "llmContent": content, "returnDisplay": "" } });
+            let (_, bytes) = translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&payload).unwrap()).unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()["tool_response"].clone()
+        };
+        assert_eq!(response(json!("Output: # pass 2\nProcess Group PGID: 7")), json!({ "stdout": "# pass 2" }));
+        assert_eq!(response(json!([{ "text": "A summary." }])), json!({ "stdout": "A summary.", EXIT_STATUS_UNKNOWN: true }));
     }
 
     #[test]

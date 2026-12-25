@@ -146,6 +146,8 @@ pub(crate) fn cmd_slow_threshold(timeout_secs: u32) -> Option<Duration> {
 /// Where a fail-open of the running invocation is recorded.
 #[derive(Debug, Clone)]
 pub(crate) struct FailTarget {
+    /// The repository whose rules judge the call.
+    root: PathBuf,
     state_dir: PathBuf,
     session_id: String,
     surface: &'static str,
@@ -259,6 +261,14 @@ static WATCHDOG_HAS_EVENT: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_QUIET: AtomicBool = AtomicBool::new(false);
 /// Re-entrancy guard for the `panic = "abort"`-ready panic hook in `main_entry`.
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// The repository the main thread found from the payload's `cwd`, for the
+/// watchdog and the panic paths: the harness may have started the hook in
+/// another directory. `None` before the payload was read.
+fn call_root() -> Option<PathBuf> {
+    // `try_lock`: never wait on a thread that is stuck.
+    WATCHDOG_TARGET.try_lock().ok()?.as_ref().map(|target| target.root.clone())
+}
 
 fn translate_harness_output(harness: Harness, event: HookEventName, claude: &HookOutput) -> HookOutput {
     match harness {
@@ -415,15 +425,16 @@ const WATCHDOG_LOAD_FACTOR: u32 = 4;
 /// the same moment, and the main thread then has the real answer shortly.
 const WATCHDOG_GRACE: Duration = Duration::from_millis(20);
 
-/// `repo_strictness(None)` for the watchdog, which runs once the deadline
-/// has passed: the answer has to come within `limit`, or nothing is asked.
+/// `repo_strictness` of the call's repository for the watchdog, which runs
+/// once the deadline has passed: the answer has to come within `limit`, or
+/// nothing is asked.
 /// A plan that has to be compiled may be the very thing that overran the
 /// deadline, so the compile runs on a thread of its own and is not waited
 /// for beyond `limit`; the process exits either way.
 fn strictness_within(limit: Duration) -> Strictness {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().spawn(move || {
-        let strict = catch_unwind(AssertUnwindSafe(|| repo_strictness(None))).unwrap_or_default();
+        let strict = catch_unwind(AssertUnwindSafe(|| repo_strictness(call_root().as_deref()))).unwrap_or_default();
         let _ = tx.send(strict);
     });
     if spawned.is_err() {
@@ -584,7 +595,7 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         let mut out = if quiet {
             HookOutput::silent()
         } else if has_event
-            && (WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst) || repo_has_fail_closed(None))
+            && (WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst) || repo_has_fail_closed(call_root().as_deref()))
         {
             fail_closed_output(ev, harness, "panic in hook runtime")
         } else if has_event {
@@ -605,7 +616,7 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
                 return HookOutput::silent();
             }
             if let Some(ev) = parsed_event {
-                if repo_has_fail_closed(None) {
+                if repo_has_fail_closed(call_root().as_deref()) {
                     return fail_closed_output(ev, options.harness, "panic in hook runtime");
                 }
                 return fail_open_output(ev, options.harness);
@@ -1025,6 +1036,7 @@ fn prepare_session_run(
             return Ok(PrepareOutcome::Early(HookOutput::silent()));
         }
         let fail_target = FailTarget {
+            root: root.clone(),
             state_dir: state_dir.clone(),
             session_id: session_id.to_owned(),
             surface: event.as_str(),
@@ -1376,6 +1388,8 @@ fn dispatch_parsed_batch(
 
     let mut warnings: Vec<String> = Vec::new();
     let mut rewritten: Option<HookOutput> = None;
+    // As `dispatch_parsed` has it, for all items together.
+    let mut cmd_elapsed = Duration::ZERO;
     for item in batch {
         let HookEvent::PreToolUse(input) = &item.event else {
             continue;
@@ -1404,6 +1418,7 @@ fn dispatch_parsed_batch(
             cmd_elapsed: Cell::new(Duration::ZERO),
         };
         let out = pre_tool_use(&ctx, input)?;
+        cmd_elapsed += ctx.cmd_elapsed.get();
         match parse_claude_pre_tool_output(&out) {
             PreToolDecision::Deny(_) | PreToolDecision::Ask(_) => {
                 record_slow_hook_if_needed(
@@ -1411,7 +1426,7 @@ fn dispatch_parsed_batch(
                     first.event.session_id(),
                     HookEventName::PreToolUse,
                     started,
-                    Duration::ZERO,
+                    cmd_elapsed,
                 );
                 return Ok(out);
             }
@@ -1432,7 +1447,7 @@ fn dispatch_parsed_batch(
         first.event.session_id(),
         HookEventName::PreToolUse,
         started,
-        Duration::ZERO,
+        cmd_elapsed,
     );
     match rewritten {
         Some(out) if warnings.is_empty() => Ok(out),
