@@ -864,6 +864,19 @@ const PATIENCE_RUNNING: Patience = Patience { wait: Duration::from_millis(350), 
 struct BuildLock(PathBuf);
 
 impl BuildLock {
+    /// Writes the process id into the lock just made at `path`. On a full disk
+    /// that fails, and a lock nobody has signed would hold up the calls after
+    /// this one for a plan that cannot be written either: it is removed.
+    fn sign(mut file: std::fs::File, path: PathBuf) -> Option<BuildLock> {
+        let signed = write!(file, "{}", std::process::id()).is_ok();
+        // Closed first: Windows keeps the name while the file is open.
+        drop(file);
+        if !signed {
+            let _ = std::fs::remove_file(&path);
+        }
+        signed.then(|| BuildLock(path))
+    }
+
     fn is_own(path: &Path) -> bool {
         std::fs::read_to_string(path).is_ok_and(|pid| pid == std::process::id().to_string())
     }
@@ -913,15 +926,17 @@ impl Drop for BuildLock {
 fn plan_or_lock(root: &Path, state_dir: &Path, unknown: Patience) -> std::result::Result<PlanCache, Option<BuildLock>> {
     let path = state_dir.join(BUILD_LOCK_FILE);
     let started = Instant::now();
+    let cache_written = || std::fs::metadata(cache_path(state_dir)).and_then(|meta| meta.modified()).ok();
     let mut waited = false;
+    // Whose plan this call waits for, and the cache it found then.
+    let mut holder: Option<(String, Option<SystemTime>)> = None;
     loop {
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
-                let lock = BuildLock(path);
+            Ok(file) => {
+                let lock = BuildLock::sign(file, path);
                 return match waited.then(|| read_cache(root, state_dir)).flatten() {
                     Some(cache) => Ok(cache),
-                    None => Err(Some(lock)),
+                    None => Err(lock),
                 };
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists && !BuildLock::is_own(&path) => {}
@@ -931,12 +946,26 @@ fn plan_or_lock(root: &Path, state_dir: &Path, unknown: Patience) -> std::result
         while let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
             match BuildLock::holds(&path, modified, unknown) {
                 Some(wait) if started.elapsed() >= wait => return Err(None),
-                Some(_) => std::thread::sleep(Duration::from_millis(1)),
+                Some(_) => {}
                 None => match std::fs::remove_file(&path) {
                     Err(e) if e.kind() != ErrorKind::NotFound => return Err(None),
-                    _ => break,
+                    _ => {
+                        holder = None;
+                        break;
+                    }
                 },
             }
+            let pid = std::fs::read_to_string(&path).unwrap_or_default();
+            if !pid.is_empty() && holder.as_ref().is_none_or(|(first, _)| *first != pid) {
+                let written = cache_written();
+                // The one before let go and wrote no plan, as on a full disk.
+                // Neither will this one: waiting in line only adds up.
+                if holder.is_some_and(|(_, before)| before == written) {
+                    return Err(None);
+                }
+                holder = Some((pid, written));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
         if let Some(cache) = read_cache(root, state_dir) {
             return Ok(cache);
@@ -2445,7 +2474,7 @@ bad: yarn add ms
                     plan_or_lock(root, state_dir, PATIENT)
                 });
                 starts.recv().unwrap();
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(500));
                 other();
                 std::fs::remove_file(&lock).unwrap();
                 waiting.join().unwrap()
@@ -2463,6 +2492,44 @@ bad: yarn add ms
         assert!(plan_or_lock(&root, &state_dir, PATIENT).expect_err("compiles for itself").is_none());
         drop(held);
         assert!(!lock.exists());
+    }
+
+    /// Where no plan can be written (a full disk) nobody waits for a second
+    /// holder of the lock, or the calls would compile one after the other.
+    #[test]
+    fn a_call_waits_for_one_holder_that_writes_no_plan() {
+        let root = temp_dir("plan-lock-line");
+        let state_dir = temp_dir("plan-lock-line-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        for plan_is_written in [false, true] {
+            std::fs::write(&lock, "the first").unwrap();
+            let got = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| plan_or_lock(&root, &state_dir, PATIENT));
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!waiting.is_finished(), "waits for the first");
+                if plan_is_written {
+                    // Of the rules as they were: a new plan is on its way.
+                    let old = PlanCache { inputs: Vec::new(), ..build_cache(&root).unwrap() };
+                    write_cache(&state_dir, &old).unwrap();
+                }
+                // The next one has the lock before anyone sees it free.
+                let next = state_dir.join("next");
+                std::fs::write(&next, "the second").unwrap();
+                std::fs::rename(&next, &lock).unwrap();
+                if plan_is_written {
+                    std::thread::sleep(Duration::from_millis(500));
+                    assert!(!waiting.is_finished(), "waits for the second");
+                    write_cache(&state_dir, &build_cache(&root).unwrap()).unwrap();
+                    std::fs::remove_file(&lock).unwrap();
+                }
+                waiting.join().unwrap()
+            });
+            match got {
+                Ok(cache) => assert!(plan_is_written && cache == build_cache(&root).unwrap()),
+                Err(own) => assert!(!plan_is_written && own.is_none(), "{own:?}"),
+            }
+        }
     }
 
     /// Where the first `stat` calls are slow, the others are made side by
