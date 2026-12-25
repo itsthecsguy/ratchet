@@ -1693,6 +1693,7 @@ fn finding(
         line: None,
         observed: None,
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -1758,6 +1759,7 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
         line: None,
         observed: Some(format!("opaque:{command}")),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -2280,6 +2282,7 @@ fn behind_unknown_finding(rule: &Rule, outer: &SimpleCommand, inner: &SimpleComm
         line: None,
         observed: Some(format!("opaque:{}", outer.text)),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -2389,6 +2392,7 @@ pub fn evaluate_command_writes(
                     let mut f = finding(rule, spec, &vars, Some(prog), None);
                     f.path = Some(rel.to_owned());
                     f.observed = Some(observed);
+                    f.hidden_write = !cmd.text.is_empty() && !cmd.args.iter().any(|a| a.ends_with(raw_target.as_str()));
                     findings.push(f);
                 }
             }
@@ -2433,6 +2437,7 @@ fn unknown_dir_finding(rule: &Rule, cmd: &SimpleCommand) -> Finding {
         line: None,
         observed: Some(format!("opaque:{text}")),
         heuristic: false,
+        hidden_write: false,
     }
 }
 

@@ -889,6 +889,7 @@ fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) ->
         line: None,
         observed: Some(files),
         heuristic: false,
+        hidden_write: false,
     })
 }
 

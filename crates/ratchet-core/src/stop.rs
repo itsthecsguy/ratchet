@@ -213,6 +213,7 @@ mod tests {
             line: None,
             observed: None,
             heuristic: false,
+            hidden_write: false,
         }
     }
 

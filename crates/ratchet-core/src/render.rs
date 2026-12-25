@@ -293,6 +293,11 @@ fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, Str
         return (prefix, code(subject));
     }
     match (obs, finding.path.as_deref()) {
+        // The file first: a long command is cut from its end.
+        (Some(o), Some(p)) if finding.hidden_write => (
+            if ask { "ratchet: approval required to write `" } else { "ratchet: blocked write to `" },
+            format!("{}` by `{}", code(p), code(o)),
+        ),
         (Some(o), _) => (
             if ask { "ratchet: approval required for `" } else { "ratchet: blocked `" },
             code(o),
@@ -313,6 +318,7 @@ fn format_also(rest: &[&Finding]) -> String {
     let mut listed = 0;
     for f in rest {
         let what = match (&f.observed, &f.path) {
+            (Some(_), Some(p)) if f.hidden_write => code(p),
             (Some(o), _) => {
                 let clean = o
                     .strip_prefix("opaque:")
@@ -708,6 +714,7 @@ mod tests {
             line: None,
             observed: None,
             heuristic: false,
+            hidden_write: false,
         }
     }
 
@@ -754,6 +761,25 @@ mod tests {
         );
         f.fix = None;
         assert!(render_deny(&f).contains("\n  why    This repo is a pnpm workspace; npm writes a second lockfile.\n"));
+    }
+
+    /// `echo x > migrations/1.sql`: the command alone does not say which
+    /// file it may not write.
+    #[test]
+    fn a_write_the_command_does_not_name_is_shown_with_its_file() {
+        let mut f = finding("applied-migrations", "Add a new migration.");
+        f.path = Some("migrations/1.sql".into());
+        f.observed = Some("echo a".into());
+        f.hidden_write = true;
+        assert!(render_deny(&f).starts_with("ratchet: blocked write to `migrations/1.sql` by `echo a`\n"));
+        assert!(render_ask(&f).starts_with("ratchet: approval required to write `migrations/1.sql` by `echo a`\n"));
+        let mut first = f.clone();
+        first.observed = Some(format!("echo {}", "x".repeat(900)));
+        let both = render_deny_all(&[&first, &f]);
+        assert!(both.starts_with("ratchet: blocked write to `migrations/1.sql` by `echo xxx"), "{both}");
+        assert!(both.contains("\n  also   `migrations/1.sql` (applied-migrations)\n") && both.len() <= DENY_MAX_BYTES, "{both}");
+        f.hidden_write = false;
+        assert!(render_deny(&f).starts_with("ratchet: blocked `echo a`\n"));
     }
 
     #[test]

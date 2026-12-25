@@ -397,8 +397,7 @@
     "steps": [
       {"run": "echo 'drop table a;' > migrations/001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `echo drop table a;`"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/of a here-document",
@@ -406,8 +405,7 @@
     "steps": [
       {"run": "cat >> migrations/002.sql <<'SQL'\nselect 1;\nSQL", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/002.sql` by `cat`"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/in another folder",
@@ -415,8 +413,7 @@
     "steps": [
       {"run": "cd migrations && printf 'x' > 003.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/003.sql` by `printf x`"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/through a variable",
@@ -424,8 +421,7 @@
     "steps": [
       {"run": "OUT=migrations/004.sql; tee \"$OUT\" < draft.sql", "expect": "deny", "first_line": ["migrations/004.sql"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/into a folder",
@@ -433,8 +429,7 @@
     "steps": [
       {"run": "cp draft.sql migrations/", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/draft.sql` by `cp draft.sql migrations/`"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/a long command",
@@ -442,8 +437,7 @@
     "steps": [
       {"run": "echo <600 x> > migrations/005.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/005.sql` by `echo xxx"], "words": ["applied-migrations", "wrong?"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "redirect/a command that names its file",

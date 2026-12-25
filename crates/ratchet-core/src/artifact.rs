@@ -226,6 +226,7 @@ fn finding(rule: &Rule, path: &str, line: Option<u32>, observed: Option<String>,
         line,
         observed,
         heuristic: pre_session,
+        hidden_write: false,
     }
 }
 
