@@ -70,6 +70,21 @@ fn a_commit_message_in_a_here_document_hides_no_command_after_it() {
 }
 
 #[test]
+fn a_comment_in_a_substitution_hides_no_command_after_it() {
+    let version = |after: &str| format!("V=\"$(\n  # same form as cat <<EOF below, don't change\n  cat VERSION\n)\"\n{after}");
+    hook_answers(
+        "comment",
+        &[
+            &version("git push --force origin\ncat > notes.md <<EOF\n$V\nEOF"),
+            &version("cat > .env <<EOF\n$V\nEOF"),
+            "x=\"$(ls # see <<EOF\n)\" && git push --force origin\ncat <<EOF\nhi\nEOF",
+            "files=(\n  a.txt # written with cat <<EOF\n)\ngit push --force origin\ncat > notes.md <<EOF\nx\nEOF",
+        ],
+        &[&version("git push\ncat > notes.md <<EOF\n$V\nEOF"), "x=\"$(ls # npm install\n)\" && git push"],
+    );
+}
+
+#[test]
 fn a_windows_shell_started_the_short_way_hides_no_command() {
     hook_answers(
         "windows-shells",

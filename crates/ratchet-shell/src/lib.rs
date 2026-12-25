@@ -482,16 +482,34 @@ enum St {
 }
 
 /// Finds the closer matching an opener whose body starts at `start`.
-/// Returns the index of the closer (or `b.len()`) and whether it was found.
-/// Iterative: nesting lives in a heap stack.
+/// Returns the index of the closer (or `b.len()`) and whether the body was
+/// read.
 ///
-/// The body of a here-document in a `$( ... )` is text: a quote or a
-/// parenthesis in it opens nothing (`git commit -m "$(cat <<'EOF'`, then a
-/// message with an apostrophe). A `<<` whose closing line is not there is
-/// not taken for one, and what follows it is read as commands; `misses`
-/// counts those, since each costs a look through the rest of `b`, and past
-/// `MAX_HEREDOC_MISSES` no here-document is looked for.
+/// The body of a here-document in a `$( ... )` is text, and so is a comment:
+/// a quote or a parenthesis in it opens nothing (`git commit -m "$(cat
+/// <<'EOF'`, then a message with an apostrophe). When no closer is found that
+/// way, the body is read once more with neither, and a closer found then is
+/// returned with `false`: the line is not understood, and what follows the
+/// closer must not be lost with it. `misses` counts those second readings
+/// and the `<<` that no line closes, since each costs a look through the
+/// rest of `b`; past `MAX_SCAN_MISSES` there is only the plain reading.
 fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (usize, bool) {
+    if *misses >= MAX_SCAN_MISSES {
+        return scan_closer(b, start, initial, None);
+    }
+    let (end, closed) = scan_closer(b, start, initial, Some(&mut *misses));
+    if closed {
+        return (end, true);
+    }
+    *misses += 1;
+    (scan_closer(b, start, initial, None).0, false)
+}
+
+/// `scan_balanced` in one reading: with here-documents and comments, or,
+/// when `misses` is None, with neither. A `<<` whose closing line is not
+/// there is not taken for a here-document, and what follows it is read as
+/// commands. Iterative: nesting lives in a heap stack.
+fn scan_closer(b: &[u8], start: usize, initial: St, mut misses: Option<&mut usize>) -> (usize, bool) {
     // Each opener, with where in the stack the `Subst` round it is (itself,
     // for a `Subst`).
     let mut stack = vec![(initial, 0usize)];
@@ -565,12 +583,19 @@ fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (us
                         }
                     }
                 }
+                b'#' if misses.is_some()
+                    && matches!(top, St::Subst | St::Group)
+                    && starts_comment(b, start, i, top == St::Subst) =>
+                {
+                    i = find_byte(b, i, b'\n').unwrap_or(b.len());
+                    continue;
+                }
                 b'<' if next == Some(b'<') && matches!(top, St::Subst | St::Group) => {
                     if b.get(i + 2) == Some(&b'<') {
                         i += 3;
                         continue;
                     }
-                    if *misses < MAX_HEREDOC_MISSES {
+                    if misses.as_ref().is_some_and(|m| **m < MAX_SCAN_MISSES) {
                         if let Some((heredoc, end)) = ScannedHeredoc::after_operator(b, i + 2) {
                             due.push((subst, heredoc));
                             i = end;
@@ -583,7 +608,9 @@ fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (us
                     i += 1;
                     for (_, heredoc) in due.drain(first..) {
                         let Some(end) = heredoc.end(b, i) else {
-                            *misses += 1;
+                            if let Some(m) = misses.as_mut() {
+                                **m += 1;
+                            }
                             break;
                         };
                         i = end;
@@ -604,9 +631,31 @@ fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (us
     (b.len(), false)
 }
 
-/// How many `<<` with no closing line `scan_balanced` looks for in one
-/// script.
-const MAX_HEREDOC_MISSES: usize = 16;
+/// How often in one script `scan_balanced` looks for a closing line or a
+/// closer that is not there.
+const MAX_SCAN_MISSES: usize = 16;
+
+/// Whether the `#` at `at`, among commands that start at `start`, starts a
+/// comment: it starts a word. `in_subst` when the innermost opener is a
+/// `$(` or a `<(`. After a parenthesis that is part of a word (`*(#qN)` in
+/// zsh, `@(#a|b)`), and after any `)`, it is not taken for one.
+fn starts_comment(b: &[u8], start: usize, at: usize, in_subst: bool) -> bool {
+    let mut i = at;
+    while i > start {
+        let prev = b[i - 1];
+        let escaped = b[start..i - 1].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 1;
+        match prev {
+            // A continued line: what is before it decides.
+            b'\n' if escaped => i -= 2,
+            _ if escaped => return false,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' => return true,
+            b'(' if in_subst => return true,
+            b'(' => i -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// A here-document as `scan_balanced` steps over it. `Tokenizer` reads the
 /// script it is in afterwards, with the here-document.
@@ -679,10 +728,11 @@ const SCAN_UNKNOWN: u32 = u32::MAX;
 const SCAN_OPEN: u32 = u32::MAX - 1;
 
 /// Where each opener of a script closes, as far as the `(( ... ))` test
-/// has read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Arith)`
-/// ends (every parenthesis is an `St::Arith` here: a here-document in a
-/// `$( ... )` inside the arithmetic is not looked for), and so for every other opener a scan meets (the `(` of `$(`, the
-/// `{` of `${`, a `"`, a backquote). A scan reads the body of an opener the
+/// has read: for the `(` at `k`, where `scan_closer(b, k + 1, St::Arith,
+/// None)` ends (every parenthesis is an `St::Arith` here: no here-document
+/// or comment is looked for in a `$( ... )` inside the arithmetic), and so
+/// for every other opener a scan meets (the `(` of `$(`, the `{` of `${`, a
+/// `"`, a backquote). A scan reads the body of an opener the
 /// same way wherever it meets it, given only whether a double-quoted string
 /// is around it (which decides how a `'` in `${ }` is read), so each opener
 /// is recorded under that too (`2 * k + 1` when inside one). A scan records
@@ -1040,7 +1090,7 @@ struct Tokenizer<'a> {
     /// For the `(( ... ))` test, made at the first `((`.
     parens: Option<ParenMemo>,
     /// For `scan_balanced`.
-    heredoc_misses: usize,
+    scan_misses: usize,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
@@ -1056,7 +1106,7 @@ fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>
         redir: None,
         arith_until: 0,
         parens: None,
-        heredoc_misses: 0,
+        scan_misses: 0,
         opaque,
     };
     t.run();
@@ -1253,7 +1303,7 @@ impl<'a> Tokenizer<'a> {
             Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
                 // Arithmetic expansion `$(( ... ))`: not a command substitution,
                 // so do not emit arithmetic operands as fake commands.
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.heredoc_misses);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1266,7 +1316,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'(') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.heredoc_misses);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1276,7 +1326,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'{') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.heredoc_misses);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1344,7 +1394,7 @@ impl<'a> Tokenizer<'a> {
     /// `<( ... )` / `>( ... )` at `self.i`.
     fn process_substitution(&mut self) {
         let i = self.i;
-        let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.heredoc_misses);
+        let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
         if !ok {
             self.opaque.insert(Opaque::Unterminated);
         }
@@ -1461,7 +1511,7 @@ impl<'a> Tokenizer<'a> {
                     let array = self.w.as_ref().is_some_and(|w| w.assign.is_some_and(|(_, v)| v == w.bytes.len()));
                     if array {
                         // `name=( ... )`: an array assignment, kept as one word.
-                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Subst, &mut self.heredoc_misses);
+                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Subst, &mut self.scan_misses);
                         if !ok {
                             self.opaque.insert(Opaque::Unterminated);
                         }

@@ -72,8 +72,85 @@ fn a_shift_or_a_word_that_looks_like_a_here_document_is_not_taken_for_one() {
 }
 
 #[test]
+fn a_comment_in_a_substitution_opens_nothing() {
+    // Each of these runs `git push` in bash 5.3, and has a later line that
+    // would close the here-document the comment seems to open.
+    for (comment, after_opener) in [
+        ("# same form as cat <<EOF below", "\n  "),
+        ("# see <<EOF", "ls "),
+        ("# see <<EOF", ""),
+        ("# see <<EOF", "( "),
+        ("# see <<EOF", "ls;"),
+        ("# see <<EOF", "ls \\\n"),
+        ("# don't\n# can't <<EOF", "ls "),
+        ("# don't", "ls "),
+        ("# say \"hi", "ls "),
+        ("# :) `", "ls "),
+        ("# a $(b ${c", "ls "),
+    ] {
+        let close = if after_opener == "( " { "\n))" } else { "\n)" };
+        let after = "\ncat > notes.md <<EOF\nhi\nEOF";
+        for line in [
+            format!("x=\"$({after_opener}{comment}{close}\" && git push --force{after}"),
+            format!("x=$({after_opener}{comment}{close}\ngit push --force{after}"),
+            format!("x=\"${{M:-$({after_opener}{comment}{close}}}\"\ngit push --force{after}"),
+            format!("diff a <({after_opener}{comment}{close}\ngit push --force{after}"),
+        ] {
+            let lexed = lex(&line);
+            assert!(lexed.commands.iter().any(|c| c.args == ["push", "--force"]), "{line:?}: {:?}", lexed.commands);
+            assert_eq!(writes(&line), ["notes.md"], "{line:?}");
+            assert!(!lexed.opaque.contains(&Opaque::Unterminated), "{line:?}: {:?}", lexed.opaque);
+        }
+    }
+    let line = "files=(\n  a.txt # don't, see <<EOF\n)\ngit push --force origin\ncat > notes.md <<EOF\nx\nEOF";
+    assert!(programs(line).iter().any(|p| p == "git"), "{:?}", parse(line));
+    assert_eq!(writes(line), ["notes.md"]);
+    assert!(!lex(line).is_opaque());
+    // The here-document of a line with a comment is still one.
+    let line = "x=$(cat <<EOF # it's\nit's\nEOF\n) && npm i";
+    assert!(runs_npm(line), "{:?}", parse(line));
+}
+
+#[test]
+fn a_hash_inside_a_word_starts_no_comment() {
+    for line in [
+        "x=$(echo a#b) && npm i",
+        "x=$(echo $#) && npm i",
+        "x=$(echo ${#a}) && npm i",
+        "x=$(echo \\#b) && npm i",
+        "x=$(echo \\ #b) && npm i",
+        "x=$(echo a\\\n#b) && npm i",
+        "x=$(echo \"a\"#b) && npm i",
+        "x=$(echo $(ls)#b) && npm i",
+        "x=$(echo $((16 #b))) && npm i",
+        "x=(*(#qN)) && npm i",
+        "x=(@(#a|b)) && npm i",
+    ] {
+        assert!(runs_npm(line), "{line:?}: {:?}", parse(line));
+        assert!(!lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}");
+    }
+}
+
+#[test]
+fn a_substitution_that_only_closes_in_a_comment_hides_nothing_and_is_opaque() {
+    // bash refuses these; zsh reads `(#i)` as a flag of the pattern.
+    for line in ["x=$(echo a #b) && npm i", "x=$(ls (#i)foo*) && npm i", "x=(a #b) && npm i"] {
+        assert!(runs_npm(line), "{line:?}: {:?}", parse(line));
+        assert!(lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}");
+    }
+}
+
+#[test]
+fn a_here_document_ends_with_the_substitution_it_is_in() {
+    // bash 5.3 ends the first one at its `)`, so the line break in the
+    // second substitution starts no body, and the last line closes nothing.
+    let line = b"echo $(cat <<A) $(echo\n)) && npm i\ncat <<A\nhi\nA\n";
+    assert_eq!(scan_balanced(line, 0, St::Subst, &mut 0), (24, true));
+}
+
+#[test]
 fn many_here_documents_that_never_close_are_read_in_linear_time() {
-    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n"] {
+    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n", "$(a #)\n", "$(a # <<x) ", "x=(#)\n", "$(((((((#"] {
         let line = each.repeat(MAX_COMMAND_BYTES / each.len());
         let started = std::time::Instant::now();
         lex(&line);
