@@ -257,6 +257,40 @@ fn init_reads_the_guidance_the_hooks_read() {
     assert!(checks.contains("pack:proposed") && !checks.contains("sample"), "{checks}");
 }
 
+/// A report that did not get out whole is no success; a reader that has
+/// closed the pipe has all it wanted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_write_to_stdout_fails_the_command() {
+    use crate::common::{isolate, BIN};
+    use std::process::{Command, Stdio};
+
+    let repo = repo("full");
+    repo.write("AGENTS.md", "# Guide\n\nKeep it short.\n");
+    for args in [&["lint", "--json"][..], &["lint", "--format", "sarif"], &["lint"], &["completions", "bash"]] {
+        for actions in [false, true] {
+            let mut cmd = repo.cmd(args);
+            if actions {
+                cmd.env("GITHUB_ACTIONS", "true");
+            }
+            assert_eq!(cmd.output().unwrap().status.code(), Some(0), "{args:?}");
+            let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let out = cmd.stdout(full).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!((out.status.code(), said.matches("cannot write the output").count()), (Some(2), 1), "{args:?}: {said}");
+        }
+    }
+    let mut sh = Command::new("sh");
+    sh.args(["-c", "read go; exec \"$0\" lint --json", BIN]).current_dir(&repo.dir);
+    let mut child =
+        isolate(&mut sh, &repo.base).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // The pipe is closed before the shell goes on to `ratchet`.
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stderr.len()), (Some(0), 0), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn the_messages_of_check_stand_in_one_column() {
     let repo = repo("column");

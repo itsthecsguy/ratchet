@@ -308,6 +308,17 @@ pub(crate) fn document(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Whether a part of the output is lost: a full disk, not a closed pipe.
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Says once that the output is not whole. The command goes on, since what
+/// it writes to the repository does not depend on it.
+fn write_failed(e: &std::io::Error) {
+    if !WRITE_FAILED.swap(true, Ordering::Relaxed) {
+        err_str(&format!("ratchet: cannot write the output: {e}\n"));
+    }
+}
+
 fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
     if text.is_empty() {
         return;
@@ -316,6 +327,7 @@ fn write_stdout(stdout: &mut std::io::StdoutLock<'_>, text: &str) {
         if e.kind() == std::io::ErrorKind::BrokenPipe {
             std::process::exit(0);
         }
+        write_failed(&e);
     }
     LINE_START.store(text.ends_with('\n'), Ordering::Relaxed);
 }
@@ -388,11 +400,18 @@ pub(crate) fn annotation(command: &str) {
 }
 
 /// Ends the guarded report. Called before the process exits, so that the
-/// steps and commands after Ratchet are read as usual.
-pub(crate) fn finish() {
+/// steps and commands after Ratchet are read as usual. False when a part of
+/// the output could not be written: a cut report or JSON document must not
+/// pass for a whole one.
+pub(crate) fn finish() -> bool {
     let mut stdout = std::io::stdout().lock();
     resume_commands(&mut stdout);
-    let _ = stdout.flush();
+    if let Err(e) = stdout.flush() {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            write_failed(&e);
+        }
+    }
+    !WRITE_FAILED.load(Ordering::Relaxed)
 }
 
 /// Writes to stderr, with control characters made visible and, in GitHub
