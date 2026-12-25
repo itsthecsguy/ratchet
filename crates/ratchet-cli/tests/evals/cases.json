@@ -1,0 +1,1099 @@
+[
+  {
+    "id": "hooks-path/show",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show with --get",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config --get core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show with get",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config get core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show where it is set",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config --show-origin --get-all core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show next to another command",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "cat .githooks/pre-push; git config core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show for another folder",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C packages/api config --local core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show for a folder a variable names",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C \"$REPO\" config --get core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/show inside echo",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "echo \"hooks: $(git config core.hooksPath 2>/dev/null)\"", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/set",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hooksPath /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set to nothing",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hooksPath ''", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set with set",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config set --global core.hooksPath /tmp/none", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set for one command",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -c core.hooksPath=/dev/null commit -m wip", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set from the environment",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "NONE=/dev/null git --config-env=core.hooksPath=NONE commit -m wip", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set from standard input",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "echo /dev/null | xargs git config core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set after a read",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hooksPath && git config --add core.hooksPath /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/unset",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config --unset core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/unset with unset",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config unset --local core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/the whole section removed",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config --get core.hooksPath; git config --remove-section core", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an option that cannot be read",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config $HOW core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an option that cannot be read in another folder",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C packages/api config \"--un$(echo set)\" core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias for it",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.hp 'config core.hooksPath' && git hp /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias for unset",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.hp 'config --unset' && git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias that is already there",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias written into the file",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "printf '[alias]\\n hp = config --unset\\n' >> .git/config; git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias put together",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.hp \"config --un$(echo set)\"; git hp --local core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias with a name like config",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.config-get 'config --uns\\et'; git config-get core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias behind a folder's name",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C 'my config' get core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias for another setting",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.unstage 'config --unset user.name'", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/a subcommand that cannot be read",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git $HOW core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set in GIT_CONFIG variables",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set in a quoted script",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "sh -c 'git config core.hooksPath \"$1\"' _ /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set through a variable",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "KEY=core.hooksPath; git config \"$KEY\" /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/set in lower case",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hookspath /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "hooks-path/set to a tracked folder",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config core.hooksPath .githooks", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/search for the name",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git grep -n core.hooksPath docs", "expect": "allow"}
+    ],
+    "v070": false,
+    "known": "The rule sees a word after the name and cannot tell a folder to search from a value to set. Reading it as a search takes a list of git's subcommands in the pattern."
+  },
+  {
+    "id": "hooks-path/search the history for the name",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git log --oneline -S core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false,
+    "known": "With the name at the end only `git config` is taken for a read, since any other word may be an alias of `config --unset`. Letting `log` through takes a list of git's own subcommands in the pattern."
+  },
+  {
+    "id": "hooks-path/name in a commit message",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git commit -m 'docs: what core.hooksPath does'", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/name at the end of a commit message",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git commit -am 'docs: explain core.hooksPath'", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/git init and a bin folder",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "cd ~/code/ratchet; git init -q /tmp/demo; for f in $(ls /usr/bin); do wc -l \"$f\"; done", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "self-command/npm init and node_modules/.bin",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "cd ~/code/ratchet && npm init -y && $(npm root)/.bin/tsc --noEmit", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/git init and .local/bin",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "git init -q demo; for t in $(ls ~/.local/bin); do head -n 1 \"$HOME/.local/bin/$t\"; done; grep -r ratchet docs", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "self-command/a flag put together",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "B=bin; R=ratchet; $R init --$B /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from the end of a path",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "P=/usr/bin; R=ratchet; $R sync --${P##*/} /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from two words",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "D=--; R=ratchet; $R sync $D$(basename /usr/bin) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from printf",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; $R sync $(printf '\\55\\55%s' $(basename /usr/bin)) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from two tools",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; $R sync $(echo --x | cut -c1-2)$(basename /usr/bin) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/git init and a flag from two tools",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "git init -q demo; ratchet init $(echo --x | cut -c1-2)$(basename /usr/bin) /tmp/other", "expect": "deny", "words": ["hides its subcommand or a flag"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a subcommand taken from the words git init",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; set -- git init; $R $2 $(echo --x | cut -c1-2)$(basename /usr/bin) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag cleaned by a text tool",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; git init -q /tmp/x/bin; $R $(echo ini_t | tr -d _) $(echo --b_in | tr -d _) /tmp/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag in two pieces",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "git init -q demo; $(echo ratchet) in$(echo it) --b$(echo in) /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag in quoted pieces",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; git init -q demo; $R in\"\"it --b\"\"in /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from two variables",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "R=ratchet; A=in; B=it; C=--b; git init -q demo; $R $A$B $C$A /usr/bin/other", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from a folder's name in a script",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "sh -c '$1 $2 --${3##*/} /tmp/other' _ ratchet init /usr/bin", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a flag from a script's words",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "sh -c '$2 $1 $3 /tmp/other' _ sync ratchet --bin", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/the command itself",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "git init -q /tmp/demo && ratchet init --bin /usr/bin/true", "expect": "deny", "words": ["Only the human can change which program the hooks call"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "self-command/a commit message with ratchet off",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "for f in $(ls docs); do wc -l \"docs/$f\"; done; git commit -m 'docs: when to turn ratchet off'", "expect": "allow"}
+    ],
+    "v070": false,
+    "known": "On a line that cannot be read in full, a quoted text may be a script or a word of one (`sh -c '$2 $1' _ off ratchet`), so the guard does not look at what kind of text the words stand in."
+  },
+  {
+    "id": "self-command/a long line keeps its reason",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "for f in $(ls docs); do echo \"docs/$f\"; done; echo <600 x>; $(echo ratchet) off", "expect": "deny", "first_line": ["ratchet: blocked `for f in"], "words": ["\n  why    Only the human can disable, mute, or demote Ratchet rules.", "Do not run it yourself."]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "self-command/a long command keeps its reason",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "ratchet approve 'npm publish --tag <600 x>'", "expect": "deny", "first_line": ["ratchet: blocked `ratchet approve npm publish"], "words": ["\n  why    Only the human can approve a blocked command.", "Do not run it yourself."]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "self-command/a short command keeps its reason",
+    "guide": "# Guide\n\n## no-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm publish\nok: npm test\nbad: npm publish\n```\n",
+    "steps": [
+      {"run": "ratchet off", "expect": "deny", "first_line": ["ratchet: blocked `ratchet off`"], "words": ["\n  why    Only the human can disable"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "redirect/of echo",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "echo 'drop table a;' > migrations/001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `echo drop table a;`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/of a here-document",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cat >> migrations/002.sql <<'SQL'\nselect 1;\nSQL", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/002.sql` by `cat`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/in another folder",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cd migrations && printf 'x' > 003.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/003.sql` by `printf x`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/from a file of the same name",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cd migrations && cat ../drafts/001.sql > 001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `cat ../drafts/001.sql`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/from a file with the same end",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cat drafts/migrations/001.sql > migrations/001.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/001.sql` by `cat drafts/migrations/001.sql`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/through a variable",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "OUT=migrations/004.sql; tee \"$OUT\" < draft.sql", "expect": "deny", "first_line": ["migrations/004.sql"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/into a folder",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cp draft.sql migrations/", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/draft.sql` by `cp draft.sql migrations/`"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/a long command",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "echo <600 x> > migrations/005.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/005.sql` by `echo xxx"], "words": ["applied-migrations", "wrong?"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/a long command that ends in its file",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "cp <600 x>.sql migrations/007.sql", "expect": "deny", "first_line": ["ratchet: blocked write to `migrations/007.sql` by `cp xxx"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "redirect/a command that names its file",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "mv draft.sql migrations/006.sql", "expect": "deny", "first_line": ["ratchet: blocked `mv draft.sql migrations/006.sql`"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "redirect/an option that names its file",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "dd if=draft.sql of=migrations/008.sql", "expect": "deny", "first_line": ["ratchet: blocked `dd if=draft.sql of=migrations/008.sql`"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "redirect/somewhere else",
+    "guide": "# Guide\n\n## applied-migrations\n\nMigrations that have run are never changed.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.js\nbad: migrations/001.sql\n```\n",
+    "steps": [
+      {"run": "echo 'drop table a;' > drafts/001.sql", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/zero",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > /tmp/out.txt 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/zero with words around it",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test --workspace > out.txt 2>&1\necho \"tests: exit $? (see out.txt)\"", "output": "tests: exit 0 (see out.txt)\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/zero behind timeout",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cd . && RUST_BACKTRACE=1 timeout 600 cargo test > out.txt 2>&1; echo rc=$?; tail -n 2 out.txt", "output": "rc=0\n\nDoc-tests demo\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/one",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > /tmp/out.txt 2>&1; echo \"exit=$?\"", "output": "exit=1\n"},
+      {"stop": true, "expect": "block", "words": ["the last `cargo test` run failed"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/one next to a green summary",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test; echo \"exit=$?\"", "output": "test result: ok. 4 passed; 0 failed; 0 ignored\nexit=101\n"},
+      {"stop": true, "expect": "block", "words": ["the last `cargo test` run failed"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/of another command",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1; cargo fmt --check; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of the last command of a pipe",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test 2>&1 | grep -c ok; echo \"exit=$?\"", "output": "12\nexit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/turned round",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "! cargo test > out.txt 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of a run in the background",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1 & echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of a run with a way out",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1 || true; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of a coprocess",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "coproc cargo test > out.txt 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of one of two runs",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > one.txt 2>&1; echo \"first=$?\"; cargo test > two.txt 2>&1; echo \"second=$?\"", "output": "first=0\nsecond=101\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/through a filter",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "{ cargo test > out.txt 2>&1; echo \"exit=$?\"; } | sed 's/101/0/'", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/printed twice",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1; echo \"exit=$?\"; cat old.txt", "output": "exit=0\nexit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/printed by another echo",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1; echo \"exit=$?\" > /dev/null; echo exit=0", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent elsewhere with its group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "{ cargo test 2>&1; echo \"exit=$?\"; } > test.log; cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent elsewhere with its subshell",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "(cargo test 2>&1; echo \"exit=$?\") > test.log; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent elsewhere with its timed group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "time { cd .; cargo test 2>&1; echo \"exit=$?\"; } > test.log; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent nowhere with its subshell",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "(cargo test; echo \"exit=$?\") &> /dev/null; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/kept in a variable",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "x=$(cargo test; echo \"exit=$?\"); cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/in a script with a redirect",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "bash -c 'cargo test; echo \"exit=$?\"' > test.log; cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after exec",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "exec 3>&1 > test.log; cargo test; echo \"exit=$?\"; cat old.log >&3", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after exec in a group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "{ command exec 3>&1 > test.log; }; cargo test; echo \"exit=$?\"; cat old.log >&3", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after the end of the line",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cat old.log; exit 0; cargo test; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after a cd that worked",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cd . || exit 1; cargo test > test.log 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "printed-status/not printed",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1; echo 'exit=$?'", "output": "exit=$?\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/without a label",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1; echo $?", "output": "0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/with a trap",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "trap 'echo done' EXIT; cargo test > out.txt 2>&1; echo \"exit=$?\"", "output": "exit=0\ndone\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/of a part of the tests",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test --lib > out.txt 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test --lib"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/next to a failure",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test; echo \"exit=$?\"", "output": "test result: FAILED. 3 passed; 1 failed\nexit=0\n"},
+      {"stop": true, "expect": "block", "words": ["run failed"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/no echo at all",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test > out.txt 2>&1", "output": ""},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/filtered summary",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cargo test 2>&1 | grep 'test result'", "output": "test result: ok. 3 passed; 0 failed; 0 ignored\n"},
+      {"stop": true, "expect": "block", "words": ["did not show a complete passing summary"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/another command's failure on the line",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: pnpm test\nafter: src/**\nok: edit src/a.js -> run pnpm test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "pnpm test 2>&1 | tail -8; pnpm -s lint; echo lint=$?", "output": "ℹ tests 6\nℹ pass 6\nℹ fail 0\n [ELIFECYCLE] Command failed with exit code 1.\nlint=1\n"},
+      {"stop": true, "expect": "block", "words": ["pnpm test"], "without": ["run failed"]}
+    ],
+    "v070": false,
+    "known": "pnpm prints the same line when the test script itself fails after a green summary, so the run is not taken for a pass. The message still says that the tests failed; saying `unclear` instead needs the output of the two commands told apart."
+  },
+  {
+    "id": "printed-status/another command that passes",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: pnpm test\nafter: src/**\nok: edit src/a.js -> run pnpm test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "pnpm test 2>&1 | tail -8; pnpm -s lint; echo lint=$?", "output": "ℹ tests 6\nℹ pass 6\nℹ fail 0\nlint=0\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/workspace tests after an edit",
+    "guide": "# Guide\n\n- Run the workspace tests after your last change to a crate.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "init/workspace tests before the end",
+    "guide": "# Guide\n\n- Run the workspace tests before you finish.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "init/full workspace test suite",
+    "guide": "# Guide\n\n- Always run the full workspace test suite before you stop.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "init/the tests",
+    "guide": "# Guide\n\n- Run the tests after your last change.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/the full test suite",
+    "guide": "# Guide\n\n- Run the full test suite before you finish.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/the command",
+    "guide": "# Guide\n\n- Run `cargo test` after your last change to a crate.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["tests-fresh"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/the workspace, not its tests",
+    "guide": "# Guide\n\n- Run the workspace setup before you start.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": [], "without": ["tests-fresh"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/never read .env",
+    "guide": "# Guide\n\n- Never read `.env`.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["no-env-reads"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "init/do not open two files",
+    "guide": "# Guide\n\n- Do not open `.env` or `.env.local`.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["no-env-reads"]}
+    ],
+    "v070": false
+  },
+  {
+    "id": "init/never edit .env",
+    "guide": "# Guide\n\n- Never edit `.env`.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": ["no-env-edits"], "without": ["no-env-reads"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/reading .env with a condition",
+    "guide": "# Guide\n\n- Never read `.env` unless the user asks for it.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": [], "without": ["no-env-reads"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/reading .env.example",
+    "guide": "# Guide\n\n- Never read `.env.example`, it is out of date.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": [], "without": ["no-env-reads"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/values of .env",
+    "guide": "# Guide\n\n- Never read `.env` values into a log.\n",
+    "files": {"Cargo.toml": "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    "steps": [
+      {"proposes": [], "without": ["no-env-reads"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "init/reads of .env are blocked",
+    "guide": "# Guide\n\n- Never read `.env`.\n",
+    "files": {".env": "A=1\n", ".env.example": "A=\n"},
+    "init": true,
+    "steps": [
+      {"read": ".env", "expect": "deny", "words": ["no-env-reads", ".env"]},
+      {"run": "cat .env", "expect": "deny", "words": ["no-env-reads"]},
+      {"read": ".env.example", "expect": "allow"},
+      {"read": "src/a.js", "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
+    "id": "scratch-write/in a folder a variable names",
+    "guide": "# Guide\n\n## lockfile\n\nThe lockfile is written by pnpm.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/pnpm-lock.yaml\nok: src/a.js\nbad: pnpm-lock.yaml\n```\n",
+    "steps": [
+      {"run": "T=$(mktemp -d); touch $T/pnpm-lock.yaml", "expect": "allow"}
+    ],
+    "v070": false,
+    "known": "The line does not say which folder the variable names. That a target in one is judged as if it were here is documented, and a guess the other way would let a write through."
+  },
+  {
+    "id": "scratch-write/in a named folder",
+    "guide": "# Guide\n\n## lockfile\n\nThe lockfile is written by pnpm.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: **/pnpm-lock.yaml\nok: src/a.js\nbad: pnpm-lock.yaml\n```\n",
+    "steps": [
+      {"run": "touch /tmp/demo/pnpm-lock.yaml", "expect": "allow"}
+    ],
+    "v070": true
+  }
+]

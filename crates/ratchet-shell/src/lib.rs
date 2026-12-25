@@ -2350,6 +2350,9 @@ struct Ctx {
     /// pipe). A command that starts a pipeline in the group reads that
     /// pipe.
     stdin_pipe: Option<PipeText>,
+    /// What came before is one simple command and then `;`, so that `$?` is
+    /// its status (`SimpleCommand::echoes_status`).
+    status_is_last: bool,
 }
 
 /// The text `echo` or `printf` writes, or the here-document or here-string
@@ -2438,6 +2441,7 @@ impl Ctx {
             piped_text: None,
             piped_patch: None,
             stdin_pipe: None,
+            status_is_last: false,
         }
     }
 
@@ -2482,6 +2486,11 @@ impl Ctx {
 
     fn operator(&mut self, op: Operator, out: &mut [SimpleCommand]) {
         let len = out.len();
+        // A second `;` or line break in a row changes nothing.
+        if op != Operator::Seq || self.members > 0 {
+            let last = out.get(self.last.0..self.last.1.min(len)).unwrap_or_default();
+            self.status_is_last = op == Operator::Seq && self.members == 1 && !self.negated && passes_its_status_on(last);
+        }
         for c in out.iter_mut().take(self.last.1.min(len)).skip(self.last.0) {
             if c.operator_after.is_none() && !(c.depth > self.depth && c.status_masked) {
                 c.operator_after = Some(op);
@@ -2524,6 +2533,22 @@ impl Ctx {
             }
         }
     }
+}
+
+/// True when the status of the simple command that was listed as `commands`
+/// is that of the last of them: it is the command itself, or launchers that
+/// wait for what they start and end with its status.
+fn passes_its_status_on(commands: &[SimpleCommand]) -> bool {
+    let Some((_, launchers)) = commands.split_last() else { return false };
+    launchers
+        .iter()
+        .all(|c| matches!(c.program.as_str(), "command" | "env" | "ionice" | "nice" | "nohup" | "stdbuf" | "time" | "timeout"))
+}
+
+/// `echo "exit=$?"`, with nothing that takes its text elsewhere.
+fn echoes_a_status(cur: &Cur) -> bool {
+    let Some((first, rest)) = cur.words.split_first() else { return false };
+    first.plain() && first.text == "echo" && cur.redirects == 0 && cur.env.is_empty() && rest.iter().any(|w| w.text.contains("$?"))
 }
 
 fn mask(out: &mut [SimpleCommand], from: usize, to: usize) {
@@ -3304,6 +3329,9 @@ impl Frame {
         };
         let loop_vars = self.loop_vars();
         let carried = self.carried();
+        // What a group, a substitution or another script prints may go
+        // elsewhere (`{ ...; } > log`, `x=$(...)`, `sh -c '...' > log`).
+        let prints_here = self.source == Source::Line && self.ctxs.len() == 1;
         let ctx = self.top();
         // A fixed text the member before this one wrote into the pipe, and
         // the one this command writes for the next.
@@ -3322,6 +3350,14 @@ impl Frame {
         let group_pipe = if member == 1 { ctx.stdin_pipe.clone() } else { None };
         let reads_pipe = later_member || group_pipe.is_some();
         let conditional = ctx.conditional || ctx.after_or || in_compound;
+        // Not where a function may be what `echo` names.
+        let echoes_status = prints_here
+            && ctx.status_is_last
+            && member == 1
+            && !conditional
+            && !matches!(next_op, Some(Operator::Pipe | Operator::Background))
+            && !opaque.contains(&Opaque::Syntax)
+            && echoes_a_status(&cur);
         // `! cd x` and `a || cd x`: what follows does not depend on the
         // `cd` having worked.
         let cd_unsure = ctx.negated || ctx.after_or;
@@ -3511,6 +3547,7 @@ impl Frame {
                 cmd.bound_reads = bound_reads(&cmd, &self.vars(true), &mut carry.set_substitutions, opaque);
             }
             cmd.input_files = input_files;
+            cmd.echoes_status = echoes_status && emitted == 1;
             out.push(cmd);
             if let Some(places) = &places {
                 moved.push((out.len() - 1, places.clone()));

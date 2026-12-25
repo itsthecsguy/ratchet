@@ -1693,6 +1693,7 @@ fn finding(
         line: None,
         observed: None,
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -1758,6 +1759,7 @@ pub fn opaque_finding(level: Level, command: &str, reasons: &str) -> Finding {
         line: None,
         observed: Some(format!("opaque:{command}")),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -2280,6 +2282,7 @@ fn behind_unknown_finding(rule: &Rule, outer: &SimpleCommand, inner: &SimpleComm
         line: None,
         observed: Some(format!("opaque:{}", outer.text)),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -2305,6 +2308,24 @@ pub fn evaluate_command(plan: &Plan, commands: &[SimpleCommand]) -> Vec<Finding>
     }
     crate::types::sort_findings(&mut findings);
     findings
+}
+
+/// How far into a command its file has to stand to be seen in a message,
+/// where a long command is cut. In bytes.
+const SHOWN_BYTES: usize = 100;
+
+/// True when the text of `cmd` shows that it writes `target`: near its start
+/// a word is that path, alone or as the value of an option (`of=x`, `-ox`).
+/// `cat drafts/x > x` names another file. O(the first `SHOWN_BYTES`).
+fn shows_target(cmd: &SimpleCommand, target: &str) -> bool {
+    let mut end = cmd.program.len();
+    cmd.args.iter().any(|arg| {
+        end += 1 + arg.len();
+        end <= SHOWN_BYTES
+            && arg.strip_suffix(target).is_some_and(|option| {
+                option.is_empty() || option == "./" || option.ends_with('=') || (option.starts_with('-') && !option.contains('/'))
+            })
+    })
 }
 
 /// How many write targets of a command 0.3.0 kept (and resolved through
@@ -2389,6 +2410,7 @@ pub fn evaluate_command_writes(
                     let mut f = finding(rule, spec, &vars, Some(prog), None);
                     f.path = Some(rel.to_owned());
                     f.observed = Some(observed);
+                    f.hidden_write = !cmd.text.is_empty() && !shows_target(cmd, raw_target);
                     findings.push(f);
                 }
             }
@@ -2433,6 +2455,7 @@ fn unknown_dir_finding(rule: &Rule, cmd: &SimpleCommand) -> Finding {
         line: None,
         observed: Some(format!("opaque:{text}")),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -4106,6 +4129,26 @@ mod tests {
         let fs = evaluate_command_writes(&p, &[via_link], |raw| vec![raw.to_owned(), ".env".to_owned(), ".env.local".to_owned()]);
         assert_eq!(fs.len(), 1);
         assert_eq!(fs[0].path.as_deref(), Some(".env"));
+    }
+
+    /// The message names the file unless the command shows it, near its
+    /// start and as the file written.
+    #[test]
+    fn a_write_is_hidden_unless_the_command_shows_its_file() {
+        let p = plan(vec![rule("no-migrations", Level::Enforce, writes(&["migrations/**"]))]);
+        let hidden = |program: &str, args: &[&str]| {
+            let mut c = cmd(program, args);
+            c.write_targets = strs(&["migrations/1.sql"]);
+            evaluate_command_writes(&p, &[c], |raw| vec![raw.to_owned()])[0].hidden_write
+        };
+        assert!(!hidden("mv", &["a.sql", "migrations/1.sql"]));
+        assert!(!hidden("dd", &["if=a.sql", "of=migrations/1.sql"]));
+        assert!(!hidden("sort", &["a.sql", "-omigrations/1.sql"]));
+        assert!(hidden("echo", &["a"]));
+        assert!(hidden("cp", &["a.sql", "migrations/"]));
+        assert!(hidden("cat", &["drafts/migrations/1.sql"]));
+        assert!(hidden("diff", &["-I/x/migrations/1.sql"]));
+        assert!(hidden("mv", &[&"x".repeat(200), "migrations/1.sql"]));
     }
 
     #[test]

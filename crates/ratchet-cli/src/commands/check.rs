@@ -328,6 +328,7 @@ fn command_check_finding(rule: &Rule, detail: String, observed: String) -> Findi
         line: None,
         observed: Some(observed),
         heuristic: false,
+        hidden_write: false,
     }
 }
 

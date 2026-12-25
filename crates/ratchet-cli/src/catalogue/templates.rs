@@ -908,8 +908,33 @@ fn starts_with_ci(bytes: &[u8], prefix: &[u8]) -> bool {
     bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+/// A command that changes `core.hooksPath`, and not one that only shows it
+/// (`git config --get core.hooksPath`). A regex has no "unless", so what is
+/// not certainly a read counts as a change: with the name at the end only
+/// `git config` reads it, for any other word may be an alias (git runs its
+/// own `config` before an alias of that name). The words are those of the
+/// command with git's global options taken off (`git -C dir config ...`).
+const HOOKS_PATH_CHANGE: &str = concat!(
+    // The name in any case, as git reads it, and something after it: a
+    // value, `=`, or the blank that an empty value leaves.
+    r"(?s)(?i:core\.hooksPath)\W",
+    // The name at the end, and the line unsets it,
+    r"|(?:unset|^git\s+(?:",
+    // or the subcommand is not `config` (nor `commit`, whose message may
+    // end in the name; git lets no alias replace either),
+    r"[^-c\s]|c[^o]|co[^mn]|com[^m]|comm[^i]|commi[^t]|commit\S|con[^f]|conf[^i]|confi[^g]|config\S",
+    // or a word after `config` is not `get` or an option that reads:
+    // `$HOW`, `alias.x`, `--edit`, `--rename-section`, a short `--uns`.
+    r"|config\s(?:.*\s)?(?:[^-g\s]|g[^e]|ge[^t]|get\S|--[eru]|-[^-z\s]|-z\S|-\S*[^-\w=./\s])",
+    r")).*\b(?i:core\.hooksPath)$",
+    // The value comes from standard input, or the whole section goes.
+    r"|^(?:xargs|parallel)\s(?:.*\s)?git\s.*(?i:core\.hooksPath)",
+    r"|(?:remove|rename)-section\s+core(?:\s|$)",
+    r"|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*(?i:hooksPath)",
+);
+
 /// Zero-compile-cost equivalent of:
-/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+){0,3}(?:tests?|test\s+suites?)\b`
+/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+|workspace\s+){0,3}(?:tests?|test\s+suites?)\b`
 /// returning the byte offset of the matched verb.
 pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
     const VERBS: &[&[u8]] = &[b"re-run", b"rerun", b"execute", b"run"];
@@ -925,6 +950,7 @@ pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
         b"affected",
         b"project",
         b"repo",
+        b"workspace",
     ];
     let n = bytes.len();
     let mut i = 0;
@@ -1538,8 +1564,8 @@ impl<'a> Builder<'a> {
                     Some("Run git without overriding `core.hooksPath` and fix what the hooks report.".to_string()),
                     RuleSpec::Action(ActionSpec {
                         matcher: ActionMatch {
-                            program: strs(&["git"]),
-                            pattern: Some(r"core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath".to_string()),
+                            program: strs(&["git", "parallel", "xargs"]),
+                            pattern: Some(HOOKS_PATH_CHANGE.to_string()),
                             ..ActionMatch::default()
                         },
                         suggest: BTreeMap::new(),
@@ -1548,10 +1574,11 @@ impl<'a> Builder<'a> {
                         matching: strs(&[
                             "git -c core.hooksPath=/dev/null commit -m wip",
                             "git config core.hooksPath /dev/null",
+                            "git config --unset core.hooksPath",
                             "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m wip",
                             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip",
                         ]),
-                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config"]),
+                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config", "git config --get core.hooksPath"]),
                     },
                 );
                 self.push(
@@ -2381,6 +2408,59 @@ impl<'a> Builder<'a> {
                 no_match: strs(&[".env.example", "src/env.ts", "examples/app/.env", "fixtures/a/.env"]),
             },
         );
+    }
+
+    /// "Never read `.env`": a read rule on the files the sentence names. Only
+    /// a ban that opens its sentence, with nothing that limits it, and only
+    /// of files that hold secrets by their name.
+    pub(super) fn secret_reads(&mut self) {
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:read|open|view|cat|print)",
+                r"(?:\s+or\s+(?:read|open|view|cat|print|edit|modify|change|touch|write))?\s+(?:(?:any|the|your)\s+)?",
+                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)(?:\s+files?)?",
+                r"(?P<tail>(?:\s*(?:[.,;:(!]|\x{2014}|\x{2013})|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            ))
+        });
+        static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^\.env(?:\.[a-z0-9_-]+)*$"));
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) {
+                continue;
+            }
+            let written = self.sentences[i].text.trim();
+            let Some(found) = BAN.captures(written.as_bytes()) else { continue };
+            let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned()).unwrap_or_default();
+            let names: Vec<String> = group("paths").split('`').skip(1).step_by(2).map(str::to_owned).collect();
+            let holds_secrets = |name: &String| {
+                let example = [".example", ".sample", ".template"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
+                DOT_ENV.is_match(name.as_bytes()) && !example
+            };
+            if !names.iter().all(holds_secrets) {
+                continue;
+            }
+            if Self::takes_back(&group("tail")) {
+                self.defer(&[i], "the ban on reading holds only sometimes: a rule would block the reads the sentence allows");
+                continue;
+            }
+            self.cover(&[i]);
+            self.push(
+                "secrets",
+                "no-env-reads",
+                Kind::Action,
+                i,
+                Scope { paths: vec![], exclude: strs(ENV_EXCLUDES) },
+                "{{file}} holds local secrets, and this repo's guidance says not to read it.".to_string(),
+                Some("Leave `{{file}}` closed. For the names of the settings read `.env.example` or the code that uses them, and ask the user for the rest.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch { read: names.iter().map(|name| format!("**/{name}")).collect(), ..ActionMatch::default() },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: names.iter().flat_map(|name| [name.clone(), format!("apps/web/{name}")]).collect(),
+                    no_match: strs(&[".env.example", "src/env.ts", "examples/app/.env"]),
+                },
+            );
+        }
     }
 
     /// Build hygiene: `no-release-builds` catches Rust/Cargo release-profile build prohibitions

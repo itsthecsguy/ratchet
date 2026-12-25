@@ -2,7 +2,7 @@
 //! demoting, or redirecting Ratchet hooks via Bash commands.
 
 use ratchet_core::render;
-use ratchet_core::types::{SimpleCommand, DENY_MAX_BYTES};
+use ratchet_core::types::SimpleCommand;
 
 /// Why a `ratchet` command is the human's to run, not the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +50,7 @@ pub struct HumanOnlyDenial {
 impl HumanOnlyDenial {
     /// The deny reason the hook prints (at most `DENY_MAX_BYTES`).
     pub fn reason(&self) -> String {
-        let text = render::sanitize(&self.command);
-        render::truncate_bytes(&format!("ratchet: blocked `{text}`\n  why    {}", self.why), DENY_MAX_BYTES)
+        render::render_human_only(&self.command, self.why)
     }
 }
 
@@ -451,6 +450,8 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
     let mut has_lower = false;
     let mut has_sync_or_init = false;
     let mut has_bin_flag = false;
+    let mut has_bin_path = false;
+    let mut has_other_sub = false;
     let mut has_update_flag = false;
 
     for token in command.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.') {
@@ -465,8 +466,13 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
             match token {
                 "approve" => has_approve = true,
                 "wrong" | "off" | "demote" | "uninstall" => has_lower = true,
-                "sync" | "init" => has_sync_or_init = true,
-                "--bin" | "bin" => has_bin_flag = true,
+                "sync" | "init" => {
+                    has_sync_or_init = true;
+                    has_other_sub |= !is_git_init(command, token);
+                }
+                "--bin" => has_bin_flag = true,
+                "bin" if is_part_of_a_path(command, token) => has_bin_path = true,
+                "bin" => has_bin_flag = true,
                 "--version" | "--skip-attestation" => has_update_flag = true,
                 _ => {}
             }
@@ -485,7 +491,7 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
     if has_lower {
         return Some(HumanOnly::Lower);
     }
-    if has_sync_or_init && has_bin_flag {
+    if has_sync_or_init && (has_bin_flag || (has_bin_path && (has_other_sub || can_build_a_word(command)))) {
         return Some(HumanOnly::HookBinary);
     }
     // `hook` and `update` are ordinary words, so they count only right
@@ -500,6 +506,82 @@ pub(crate) fn looks_like_opaque_self_tamper(command: &str) -> Option<HumanOnly> 
         return Some(HumanOnly::HookBinary);
     }
     None
+}
+
+/// Where `token`, a slice of `command`, starts.
+fn offset_in(command: &str, token: &str) -> usize {
+    (token.as_ptr() as usize).saturating_sub(command.as_ptr() as usize)
+}
+
+/// Whether the word `init` is the subcommand of a `git` that starts a
+/// command: `cd x; git init`, not `$R init` or `set -- git init`.
+fn is_git_init(command: &str, init: &str) -> bool {
+    let before = command.get(..offset_in(command, init)).unwrap_or_default();
+    let blank = |c: char| c == ' ' || c == '\t';
+    let Some(before) = before.strip_suffix(blank).and_then(|b| b.trim_end_matches(blank).strip_suffix("git")) else { return false };
+    let before = before.trim_end_matches(blank);
+    init == "init" && (before.is_empty() || before.ends_with([';', '&', '|', '(', '\n']))
+}
+
+/// Whether the word `bin` stands in a path of `command` (`/usr/bin`,
+/// `bin/tool`), of which it is a slice.
+fn is_part_of_a_path(command: &str, bin: &str) -> bool {
+    let at = offset_in(command, bin);
+    let slash = |i: Option<usize>| i.and_then(|i| command.as_bytes().get(i)) == Some(&b'/');
+    slash(at.checked_sub(1)) || slash(Some(at + bin.len()))
+}
+
+/// Programs that change a text, and so can make any word of another.
+const TEXT_TOOLS: [&str; 18] = [
+    "awk", "base32", "base64", "cut", "gawk", "jq", "mawk", "node", "od", "paste", "perl", "php", "printf", "rev", "ruby", "sed", "tr", "xxd",
+];
+
+/// Whether the line can put a word together that it does not spell out, such
+/// as `init` or a `--bin` with the end of a path in it: it has dashes with
+/// no word after them (`--${P##*/}`, `D=--;`), an expansion that cuts its
+/// value, a backslash, which can give a character by its number, a program
+/// that changes text (`echo --b_in | tr -d _`), or a word made of pieces
+/// (`--b$(echo in)`, `in""it`, `${X}in`). O(length).
+fn can_build_a_word(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let by_a_piece = bytes.iter().enumerate().any(|(i, b)| match b {
+        b'\\' => true,
+        b'-' => bytes.get(i + 1).is_none_or(|next| !next.is_ascii_alphanumeric() && *next != b'-'),
+        b'$' => bytes.get(i + 1) == Some(&b'{') && !plain_expansion(&command[i..]),
+        _ => false,
+    });
+    by_a_piece
+        || joins_pieces(bytes)
+        || command
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+            .any(|word| TEXT_TOOLS.contains(&word) || word.starts_with("python"))
+}
+
+/// Whether a word of the line is made of pieces: a quote in the middle of
+/// it, or an expansion or braces with text or another of them right next to
+/// it. `"docs/$f"` and `x="$(ls)"` are not: `/` and `=` are in no word that
+/// `ratchet` reads as a subcommand or as `--bin`.
+fn joins_pieces(bytes: &[u8]) -> bool {
+    let in_a_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let (mut before, mut quoted) = (b' ', false);
+    for &b in bytes {
+        if b == b'"' || b == b'\'' {
+            quoted = true;
+            continue;
+        }
+        let expands = matches!(b, b'$' | b'`' | b'{');
+        let expanded = matches!(before, b'}' | b')' | b'`');
+        if (in_a_word(before) || expanded) && (in_a_word(b) || expands) && (quoted || expands || expanded) {
+            return true;
+        }
+        (before, quoted) = (b, false);
+    }
+    false
+}
+
+/// `${NAME}` at the start of `text`, with nothing that changes the value.
+fn plain_expansion(text: &str) -> bool {
+    text.trim_start_matches("${").trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').starts_with('}')
 }
 
 /// True when a blank-separated word of `command` is `sub` and the word

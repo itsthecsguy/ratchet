@@ -192,6 +192,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                     line: None,
                     observed: Some(check.command.clone()),
                     heuristic: false,
+                    hidden_write: false,
                 });
             }
             CmdCheckOutcome::TimedOut(secs) => {
@@ -211,6 +212,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                         line: None,
                         observed: Some(check.command.clone()),
                         heuristic: false,
+                        hidden_write: false,
                     });
                 } else {
                     log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
@@ -233,6 +235,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                         line: None,
                         observed: Some(check.command.clone()),
                         heuristic: false,
+                        hidden_write: false,
                     });
                 } else {
                     log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);

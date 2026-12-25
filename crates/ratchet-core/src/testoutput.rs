@@ -421,6 +421,25 @@ pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict {
     }
 }
 
+/// The exit status that an `echo` printed between the texts `before` and
+/// `after` (`exit=0`). `None` unless `before` is in the output once, and the
+/// line it is in holds the status and nothing else: anything else may have
+/// been printed by another command.
+pub fn printed_status(streams: &[&str], before: &str, after: &str) -> Option<u64> {
+    let mut found = None;
+    for stream in streams {
+        let text = strip_ansi(stream);
+        for line in text.lines().filter(|line| line.contains(before)) {
+            if found.is_some() || line.matches(before).count() > 1 {
+                return None;
+            }
+            let digits = line.trim_end().strip_prefix(before)?.strip_suffix(after.trim_end())?;
+            found = Some(leading_number(digits).filter(|(_, rest)| rest.is_empty())?.0);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::Capture::{Filtered, Tail};
@@ -639,6 +658,17 @@ mod tests {
         assert_eq!(one("10 tests completed, 0 failed\n", Filtered), Pass);
         assert_eq!(one("10 tests completed, 2 failed\n", Filtered), Fail);
         assert_eq!(one("> Task :test FAILED\nBUILD FAILED in 2s\n", Tail), Fail);
+    }
+
+    #[test]
+    fn a_printed_status_is_read_from_a_line_of_its_own() {
+        assert_eq!(printed_status(&["exit=0\n", ""], "exit=", ""), Some(0));
+        assert_eq!(printed_status(&["log\nexit=101\nmore\n"], "exit=", ""), Some(101));
+        assert_eq!(printed_status(&["", "tests: 2 (see log)\r\n"], "tests: ", " (see log)"), Some(2));
+        for output in ["", "0\n", "exit=\n", "exit=$?\n", "exit=0 of 3\n", "4 passedexit=0\n", "exit=0\nexit=0\n", "exit=0exit=0\n", "exit=-1\n"] {
+            assert_eq!(printed_status(&[output], "exit=", ""), None, "{output:?}");
+        }
+        assert_eq!(printed_status(&["exit=0\n", "exit=1\n"], "exit=", ""), None);
     }
 
     #[test]

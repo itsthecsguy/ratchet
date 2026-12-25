@@ -1148,6 +1148,7 @@ checks:
                 line: Some(3),
                 observed: Some("test.skip('x', () => {})".into()),
                 heuristic: false,
+                hidden_write: false,
             }],
             ..Observed::default()
         };
