@@ -683,21 +683,72 @@ const PROSE_VALUE_FLAGS: &[&str] = &[
     "--comment",
 ];
 
+/// `python3` of `/usr/bin/python3`.
+fn basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
 /// True for a Python interpreter by name (`python`, `python3.12`, `pypy3`, `py`).
 fn is_python(word: &str) -> bool {
-    let name = word.rsplit('/').next().unwrap_or(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let name = basename(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     matches!(name, "py" | "pypy" | "python")
+}
+
+/// Options with a value in the next word, for a program that runs a module
+/// with `-m`: an interpreter, or the `run` of `uv run` and `coverage run`,
+/// where `before` is the word before it. `None` for any other word.
+fn module_runner(before: &str, word: &str) -> Option<&'static [&'static str]> {
+    if is_python(word) {
+        return Some(&["--check-hash-based-pycs", "-Q", "-W", "-X"]);
+    }
+    match (basename(before), basename(word)) {
+        ("coverage" | "coverage3", "run") => {
+            Some(&["--concurrency", "--context", "--data-file", "--debug", "--include", "--omit", "--rcfile", "--source"])
+        }
+        (_, "java") => Some(&[
+            "--add-exports", "--add-modules", "--add-opens", "--add-reads", "--class-path", "--module-path", "-classpath", "-cp", "-p",
+        ]),
+        ("uv", "run") => Some(&[
+            "--directory", "--env-file", "--extra", "--group", "--index", "--package", "--project", "--python", "--with",
+            "--with-editable", "--with-requirements", "-p",
+        ]),
+        _ => None,
+    }
 }
 
 /// True when the `-m` at `args[at]` names a module to run, not a message:
 /// `python -m pip install x`, `uv run python -m pytest`, `coverage run -m
-/// pytest`.
+/// pytest`. Only the program's own `-m` does, before any script, module or
+/// command it runs: in `python manage.py makemigrations -m x`, `python -m
+/// alembic revision -m x` and `uv run cz commit -m x` it is a message. So is
+/// a value with a blank in it, which names no module.
 fn is_module_flag(cmd: &SimpleCommand, at: usize) -> bool {
-    cmd.args[at] == "-m"
-        && cmd.program != "git"
-        && (is_python(&cmd.program)
-            || matches!(cmd.program.as_str(), "coverage" | "java" | "uv")
-            || cmd.args[..at].iter().any(|a| is_python(a)))
+    if cmd.args[at] != "-m" || cmd.args.get(at + 1).is_none_or(|value| value.contains(char::is_whitespace)) {
+        return false;
+    }
+    // An earlier `-m` has its own value and whatever that runs.
+    let earlier = cmd.args[..at].iter().rposition(|a| a == "-m");
+    let program = earlier.is_none().then_some(cmd.program.as_str());
+    let mut words = program.into_iter().chain(cmd.args[earlier.map_or(0, |i| i + 1)..at].iter().map(String::as_str));
+    // The options with a value of the program whose arguments these are,
+    // until the first word that is not one of its options.
+    let mut runner: Option<&[&str]> = None;
+    let mut before = "";
+    while let Some(word) = words.next() {
+        // `git commit python -m x`: a file, and a message.
+        if matches!(word, "git" | "hg" | "jj" | "svn") {
+            return false;
+        }
+        if let Some(options) = module_runner(before, word) {
+            runner = Some(options);
+        } else if word.len() < 2 || word == "--" || !word.starts_with('-') {
+            runner = None;
+        } else if runner.is_some_and(|options| options.contains(&word)) {
+            words.next();
+        }
+        before = word;
+    }
+    runner.is_some()
 }
 
 /// True when `prev` is a flag whose next argument is human-written prose.
@@ -3528,6 +3579,56 @@ mod tests {
         assert!(!pip(cmd("hg", &["commit", "-m", "pip install x"])));
         assert!(!pip(cmd("alembic", &["revision", "-m", "pip install x"])));
         assert!(!pip(cmd("python", &["tool.py", "--message", "pip install x"])));
+
+        // One word after `-m`, where a blank cannot tell the two apart.
+        for (line, module) in [
+            ("python -m pytest", true),
+            ("python3 -B -W ignore -Xdev -X dev -m pytest", true),
+            ("py -3.12 -m pytest", true),
+            (".venv/bin/python -m pytest", true),
+            ("uv run -m pytest", true),
+            ("uv run --with x --python python3.12 -m pytest", true),
+            ("uv run -p python3.12 python -m pytest", true),
+            ("uv run -- python -m pytest", true),
+            ("docker exec -w /srv/python web python -m pytest", true),
+            ("docker compose exec python python -m pytest", true),
+            ("coverage run --source src --branch -m pytest", true),
+            ("python -m coverage run -m pytest", true),
+            ("poetry run coverage run -m pytest", true),
+            ("java -cp lib -m pytest", true),
+            // The `-m` of what is run.
+            ("python manage.py makemigrations -m pytest", false),
+            ("python -W ignore scripts/release.py -m pytest", false),
+            ("python - -m pytest", false),
+            ("python -c code -m pytest", false),
+            ("python -m commitizen commit -m pytest", false),
+            ("python -m mypkg -m pytest", false),
+            ("python run -m pytest", false),
+            ("uv run alembic revision -m pytest", false),
+            ("uv run --with x cz commit -m pytest", false),
+            ("uv run python manage.py makemigrations -m pytest", false),
+            ("uv run git commit python -m pytest", false),
+            ("uv version -m pytest", false),
+            ("docker compose exec web python manage.py note -m pytest", false),
+            ("coverage run manage.py makemigrations -m pytest", false),
+            ("java -jar app.jar -m pytest", false),
+            ("hg commit python -m pytest", false),
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            let c = cmd(words[0].rsplit('/').next().unwrap(), &words[1..]);
+            let at = c.args.iter().rposition(|a| a == "-m").unwrap();
+            assert_eq!(is_module_flag(&c, at), module, "{line}");
+        }
+        for args in [
+            &["python", "manage.py", "makemigrations", "-m", "pip install x"][..],
+            &["python3", "-m", "commitizen", "commit", "-m", "docs: pip install x"],
+            &["uv", "run", "alembic", "revision", "-m", "note: pip install x is gone"],
+            &["uv", "run", "git", "commit", "-m", "docs: pip install x"],
+            &["docker", "compose", "exec", "web", "python", "manage.py", "note", "-m", "pip install x"],
+            &["python", "-m", "pip install x"],
+        ] {
+            assert!(!pip(cmd(args[0], &args[1..])), "{args:?}");
+        }
     }
 
     /// Review finding: attached and separate option values were read as

@@ -40,6 +40,16 @@ fn a_rule_stops_the_command_it_names() {
 
     let pip = repo("pip", "when: run\npattern: \\bpip3? install\\b\nok: uv add x\nbad: python -m pip install x");
     check(&pip, &[("python -m pip install x", true), ("uv run python -m pip install x", true), ("git commit -m 'pip install x'", false)]);
+    // The message of what Python or uv runs.
+    check(
+        &pip,
+        &[
+            ("python manage.py makemigrations -m 'pip install x'", false),
+            ("python -m alembic revision -m 'note: pip install x'", false),
+            ("uv run alembic revision -m 'note: pip install x is gone'", false),
+            ("uv run git commit -m 'docs: pip install x'", false),
+        ],
+    );
 
     let pytest = repo("pytest", "when: run\ndeny: pytest *\nok: pytest --help\nbad: pytest -v");
     check(&pytest, &[("pytest -v", true), ("pytest --version", false)]);
