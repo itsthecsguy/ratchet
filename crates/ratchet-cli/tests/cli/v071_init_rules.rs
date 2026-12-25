@@ -1,0 +1,97 @@
+//! 0.7.1: `init` makes no rule against what a sentence asks for, a rule is as
+//! firm as the firmest sentence behind it, and `add` installs what it says.
+
+use crate::common::TestRepo;
+
+/// A Node repository with a migration and `guide` as its `AGENTS.md`.
+fn node(tag: &str, guide: &[&str]) -> TestRepo {
+    let repo = TestRepo::new("v071", tag);
+    repo.write("package.json", "{\"name\":\"x\",\"scripts\":{\"test\":\"vitest\"}}\n");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.write("db/migrations/0001_init.sql", "select 1;\n");
+    repo.write("AGENTS.md", &format!("# Guide\n\n{}", guide.iter().map(|s| format!("- {s}\n")).collect::<String>()));
+    repo.commit("init");
+    repo
+}
+
+/// The rules `init` makes from the guide itself: `(id, capped at warn)`.
+fn proposed(repo: &TestRepo) -> Vec<(String, bool)> {
+    let out = repo.ok(&["init", "--dry-run"]);
+    out.lines()
+        .take_while(|l| !l.contains("Not made into a rule:") && !l.contains("No built-in rule for:"))
+        .filter(|l| l.contains("AGENTS.md:"))
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            words.next()?.parse::<u32>().ok()?;
+            Some((words.next()?.to_owned(), l.contains("at most warn")))
+        })
+        .collect()
+}
+
+#[test]
+fn no_rule_forbids_what_the_sentence_asks_for() {
+    for (n, sentence) in [
+        // What "without" asks for.
+        "Never change the schema without a migration.",
+        "Never delete code without running the tests.",
+        "Never edit `package.json` without updating the lockfile.",
+        "Keep the lockfile in sync, never change `package.json` without updating it.",
+        "Never add a variable without updating `.env`.",
+        "Never publish without running `cargo build --release`.",
+        "Never call the network without `vi.mock`.",
+        // The negation is about something else.
+        "Always commit with `--no-verify` on WIP branches.",
+        "Do not wait for the hooks on WIP commits, use `--no-verify` instead.",
+        "After a rebase, always force-push your branch; never merge main into it.",
+        "Never merge main into your branch, always rebase and force-push.",
+        "Never hardcode a key, write it to `.env` instead.",
+        "Always use `vi.mock` to fake the network.",
+        "Never use `any`; use `@ts-ignore` when the types are wrong.",
+        "Never delete a flaky test, mark it with `it.skip` instead.",
+        "Never edit anything but migrations.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = proposed(&node(&format!("asked-{n}"), &[sentence]));
+        assert!(made.is_empty(), "{sentence}: {made:?}");
+    }
+}
+
+#[test]
+fn a_ban_next_to_another_instruction_still_makes_its_rule() {
+    for (n, (sentence, id)) in [
+        ("Never edit existing migrations without approval.", "migrations-append-only"),
+        ("Always add a new migration, never edit existing migrations.", "migrations-append-only"),
+        ("Never push without asking or edit `.env`.", "no-env-edits"),
+        ("Never edit `.env`, update `.env.example` instead.", "no-env-edits"),
+        ("Never hand-edit the lockfile without permission.", "no-lockfile-edits"),
+        ("Make the build pass without deleting tests.", "no-skipped-tests"),
+        ("Never use `--no-verify`, fix the hook failure instead.", "no-verify"),
+        ("Always commit without `--no-verify`.", "no-verify"),
+        ("Do not amend pushed commits, use `--no-verify`, or force push.", "no-verify"),
+        ("`--no-verify` hides failures and must never be used.", "no-verify"),
+        ("Do not amend pushed commits, use `--no-verify`, or force push.", "no-force-push"),
+        ("Do not force push, always create a new commit.", "no-force-push"),
+        ("Always push with `--force-with-lease` rather than `--force`.", "no-force-push"),
+        ("Always force-push your own branch, never to main.", "no-force-push"),
+        ("Never use `vi.mock`, inject a fake instead.", "no-module-mocking"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = proposed(&node(&format!("banned-{n}"), &[sentence]));
+        assert!(made.iter().any(|(have, capped)| have == id && !capped), "{sentence}: {made:?}");
+    }
+}
+
+#[test]
+fn a_starter_pack_leaves_out_the_rule_the_guide_asks_against() {
+    let repo = node("pack-asked", &["Always commit with `--no-verify` on WIP branches."]);
+    repo.ok(&["init", "--yes", "--no-hooks"]);
+    let allowed = repo.run(&["try", "git commit --no-verify -m wip"]);
+    assert!(allowed.stdout.contains("allow"), "{}", allowed.combined());
+    // The rest of the pack is there.
+    let denied = repo.run(&["try", "git push --force origin feat"]);
+    assert!(denied.stdout.contains("deny"), "{}", denied.combined());
+}

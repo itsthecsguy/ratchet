@@ -21,6 +21,7 @@
 
 mod packs;
 mod pm;
+mod polarity;
 mod templates;
 
 use ratchet_core::types::{ArtifactCheck, Rule, RuleSpec};
@@ -171,6 +172,12 @@ pub(crate) const NO_TEMPLATE: &str = "no matching check template";
 /// packs leave out their tests-fresh for the same reason.
 pub fn names_another_test_runner(left: &[LeftAsProse]) -> bool {
     left.iter().any(|l| templates::is_other_runner_reason(&l.reason))
+}
+
+/// Does the guidance ask for what the starter-pack rule `id` forbids? `left`
+/// is what no rule was made from.
+pub fn asks_against(left: &[LeftAsProse], id: &str) -> bool {
+    templates::asks_against(left, id)
 }
 
 /// Classifies one prose sentence against the catalogue. Returns the first
@@ -2224,7 +2231,7 @@ mod tests {
             (false, "ロックファイルは編集しませんでした。", ""),
             (false, "ロックファイルを編集しないか確認する。", ""),
             (false, "ロックファイルを編集しないでいい。", ""),
-            (false, "ロックファイル以外は編集しない。", "Never edit files other than the lockfile."),
+            (false, "ロックファイル以外は編集しない。", ""),
             (false, "マイグレーションファイルは書き換えてはいけない。", "Never rewrite migration files."),
             (false, "一度適用したマイグレーションは変更禁止。", "Never change an applied migration."),
             (false, "マイグレーションは編集できない。", ""),
