@@ -858,7 +858,8 @@ impl<'a> PrefilterParser<'a> {
                         return Err(());
                     };
                     match esc {
-                        'b' | 'B' | 'A' | 'z' => {
+                        // Zero-width, `\<` and `\>` (start and end of a word) too.
+                        'b' | 'B' | 'A' | 'z' | '<' | '>' => {
                             if esc == 'b' && self.peek_char() == Some('{') {
                                 self.skip_braced()?;
                             }
@@ -887,10 +888,10 @@ impl<'a> PrefilterParser<'a> {
                         _ => return Err(()),
                     }
                 }
-                '{' => {
-                    self.next_char();
-                    flush_run(&mut run, &mut candidates);
-                }
+                // A repetition `parse_quantifier` does not read (`a{ 0 }`), or
+                // one of what has just been repeated (`a{2}{0}`): what is
+                // before it may not occur at all.
+                '{' => return Err(()),
                 c => {
                     self.next_char();
                     if c.is_ascii() {
@@ -3962,6 +3963,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_word_boundary_and_a_repetition_with_blanks_are_not_literal_text() {
+        for (pattern, text) in [
+            (r"\<npm\>|yarn add", "npm install"),
+            (r"\<npm\>", "npm install"),
+            ("np{ 1 }m i", "npm i"),
+            ("npm{ 0 , 1 }x i", "npx i"),
+            ("(?:ab){2}{2}", "foo abababab"),
+            ("npm(?: ci){2}{0}", "npm install"),
+            (r"npm\b{2} i", "npm i"),
+        ] {
+            let m = ActionMatch { pattern: Some(pattern.into()), ..ActionMatch::default() };
+            assert!(Pattern::new().is_match(pattern, text), "{pattern} is meant to match");
+            assert!(CommandMatcher::new(&m).unwrap().matches(&cmd(text, &[])), "{pattern}");
+        }
+        // The boundary costs the prefilter nothing.
+        assert_eq!(extract_required_literals(r"\<npm\>"), Some(strs(&["npm"])));
+    }
+
+    /// Patterns made at random, each with texts made to match it: what the
+    /// regex finds, the prefilter lets through.
+    #[test]
+    fn the_prefilter_never_hides_a_match_of_a_random_pattern() {
+        struct Random(u64);
+        impl Random {
+            fn below(&mut self, n: usize) -> usize {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                (self.0 >> 16) as usize % n
+            }
+            fn of<T: Copy>(&mut self, all: &[T]) -> T {
+                all[self.below(all.len())]
+            }
+        }
+        // (as written, texts it takes)
+        const ATOMS: &[(&str, &[&str])] = &[
+            ("a", &["a"]), ("b", &["b"]), ("k", &["k", "K"]), ("S", &["S", "s"]), ("npm", &["npm"]), ("git", &["git"]),
+            ("yarn", &["yarn"]), ("--no-v", &["--no-v"]), ("push", &["push"]), ("rm -rf", &["rm -rf"]),
+            ("-", &["-"]), (" ", &[" "]), ("=0", &["=0"]), (r"\.", &["."]), (r"\-", &["-"]), (r"\{", &["{"]), ("}", &["}"]),
+            (".", &["x", "{"]), (r"\d", &["7"]), (r"\s+", &[" "]), (r"\S*", &["", "ab"]), (r"\w", &["n"]), (r"\t", &["\t"]),
+            ("[ab]", &["a", "b"]), ("[^a]", &["b"]), ("[]a]", &["]", "a"]), ("[[:digit:]x]", &["1", "x"]), (r"[\]b]", &["]", "b"]),
+            (r"\x41", &["A"]), (r"\pL", &["q"]), (r"\p{L}", &["q"]),
+        ];
+        const NO_WIDTH: &[&str] =
+            &["^", "$", r"\b", r"\B", r"\<", r"\>", r"\b{start}", r"\b{end}", r"\b{start-half}", r"\A", r"\z", "(?i)", "(?s-i)", "(?:)"];
+        const REPEATS: &[(&str, &[usize])] = &[
+            ("?", &[0, 1]), ("*", &[0, 1, 3]), ("+", &[1, 2, 9]), ("??", &[0, 1]), ("*?", &[0, 2]), ("+?", &[1, 2]),
+            ("{2}", &[2]), ("{0}", &[0]), ("{9}", &[9]), ("{1,3}", &[1, 2, 3]), ("{0,1}", &[0, 1]), ("{2,}", &[2, 4]),
+            ("{ 2 }", &[2]), ("{ 0 }", &[0]), ("{1 , 2}", &[1, 2]), ("{ 0,}", &[0, 1]),
+            ("{2}{2}", &[4]), ("{2}{0}", &[0]), ("{2}?", &[2]), ("{1}{ 0 }", &[0]), ("+{2}", &[2, 3]), ("{2}*", &[0, 2]),
+        ];
+        const GROUPS: &[&str] = &["(", "(?:", "(?i:", "(?<n>", "(?P<n>", "(?s-u:"];
+
+        /// Writes a branch of a pattern and, beside it, a text for it.
+        fn branch(random: &mut Random, depth: usize, pattern: &mut String, text: &mut String) {
+            for _ in 0..1 + random.below(4) {
+                let (mut atom, mut taken) = (String::new(), String::new());
+                match random.below(12) {
+                    0 => atom.push_str(random.of(NO_WIDTH)),
+                    2 | 3 if depth < 3 => {
+                        atom.push_str(random.of(GROUPS));
+                        alternation(random, depth + 1, &mut atom, &mut taken);
+                        atom.push(')');
+                    }
+                    _ => {
+                        let (written, texts) = random.of(ATOMS);
+                        atom.push_str(written);
+                        taken.push_str(random.of(texts));
+                    }
+                }
+                if random.below(5) == 0 {
+                    let (written, counts) = random.of(REPEATS);
+                    atom.push_str(written);
+                    let count = random.of(counts);
+                    // `npm{2}` repeats the `m` only.
+                    if atom.starts_with(|c: char| c.is_ascii_alphanumeric()) && taken.len() > 1 {
+                        let last = taken.pop().unwrap_or_default();
+                        taken.extend(std::iter::repeat_n(last, count));
+                    } else {
+                        taken = taken.repeat(count);
+                    }
+                }
+                pattern.push_str(&atom);
+                text.push_str(&taken);
+            }
+        }
+        fn alternation(random: &mut Random, depth: usize, pattern: &mut String, text: &mut String) {
+            let branches = 1 + random.below(3);
+            let chosen = random.below(branches);
+            for at in 0..branches {
+                if at > 0 {
+                    pattern.push('|');
+                }
+                let mut other = String::new();
+                branch(random, depth, pattern, if at == chosen { &mut *text } else { &mut other });
+            }
+        }
+
+        let mut random = Random(0x5eed_0071);
+        let (mut matched, mut filtered) = (0, 0);
+        for _ in 0..12_000 {
+            let (mut pattern, mut text) = (String::new(), String::new());
+            alternation(&mut random, 0, &mut pattern, &mut text);
+            let regex = Pattern::new();
+            let Some(literals) = extract_required_literals(&pattern) else { continue };
+            filtered += 1;
+            for text in [text.clone(), format!("git {text} x"), text.to_ascii_uppercase(), format!("a{text}7")] {
+                if regex.is_match(&pattern, &text) {
+                    matched += 1;
+                    assert!(
+                        literals.iter().any(|literal| contains_ascii_case_insensitive(&text, literal)),
+                        "`{pattern}` matches `{text}`, and none of {literals:?} is in it"
+                    );
+                }
+            }
+        }
+        assert!(filtered > 1000 && matched > 2000, "{filtered} patterns with literals, {matched} matches");
     }
 
     #[test]
