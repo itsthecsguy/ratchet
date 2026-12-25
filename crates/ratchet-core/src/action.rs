@@ -683,6 +683,23 @@ const PROSE_VALUE_FLAGS: &[&str] = &[
     "--comment",
 ];
 
+/// True for a Python interpreter by name (`python`, `python3.12`, `pypy3`, `py`).
+fn is_python(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    matches!(name, "py" | "pypy" | "python")
+}
+
+/// True when the `-m` at `args[at]` names a module to run, not a message:
+/// `python -m pip install x`, `uv run python -m pytest`, `coverage run -m
+/// pytest`.
+fn is_module_flag(cmd: &SimpleCommand, at: usize) -> bool {
+    cmd.args[at] == "-m"
+        && cmd.program != "git"
+        && (is_python(&cmd.program)
+            || matches!(cmd.program.as_str(), "coverage" | "java" | "uv")
+            || cmd.args[..at].iter().any(|a| is_python(a)))
+}
+
 /// True when `prev` is a flag whose next argument is human-written prose.
 fn is_prose_value_flag(program: &str, prev: &str) -> bool {
     if PROSE_VALUE_FLAGS.contains(&prev) {
@@ -739,7 +756,7 @@ fn pattern_hits(pattern: &Pattern, raw: &str, cmd: &SimpleCommand, prefix: &str)
     for (idx, arg) in cmd.args.iter().enumerate() {
         let start = offset + 1;
         offset = start + arg.len();
-        if is_printer || (idx > 0 && is_prose_value_flag(&cmd.program, &cmd.args[idx - 1])) {
+        if is_printer || (idx > 0 && is_prose_value_flag(&cmd.program, &cmd.args[idx - 1]) && !is_module_flag(cmd, idx - 1)) {
             prose.push((prefix.len() + start, prefix.len() + offset));
         } else if let Some(val_off) = attached_prose_value_offset(&cmd.program, arg) {
             prose.push((prefix.len() + start + val_off, prefix.len() + offset));
@@ -3463,6 +3480,25 @@ mod tests {
             let r = rule("no", Level::Enforce, programs(&[program]));
             assert_eq!(rule_matches_commands(&r, &[cmd(program, args)]), runs, "{program} {args:?}");
         }
+    }
+
+    #[test]
+    fn a_module_after_dash_m_is_no_prose() {
+        let pip = |c: SimpleCommand| {
+            let m = ActionMatch { pattern: Some(r"\bpip3? install\b".into()), ..ActionMatch::default() };
+            rule_matches_commands(&rule("no-pip", Level::Enforce, m), &[c])
+        };
+        assert!(pip(cmd("pip", &["install", "x"])));
+        assert!(pip(cmd("python", &["-m", "pip", "install", "x"])));
+        assert!(pip(cmd("python3.12", &["-B", "-m", "pip", "install", "x"])));
+        assert!(pip(cmd("uv", &["run", "python", "-m", "pip", "install", "x"])));
+        assert!(pip(cmd("docker", &["exec", "web", "/usr/bin/python3", "-m", "pip", "install", "x"])));
+        // A message still is one.
+        assert!(!pip(cmd("git", &["commit", "-m", "pip install x"])));
+        assert!(!pip(cmd("git", &["commit", "python", "-m", "pip install x"])));
+        assert!(!pip(cmd("hg", &["commit", "-m", "pip install x"])));
+        assert!(!pip(cmd("alembic", &["revision", "-m", "pip install x"])));
+        assert!(!pip(cmd("python", &["tool.py", "--message", "pip install x"])));
     }
 
     /// Review finding: attached and separate option values were read as
