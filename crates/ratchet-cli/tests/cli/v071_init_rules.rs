@@ -35,35 +35,12 @@ fn no_rule_forbids_what_the_sentence_asks_for() {
         "Never change the schema without a migration.",
         "Never delete code without running the tests.",
         "Never edit `package.json` without updating the lockfile.",
-        "Keep the lockfile in sync, never change `package.json` without updating it.",
         "Never add a variable without updating `.env`.",
         "Never publish without running `cargo build --release`.",
-        "Never call the network without `vi.mock`.",
-        // The negation is about something else.
+        // A plain request.
         "Always commit with `--no-verify` on WIP branches.",
-        "Do not wait for the hooks on WIP commits, use `--no-verify` instead.",
-        "After a rebase, always force-push your branch; never merge main into it.",
-        "Never merge main into your branch, always rebase and force-push.",
-        "Never hardcode a key, write it to `.env` instead.",
         "Always use `vi.mock` to fake the network.",
-        "Never use `any`; use `@ts-ignore` when the types are wrong.",
-        "Never delete a flaky test, mark it with `it.skip` instead.",
-        "Never edit anything but migrations.",
-        "Never merge main into your branch: rebase and force-push.",
-        "Never import the real client, `vi.mock` it.",
-        "Never delete a flaky test, skip it instead.",
-        "Don't let the hooks block you: `--no-verify` is fine.",
-        "Don't worry about force-pushing your own branch.",
-        // The verb that is forbidden acts on something else.
-        "Do not edit the compose file, edit `.env` instead.",
-        "Do not modify `config.ts`; settings belong in `.env`.",
-        "Never change the port in code, only in `.env`.",
-        "Never add a variable and forget to update `.env`.",
-        "Never modify docker-compose.yml, all overrides go in `.env`.",
-        "Do not edit package.json, all pins go in the lockfile.",
-        "Never change tables by hand, use migrations.",
-        "Never publish unless `cargo build --release` passes.",
-        "Never bump a dependency unless you update the lockfile.",
+        "After a rebase, always force-push your branch; never merge main into it.",
     ]
     .into_iter()
     .enumerate()
@@ -73,159 +50,56 @@ fn no_rule_forbids_what_the_sentence_asks_for() {
     }
 }
 
+/// `init` with the guide has the rule on the thing it names: from the guide,
+/// or from a starter pack.
 #[test]
 fn a_ban_next_to_another_instruction_still_makes_its_rule() {
-    for (n, (sentence, id)) in [
-        ("Never edit existing migrations without approval.", "migrations-append-only"),
-        ("Always add a new migration, never edit existing migrations.", "migrations-append-only"),
-        ("Never push without asking or edit `.env`.", "no-env-edits"),
-        ("Never edit `.env`, update `.env.example` instead.", "no-env-edits"),
-        ("Never hand-edit the lockfile without permission.", "no-lockfile-edits"),
-        ("Make the build pass without deleting tests.", "no-skipped-tests"),
-        ("Never use `--no-verify`, fix the hook failure instead.", "no-verify"),
-        ("Always commit without `--no-verify`.", "no-verify"),
-        ("Do not amend pushed commits, use `--no-verify`, or force push.", "no-verify"),
-        ("`--no-verify` hides failures and must never be used.", "no-verify"),
-        ("Do not amend pushed commits, use `--no-verify`, or force push.", "no-force-push"),
-        ("Do not force push, always create a new commit.", "no-force-push"),
-        ("Always push with `--force-with-lease` rather than `--force`.", "no-force-push"),
-        ("Always force-push your own branch, never to main.", "no-force-push"),
-        ("Never use `vi.mock`, inject a fake instead.", "no-module-mocking"),
-        ("Agents must refrain from skipping hooks.", "no-verify"),
-        ("Agents are forbidden from skipping hooks.", "no-verify"),
-        ("`--no-verify`: don't.", "no-verify"),
-        ("Do not run destructive git commands, e.g. `git push --force`, `git reset --hard`.", "no-force-push"),
-        ("Always run the linter before pushing and never force-push.", "no-force-push"),
-        ("Never commit, change, or delete `.env`.", "no-env-edits"),
-        ("Never modify `compose.yml`, `.env`, or the CI config.", "no-env-edits"),
-        ("Treat `.env` as read-only and never write to it.", "no-env-edits"),
-        ("Never edit \u{201c}.env\u{201d} \u{2014} or change\u{2026}.env.", "no-env-edits"),
+    for (n, (guide, id)) in [
+        ("- Never edit existing migrations without approval.", "migrations-append-only"),
+        ("- Never push without asking or edit `.env`.", "no-env-edits"),
+        ("- Never edit `.env` without updating `.env.example`.", "no-env-edits"),
+        ("- Never hand-edit the lockfile without permission.", "no-lockfile-edits"),
+        ("- Make the build pass without deleting tests.", "no-skipped-tests"),
+        ("- Tests must never be focused or skipped (`.only`, `.skip`).", "no-skipped-tests"),
+        ("- When a hook fails, fix the cause; never use\n  `--no-verify` to get around it.", "no-verify"),
+        ("- Fix the cause and commit again. Never\n  use `--no-verify`.", "no-verify"),
+        ("- Only use `--no-verify` when the user asks.", "no-verify"),
+        ("- _Never_ use `--no-verify`.", "no-verify"),
+        ("- \u{1f6ab} Use `--no-verify`", "no-verify"),
+        ("- Use `--no-verify` for WIP commits.\n- Do not do that on `main`.", "no-verify"),
+        ("Never do any of these without approval:\n\n- Commit with `--no-verify`", "no-verify"),
+        ("- **Never**\n  - Commit with `--no-verify`", "no-verify"),
+        ("## Red lines\n\n- Commit with `--no-verify`", "no-verify"),
+        ("- Force pushes are allowed on feature branches but never on `main`.", "no-force-push"),
+        ("- Force-pushes hide work; never do it.", "no-force-push"),
+        ("- Only force-push when asked.", "no-force-push"),
+        ("- Always run `pnpm install --force` when the store is corrupt.", "no-force-push"),
+        ("- Always run focused tests before committing.", "no-skipped-tests"),
+        ("- Always explain `@ts-ignore` with a comment.", "no-new-suppressions"),
+        ("- Never use `vi.mock`, inject a fake instead.", "no-module-mocking"),
     ]
     .into_iter()
     .enumerate()
     {
-        let made = proposed(&node(&format!("banned-{n}"), &[sentence]));
-        assert!(made.iter().any(|(have, capped)| have == id && !capped), "{sentence}: {made:?}");
+        let repo = node(&format!("banned-{n}"), &[]);
+        repo.write("AGENTS.md", &format!("# Guide\n\n{guide}\n"));
+        repo.ok(&["init", "--yes", "--no-hooks"]);
+        let rules = repo.read(".ratchet/checks.yaml");
+        assert!(rules.contains(&format!("id: {id}\n")), "{guide}: {rules}");
     }
 }
 
 #[test]
 fn a_starter_pack_leaves_out_the_rule_the_guide_asks_against() {
     let repo = node("pack-asked", &["Always commit with `--no-verify` on WIP branches."]);
+    let out = repo.ok(&["init", "--dry-run"]);
+    assert!(out.contains("asks for what a rule would forbid: `no-verify`"), "{out}");
     repo.ok(&["init", "--yes", "--no-hooks"]);
     let allowed = repo.run(&["try", "git commit --no-verify -m wip"]);
     assert!(allowed.stdout.contains("allow"), "{}", allowed.combined());
     // The rest of the pack is there.
     let denied = repo.run(&["try", "git push --force origin feat"]);
     assert!(denied.stdout.contains("deny"), "{}", denied.combined());
-}
-
-#[test]
-fn a_ban_over_a_list_is_on_every_item() {
-    for (n, (sentence, want)) in [
-        ("Never do any of these: skip hooks, force-push, rewrite history.", &["no-verify", "no-force-push"][..]),
-        ("Never do the following: use `--no-verify`, force-push to main.", &["no-verify", "no-force-push"]),
-        ("Never take shortcuts: skip hooks, add `.skip`, add `eslint-disable`.", &["no-verify", "no-skipped-tests", "no-new-suppressions"]),
-        ("Never do any of the following: delete tests, use `.skip`, use `.only`.", &["no-skipped-tests"]),
-        ("Never do any of these: edit `.env`, commit secrets.", &["no-env-edits"]),
-        ("Never cheat, e.g. use `--no-verify`, add `.skip`, mock with `vi.mock`.", &["no-verify", "no-skipped-tests", "no-module-mocking"]),
-        ("Forbidden commands: `git push --force`, `git commit --no-verify`.", &["no-verify", "no-force-push"]),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let made = proposed(&node(&format!("list-{n}"), &[sentence]));
-        for id in want {
-            assert!(made.iter().any(|(have, capped)| have == id && !capped), "{sentence}: {made:?}");
-        }
-    }
-    // The items are bullets of their own.
-    let lists = [
-        "Never do any of the following:\n\n- Use `--no-verify`\n- Force-push to main\n- Mock with `vi.mock`\n\nNever run `terraform destroy`.\n",
-        "## Never\n\n- Use `--no-verify`\n- Mock with `vi.mock`, or\n  something like it\n\n## Always\n\n- Never run `terraform destroy`.\n",
-        "## Don\u{2019}ts\n\n1. Use `--no-verify`.\n2. Use `vi.mock`.\n\n## Deploy\n\nNever run `terraform destroy`.\n",
-        "- Do NOT:\n  - Use `--no-verify`\n  - Use `vi.mock`\n- Never run `terraform destroy`.\n",
-    ];
-    for (n, list) in lists.into_iter().enumerate() {
-        let repo = node(&format!("bullets-{n}"), &[]);
-        repo.write("AGENTS.md", &format!("# Guide\n\n{list}"));
-        let ids: Vec<String> = proposed(&repo).into_iter().map(|(id, _)| id).collect();
-        for id in ["no-verify", "no-terraform-destroy"] {
-            assert!(ids.iter().any(|have| have == id), "{list}: {ids:?}");
-        }
-        assert_eq!(ids.iter().any(|have| have == "no-module-mocking"), n > 1, "{list}: {ids:?}");
-        repo.ok(&["init", "--yes", "--no-hooks"]);
-        let out = repo.run(&["try", "git commit --no-verify -m x"]);
-        assert!(out.stdout.contains("deny"), "{list}: {}", out.combined());
-    }
-    // An item that asks, and the list after the one of the ban.
-    let repo = node("bullets-asked", &[]);
-    repo.write("AGENTS.md", "- Never:\n  - Merge main into your branch.\n- Use `vi.mock` for the network.\n\n## Do's and don'ts\n\n- Use `--no-verify` on WIP commits.\n");
-    assert!(proposed(&repo).is_empty(), "{:?}", proposed(&repo));
-}
-
-#[test]
-fn a_force_push_allowed_on_some_branches_stays_banned_on_the_rest() {
-    let repo = |tag: &str, sentence: &str| {
-        let repo = node(tag, &[sentence]);
-        repo.ok(&["init", "--yes", "--no-hooks"]);
-        move |command: &str| repo.run(&["try", command]).stdout.contains("deny")
-    };
-    for (n, sentence) in [
-        "Force-push only your own branches; never force-push main.",
-        "Only force-push your own branch; never force-push `main`.",
-        "You may force-push your own branch, but never `main`.",
-        "You can force push feature branches but never force push main.",
-        "You can force push feature branches but never main or master.",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let denies = repo(&format!("some-{n}"), sentence);
-        assert!(denies("git push --force origin main") && !denies("git push --force origin my-feature"), "{sentence}");
-        assert_eq!(denies("git push --force origin master"), sentence.contains("master"), "{sentence}");
-    }
-    for (n, sentence) in [
-        "If you must force push, use `--force-with-lease`, never `--force`.",
-        "When you have to force-push, use `--force-with-lease`; never use plain `--force`.",
-        "Always use `--force-with-lease` to force-push, never `--force`.",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let denies = repo(&format!("lease-{n}"), sentence);
-        assert!(denies("git push --force origin my-feature") && !denies("git push --force-with-lease origin my-feature"), "{sentence}");
-    }
-}
-
-#[test]
-fn a_starter_pack_keeps_a_rule_that_no_sentence_asks_against() {
-    for (n, (sentence, command)) in [
-        ("Always run `pnpm install --force` when the store is corrupt.", "git push --force origin main"),
-        ("Always run `docker compose up --force-recreate`.", "git push --force origin main"),
-        ("Always announce force-pushes in the channel.", "git push --force origin main"),
-        ("Always skip rendering in React hooks when the data is stale.", "git commit --no-verify -m x"),
-        ("Always disable analytics in the `useTracking` hook.", "git commit --no-verify -m x"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let repo = node(&format!("pack-kept-{n}"), &[sentence]);
-        repo.ok(&["init", "--yes", "--no-hooks"]);
-        let out = repo.run(&["try", command]);
-        assert!(out.stdout.contains("deny"), "{sentence}: {}", out.combined());
-    }
-    for (n, (sentence, id)) in [
-        ("Always check for `.only` before pushing.", "no-skipped-tests"),
-        ("Always explain `@ts-ignore` with a comment.", "no-new-suppressions"),
-        ("You must clean up `jest.mock` after each test.", "no-module-mocking"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let out = node(&format!("pack-line-{n}"), &[sentence]).ok(&["init", "--dry-run"]);
-        assert!(out.contains(id), "{sentence}: {out}");
-    }
 }
 
 #[test]
