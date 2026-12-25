@@ -95,3 +95,32 @@ fn a_starter_pack_leaves_out_the_rule_the_guide_asks_against() {
     let denied = repo.run(&["try", "git push --force origin feat"]);
     assert!(denied.stdout.contains("deny"), "{}", denied.combined());
 }
+
+#[test]
+fn a_repeated_ban_leaves_the_other_rules_as_they_are() {
+    // The third sentence says nothing new; the cap was put on the rule before it.
+    let made = proposed(&node("repeat", &["Never run `make deploy`.", "Never run `terraform destroy`.", "Never run `make deploy` in staging."]));
+    assert_eq!(made, [("no-make-deploy".into(), false), ("no-terraform-destroy".into(), false)]);
+    // The rule before it was taken away.
+    let made = proposed(&node(
+        "repeat-instead",
+        &["Never run `terraform destroy`.", "Never run `make deploy`.", "Never run `terraform destroy`; use `make deploy` instead."],
+    ));
+    assert_eq!(made, [("no-terraform-destroy".into(), false), ("no-make-deploy".into(), false)]);
+}
+
+#[test]
+fn a_ban_without_a_limit_lifts_the_cap_in_either_order() {
+    for (n, (limited, plain, id)) in [
+        ("Never use `JSON.parse` in components.", "Never use `JSON.parse`.", "no-json-parse"),
+        ("Never run `make deploy` in staging.", "Never run `make deploy`.", "no-make-deploy"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let made = |tag: &str, guide: &[&str]| proposed(&node(&format!("cap-{tag}-{n}"), guide));
+        assert_eq!(made("one", &[limited]), [(id.to_owned(), true)]);
+        assert_eq!(made("up", &[limited, plain]), [(id.to_owned(), false)]);
+        assert_eq!(made("down", &[plain, limited]), [(id.to_owned(), false)]);
+    }
+}

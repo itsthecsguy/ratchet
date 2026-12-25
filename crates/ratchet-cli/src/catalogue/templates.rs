@@ -1073,6 +1073,9 @@ pub(super) struct Builder<'a> {
     pub(super) out: Vec<Proposal>,
     /// The rules being pushed ask the user each time: never above `ask`.
     asking: bool,
+    /// The sentence bans less than the rule being pushed ("... in
+    /// staging"): never above `warn`.
+    narrower: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1123,6 +1126,7 @@ impl<'a> Builder<'a> {
             not_claims,
             out: Vec::new(),
             asking: false,
+            narrower: false,
         }
     }
 
@@ -1184,6 +1188,9 @@ impl<'a> Builder<'a> {
         id
     }
 
+    /// Adds a rule and returns its place in `out`: an equal rule is there
+    /// once, and of a capped one and one that is not, the firmer is kept,
+    /// whichever sentence comes first.
     #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
@@ -1196,17 +1203,22 @@ impl<'a> Builder<'a> {
         fix: Option<String>,
         spec: RuleSpec,
         tests: Fixtures,
-    ) {
+    ) -> usize {
         let s = &self.written[sentence];
-        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
+        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged || self.narrower);
         // A hedged sentence allows exceptions: never above `warn`.
         let max_level = if hedged { Some(Level::Warn) } else { self.asking.then_some(Level::Ask) };
         // The same line in `AGENTS.md` and `CLAUDE.md` is one rule.
-        if self.out.iter().any(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == max_level) {
-            return;
+        let same = |cap: Option<Level>| self.out.iter().position(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == cap);
+        if let Some(at) = same(max_level).or_else(|| hedged.then(|| same(None)).flatten()) {
+            return at;
         }
-        let id = self.unique_id(id);
-        self.out.push(Proposal {
+        let capped = max_level.is_none().then(|| same(Some(Level::Warn))).flatten();
+        let id = match capped {
+            Some(at) => self.out[at].rule.id.clone(),
+            None => self.unique_id(id),
+        };
+        let proposal = Proposal {
             rule: Rule {
                 id,
                 kind,
@@ -1225,7 +1237,17 @@ impl<'a> Builder<'a> {
             },
             pack,
             hedged,
-        });
+        };
+        match capped {
+            Some(at) => {
+                self.out[at] = proposal;
+                at
+            }
+            None => {
+                self.out.push(proposal);
+                self.out.len() - 1
+            }
+        }
     }
 
     pub(super) fn package_manager(&mut self) {
@@ -2992,7 +3014,9 @@ impl<'a> Builder<'a> {
                             self.sentences[i].source
                         )
                     };
-                    self.push(
+                    let undo = inline_alt.is_some().then(|| (self.out.clone(), self.ids.clone()));
+                    self.narrower = narrower;
+                    let at = self.push(
                         "prose",
                         &id,
                         Kind::Action,
@@ -3003,26 +3027,15 @@ impl<'a> Builder<'a> {
                         RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
                         Fixtures::Action { matching, no_match },
                     );
+                    self.narrower = false;
                     // "Never run `vitest` in watch mode; use `vitest run`": a rule
                     // on `vitest` blocks the alternative the sentence gives.
-                    if let Some(alt) = &inline_alt {
-                        let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
-                        let blocks_alt = rule.is_some_and(|rule| {
-                            let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
-                            !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
-                        });
-                        if blocks_alt {
-                            if let Some(p) = self.out.pop() {
-                                self.ids.remove(&p.rule.id);
-                            }
+                    if let (Some(alt), Some((out, ids))) = (&inline_alt, undo) {
+                        let rule = Rule { level: Level::Enforce, ..self.out[at].rule.clone() };
+                        if ratchet_core::action::rule_matches_commands(&rule, &ratchet_shell::parse(alt)) {
+                            (self.out, self.ids) = (out, ids);
                             last_defer = Some("a rule on the command would also block the alternative the sentence gives");
                             continue;
-                        }
-                    }
-                    if narrower {
-                        if let Some(last) = self.out.last_mut() {
-                            last.hedged = true;
-                            last.rule.max_level = Some(Level::Warn);
                         }
                     }
                     any_proposed = true;
@@ -3594,7 +3607,6 @@ impl<'a> Builder<'a> {
         });
         // 「コンポーネントでは `X` を使わない」「音楽同期には〜」
         static JA_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?:では|には|においては?)(?:、|,)?\s*"));
-        let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
@@ -3701,10 +3713,6 @@ impl<'a> Builder<'a> {
                 } else {
                     format!(r"\b{escaped}\b")
                 };
-                if !seen_patterns.insert(pattern.clone()) {
-                    proposed = true;
-                    continue;
-                }
                 let slug: String = base
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -3735,6 +3743,9 @@ impl<'a> Builder<'a> {
                     ),
                 };
                 proposed = true;
+                // "never use `X` in components": the sentence allows the
+                // symbol elsewhere, so the rule stays below `enforce`.
+                self.narrower = weak_scope;
                 self.push(
                     "prose",
                     &id,
@@ -3749,14 +3760,7 @@ impl<'a> Builder<'a> {
                         valid: vec!["const result = safeHelper(input);".to_string()],
                     },
                 );
-                // "never use `X` in components": the sentence allows the
-                // symbol elsewhere, so the rule stays below `enforce`.
-                if weak_scope {
-                    if let Some(last) = self.out.last_mut() {
-                        last.hedged = true;
-                        last.rule.max_level = Some(Level::Warn);
-                    }
-                }
+                self.narrower = false;
             }
             if proposed {
                 self.cover(&[i]);
