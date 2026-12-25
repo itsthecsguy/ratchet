@@ -318,3 +318,15 @@ fn a_path_rule_does_not_conflict_with_a_command() {
     assert!(found[0].contains("`fix` command of `no-pem` is caught by `no-req`"), "{found:?}");
     assert!(found[1].contains("`ok` example of `public` is caught by `no-pem`"), "{found:?}");
 }
+
+#[test]
+fn the_skill_name_lint_suggests_is_one_it_takes() {
+    let repo = TestRepo::new("v071-lint", "name");
+    let skill = |name: &str| repo.write("pkg/SKILL.md", &format!("---\nname: {name}\ndescription: b\n---\n\nText.\n"));
+    let letters = "a".repeat(63);
+    skill(&format!("{letters} bcd"));
+    let found = repo.found("W109", &["."]);
+    assert!(found.len() == 1 && found[0].1.ends_with(&format!("`{letters}`")), "{found:?}");
+    skill(&letters);
+    assert_eq!(repo.found("W109", &["."]), []);
+}
