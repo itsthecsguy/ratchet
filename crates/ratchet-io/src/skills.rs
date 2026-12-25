@@ -136,7 +136,8 @@ pub struct Ignore {
 impl Ignore {
     pub fn parse(text: &str) -> Ignore {
         let mut ignore = Ignore::default();
-        for line in text.lines() {
+        // A byte order mark is no part of the first path.
+        for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -158,10 +159,12 @@ impl Ignore {
     }
 
     /// The ignore file of the working tree at `root`; empty without one.
+    /// Bytes that are not UTF-8 spoil their own line only, as in
+    /// `guidance_at`: the hooks and `ratchet check --ci` read the same list.
     pub fn load(root: &Path) -> Ignore {
         match std::fs::metadata(root.join(IGNORE_FILE)) {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_SKILL_BYTES => {
-                std::fs::read_to_string(root.join(IGNORE_FILE)).map(|text| Ignore::parse(&text)).unwrap_or_default()
+                std::fs::read(root.join(IGNORE_FILE)).map(|bytes| Ignore::parse(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
             }
             _ => Ignore::default(),
         }
@@ -1322,6 +1325,18 @@ mod tests {
         );
         assert_eq!(classify_guidance("node_modules/pkg/CLAUDE.md"), None);
         assert_eq!(classify_guidance("other/skills/x/SKILL.md"), None);
+    #[test]
+    fn the_ignore_list_is_read_past_bytes_that_are_not_text() {
+        let root = temp_dir("skills-ignore-bytes");
+        std::fs::create_dir_all(root.join(".ratchet")).unwrap();
+        for list in [&b"# caf\xe9\nexamples/\n"[..], b"\xef\xbb\xbfexamples/\n", b"\xef\xbb\xbf# note\r\nexamples/\r\n"] {
+            std::fs::write(root.join(IGNORE_FILE), list).unwrap();
+            let ignore = Ignore::load(&root);
+            assert!(ignore.excludes("examples/AGENTS.md"), "{list:?}");
+            assert_eq!(ignore.unsupported, Vec::<String>::new());
+        }
+    }
+
     }
 
     #[test]
