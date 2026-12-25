@@ -472,9 +472,17 @@ fn consume_flag(command: &SimpleCommand, i: usize, scoped: &mut bool) -> usize {
         *scoped = true;
         return 1;
     }
-    // Only those targets, unless a flag beside it takes in the others.
+    // Only those targets, unless a flag beside it takes in the others. The
+    // benches are with the library and the binaries, so they are all that
+    // `cargo bench` runs and no less than `cargo clippy` looks at.
     if program == "cargo" && matches!(name, "--benches" | "--examples") {
-        *scoped |= !args.iter().any(|a| matches!(a.as_str(), "--all-targets" | "--tests"));
+        let subcommand = args.iter().find(|a| !a.starts_with(['-', '+'])).map(String::as_str);
+        let benches_are_all = matches!(subcommand, Some("bench" | "build" | "check" | "clippy"));
+        *scoped |= !args.iter().any(|a| match a.as_str() {
+            "--all-targets" | "--tests" => true,
+            "--benches" => benches_are_all,
+            _ => false,
+        });
         return 1;
     }
     let class = if name == "-p" && pytest_args(command).is_some_and(|from| i >= from) {
@@ -1433,6 +1441,8 @@ mod tests {
             ("cargo test -p pytest", "cargo test"),
             ("cargo test --features pytest -p foo", "cargo test"),
             ("pdm run -p other pytest", "pdm run pytest"),
+            ("cargo bench --examples", "cargo bench"),
+            ("cargo clippy --examples", "cargo clippy"),
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
             assert!(run.scoped, "{line}");
@@ -1453,6 +1463,9 @@ mod tests {
             ("pytest -p no:cacheprovider", "pytest"),
             ("python -m pytest -p no:cacheprovider", "python -m pytest"),
             ("uv run pytest -p xdist -n 4", "uv run pytest"),
+            ("cargo bench --benches", "cargo bench"),
+            ("cargo bench --benches --examples", "cargo bench"),
+            ("cargo clippy --benches", "cargo clippy"),
             ("pytest -pno:cacheprovider -vsx -n4 -rfEk", "pytest"),
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
