@@ -2927,6 +2927,49 @@ after: src/**
         assert!(!is_skill_md_path(r".claude\skills\deploy\README.md"));
     }
 
+    /// `nearest` looks only at the cells of the edit distance table near the
+    /// diagonal and stops at the limit. The whole table for every candidate
+    /// names the same one.
+    #[test]
+    fn nearest_is_the_name_the_whole_table_gives() {
+        fn distance(a: &[char], b: &[char]) -> usize {
+            let mut row: Vec<usize> = (0..=b.len()).collect();
+            for (i, x) in a.iter().enumerate() {
+                let mut previous = std::mem::replace(&mut row[0], i + 1);
+                for (j, y) in b.iter().enumerate() {
+                    let changed = previous + usize::from(x != y);
+                    previous = row[j + 1];
+                    row[j + 1] = changed.min(previous + 1).min(row[j] + 1);
+                }
+            }
+            row[b.len()]
+        }
+        let lower = |s: &str| s.to_lowercase().chars().collect::<Vec<char>>();
+        let mut seed = 7u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut word = |letters: &[char]| (0..roll(12)).map(|_| letters[roll(letters.len())]).collect::<String>();
+        let (mut some, mut none) = (0, 0);
+        for round in 0..4_000 {
+            // Every eighth round has names whose lower case is another length
+            // or turns into ASCII (the Kelvin sign).
+            let letters: &[char] = if round % 8 == 0 { &['a', 'B', '\u{130}', '\u{212a}', 'k'] } else { &['a', 'b', 'A', '.', 'c'] };
+            let name = word(letters);
+            let candidates: Vec<String> = (0..6).map(|_| word(letters)).collect();
+            let limit = ((name.chars().count() + 1) / 3).clamp(1, 3);
+            let want = candidates.iter().map(|c| (distance(&lower(&name), &lower(c)), c)).filter(|(d, _)| *d <= limit).min().map(|(_, c)| c);
+            if want.is_some() {
+                some += 1;
+            } else {
+                none += 1;
+            }
+            assert_eq!(prose::nearest(&name, candidates.iter()), want, "{name:?} in {candidates:?}");
+        }
+        assert!(some > 400 && none > 400, "{some} {none}");
+    }
+
     #[test]
     fn v015_lint_ux_and_env_allowlist() {
         // E001 default_hint is self-contained (no repo-local docs/SKILL-FORMAT.md).

@@ -384,9 +384,64 @@ fn distance(a: &str, b: &str) -> usize {
 
 /// The candidate closest to `name`, when it is close enough to be a typo.
 pub(crate) fn nearest<'a>(name: &str, candidates: impl Iterator<Item = &'a String>) -> Option<&'a String> {
-    let limit = ((name.chars().count() + 1) / 3).clamp(1, 3);
     let lower = name.to_lowercase();
-    candidates.map(|c| (distance(&lower, &c.to_lowercase()), c)).filter(|(d, _)| *d <= limit).min().map(|(_, c)| c)
+    // The distance a candidate may have: at first what still is a typo, and
+    // then that of the best one so far.
+    let mut limit = ((name.chars().count() + 1) / 3).clamp(1, MAX_TYPOS);
+    let mut best: Option<(usize, &String)> = None;
+    for candidate in candidates {
+        let near = if lower.is_ascii() && candidate.is_ascii() {
+            distance_within(lower.as_bytes(), candidate.as_bytes(), limit)
+        } else {
+            Some(distance(&lower, &candidate.to_lowercase())).filter(|d| *d <= limit)
+        };
+        let Some(d) = near else { continue };
+        if best.is_none_or(|have| (d, candidate) < have) {
+            best = Some((d, candidate));
+            limit = d;
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// The largest edit distance that `nearest` takes for a typo.
+const MAX_TYPOS: usize = 3;
+
+/// `distance` of `a`, ASCII in lower case, and `b`, ASCII in any case, when
+/// it is at most `limit`. `nearest` asks this of every file of a directory,
+/// and nearly all of them end at the first line or after a few letters: only
+/// the cells `limit` away from the diagonal can hold a distance that small.
+fn distance_within(a: &[u8], b: &[u8], limit: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > limit {
+        return None;
+    }
+    let far = limit + 1;
+    // `row[k]` is the distance of the first `i` letters of `a` and the first
+    // `i + k - limit` of `b`, or `far` for anything above `limit`.
+    let mut row = [far; 2 * MAX_TYPOS + 1];
+    let row = &mut row[..2 * limit + 1];
+    for (k, cell) in row[limit..].iter_mut().enumerate() {
+        *cell = k;
+    }
+    for i in 1..=a.len() {
+        for k in 0..row.len() {
+            let Some(j) = (i + k).checked_sub(limit) else { continue };
+            row[k] = if j == 0 {
+                i
+            } else if j > b.len() {
+                far
+            } else {
+                let changed = row[k] + usize::from(a[i - 1] != b[j - 1].to_ascii_lowercase());
+                let added = if k > 0 { row[k - 1] + 1 } else { far };
+                let left_out = row.get(k + 1).map_or(far, |d| d + 1);
+                changed.min(added).min(left_out).min(far)
+            };
+        }
+        if row.iter().all(|d| *d > limit) {
+            return None;
+        }
+    }
+    Some(row[b.len() + limit - a.len()]).filter(|d| *d <= limit)
 }
 
 fn has_placeholder(token: &str) -> bool {
