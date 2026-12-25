@@ -367,7 +367,7 @@ Contract: `docs/SKILL-FORMAT.md`. Rules may live in ```` ```rule ```` blocks of 
 | `crates/ratchet-io/src/{plan,skills}.rs` | File discovery (`skills::Ignore` reads `.ratchet/ignore`), the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
 | `crates/ratchet-cli/src/lint/` | `ratchet lint`: E001 to E006, W101 to W113. `collect.rs` finds the files, `prose.rs` / `frontmatter.rs` / `contradictions.rs` / `rules.rs` / `skillcheck.rs` hold the checks, `facts.rs` answers questions about the repository (cached for the run), `baseline.rs` is `.ratchet/lint-baseline.json`, `fix.rs` is `--fix [--rules]`, `render.rs` prints text, JSON, SARIF and GitHub annotations |
 | `ratchet-modeltest` | `ratchet test --models`: sandboxes, agent drivers, `.ratchet/models.yaml` registry, verdicts, report |
-| `crates/ratchet-cli/tests/model_test.rs` | Runner tests with the `cmd:` driver |
+| `crates/ratchet-cli/tests/cli/model_test.rs` | Runner tests with the `cmd:` driver |
 
 Mechanisms worth knowing:
 
