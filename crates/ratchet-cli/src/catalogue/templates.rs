@@ -535,11 +535,12 @@ pub(super) fn asks_against(reason: &str, id: &str) -> bool {
     reason.strip_prefix(ASKS_AGAINST).is_some_and(|ids| ids.split(", ").any(|asked| asked.trim_matches('`') == id))
 }
 
-/// `text` without the step that a ban's "without" asks for: "never add a
-/// variable without updating `.env`" bans no edit of `.env`.
+/// `text` without the change that a ban's "without" asks for: "never add a
+/// variable without updating `.env`" bans no edit of `.env`. "Without asking"
+/// asks for no change.
 fn what_is_banned(text: &str) -> Cow<'_, str> {
     static ASKED: LazyLock<BytesRegex> = LazyLock::new(|| {
-        compile_re(r"(?i)(?P<ban>\b(?:never|don't|do\s+not|must\s+not|mustn't|avoid)\b(?:[^.,;:]|\.\w)*?)\bwithout\s+(?:(?:also|first)\s+)?\w+ing\s+(?:(?:the|your|its|an?|to|in)\s+){0,2}[`\w./*-]+")
+        compile_re(r"(?i)(?P<ban>\b(?:never|don't|do\s+not|must\s+not|mustn't|avoid)\b(?:[^.,;:]|\.\w)*?)\bwithout\s+(?:(?:also|first)\s+)?(?:updat|edit|chang|add|regenerat|runn)ing\s+(?:(?:the|your|its|an?|to|in)\s+){0,2}[`\w./*-]+")
     });
     if !contains_ascii_ci(text, b"without") {
         return Cow::Borrowed(text);
@@ -559,6 +560,15 @@ const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "becaus
 /// *make* tests pass".
 const PURPOSE_VERBS: &[&str] =
     &["make", "get", "let", "keep", "force", "fix", "pass", "satisfy", "silence", "hide", "avoid", "unblock", "appease", "turn", "speed"];
+
+/// Does `word`, a piece of the `text` after a verb, end the verb's object? A
+/// "without" next to the verb or after a comma does not, the object is still
+/// to come: "do not edit without asking `yarn.lock`".
+fn ends_object(text: &str, word: &str) -> bool {
+    let before = text[..word.as_ptr() as usize - text.as_ptr() as usize].trim_end();
+    OBJECT_ENDS.iter().any(|end| word.eq_ignore_ascii_case(end))
+        && !(word.eq_ignore_ascii_case("without") && (before.is_empty() || before.ends_with(',')))
+}
 
 /// True when `NEG` appears before a verb match in the same clause (no `.`, `;`, `:`, `(`, `)`)
 /// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause,
@@ -592,7 +602,7 @@ fn neg_verb_then_target(
             count += 1;
             let purpose = raw.eq_ignore_ascii_case("to")
                 && words.peek().is_some_and(|next| PURPOSE_VERBS.iter().any(|v| next.eq_ignore_ascii_case(v)));
-            if count > max_words || purpose || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+            if count > max_words || purpose || ends_object(tail, raw) {
                 break;
             }
         }
@@ -617,7 +627,7 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
     static EDIT_NOUN: LazyLock<BytesRegex> =
         LazyLock::new(|| compile_re(r"(?i)\b(?:edits?|changes?|modifications?|updates?|tampering)\b"));
     let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '`' | '.')).filter(|w| !w.is_empty()).count();
-    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| OBJECT_ENDS.iter().any(|e| w.eq_ignore_ascii_case(e)));
+    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ends_object(s, w));
     let bytes = clause.as_bytes();
     // A break: `;`, `(`, `)`, a `.` that ends a sentence (not the one in
     // `yarn.lock`), and `:` unless `colon` is false.

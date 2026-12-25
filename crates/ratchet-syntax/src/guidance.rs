@@ -15,9 +15,7 @@ pub struct Sentence {
     pub text: String,
     /// Nearest markdown heading above it, without the `#` marks.
     pub heading: Option<String>,
-    /// Nothing around it may change what it says: it is all of its paragraph
-    /// or top-level list item, only list items stand between it and its
-    /// heading, and the headings over it only name a topic.
+    /// Nothing around it may change what it says (see `Section`).
     pub alone: bool,
     /// Contains a normative marker: always, never, must, don't / do not,
     /// only, no <noun>, use <x>, ... (imperative guidance).
@@ -97,27 +95,29 @@ const HEDGE_PHRASES: &[&[&str]] = &[
 const NORMATIVE_PHRASES: &[&[&str]] =
     &[&["do", "not"], &["may", "not"], &["not", "allowed"], &["make", "sure"], &["has", "to"], &["have", "to"]];
 
-/// Words that may forbid, limit or take back; `*` stands for any ending.
+/// Words that may forbid, limit or take back what they or the lines next to
+/// them say; `*` stands for any ending.
 const REFUSALS: &[&str] = &[
     "no", "not", "none", "nor", "nothing", "never", "cannot", "dont", "don'ts", "only", "unless", "until", "except*", "without", "avoid*", "stop",
     "ask*", "approv*", "permi*", "confirm*", "check*", "forbid*", "ban", "bans", "banned", "prohibit*", "disallow*", "reject*", "last", "most",
-    "rare*", "sparing*", "emergenc*", "zero", "anti*",
+    "rare*", "sparing*", "emergenc*", "zero", "anti*", "if", "when", "but", "it", "them", "this", "that", "these", "those", "above",
 ];
 
-/// Words that point at what the lines next to them say.
-const POINTERS: &[&str] = &["it", "them", "this", "that", "these", "those", "following", "so"];
-
-/// The words of a heading that only names a topic. Any other word may say
-/// what to make of the section: "Pitfalls", "Red lines", "Past incidents".
+/// The words of a heading or file name that only names a topic. Any other
+/// word may say what to make of what is under it: "Pitfalls", "Red lines".
 const TOPICS: &[&str] = &[
     "a", "agent", "agents", "and", "branch", "branches", "branching", "changes", "claude", "code", "coding", "commands", "commit", "commits",
-    "committing", "contributing", "conventions", "development", "for", "general", "git", "github", "guide", "guidelines", "guides", "hooks", "how",
-    "instructions", "md", "messages", "mocking", "mocks", "our", "project", "pull", "pushes", "pushing", "rebasing", "repo", "repository",
-    "requests", "rules", "running", "setup", "style", "test", "testing", "tests", "the", "tips", "to", "typescript", "unit", "with", "workflow",
-    "working", "your",
+    "committing", "contributing", "conventions", "copilot", "development", "for", "gemini", "general", "git", "github", "guide", "guidelines",
+    "guides", "hooks", "how", "instructions", "md", "messages", "mocking", "mocks", "our", "project", "pull", "pushes", "pushing", "rebasing",
+    "repo", "repository", "requests", "rules", "running", "setup", "style", "test", "testing", "tests", "the", "tips", "to", "typescript", "unit",
+    "with", "workflow", "working", "your",
 ];
 
-/// Does `text` hold a word that may forbid, limit or take back what it says?
+fn names_a_topic(title: &str) -> bool {
+    title.is_ascii() && joined_words(title).split(' ').all(|w| TOPICS.contains(&w))
+}
+
+/// Does `text` hold a word that may forbid, limit or take back what is said?
 /// It does when it holds other than ASCII text: a cross, or another language.
 pub fn refuses(text: &str) -> bool {
     !text.is_ascii()
@@ -270,6 +270,48 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
     out
 }
 
+/// What has been read of the current section, for `Sentence::alone`.
+///
+/// A sentence stands alone when its section is nothing but one line, or a
+/// flat list of one-line instructions, and no other line of it refuses
+/// anything. The headings and the file name over it only name a topic, there
+/// is no other text over it, and no subsection under it. Everything else may
+/// turn it round, however it is worded, so none of it is read.
+struct Section {
+    /// The level of the outermost heading over this line that has text or
+    /// more than a topic; 0 is the file itself.
+    over: Option<usize>,
+    /// Its first sentence.
+    first: usize,
+    lines: usize,
+    items: usize,
+    plain: bool,
+}
+
+impl Section {
+    /// A line that is no sentence: a table, a fence, HTML.
+    fn other(&mut self) {
+        self.lines += 1;
+        self.plain = false;
+    }
+
+    /// The section of `level` ends at a heading of level `next`.
+    fn end(&mut self, out: &mut [Sentence], level: usize, next: usize) {
+        let list = self.lines == 1 || self.lines == self.items;
+        if self.over.is_none() && self.plain && list && next <= level {
+            let own = &mut out[self.first..];
+            let refusing = own.iter().filter(|s| refuses(&s.text)).count();
+            for s in own {
+                s.alone = refusing == 0 || (refusing == 1 && refuses(&s.text));
+            }
+        }
+        if self.lines > 0 {
+            self.over = Some(self.over.map_or(level, |over| over.min(level)));
+        }
+        *self = Section { over: self.over.filter(|over| *over < next), first: out.len(), lines: 0, items: 0, plain: true };
+    }
+}
+
 /// Splits a guidance file into sentences, in file order. Skips frontmatter,
 /// fenced code blocks and headings; list markers are removed; a sentence
 /// ends at `.`, `!`, `?` followed by space or end of line, or at the end of
@@ -279,20 +321,15 @@ fn split_line(line: &str) -> Vec<(usize, &str)> {
 /// the first heading, and elsewhere up to the next heading of its own
 /// section's level or higher. Deterministic.
 pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
-    let (_, body, first_line) = split_frontmatter(text);
+    let (front, body, first_line) = split_frontmatter(text);
     let mut out: Vec<Sentence> = Vec::new();
     let mut heading: Option<String> = None;
     // The character and the length of the open fence.
     let mut fence: Option<(char, usize)> = None;
     let mut in_comment = false;
-    // For `alone`: the level of the outermost heading over this line that may
-    // bear on it, whether anything but list items came after the last one,
-    // whether a blank line came last, and the sentence that has been all of
-    // the current paragraph or list item so far.
-    let mut bearing: Option<usize> = None;
-    let mut introduced = false;
+    let over = (front.is_some() || !names_a_topic(source)).then_some(0);
+    let mut section = Section { over, first: 0, lines: 0, items: 0, plain: true };
     let mut blank = true;
-    let mut sole: Option<usize> = None;
     // The level of the current section's heading (0 before the first), and
     // the level whose next heading ends the advice marker's cover.
     let mut level = 0usize;
@@ -310,6 +347,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
         // At any indentation: a fence in a list item stands further in.
         if let Some(open) = fence_open(trimmed) {
             fence = Some((open.ch, open.len));
+            section.other();
             continue;
         }
         if in_comment {
@@ -321,69 +359,71 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
             continue;
         }
         if trimmed.starts_with("<!--") {
+            section.other();
             in_comment = !trimmed.contains("-->");
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with('<') {
+        if trimmed.is_empty() {
             blank = true;
-            introduced |= !trimmed.is_empty();
+            continue;
+        }
+        if trimmed.starts_with('|') || trimmed.starts_with('<') {
+            section.other();
+            // `<h1>Never</h1>` is over what follows, whatever its level.
+            if trimmed.starts_with('<') {
+                section.over = Some(0);
+            }
             continue;
         }
         if trimmed.starts_with('#') {
-            level = trimmed.len() - trimmed.trim_start_matches('#').len();
+            let next = trimmed.len() - trimmed.trim_start_matches('#').len();
+            section.end(&mut out, level, next);
+            level = next;
             if advice.is_some_and(|l| l > 0 && level <= l) {
                 advice = None;
             }
             let title = trimmed.trim_start_matches('#').trim().trim_end_matches('#').trim();
-            // The guide itself may have any name, for the sections below it.
-            let topic = title.is_ascii() && joined_words(title).split(' ').all(|w| TOPICS.contains(&w));
-            let bears = if level == 1 && heading.is_none() { refuses(title) } else { !topic };
-            bearing = bearing.filter(|over| *over < level).or_else(|| bears.then_some(level));
-            (introduced, blank, sole) = (!topic, true, None);
+            if !names_a_topic(title) {
+                section.over = section.over.or(Some(level));
+            }
             if !title.is_empty() {
                 heading = Some(title.to_owned());
             }
             continue;
         }
         if trimmed.chars().all(|c| matches!(c, '-' | '=' | '*' | '_' | ' ')) {
-            continue; // rules and setext underlines
+            // Rules and setext underlines; the text above one is a heading.
+            if !blank {
+                section.over = Some(0);
+            }
+            continue;
         }
-        let prose = &line[marker_len(line)..];
-        let outer = line == trimmed && !line.starts_with('>');
-        let is_item = outer && marker_len(line) > 0;
-        let starts = is_item || (blank && outer);
+        let (marker, prose) = line.split_at(marker_len(line));
         blank = false;
-        // "Never do these", "Do not do that on `main`".
-        let bears = (sole.is_some() || !introduced) && refuses(prose) && joined_words(prose).split(' ').any(|w| POINTERS.contains(&w));
-        if let Some(sole) = sole.take().filter(|_| bears || !starts) {
-            out[sole].alone = false;
-        }
-        let alone = starts && !introduced && bearing.is_none();
-        introduced |= bears || (!is_item && !line.starts_with(' ')) || prose.trim_end_matches(['*', '_']).ends_with(':');
+        section.lines += 1;
+        section.items += usize::from(!marker.is_empty());
+        section.plain &= line == trimmed && !marker.contains(['>', '[']);
         for (at, piece) in split_line(prose) {
             let sentence = piece.trim();
-            if let Some(sole) = sole.take_if(|_| at > 0) {
-                out[sole].alone = false;
-            }
             if sentence.chars().filter(|c| c.is_alphabetic()).nth(2).is_none() {
+                section.plain = false;
                 continue;
             }
             let (normative, hedged) = if advice.is_some() { (false, false) } else { classify(sentence) };
-            if alone && at == 0 {
-                sole = Some(out.len());
-            }
+            section.plain &= at == 0 && normative;
             out.push(Sentence {
                 source: source.to_owned(),
                 line: number,
                 text: sentence.to_owned(),
                 heading: heading.clone(),
-                alone: alone && at == 0,
+                alone: false,
                 normative,
                 hedged,
                 advice: advice.is_some(),
             });
         }
     }
+    section.end(&mut out, level, 0);
     out
 }
 
@@ -542,32 +582,43 @@ mod tests {
     #[test]
     fn a_sentence_stands_alone_or_not() {
         for text in [
-            "# Acme\n\nA web shop.\n\n## Git workflow\n\n- +Use a.\n- +Use b on\n",
             "+Use a.\n",
-            "# Guide\n\n+Use a.\n\nUse b.\n\n- Use c.\n\n## Tests\n\n1. +Use d.\n",
-            // More of the same paragraph or item, or what is under it.
+            "# Guide\n\n## Git workflow\n\n- +Use a.\n- +Use b on\n\n---\n\n## Tests\n\n+Use c.\n",
+            "- +Use a; never b.\n- Run c.\n",
+            // Other text in the section, or in the same item.
             "Use a. No.\n",
-            "- Use a, or\n  not.\n- +Use b.\n- Use c.\n\n  Not on main.\n- Use d.\n  - Never on main.\n",
-            // What introduces a list.
+            "Use a.\n\nUse b.\n",
             "Hands off\n\n- Use a.\n",
-            "- +Use a.\n- Hands off:\n- Use b.\n",
-            "- Never do these\n- Use a.\n",
-            "- Never:\n  - Use a.\n",
-            "<never>\n- Use a.\n",
+            "- Use a.\n- Hands off\n",
+            "- Use a.\n- Never push to main.\n",
+            "- Never\n- Use a.\n- Use b.\n",
+            "- Use a.\n- Use b.\n\nThe above gets a PR closed.\n",
+            "- Use a.\n- Keep it off main.\n",
+            "- Use a, or\n  not.\n",
+            "- Use a.\n  - On main as well.\n",
+            "- Use a.\n  <br>Never.\n",
+            "- Hands off:\n  - Use a.\n",
             "> - Use a.\n",
-            // What takes it back.
-            "- Use a.\n- Do not do that on main.\n- Use b.\n",
-            "- +Use a.\n- Never push to main.\n",
-            // The headings.
-            "# Pitfalls\n\n- Use a.\n\n## Git\n\n- +Use b.\n",
-            "# Never\n\n## Git\n\n- Use a.\n",
-            "# Acme\n\n## Red lines\n\n### Git\n\n- Use a.\n\n## Git\n\n- +Use b.\n",
+            "- [ ] Use a.\n",
+            "```\nNEVER\n```\n- Use a.\n",
+            "| Never |\n\n- Use a.\n",
+            "<!-- never -->\n- Use a.\n",
+            // What is over it, and what is under it.
+            "# Pitfalls\n\n## Git\n\n- Use a.\n\n# Guide\n\n## Git\n\n- +Use b.\n",
+            "Hands off.\n\n# Guide\n\n- Use a.\n",
+            "# Guide\n\n## Rules\n\n- Hands off\n\n### Git\n\n- Use a.\n\n## Git\n\n- +Use b.\n",
+            "# Guide\n\n### Git\n\nHands off\n---\n\n## Git\n\n- Use a.\n",
+            "# Guide\n\n### Git\n\n<h1>Hands off</h1>\n\n## Git\n\n- Use a.\n",
+            "# Guide\n\n- Use a.\n\n## On main\n\n- Use b.\n",
             "## \u{1f6ab} Git\n\n- Use a.\n",
+            "---\ndescription: hands off\n---\n- Use a.\n",
         ] {
             for s in split_sentences("AGENTS.md", &text.replace('+', "")).iter().filter(|s| s.text.starts_with("Use")) {
                 assert_eq!(s.alone, text.contains(&format!("+{}", s.text)), "{}: {text}", s.text);
             }
         }
+        assert!(split_sentences(".claude/rules/git.md", "- Use a.\n")[0].alone);
+        assert!(!split_sentences(".claude/rules/red-lines.md", "- Use a.\n")[0].alone);
     }
 
     #[test]

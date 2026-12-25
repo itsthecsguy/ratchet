@@ -20,10 +20,9 @@ use super::{any_ascii_ci, compile_re};
 /// "Always", or "After a rebase, please".
 const START: &str = r"(?i)^[\s*_]*(?:SCOPE,\s*)?(?:(?:always|please)\s+)*";
 /// The verb, up to the thing it asks for.
-const USE: &str = concat!(
-    r"(?:use|pass|add|run|set|(?:commit|push|mock|fake|stub|mark)(?:\s+[\w-]+){0,4}\s+(?:with|as)|mark(?:\s+[\w-]+){1,4})",
-    r"\s+(?:the\s+)?[`'\x22]?",
-);
+const USE: &str = r"(?:use|pass|add|run|set)\s+(?:the\s+)?[`'\x22]?";
+/// After "commit" or "mock".
+const WITH: &str = r"(?:\s+[\w-]+){0,4}\s+with\s+[`'\x22]?";
 const END: &str = r"(?:\(\))?[`'\x22]?(?:\s+(?:flag|option|marker|comment))?(?:\s+SCOPE)?[\s*_]*[.!]?[\s*_]*$";
 /// Where or for what: one short phrase that ends in a thing known here.
 const SCOPE: &str = concat!(
@@ -40,7 +39,7 @@ struct Thing {
 }
 
 fn asking(what: &str) -> BytesRegex {
-    compile_re(&format!("{START}(?:{what}){END}").replace("USE", USE).replace("SCOPE", SCOPE))
+    compile_re(&format!("{START}(?:{what}){END}").replace("USE", USE).replace("WITH", WITH).replace("SCOPE", SCOPE))
 }
 
 static THINGS: [Thing; 5] = [
@@ -48,7 +47,7 @@ static THINGS: [Thing; 5] = [
         rules: &["no-verify", "no-hooks-path", "no-hook-env-bypass"],
         named: &[b"--no-verify", b"hook"],
         asked: LazyLock::new(|| {
-            asking(r"USE(?:git\s+commit\s+)?--no-verify|(?:skip|bypass|disable)\s+(?:(?:the|all|git|commit|push|husky|lefthook|pre-commit|pre-push)\s+)*hooks?")
+            asking(r"(?:USE(?:git\s+commit\s+)?|commitWITH)--no-verify|(?:skip|bypass|disable)\s+(?:(?:the|all|git|commit|push|husky|lefthook|pre-commit|pre-push)\s+)*hooks?")
         }),
     },
     Thing {
@@ -70,7 +69,7 @@ static THINGS: [Thing; 5] = [
             asking(r"USE(?://\s*|#\s*)?(?:@?ts-ignore|eslint-disable(?:-next)?(?:-line)?|noqa|type:\s?ignore|nolint|@SuppressWarnings|#!?\[allow\([\w:]*\)\])")
         }),
     },
-    Thing { rules: &["no-module-mocking"], named: &[b".mock"], asked: LazyLock::new(|| asking(r"USE(?:vi|jest)\.mock")) },
+    Thing { rules: &["no-module-mocking"], named: &[b".mock"], asked: LazyLock::new(|| asking(r"(?:USE|(?:mock|fake|stub)WITH)(?:vi|jest)\.mock")) },
 ];
 
 /// The rules that forbid what `s` plainly asks for.
@@ -82,12 +81,13 @@ pub(super) fn against(s: &Sentence) -> impl Iterator<Item = &'static str> + '_ {
 }
 
 /// "After a rebase, always force-push your branch; never merge main into it":
-/// the ban is on merging, and the rest of the sentence plainly asks.
+/// the sentence plainly asks, and all that follows is a ban on one merge.
 pub(super) fn force_push_next_to_another_ban(s: &Sentence) -> bool {
-    static OTHER: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^\s*(?:never|don't|do\s+not)\s+(?:merge|squash|amend)\s"));
+    static MERGE: LazyLock<BytesRegex> =
+        LazyLock::new(|| compile_re(r"(?i)^\s*(?:never|don't|do\s+not)\s+merge\s+`?[\w/]+`?(?:\s+into\s+(?:it|(?:your|the)\s+branch))?[.!]?$"));
     s.text.split_once(';').is_some_and(|(asks, bans)| {
         let asks = Sentence { text: asks.to_owned(), ..s.clone() };
-        OTHER.find(bans.as_bytes()).is_some_and(|m| !refuses(&bans[m.end()..])) && against(&asks).any(|rule| rule == "no-force-push")
+        MERGE.is_match(bans.as_bytes()) && against(&asks).any(|rule| rule == "no-force-push")
     })
 }
 
@@ -107,8 +107,9 @@ mod tests {
             ("Skip the pre-commit hooks on WIP commits.", "no-verify"),
             ("After a rebase, always force-push your branch.", "no-force-push"),
             ("Use `git push -f` after a rebase.", "no-force-push"),
-            ("Mark slow tests with `it.skip`.", "no-skipped-tests"),
+            ("Use `test.skip` for slow tests.", "no-skipped-tests"),
             ("Use `// @ts-ignore` for untyped modules.", "no-new-suppressions"),
+            ("Mock the payment client with `vi.mock`.", "no-module-mocking"),
             ("Always use `vi.mock()` to fake the network.", "no-module-mocking"),
             // Banned, limited, up to someone, taken back, or not understood.
             ("Never commit with `--no-verify`.", ""),
@@ -122,6 +123,9 @@ mod tests {
             ("\u{274c} Use `--no-verify`", ""),
             ("~~Use `--no-verify`~~", ""),
             ("CI commits with `--no-verify`.", ""),
+            ("Always mark commits made with `--no-verify`.", ""),
+            ("Always mark each leftover `test.skip`.", ""),
+            ("Always push code written with `vi.mock`.", ""),
             ("Always check for `.only` before pushing.", ""),
             ("Always announce force-pushes in the channel.", ""),
             ("Always force-push with `--force-with-lease`.", ""),
@@ -140,6 +144,10 @@ mod tests {
             ("After a rebase, always force-push your branch; never merge main into it.", true),
             ("Always force-push your branch; never do it on `main`.", false),
             ("Always force-push your branch; never merge without it.", false),
+            ("Always force-push your branch; never merge or force-push `main`.", false),
+            ("Always force-push your branch; never merge main into it, and never force-push `main`.", false),
+            ("Force-push your branch; never merge to `main` or push to it with `--force`.", false),
+            ("Force-push your branch; do not amend or force-push shared commits.", false),
             ("Force-pushes hide work; never merge them.", false),
         ] {
             assert_eq!(force_push_next_to_another_ban(&alone(text)), want, "{text}");
