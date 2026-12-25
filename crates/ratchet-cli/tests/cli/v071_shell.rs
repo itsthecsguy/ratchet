@@ -115,3 +115,24 @@ fn an_option_written_the_short_way_does_not_lose_the_file_a_command_writes() {
         &["install -oroot .env out", "cp -S.bat .env out", "git restore -s.env docs", "sed --expr=s/a/b/ .env", "[[ a > .env ]]"],
     );
 }
+
+#[test]
+fn a_command_that_makes_an_array_or_starts_a_group_is_seen() {
+    hook_answers(
+        "array-and-group",
+        &[
+            "files=( $(git push --force origin) )",
+            "files+=(a \"$(npm i)\" `ls`)",
+            "files=(\n  a.txt # it's one\n  $(echo x > .env)\n)",
+            "x=$((git push --force origin); ls)",
+            "echo \"$((npm i) | cat)\"",
+            "cat <<EOF\n$((npm i); ls)\nEOF",
+        ],
+        &[
+            "files=( $(git ls-files) )",
+            "files=(npm install)",
+            "x=$(( (a+b) * 2 )); echo $(((x + 1) << 2))",
+            "n=$((npm + i)) && git push",
+        ],
+    );
+}

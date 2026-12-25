@@ -635,6 +635,15 @@ fn scan_closer(b: &[u8], start: usize, initial: St, mut misses: Option<&mut usiz
 /// closer that is not there.
 const MAX_SCAN_MISSES: usize = 16;
 
+/// Where the expression of an arithmetic expansion ends whose `$((` ends
+/// before `from`: at its `)`, with the `)` of the `$(` right after it. None
+/// when they do not stand so: the shell then runs what is in the `$(`, a
+/// command group first (`$((npm i); ls)`).
+fn arithmetic_end(b: &[u8], from: usize, misses: &mut usize) -> Option<usize> {
+    let (end, ok) = scan_balanced(b, from, St::Arith, misses);
+    (ok && b.get(end + 1) == Some(&b')')).then_some(end)
+}
+
 /// Whether the `#` at `at`, among commands that start at `start`, starts a
 /// comment: it starts a word. `in_subst` when the innermost opener is a
 /// `$(` or a `<(`. After a parenthesis that is part of a word (`*(#qN)` in
@@ -884,22 +893,23 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
         match b[i] {
             b'\\' => i += 2,
             b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
-                let arith = b.get(i + 1) == Some(&b'(') && b.get(i + 2) == Some(&b'(');
-                let (from, kind) = match (arith, b[i + 1]) {
-                    (true, _) => (i + 3, St::Arith),
-                    (false, b'(') => (i + 2, St::Subst),
-                    _ => (i + 2, St::Brace),
+                let arith = if b[i + 1] == b'(' && b.get(i + 2) == Some(&b'(') { arithmetic_end(b, i + 3, &mut misses) } else { None };
+                let kind = if b[i + 1] == b'(' { St::Subst } else { St::Brace };
+                let (inner, next) = match arith {
+                    Some(end) => (body.get(i + 3..end), end + 2),
+                    None => {
+                        let (end, ok) = scan_balanced(b, i + 2, kind, &mut misses);
+                        if !ok {
+                            opaque.insert(Opaque::Unterminated);
+                        }
+                        (body.get(i + 2..end.min(b.len())), end + 1)
+                    }
                 };
-                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind, &mut misses);
-                if !ok {
-                    opaque.insert(Opaque::Unterminated);
-                }
-                let inner = body.get(from..end.min(b.len())).unwrap_or("");
-                let inner = if arith { inner.strip_suffix(')').unwrap_or(inner) } else { inner };
-                if kind == St::Subst || inner.contains("$(") || inner.contains('`') {
+                let inner = inner.unwrap_or("");
+                if (arith.is_none() && kind == St::Subst) || inner.contains("$(") || inner.contains('`') {
                     subs.push(inner.to_owned());
                 }
-                i = end + 1;
+                i = next;
             }
             b'`' => {
                 let mut inner: Vec<u8> = Vec::new();
@@ -1352,22 +1362,21 @@ impl<'a> Tokenizer<'a> {
     fn dollar(&mut self, in_dq: bool) {
         let i = self.i;
         match self.b.get(i + 1).copied() {
-            Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
-                // Arithmetic expansion `$(( ... ))`: not a command substitution,
-                // so do not emit arithmetic operands as fake commands.
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.scan_misses);
-                if !ok {
-                    self.opaque.insert(Opaque::Unterminated);
-                }
-                let inner = self.slice(i + 3, end.saturating_sub(1));
-                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
-                self.raw_dynamic(i, end + 1);
-                if let Some(sub) = sub {
-                    self.word().subs.push(sub);
-                }
-                self.i = (end + 1).min(self.b.len());
-            }
             Some(b'(') => {
+                if self.b.get(i + 2) == Some(&b'(') {
+                    if let Some(end) = arithmetic_end(self.b, i + 3, &mut self.scan_misses) {
+                        // Arithmetic expansion `$(( ... ))`: not a command
+                        // substitution, so do not emit arithmetic operands as
+                        // fake commands.
+                        let inner = self.slice(i + 3, end);
+                        self.raw_dynamic(i, end + 2);
+                        if inner.contains("$(") || inner.contains('`') {
+                            self.word().subs.push(inner.to_owned());
+                        }
+                        self.i = end + 2;
+                        return;
+                    }
+                }
                 let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.scan_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);

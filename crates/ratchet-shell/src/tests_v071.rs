@@ -356,3 +356,39 @@ fn a_command_that_makes_the_elements_of_an_array_is_listed() {
         assert!(runs_npm(&line) && lex(&line).opaque.contains(&Opaque::Syntax), "{line:?}: {:?}", parse(&line));
     }
 }
+
+#[test]
+fn a_group_right_after_the_parenthesis_of_a_substitution_is_no_arithmetic() {
+    // Each of these runs `npm i` in bash 5.3.
+    for line in [
+        "x=$((npm i); ls)",
+        "x=$((npm i) )",
+        "x=$((ls) && (npm i))",
+        "x=$( ((npm i); ls))",
+        "echo \"$((npm i); ls)\"",
+        "echo $((cat <<'EOF'\nit's 1)\nEOF\n) | npm i)",
+        "echo $((ls # it's\n); npm i)",
+        "echo ${x:-$((npm i); ls)}",
+        "echo $((1 + $((npm i); echo 2)))",
+        "echo $(echo $((npm i); ls))",
+        "cat <<EOF\n$((npm i); ls)\nEOF",
+        "cat <<EOF\n$((1 + $((npm i); echo 2)))\nEOF",
+        "echo $((ls); echo a) && npm i",
+        "echo $((1 + 2) ) && npm i",
+        "files=( $((npm i); ls) )",
+    ] {
+        assert!(runs_npm(line), "{line:?}: {:?}", parse(line));
+        assert!(!lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}: {:?}", lex(line).opaque);
+    }
+    // Arithmetic, however it is grouped, names no command.
+    for sum in ["(a+b) * 2", "2 * (a+b)", "(a) + (b)", "((a+b))", "(a << 2) | (b >> 1)", "\n (a+b)\n * 2\n", "16#ff + ${#a}", "(1 + 2) ? (a) : (b)", "a[(1)]"] {
+        for line in [format!("x=$(({sum}))"), format!("x=$(( {sum} ))"), format!("echo \"$(({sum}))\" | cat"), format!("cat <<EOF\n$(( {sum} ))\nEOF")] {
+            assert!(parse(&line).iter().all(|c| ["echo", "cat"].contains(&c.program.as_str())), "{line:?}: {:?}", parse(&line));
+            assert!(!lex(&line).is_opaque(), "{line:?}: {:?}", lex(&line).opaque);
+        }
+    }
+    // Never closed: opaque, whatever it is.
+    for line in ["x=$((npm i); ls", "x=$((1 + 2)", "x=$((1 + 2"] {
+        assert!(lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}");
+    }
+}
