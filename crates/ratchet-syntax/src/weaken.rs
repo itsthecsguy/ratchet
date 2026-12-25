@@ -42,32 +42,81 @@ fn list_narrowed(base: &[String], head: &[String], empty_means_all: bool) -> boo
     base.iter().any(|entry| !head.contains(entry))
 }
 
-/// `wide` surely matches everything `narrow` does: `**/.env*` for `.env`,
-/// `secrets/**` for `secrets/prod/*.pem`, `mcp__*` for `mcp__prod__*`.
-fn glob_covers(wide: &str, narrow: &str) -> bool {
-    let [wide, narrow] = [wide, narrow].map(|glob| glob.strip_prefix("./").unwrap_or(glob));
-    let plain = |s: &str| !s.contains(['*', '?', '[', '{', '\\']);
-    if plain(narrow) {
-        return FastGlob::matches_pattern(wide, narrow);
+/// Stands in a sample path for what a wildcard matches.
+const ANY: char = '\u{1}';
+
+/// The globs of `head` surely match everything `glob` does: `**/.env*` for
+/// `**/.env`, `mcp__*` for `mcp__{prod,test}__*`. Asks the matcher about
+/// samples of `glob`, with `ANY` for each `*`, `?` and `[..]`: where only a
+/// `*` of a head glob can match `ANY`, that glob matches any other text there
+/// too. A `**` becomes each number of directories up to one more than a head
+/// glob can name without a `**` of its own.
+fn globs_cover(head: &[String], glob: &str) -> bool {
+    let trim = |glob: &str| glob.strip_prefix("./").unwrap_or(glob).to_owned();
+    let mut most_dirs = 0;
+    let mut matchers = Vec::new();
+    for now in head.iter().map(|now| trim(now)) {
+        let Ok(matcher) = FastGlob::new(&now) else { return false };
+        most_dirs = most_dirs.max(now.matches('/').count() + 2);
+        // `?` and `[..]` match one character of `ANY`, not any text.
+        matchers.push((matcher, !now.contains(['?', '[', '\\', ANY])));
     }
-    // `dir/**`, `name*` and `**/glob`. What `*` stands for stays within one
-    // path component.
-    let below = wide.strip_suffix("**").is_some_and(|dir| {
-        plain(dir) && (dir.is_empty() || dir.ends_with('/')) && narrow.starts_with(dir)
-    });
-    let begins = wide.strip_suffix('*').filter(|start| plain(start)).and_then(|start| narrow.strip_prefix(start));
-    let anywhere = wide.strip_prefix("**/").and_then(|glob| narrow.strip_suffix(glob));
-    below
-        || begins.is_some_and(|rest| !rest.contains(['/', '[']) && !rest.contains("**"))
-        || anywhere.is_some_and(|dir| dir.is_empty() || dir.ends_with('/'))
+    let glob = trim(glob);
+    // The same glob, now in any directory.
+    let dirs = head.iter().filter_map(|now| glob.strip_suffix(now.strip_prefix("**/")?));
+    if dirs.into_iter().any(|dir| dir.is_empty() || dir.ends_with('/')) {
+        return true;
+    }
+    if glob.contains('\\') {
+        return false;
+    }
+    let mut open = vec![glob];
+    let mut steps = 0;
+    while let Some(glob) = open.pop() {
+        steps += 1;
+        if steps > 5000 {
+            return false;
+        }
+        if let Some((before, class)) = glob.split_once('[') {
+            match class.split_once(']') {
+                Some((chars, after)) if !chars.contains('[') && !chars.trim_start_matches(['!', '^']).is_empty() => {
+                    open.push(format!("{before}{ANY}{after}"));
+                }
+                _ => return false, // `[]a]`, `[[:digit:]]`
+            }
+        } else if let Some((before, after)) = glob.split_once("**") {
+            if before.ends_with(['{', ',', '}']) || after.starts_with(['{', ',', '}']) {
+                return false; // What it means depends on the braces.
+            }
+            let whole = (before.is_empty() || before.ends_with('/')) && (after.is_empty() || after.starts_with('/'));
+            if !whole {
+                open.push(format!("{before}*{after}")); // The same as one `*`.
+                continue;
+            }
+            for dirs in 0..=most_dirs {
+                let sample = format!("{before}{}{}", format!("{ANY}/").repeat(dirs), after.strip_prefix('/').unwrap_or(""));
+                // At the end, `**` stands for files too.
+                open.push(if after.is_empty() && dirs > 0 { sample[..sample.len() - 1].to_owned() } else { sample });
+            }
+        } else if let Some((before, end)) = glob.split_once('}') {
+            let Some((before, choices)) = before.rsplit_once('{') else { return false };
+            open.extend(choices.split(',').map(|choice| format!("{before}{choice}{end}")));
+        } else {
+            let sample = glob.replace(['*', '?'], &ANY.to_string());
+            if !matchers.iter().any(|(m, any)| (*any || !sample.contains(ANY)) && m.is_match(&sample)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// `list_narrowed` for the globs of a `read` or a `tool` rule, where a glob
-/// that another one covers may go. Not for `write`: a write rule also covers
-/// the directories its globs name (`rm -r db` for `db/*.sql`), and a wider
-/// glob may name none.
+/// that others cover may go. Not for `write`: a write rule also covers the
+/// directories its globs name (`rm -r db` for `db/*.sql`), and a wider glob
+/// may name none.
 fn globs_narrowed(base: &[String], head: &[String]) -> bool {
-    base.iter().any(|glob| !head.iter().any(|now| now == glob || glob_covers(now, glob)))
+    base.iter().any(|glob| !head.contains(glob) && !globs_cover(head, glob))
 }
 
 fn scope_narrowed(base: &Rule, head: &Rule) -> bool {
@@ -252,11 +301,15 @@ mod tests {
             ("read: ['secrets/**']", "read: ['secrets/prod/**']"),
             ("read: ['**/.env']", "read: [.env]"),
             ("read: ['.env*']", "read: ['.env.?']"),
-            ("read: ['.env**']", "read: ['.env*']"),
             ("read: ['a/**/b']", "read: ['a/*']"),
             ("read: ['secret/**']", "read: ['secrets/**']"),
             ("read: ['my.pem*']", "read: ['**/pem*']"),
             ("read: ['a*/**']", "read: ['a*']"),
+            ("read: ['**/.env*']", "read: ['**/.env']"),
+            ("read: ['**/.env']", "read: ['*/.env', '*/*/.env', '.env']"),
+            ("read: ['**/secrets/**']", "read: ['**/secrets/*']"),
+            ("read: ['**/*.{pem,key}']", "read: ['**/*.pem']"),
+            ("read: ['a/*']", "read: ['a/?*', 'a/[!x]*']"),
             ("tool: ['mcp__prod__*', 'mcp__billing__*']", "tool: ['mcp__prod__*']"),
             ("tool: ['mcp__*']", "tool: ['mcp__prod__*']"),
             ("tool: ['mcp__*']", "tool: ['mcp__*'], pattern: drop"),
@@ -282,6 +335,21 @@ mod tests {
             ("read: ['a/{b,c}*']", "read: ['**']"),
             ("read: ['secrets/prod/*.pem']", "read: ['secrets/**']"),
             ("read: ['./secrets/*']", "read: ['secrets/**']"),
+            ("read: ['.env**']", "read: ['.env*']"), // The same thing.
+            // `**/name` is what the read template writes.
+            ("read: ['**/.env']", "read: ['**/.env*']"),
+            ("read: ['**/*.pem']", "read: ['**/*']"),
+            ("read: ['**/secrets/*']", "read: ['**/secrets/**']"),
+            ("read: ['**/secrets/*.pem']", "read: ['**/secrets/**']"),
+            ("read: ['secrets/**']", "read: ['**/secrets/**/*']"),
+            ("read: ['**/.env.?']", "read: ['**/.env.*']"),
+            ("read: ['[Ss]ecrets/*']", "read: ['**/[Ss]ecrets/*']"),
+            ("read: ['secrets/[a-f]*']", "read: ['secrets/**']"),
+            ("read: ['**/*.pem', '**/*.key']", "read: ['**/*.{pem,key}']"),
+            ("read: ['**/*.{pem,key}']", "read: ['**/*.key', '**/*.p*']"),
+            ("read: ['**/{.env,*.pem}']", "read: ['**/.env*', '**/*.pem']"),
+            ("tool: ['mcp__prod__*']", "tool: ['mcp__*__*']"),
+            ("tool: ['mcp__prod__*', 'mcp__billing__*']", "tool: ['mcp__{prod,billing}__*']"),
             ("tool: ['mcp__prod__*']", "tool: ['mcp__*']"),
             ("tool: ['mcp__*'], pattern: drop", "tool: ['mcp__*']"),
             ("write: ['src/**'], content_pattern: AKIA", "write: ['src/**']"),

@@ -84,6 +84,8 @@ fn check_ci_reports_a_read_tool_or_write_rule_that_covers_less() {
     for (tag, base, head) in [
         ("read-more", format!("{read}.env"), format!("{read}.env, secrets/**")),
         ("read-wider", format!("{read}.env"), format!("{read}**/.env*")),
+        ("read-wider-anywhere", format!("{read}**/.env, **/secrets/*"), format!("{read}**/.env*, **/secrets/**")),
+        ("tool-braces", format!("{tool}mcp__prod__*, mcp__billing__*"), format!("{tool}mcp__{{prod,billing}}__*")),
         ("tool-wider", format!("{tool}mcp__prod__*"), format!("{tool}mcp__*").replace("mcp__docs__read", "Read")),
     ] {
         let (code, out) = weakenings(tag, &base, &head);
