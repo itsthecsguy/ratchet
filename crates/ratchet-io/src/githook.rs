@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::{git, state};
 
@@ -21,11 +21,11 @@ pub const SENTINEL_END: &str = "# <<< ratchet pre-commit <<<";
 /// POSIX ERE matching staged guidance/skill files and `.ratchet/checks.yaml`
 /// so the managed `pre-commit` hook runs `ratchet lint` only when a skill or
 /// rule file is part of the commit.
-pub const STAGED_LINT_PATTERN: &str = r"(^|/)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|AGENT\.md|AGENTS\.override\.md|GEMINI\.md|SKILL\.md)$|(^|/)\.(claude|agents)/rules/|^\.(cursor|windsurf|amp)/rules/|^\.clinerules(/|$)|^\.(cursorrules|windsurfrules)$|^\.github/(copilot-instructions\.md|instructions/)|^\.ratchet/checks\.yaml$";
+pub const STAGED_LINT_PATTERN: &str = r"(^|/)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|AGENT\.md|AGENTS\.override\.md|GEMINI\.md|SKILL\.md)$|(^|/)\.(claude|agents?)/rules/|^\.(cursor|windsurf|amp)/rules/|^\.clinerules(/|$)|^\.(cursorrules|windsurfrules)$|^\.github/(copilot-instructions\.md|instructions/)|^\.ratchet/checks\.yaml$";
 
 /// One-line snippet recommended for external hook managers (Husky, Lefthook, pre-commit).
 pub const HOOK_SNIPPET: &str =
-    "if [ \"${RATCHET:-1}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then ratchet check --staged || exit $?; if git diff --cached --name-only 2>/dev/null | grep -Eq '(^|/)(CLAUDE\\.md|CLAUDE\\.local\\.md|AGENTS\\.md|AGENT\\.md|AGENTS\\.override\\.md|GEMINI\\.md|SKILL\\.md)$|(^|/)\\.(claude|agents)/rules/|^\\.(cursor|windsurf|amp)/rules/|^\\.clinerules(/|$)|^\\.(cursorrules|windsurfrules)$|^\\.github/(copilot-instructions\\.md|instructions/)|^\\.ratchet/checks\\.yaml$'; then ratchet lint || exit $?; fi; fi";
+    "if [ \"${RATCHET:-1}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then ratchet check --staged || exit $?; if git diff --cached --name-only 2>/dev/null | grep -Eq '(^|/)(CLAUDE\\.md|CLAUDE\\.local\\.md|AGENTS\\.md|AGENT\\.md|AGENTS\\.override\\.md|GEMINI\\.md|SKILL\\.md)$|(^|/)\\.(claude|agents?)/rules/|^\\.(cursor|windsurf|amp)/rules/|^\\.clinerules(/|$)|^\\.(cursorrules|windsurfrules)$|^\\.github/(copilot-instructions\\.md|instructions/)|^\\.ratchet/checks\\.yaml$'; then ratchet lint || exit $?; fi; fi";
 
 /// Installation status of Ratchet's Git `pre-commit` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +50,15 @@ pub enum InstallOutcome {
     SkippedExternalManager { manager: String, snippet: String },
 }
 
-fn canonical_block() -> String {
+/// First line of the block where the hook would have ended with the status of
+/// the command before it: without this, a failing `npm test` of the user's
+/// would let the commit through because Ratchet's check passed.
+const KEEP_STATUS: &str = "ratchet_before=$?; [ \"$ratchet_before\" -eq 0 ] || exit \"$ratchet_before\"\n";
+
+fn managed_block(keep_status: bool) -> String {
+    let status = if keep_status { KEEP_STATUS } else { "" };
     format!(
-        "{SENTINEL_START}\nif [ \"${{RATCHET:-1}}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then\n  ratchet check --staged || exit $?\n  if git diff --cached --name-only 2>/dev/null | grep -Eq '{STAGED_LINT_PATTERN}'; then\n    ratchet lint || exit $?\n  fi\nfi\n{SENTINEL_END}\n"
+        "{SENTINEL_START}\n{status}if [ \"${{RATCHET:-1}}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then\n  ratchet check --staged || exit $?\n  if git diff --cached --name-only 2>/dev/null | grep -Eq '{STAGED_LINT_PATTERN}'; then\n    ratchet lint || exit $?\n  fi\nfi\n{SENTINEL_END}\n"
     )
 }
 
@@ -89,7 +95,11 @@ pub fn detect_external_hook_manager(root: &Path) -> Option<&'static str> {
     if root.join(".husky/pre-commit").is_file() {
         return Some("husky");
     }
-    if root.join("lefthook.yml").is_file() || root.join(".lefthook.yml").is_file() {
+    // Each name Lefthook reads its main configuration from.
+    let lefthook = ["lefthook", ".lefthook", ".config/lefthook"]
+        .iter()
+        .any(|name| ["yml", "yaml", "json", "jsonc", "toml"].iter().any(|ext| root.join(format!("{name}.{ext}")).is_file()));
+    if lefthook {
         return Some("lefthook");
     }
     if root.join(".pre-commit-config.yaml").is_file() {
@@ -111,68 +121,82 @@ fn has_sentinel_block(text: &str) -> bool {
     false
 }
 
-/// Inserts or replaces Ratchet's sentinel block in an existing `pre-commit` script.
-/// When inserting fresh, places the block immediately before any trailing top-level
-/// `exec ...` line so `exec` never short-circuits Ratchet.
+/// Index of the last line of `lines` that is not blank or a comment.
+fn last_command(lines: &[&str]) -> Option<usize> {
+    lines.iter().rposition(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+}
+
+/// The argument of a line that is `exit` and nothing more (`exit 0`,
+/// `exit "$rc"`, `exit`), not indented.
+fn exit_argument(line: &str) -> Option<&str> {
+    let rest = line.trim_end().strip_prefix("exit")?;
+    let rest = rest.split(" #").next().unwrap_or(rest);
+    let code = rest.trim().trim_end_matches(';').trim_end();
+    let ends_the_word = rest.is_empty() || rest.starts_with([' ', '\t', ';']);
+    // `exit 1; }` and `exit 1 )` close something that began above.
+    (ends_the_word && !code.contains([' ', '\t', ';', ')'])).then_some(code)
+}
+
+/// Where the script ends on its own: the index of its last command when that
+/// is a top-level `exec ...` or `exit`, after which nothing is run. Not one a
+/// line above continues onto (`test -f x ||`).
+fn final_exit(lines: &[&str]) -> Option<usize> {
+    let last = last_command(lines)?;
+    let line = lines[last];
+    let ends = line.starts_with("exec ") || line.starts_with("exec\t") || exit_argument(line).is_some();
+    let continued = last_command(&lines[..last]).is_some_and(|before| {
+        let before = lines[before].trim_end();
+        ["\\", "&&", "||", "|"].iter().any(|end| before.ends_with(end))
+    });
+    (ends && !continued).then_some(last)
+}
+
+/// Inserts or replaces Ratchet's sentinel block in an existing `pre-commit`
+/// script. An existing block is replaced where it stands, unless the script
+/// ends above it. A new one goes before a trailing top-level `exec ...` or
+/// `exit`, which would keep it from running, and else at the end.
 fn upsert_block(existing: &str) -> String {
-    let block = canonical_block();
-    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
-
-    // Case 1: replace existing sentinel block in place.
-    let start = lines.iter().position(|l| l.trim_end_matches(['\r', '\n']) == SENTINEL_START);
-    if let Some(s) = start {
-        if let Some(rel_e) = lines[s + 1..].iter().position(|l| l.trim_end_matches(['\r', '\n']) == SENTINEL_END) {
-            let e = s + 1 + rel_e;
-            let mut out = String::with_capacity(existing.len() + block.len());
-            for l in &lines[..s] {
-                out.push_str(l);
-            }
-            out.push_str(&block);
-            for l in &lines[e + 1..] {
-                out.push_str(l);
-            }
-            return out;
+    let mut lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let is = |sentinel: &'static str| move |l: &&str| l.trim_end_matches(['\r', '\n']) == sentinel;
+    let mut at = None;
+    if let Some(start) = lines.iter().position(is(SENTINEL_START)) {
+        if let Some(len) = lines[start..].iter().position(is(SENTINEL_END)) {
+            lines.drain(start..=start + len);
+            let unreachable = last_command(&lines[start..]).is_none() && final_exit(&lines[..start]).is_some();
+            at = (!unreachable).then_some(start);
         }
     }
+    let at = at.unwrap_or_else(|| final_exit(&lines).unwrap_or(lines.len()));
+    let (before, after) = lines.split_at(at);
 
-    // Case 2: insert before a trailing top-level `exec ...` line (ignoring trailing blanks/comments).
-    let mut trailing_exec: Option<usize> = None;
-    for idx in (0..lines.len()).rev() {
-        let raw = lines[idx].trim_end_matches(['\r', '\n']);
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // Only match top-level (unindented) `exec ` / `exec\t` so we don't splice into a compound block.
-        if raw.starts_with("exec ") || raw.starts_with("exec\t") {
-            trailing_exec = Some(idx);
-        }
-        break;
-    }
-
-    if let Some(exec_idx) = trailing_exec {
-        let mut out = String::with_capacity(existing.len() + block.len() + 1);
-        for l in &lines[..exec_idx] {
-            out.push_str(l);
-        }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&block);
-        for l in &lines[exec_idx..] {
-            out.push_str(l);
-        }
-        return out;
-    }
-
-    // Case 3: append at end.
-    let mut out = String::with_capacity(existing.len() + block.len() + 1);
-    out.push_str(existing);
+    // What the script would have ended with is what its last command said.
+    let next = after.iter().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+    let status_is_last = match next {
+        None => true,
+        Some(line) => exit_argument(line).is_some_and(|code| code.is_empty() || code.contains("$?") || code.contains("${?")),
+    };
+    let mut out: String = before.concat();
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&block);
+    out.push_str(&managed_block(status_is_last && last_command(before).is_some()));
+    out.extend(after.iter().copied());
     out
+}
+
+/// The first line of `text` when it names an interpreter that is not a POSIX
+/// shell. A hook without a `#!` line is run by `sh`.
+fn foreign_interpreter(text: &str) -> Option<&str> {
+    const SHELLS: [&str; 9] = ["sh", "bash", "dash", "ash", "ksh", "mksh", "zsh", "yash", "oksh"];
+    // `#!/usr/bin/env -S bash -e`, `#!C:/Git/bin/sh.exe`; `nix-shell` says
+    // `-i bash` in a second such line.
+    let is_shell = |word: &str| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        SHELLS.contains(&name.strip_suffix(".exe").unwrap_or(name))
+    };
+    let mut lines = text.lines().take_while(|l| l.starts_with("#!")).peekable();
+    let first = lines.peek().copied()?;
+    (!lines.any(|l| l[2..].split_whitespace().any(is_shell))).then_some(first.trim_end())
 }
 
 /// Removes Ratchet's sentinel block from `existing`, returning `None` if no block was found.
@@ -224,8 +248,11 @@ fn ensure_executable(path: &Path) -> Result<()> {
 ///
 /// - If an external hook manager is detected and `force` is `false`, returns
 ///   `InstallOutcome::SkippedExternalManager` without modifying any files.
+/// - An existing hook in another language than shell is an error, with or
+///   without `force`, and stays as it is.
 /// - Otherwise creates or updates `<hooks_dir>/pre-commit` atomically with `0755`
-///   executable permissions. Idempotent when already installed.
+///   executable permissions. Idempotent when already installed. Where the
+///   hook is a link to a script of the repository, the script is updated.
 pub fn install_pre_commit(root: &Path, force: bool) -> Result<InstallOutcome> {
     if !force {
         if let Some(manager) = detect_external_hook_manager(root) {
@@ -244,8 +271,20 @@ pub fn install_pre_commit(root: &Path, force: bool) -> Result<InstallOutcome> {
         Err(e) => return Err(e).with_context(|| format!("reading {}", hook_path.display())),
     };
 
+    if let Some(interpreter) = existing.as_deref().and_then(foreign_interpreter) {
+        let undo = if existing.as_deref().is_some_and(has_sentinel_block) {
+            " An earlier version added its block all the same: `ratchet git-hook uninstall` takes it out."
+        } else {
+            ""
+        };
+        bail!(
+            "{} is not a shell script (`{interpreter}`), and Ratchet's block is shell: nothing written.{undo} Run `ratchet check --staged` from the hook and let a status other than 0 fail the commit.",
+            hook_path.display()
+        );
+    }
+
     let (created, new_text) = match existing {
-        None => (true, format!("#!/bin/sh\n{}", canonical_block())),
+        None => (true, format!("#!/bin/sh\n{}", managed_block(false))),
         Some(ref old) => {
             let updated = upsert_block(old);
             if updated == *old {
@@ -256,7 +295,7 @@ pub fn install_pre_commit(root: &Path, force: bool) -> Result<InstallOutcome> {
         }
     };
 
-    state::write_atomic(&hook_path, new_text.as_bytes())?;
+    state::write_through_link(&hook_path, new_text.as_bytes())?;
     ensure_executable(&hook_path)?;
     Ok(InstallOutcome::Installed { path: hook_path, created })
 }
@@ -274,10 +313,11 @@ pub fn uninstall_pre_commit(root: &Path, created_by_ratchet: bool) -> Result<boo
     let Some(stripped) = strip_block(&existing) else {
         return Ok(false);
     };
-    if stripped.trim().is_empty() || (created_by_ratchet && is_only_shebang_or_blank(&stripped)) {
+    let linked = std::fs::symlink_metadata(&hook_path).is_ok_and(|m| m.file_type().is_symlink());
+    if !linked && (stripped.trim().is_empty() || (created_by_ratchet && is_only_shebang_or_blank(&stripped))) {
         std::fs::remove_file(&hook_path).with_context(|| format!("removing {}", hook_path.display()))?;
     } else {
-        state::write_atomic(&hook_path, stripped.as_bytes())?;
+        state::write_through_link(&hook_path, stripped.as_bytes())?;
     }
     Ok(true)
 }
@@ -386,6 +426,12 @@ mod tests {
         write(&lh, "lefthook.yml", "pre-commit:\n");
         assert_eq!(detect_external_hook_manager(&lh), Some("lefthook"));
 
+        for name in ["lefthook.yaml", ".lefthook.toml", ".config/lefthook.yml", "lefthook.json", ".config/lefthook.jsonc"] {
+            let lh = repo("githook-lefthook");
+            write(&lh, name, "");
+            assert_eq!(detect_external_hook_manager(&lh), Some("lefthook"), "{name}");
+        }
+
         let pc = repo("githook-precommit");
         write(&pc, ".pre-commit-config.yaml", "repos: []\n");
         assert_eq!(detect_external_hook_manager(&pc), Some("pre-commit"));
@@ -407,6 +453,133 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join(".git/hooks/pre-commit")).unwrap(), original);
     }
 
+    /// Runs the hook `script` where `ratchet` answers `ratchet`, and returns
+    /// its exit status and whether Ratchet was asked. `ratchet` is a shell
+    /// function: a program just written can still be open in a child another
+    /// test started, and is then "busy".
+    #[cfg(unix)]
+    fn run_hook(script: &str, ratchet: i32) -> (i32, bool) {
+        let dir = temp_dir("githook-run");
+        write(&dir, "hook", script);
+        let run = format!("ratchet() {{ echo asked >> log; return {ratchet}; }}\n. ./hook");
+        let out = Command::new("sh").args(["-c", &run]).current_dir(&dir).env_remove("RATCHET").output().unwrap();
+        (out.status.code().unwrap_or(-1), dir.join("log").exists())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_block_runs_and_the_hook_keeps_its_own_answer() {
+        // The script, and what it answers without Ratchet.
+        for (script, own) in [
+            ("#!/bin/sh\necho mine\nexit 0\n", 0),
+            ("#!/bin/sh\necho mine\nexit 0", 0),
+            ("#!/bin/sh\necho mine\nexit 0;  # done\n\n# end\n", 0),
+            ("#!/bin/sh\nfalse\nexit 0\n", 0),
+            ("#!/bin/sh\nfalse\nrc=$?\nexit \"$rc\"\n", 1),
+            ("#!/bin/sh\nfalse\nexit $?\n", 1),
+            ("#!/bin/sh\nfalse\nexit\n", 1),
+            ("#!/bin/sh\ntrue\nexit $?\n", 0),
+            ("#!/bin/sh\n(exit 7)\n", 7),
+            ("#!/bin/sh\nset -eu\ntrue\n", 0),
+            ("#!/bin/sh\ntest -f no-such-file &&\nexit 1\ntrue\n", 0),
+            ("#!/bin/sh\ntrue ||\nexit 1\n", 0),
+            ("#!/bin/sh\nif true; then\n  :\nfi\n", 0),
+            ("#!/bin/sh\nexec true\n", 0),
+            ("#!/bin/sh\nexec false\n", 1),
+            ("true\n", 0),
+        ] {
+            let hook = upsert_block(script);
+            assert_eq!(run_hook(&hook, 0).0, own, "{hook}");
+            let (refused, asked) = run_hook(&hook, 3);
+            assert_ne!(refused, 0, "Ratchet's no stands:\n{hook}");
+            // A hook that has failed already need not ask.
+            assert!(asked || own != 0, "{hook}");
+            assert_eq!(upsert_block(&hook), hook, "installing twice changes nothing");
+            let back = strip_block(&hook).unwrap();
+            assert_eq!(back.trim_end_matches('\n'), script.trim_end_matches('\n'));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_block_an_older_version_put_after_the_exit_is_moved_and_another_stays() {
+        let block = managed_block(false);
+        let dead = format!("#!/bin/sh\necho mine\nexit 0\n{block}");
+        assert_eq!(run_hook(&dead, 3), (0, false), "it was never reached");
+        let moved = upsert_block(&dead);
+        assert_eq!(run_hook(&moved, 3), (3, true), "{moved}");
+        assert_eq!(moved.matches(SENTINEL_START).count(), 1);
+        // One the user put in a place of their own is updated there.
+        let own_place = format!("#!/bin/sh\n{block}echo mine\nexit 0\n");
+        assert_eq!(upsert_block(&own_place), own_place);
+    }
+
+    #[test]
+    fn a_hook_in_another_language_is_left_alone() {
+        for (shebang, shell) in [
+            ("#!/usr/bin/env python3", false),
+            ("#!/usr/bin/node", false),
+            ("#!/usr/bin/env -S uv run --script", false),
+            ("#!/usr/bin/env fish", false),
+            ("#!/usr/bin/env nix-shell\n#!nix-shell -i python3 -p python3", false),
+            ("#!/usr/bin/env nix-shell\n#!nix-shell -i bash -p git", true),
+            ("#!/bin/sh -e", true),
+            ("#! /usr/bin/env bash", true),
+            ("#!/usr/bin/env -S bash -eu", true),
+            ("#!C:/Program\\ Files/Git/usr/bin/sh.exe", true),
+            ("#!/bin/zsh", true),
+            ("echo mine", true),
+        ] {
+            let root = repo("githook-language");
+            let original = format!("{shebang}\n");
+            write(&root, ".git/hooks/pre-commit", &original);
+            let installed = install_pre_commit(&root, false);
+            assert_eq!(installed.is_ok(), shell, "{shebang}: {installed:?}");
+            let hook = root.join(".git/hooks/pre-commit");
+            if !shell {
+                let error = installed.unwrap_err().to_string();
+                assert!(error.contains("is not a shell script") && error.contains("ratchet check --staged"), "{error}");
+                assert!(!error.contains("git-hook uninstall"), "{error}");
+                assert!(install_pre_commit(&root, true).is_err(), "--force does not make it one");
+                assert_eq!(std::fs::read_to_string(&hook).unwrap(), original);
+                // One an older version wrote into is named, and comes back whole.
+                write(&root, ".git/hooks/pre-commit", &format!("{original}{}", managed_block(false)));
+                assert!(install_pre_commit(&root, false).unwrap_err().to_string().contains("git-hook uninstall"));
+            }
+            assert!(uninstall_pre_commit(&root, false).unwrap());
+            assert_eq!(std::fs::read_to_string(&hook).unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_is_a_link_to_a_tracked_script_stays_one() {
+        use std::os::unix::fs::symlink;
+        let root = repo("githook-link");
+        let original = "#!/bin/sh\necho mine\n";
+        write(&root, "scripts/pre-commit", original);
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        let _ = std::fs::remove_file(&hook);
+        symlink("../../scripts/pre-commit", &hook).unwrap();
+        install_pre_commit(&root, false).unwrap();
+        let is_link = || hook.symlink_metadata().unwrap().file_type().is_symlink();
+        let script = || std::fs::read_to_string(root.join("scripts/pre-commit")).unwrap();
+        assert!(is_link() && script().contains(SENTINEL_START));
+        assert!(uninstall_pre_commit(&root, false).unwrap());
+        assert!(is_link());
+        assert_eq!(script(), original);
+
+        // Out of the repository nothing is written.
+        let outside = temp_dir("githook-link-outside").join("pre-commit");
+        std::fs::write(&outside, original).unwrap();
+        std::fs::remove_file(&hook).unwrap();
+        symlink(&outside, &hook).unwrap();
+        install_pre_commit(&root, false).unwrap();
+        assert!(!is_link());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), original);
+    }
+
     #[test]
     fn upgrades_legacy_block_and_includes_staged_skill_lint() {
         let root = repo("githook-upgrade");
@@ -425,6 +598,7 @@ mod tests {
         assert!(text.contains("git diff --cached --name-only"), "{text}");
         assert!(text.contains("ratchet lint || exit $?"), "{text}");
         assert!(HOOK_SNIPPET.contains("ratchet check --staged"));
+        assert!(HOOK_SNIPPET.contains(STAGED_LINT_PATTERN), "the snippet has the same pattern");
         assert!(HOOK_SNIPPET.contains("ratchet lint"));
 
         // Second install is idempotent.
@@ -496,6 +670,11 @@ mod tests {
             "skills/deploy/SKILL.md",
             ".cursor/rules/ts.mdc",
             ".windsurf/rules/sec.md",
+            ".agent/rules/x.md",
+            ".agents/rules/x.md",
+            "packages/api/.agent/rules/x.md",
+            ".amp/rules/x.md",
+            ".clinerules/x.md",
             ".github/copilot-instructions.md",
             ".ratchet/checks.yaml",
         ] {
