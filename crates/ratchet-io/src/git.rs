@@ -10,6 +10,7 @@
 //! the function context after `@@`, so the same content gives the same hash
 //! whether the file is untracked, staged or committed.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -645,6 +646,13 @@ fn has_ignorecase_config(root: &Path) -> bool {
             let trimmed = line.trim();
             if let Some((k, v)) = trimmed.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("ignorecase")
+/// `path` as an argument that git reads as this path: one that begins with
+/// `:` is pathspec magic (`:!name` leaves `name` out, `:(top)name` is
+/// `name`), and `./:!name` is not.
+fn as_pathspec(path: &str) -> Cow<'_, str> {
+    if path.starts_with(':') { Cow::Owned(format!("./{path}")) } else { Cow::Borrowed(path) }
+}
+
                     && v.trim().eq_ignore_ascii_case("true")
                 {
                     return true;
@@ -868,11 +876,11 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
             + untracked_dirs.iter().map(|s| s.len() + 2).sum::<usize>(),
     );
     for f in &untracked_files {
-        stdin_buf.extend_from_slice(f.as_bytes());
+        stdin_buf.extend_from_slice(as_pathspec(f).as_bytes());
         stdin_buf.push(0);
     }
     for d in &untracked_dirs {
-        stdin_buf.extend_from_slice(d.as_bytes());
+        stdin_buf.extend_from_slice(as_pathspec(d).as_bytes());
         stdin_buf.push(b'/');
         stdin_buf.push(0);
     }
@@ -882,14 +890,15 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     }
     let ignored: HashSet<&[u8]> = check.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()).collect();
 
-    untracked_files.retain(|f| !ignored.contains(f.as_bytes()));
+    // git names what it ignores as it was asked.
+    untracked_files.retain(|f| !ignored.contains(as_pathspec(f).as_bytes()));
 
     let mut dir_key = Vec::new();
     let live_dirs: Vec<String> = untracked_dirs
         .into_iter()
         .filter(|d| {
             dir_key.clear();
-            dir_key.extend_from_slice(d.as_bytes());
+            dir_key.extend_from_slice(as_pathspec(d).as_bytes());
             dir_key.push(b'/');
             !ignored.contains(dir_key.as_slice())
         })
@@ -901,7 +910,8 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
         }
         let mut args: Vec<&str> = Vec::with_capacity(5 + live_dirs.len());
         args.extend_from_slice(&["ls-files", "--others", "--exclude-standard", "-z", "--"]);
-        args.extend(live_dirs.iter().map(String::as_str));
+        let specs: Vec<Cow<'_, str>> = live_dirs.iter().map(|d| as_pathspec(d)).collect();
+        args.extend(specs.iter().map(|spec| spec.as_ref()));
         let expanded = run(root, &args, deadline)?;
         if !expanded.ok() {
             bail!("git ls-files: exit {:?}", expanded.code);
@@ -3884,7 +3894,9 @@ index 587be6b..0000000
         assert!(actual.contains(&"keep.log".to_owned()));
         assert!(actual.contains(&"replace_me/child.txt".to_owned()));
         assert!(actual.contains(&"tracked.txt".to_owned()));
-        assert!(!actual.iter().any(|p| p.contains("ignored_dir") || p.contains("ignored_nodir")));
+        assert!(!actual.iter().any(|p| p.starts_with("ignored_dir") || p.contains("ignored_nodir")));
+        #[cfg(unix)]
+        assert_eq!(actual.iter().filter(|p| p.starts_with(':')).count(), 5, "{actual:?}");
         assert!(!actual.iter().any(|p| p.contains("drop.log") || p.contains("forced_ignored")));
         assert!(!actual.iter().any(|p| p.contains("embedded_repo")));
 
@@ -3948,3 +3960,8 @@ index 587be6b..0000000
         let _ = std::fs::remove_dir_all(root);
     }
 }
+        // 10. Names git reads as pathspec magic when it gets them bare.
+        #[cfg(unix)]
+        for odd in [":odd/y.txt", ":!not/y.txt", ":(top)src/y.txt", ":(top)ignored_dir/y.txt", ":^file.txt", "src/:!x.txt", "g[ab]/y.txt"] {
+            write(&dir, odd, "odd\n");
+        }
