@@ -258,8 +258,7 @@
     "steps": [
       {"run": "cd ~/code/ratchet; git init -q /tmp/demo; for f in $(ls /usr/bin); do wc -l \"$f\"; done", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "self-command/npm init and node_modules/.bin",
@@ -275,8 +274,7 @@
     "steps": [
       {"run": "git init -q demo; for t in $(ls ~/.local/bin); do head -n 1 \"$HOME/.local/bin/$t\"; done; grep -r ratchet docs", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "self-command/a flag put together",
