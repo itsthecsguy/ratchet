@@ -21,6 +21,9 @@ pub trait Branches {
 enum Move {
     Stays,
     To(String),
+    /// `git branch -m [from] to`: another name for the branch `from`, or for
+    /// the one checked out.
+    Renamed { from: Option<String>, to: String },
     /// Off to somewhere the line does not name (`git switch -`,
     /// `git checkout --detach`, `gh pr checkout 12`).
     Away,
@@ -79,6 +82,26 @@ fn operands<'a>(cmd: &'a SimpleCommand, sub: &str) -> &'a [String] {
     &cmd.args[at..]
 }
 
+/// What `git branch <words>` does to the branch checked out: a rename may
+/// give it another name.
+fn rename(words: &[String]) -> Move {
+    let (options, names): (Vec<&str>, Vec<&str>) =
+        words.iter().map(String::as_str).filter(|w| *w != "--").partition(|w| w.starts_with('-'));
+    // Only with the letters that may stand beside it: `--sort -committerdate`
+    // is no rename.
+    let renames = |o: &&str| {
+        *o == "--move" || (o.contains(['m', 'M']) && o[1..].chars().all(|c| matches!(c, 'f' | 'm' | 'M' | 'q')))
+    };
+    if !options.iter().any(renames) {
+        return Move::Stays;
+    }
+    match names.as_slice() {
+        [to] => Move::Renamed { from: None, to: (*to).to_owned() },
+        [from, to] => Move::Renamed { from: Some((*from).to_owned()), to: (*to).to_owned() },
+        _ => Move::Stays,
+    }
+}
+
 fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     if cmd.program == "gh" {
         let checkout = cmd.args.iter().take(3).any(|a| a == "checkout") || cmd.args.iter().any(|a| a == "--checkout")
@@ -88,9 +111,13 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     if cmd.program != "git" {
         return Move::Stays;
     }
-    let Some(sub @ ("switch" | "checkout")) = subcommand(cmd) else { return Move::Stays };
+    let Some(sub @ ("switch" | "checkout" | "branch")) = subcommand(cmd) else { return Move::Stays };
     let words = operands(cmd, sub);
-    let create: &[&str] = if sub == "switch" { &["-c", "-C", "--create", "--force-create", "--orphan"] } else { &["-b", "-B", "--orphan"] };
+    if sub == "branch" {
+        return rename(words);
+    }
+    let (create, create_letters): (&[&str], [char; 2]) =
+        if sub == "switch" { (&["--create", "--force-create", "--orphan"], ['c', 'C']) } else { (&["--orphan"], ['b', 'B']) };
     let mut names: Vec<&str> = Vec::new();
     let mut tracks = false;
     let mut i = 0;
@@ -98,20 +125,39 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
         if create.contains(&word) {
             return words.get(i + 1).map_or(Move::Away, |name| Move::To(name.clone()));
         }
-        if let Some(name) = create.iter().filter(|o| o.starts_with("--")).find_map(|o| word.strip_prefix(o)?.strip_prefix('=')) {
-            return Move::To(name.to_owned());
-        }
-        // `-bname`, as git takes it.
-        if let Some(name) = create.iter().filter(|o| o.len() == 2).find_map(|o| word.strip_prefix(o)) {
+        if let Some(name) = create.iter().find_map(|o| word.strip_prefix(o)?.strip_prefix('=')) {
             return Move::To(name.to_owned());
         }
         match word {
-            "--detach" | "-d" | "-" => return Move::Away,
+            "--detach" | "-" => return Move::Away,
+            // `git checkout <branch> --` says that the name is no file, and
+            // `git switch` takes no files at all.
+            "--" if sub == "switch" || i + 1 == words.len() => {}
             // What follows are files.
-            "--" | "-p" | "--patch" | "--ours" | "--theirs" => return Move::Stays,
+            "--" | "--patch" | "--ours" | "--theirs" => return Move::Stays,
             "--conflict" | "--pathspec-from-file" => i += 1,
             _ if word.starts_with("--") => tracks |= word == "--track" || word.starts_with("--track="),
-            _ if word.starts_with('-') => tracks |= word.contains('t'),
+            _ if word.starts_with('-') => {
+                // One option or several in one word: `-b name`, `-bname`,
+                // `-qb name`.
+                for (at, letter) in word.char_indices().skip(1) {
+                    if create_letters.contains(&letter) {
+                        let attached = &word[at + 1..];
+                        let name = if attached.is_empty() { words.get(i + 1).map(String::as_str) } else { Some(attached) };
+                        return name.map_or(Move::Away, |name| Move::To(name.to_owned()));
+                    }
+                    match letter {
+                        'd' => return Move::Away,
+                        'p' => return Move::Stays,
+                        // The rest of the word is how it tracks.
+                        't' => {
+                            tracks = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => names.push(word),
         }
         i += 1;
@@ -142,6 +188,12 @@ pub fn on_branch(globs: &[String], commands: &[SimpleCommand], index: usize, bra
             match movement(earlier, dir, branches) {
                 Move::Stays => {}
                 Move::To(name) => now = Some(Some(name)),
+                Move::Renamed { from, to } => {
+                    let at = now.clone().unwrap_or_else(|| branches.current(dir));
+                    if at.is_some_and(|at| from.is_none_or(|from| from == at)) {
+                        now = Some(Some(to));
+                    }
+                }
                 Move::Away => now = Some(None),
             }
         }
@@ -202,7 +254,7 @@ mod tests {
     impl Branches for Repo {
         fn current(&self, dir: &str) -> Option<String> {
             match dir {
-                "" => Some(self.0.to_owned()),
+                "" => Some(self.0.to_owned()).filter(|name| !name.is_empty()),
                 "wt" => Some("topic".to_owned()),
                 _ => None,
             }
@@ -244,7 +296,37 @@ mod tests {
             ("topic", "git checkout --track=direct origin/main;git commit -m x", true),
             ("main", "git checkout --track origin/other;git commit -m x", false),
             ("topic", "git switch -c new -t origin/main;git commit -m x", false),
+            // `--` after the name: a branch, and no file.
+            ("topic", "git checkout main --;git commit -m x", true),
+            ("main", "git checkout topic --;git commit -m x", false),
+            ("main", "git checkout topic -q --;git commit -m x", false),
+            ("main", "git switch -- topic;git commit -m x", false),
+            ("topic", "git switch main --;git commit -m x", true),
+            // Several short options in one word.
+            ("main", "git checkout -qb new;git commit -m x", false),
+            ("main", "git checkout -fBnew;git commit -m x", false),
+            ("topic", "git checkout -qB main;git commit -m x", true),
+            ("topic", "git switch -qC main;git commit -m x", true),
+            ("main", "git checkout -qd;git commit -m x", false),
+            ("topic", "git checkout -qf main;git commit -m x", true),
+            ("topic", "git checkout -tdirect origin/main;git commit -m x", true),
+            // The branch gets another name.
+            ("topic", "git branch -M main;git commit -m x", true),
+            ("main", "git branch -m new;git commit -m x", false),
+            ("main", "git branch -qf --move new;git commit -m x", false),
+            ("main", "git branch -m main new;git commit -m x", false),
+            ("main", "git branch -m topic new;git commit -m x", true),
+            ("topic", "git branch -m fix/a main;git commit -m x", false),
+            ("topic", "git switch -c new;git branch -M main;git commit -m x", true),
+            ("main", "git branch --sort -committerdate --list new;git commit -m x", true),
+            ("main", "git branch new;git commit -m x", true),
+            ("main", "git branch --merged topic;git commit -m x", true),
+            ("main", "git branch -D topic;git commit -m x", true),
+            // No branch to rename: detached, or no commit yet.
+            ("", "git branch -M main;git commit -m x", false),
             // Files, not branches.
+            ("main", "git checkout topic -- a;git commit -m x", true),
+            ("main", "git checkout -qp topic;git commit -m x", true),
             ("main", "git checkout src/a.ts;git commit -m x", true),
             ("main", "git checkout -- topic;git commit -m x", true),
             ("topic", "git checkout main src/a.ts;git commit -m x", false),
