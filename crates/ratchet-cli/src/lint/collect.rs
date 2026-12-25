@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{anyhow, Context, Result};
-use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, SKILL_FILE_NAME};
+use ratchet_core::skill::{SkillFile, MAX_SKILL_BYTES, MAX_SKILL_DEPTH, SKILL_FILE_NAME};
 use ratchet_io::{paths, plan as plan_io, skills};
 
 use super::baseline::Baseline;
@@ -122,9 +122,25 @@ const WALK_GUIDANCE_SKIP_DIRS: [&str; 15] = [
 /// while skipping deeply nested generated/e2e app trees).
 const WALK_GUIDANCE_MAX_DEPTH: usize = 7;
 
-/// Scans one directory for guidance files, returning child `(abs_path, rel)`
-/// subdirectories to descend into. Avoids allocating paths for non-matching files.
-fn scan_guidance_level(path: &Path, rel: &str, depth: usize, out: &mut Vec<String>) -> Vec<(PathBuf, String)> {
+/// How many levels below the child `name` of the directory `rel` are walked,
+/// when `left` are left at `rel`. Discovery counts the levels of a skills or
+/// rules directory from that directory, wherever it is.
+fn levels_below(rel: &str, name: &str, left: usize) -> usize {
+    let in_hidden = rel.rsplit('/').next().is_some_and(|parent| parent.starts_with('.'));
+    if in_hidden && matches!(name, HIDDEN_SKILLS_DIR | "rules" | "instructions") {
+        MAX_SKILL_DEPTH.max(left - 1)
+    } else {
+        left - 1
+    }
+}
+
+/// A directory to walk: its path, its path from where the walk started, and
+/// how many levels below it are walked.
+type WalkDir = (PathBuf, String, usize);
+
+/// Scans one directory for guidance files, returning the subdirectories to
+/// descend into. Avoids allocating paths for non-matching files.
+fn scan_guidance_level(path: &Path, rel: &str, left: usize, out: &mut Vec<String>) -> Vec<WalkDir> {
     let Ok(entries) = std::fs::read_dir(path) else { return Vec::new() };
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
@@ -133,18 +149,18 @@ fn scan_guidance_level(path: &Path, rel: &str, depth: usize, out: &mut Vec<Strin
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
-            if depth >= WALK_GUIDANCE_MAX_DEPTH {
+            if left == 0 {
                 continue;
             }
             let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             match enter(&name) {
                 Enter::No => {}
-                Enter::Yes => subdirs.push((entry.path(), child)),
+                Enter::Yes => subdirs.push((entry.path(), child, levels_below(rel, &name, left))),
                 Enter::SkillsOnly => {
                     // Not a link: `symlink_metadata`, as `file_type` above.
                     let skills = entry.path().join(HIDDEN_SKILLS_DIR);
                     if std::fs::symlink_metadata(&skills).is_ok_and(|meta| meta.is_dir()) {
-                        subdirs.push((skills, format!("{child}/{HIDDEN_SKILLS_DIR}")));
+                        subdirs.push((skills, format!("{child}/{HIDDEN_SKILLS_DIR}"), MAX_SKILL_DEPTH));
                     }
                 }
             }
@@ -159,16 +175,15 @@ fn scan_guidance_level(path: &Path, rel: &str, depth: usize, out: &mut Vec<Strin
 /// Depth-first walk that mutates `path` and `rel` in place (push/pop) so
 /// subdirectory traversal does not allocate full `PathBuf`s or joined `rel`
 /// strings at every directory.
-fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &mut Vec<String>) {
+fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, left: usize, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(&*path) else { return };
-    let descend = depth < WALK_GUIDANCE_MAX_DEPTH;
     let mut subdirs: Vec<String> = Vec::new();
     let mut skills_only: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
-            if descend {
+            if left > 0 {
                 match enter(&name) {
                     Enter::No => {}
                     Enter::Yes => subdirs.push(name),
@@ -182,12 +197,13 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &m
     }
     for name in subdirs {
         path.push(&name);
+        let below = levels_below(rel, &name, left);
         let prev_len = rel.len();
         if !rel.is_empty() {
             rel.push('/');
         }
         rel.push_str(&name);
-        walk_guidance_dfs(path, rel, depth + 1, out);
+        walk_guidance_dfs(path, rel, below, out);
         rel.truncate(prev_len);
         path.pop();
     }
@@ -202,7 +218,7 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &m
             rel.push_str(&name);
             rel.push('/');
             rel.push_str(HIDDEN_SKILLS_DIR);
-            walk_guidance_dfs(path, rel, depth + 2, out);
+            walk_guidance_dfs(path, rel, MAX_SKILL_DEPTH, out);
             rel.truncate(prev_len);
         }
         path.pop();
@@ -217,15 +233,15 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, depth: usize, out: &m
 /// and deep monorepo stragglers like `vercel-next.js`'s `test/e2e/`.
 pub(super) fn walk_guidance(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let level1 = scan_guidance_level(dir, "", 0, &mut out);
+    let level1 = scan_guidance_level(dir, "", WALK_GUIDANCE_MAX_DEPTH, &mut out);
     if level1.is_empty() {
         out.sort_unstable();
         return out;
     }
 
-    let mut level2: Vec<(PathBuf, String)> = Vec::new();
-    for (p, rel) in level1 {
-        level2.extend(scan_guidance_level(&p, &rel, 1, &mut out));
+    let mut level2: Vec<WalkDir> = Vec::new();
+    for (p, rel, left) in level1 {
+        level2.extend(scan_guidance_level(&p, &rel, left, &mut out));
     }
     if level2.is_empty() {
         out.sort_unstable();
@@ -234,14 +250,14 @@ pub(super) fn walk_guidance(dir: &Path) -> Vec<String> {
 
     let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
     if max_workers <= 1 || level2.len() < 8 {
-        for (mut path, mut rel) in level2 {
-            walk_guidance_dfs(&mut path, &mut rel, 2, &mut out);
+        for (mut path, mut rel, left) in level2 {
+            walk_guidance_dfs(&mut path, &mut rel, left, &mut out);
         }
         out.sort_unstable();
         return out;
     }
 
-    type ScanBatch = (Vec<String>, Vec<(PathBuf, String)>);
+    type ScanBatch = (Vec<String>, Vec<WalkDir>);
     // Phase 1: expand depth-2 directories into depth-3 work items in parallel.
     let worker_count = max_workers.min(level2.len());
     let next_l2 = AtomicUsize::new(0);
@@ -255,15 +271,15 @@ pub(super) fn walk_guidance(dir: &Path) -> Vec<String> {
                 let mut local_l3 = Vec::new();
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some((path, rel)) = work.get(idx) else { break };
-                    local_l3.extend(scan_guidance_level(path, rel, 2, &mut local_files));
+                    let Some((path, rel, left)) = work.get(idx) else { break };
+                    local_l3.extend(scan_guidance_level(path, rel, *left, &mut local_files));
                 }
                 (local_files, local_l3)
             }));
         }
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
-    let mut level3: Vec<(PathBuf, String)> = Vec::new();
+    let mut level3: Vec<WalkDir> = Vec::new();
     for (files, children) in phase1 {
         out.extend(files);
         level3.extend(children);
@@ -287,12 +303,12 @@ pub(super) fn walk_guidance(dir: &Path) -> Vec<String> {
                 let mut rel_buf = String::new();
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some((path, rel)) = work.get(idx) else { break };
+                    let Some((path, rel, left)) = work.get(idx) else { break };
                     path_buf.clear();
                     path_buf.push(path);
                     rel_buf.clear();
                     rel_buf.push_str(rel);
-                    walk_guidance_dfs(&mut path_buf, &mut rel_buf, 3, &mut local);
+                    walk_guidance_dfs(&mut path_buf, &mut rel_buf, *left, &mut local);
                 }
                 local
             }));
@@ -441,7 +457,7 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
                 // given, so below the root it is asked again from the root.
                 if let Some((_, dir)) = below_root.as_ref().filter(|(_, dir)| !dir.is_empty()) {
                     let mut from_root = Vec::new();
-                    walk_guidance_dfs(&mut abs.clone(), &mut dir.clone(), 0, &mut from_root);
+                    walk_guidance_dfs(&mut abs.clone(), &mut dir.clone(), WALK_GUIDANCE_MAX_DEPTH, &mut from_root);
                     let prefix = format!("{dir}/");
                     rels.extend(from_root.into_iter().filter_map(|rel| rel.strip_prefix(&prefix).map(str::to_owned)));
                     rels.sort_unstable();

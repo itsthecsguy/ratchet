@@ -77,3 +77,34 @@ fn a_ban_is_read_with_a_typographic_apostrophe_and_only_where_it_holds() {
     }
     assert_eq!(w106("In `docs/`, don't use npm."), Vec::<String>::new());
 }
+
+/// `ratchet lint` and `ratchet lint .` lint the same skills and rule files,
+/// whichever harness they are for.
+#[test]
+fn a_named_directory_is_walked_as_deep_as_discovery_goes() {
+    let repo = TestRepo::new("v071-lint", "depth");
+    let deep = "1/2/3/4/5/6";
+    let files = [
+        format!(".claude/rules/{deep}/ts.md"),
+        format!(".claude/skills/{deep}/SKILL.md"),
+        format!(".codex/skills/{deep}/SKILL.md"),
+        format!(".foo/skills/{deep}/SKILL.md"),
+        format!("apps/web/.claude/skills/{deep}/SKILL.md"),
+        format!("skills/{deep}/SKILL.md"),
+    ];
+    for file in &files {
+        repo.write(file, "Never do this.\n");
+        repo.write(&file.replace("/6/", "/6/7/"), "Never do this.\n");
+    }
+    let linted = |args: &[&str]| {
+        let mut found: Vec<String> = repo.found("W102", args).into_iter().map(|(at, _)| at.split(':').next().unwrap().to_owned()).collect();
+        found.dedup();
+        found
+    };
+    assert_eq!(linted(&[]), files);
+    let walked = linted(&["."]);
+    for file in &files {
+        assert!(walked.contains(file), "{file}: {walked:?}");
+    }
+    assert_eq!(linted(&[".claude"]), &files[..2]);
+}
