@@ -108,15 +108,22 @@ fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
     {
         return Some((parts[2].to_owned(), None));
     }
-    let quoted: Vec<String> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| if i > 0 && is_plain_assignment(p) { (*p).to_owned() } else { quote_word(p) })
-        .collect();
-    let line = quoted.join(" ");
+    let line = command_line(&parts);
     let joined = parts.join(" ");
     let legacy = (joined != line).then_some(joined);
     Some((line, legacy))
+}
+
+/// The words of a program call, its name first, as a command line the lexer
+/// reads back as those words.
+pub(crate) fn command_line<S: AsRef<str>>(words: &[S]) -> String {
+    let quoted: Vec<String> = words
+        .iter()
+        .map(AsRef::as_ref)
+        .enumerate()
+        .map(|(i, p)| if i > 0 && is_plain_assignment(p) { p.to_owned() } else { quote_word(p) })
+        .collect();
+    quoted.join(" ")
 }
 
 /// The working directory a shell call names for itself (`workdir`, or

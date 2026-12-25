@@ -134,3 +134,35 @@ fn a_command_check_that_times_out_leaves_nothing_running() {
     std::thread::sleep(std::time::Duration::from_millis(3500));
     assert!(!repo.dir.join("late").exists());
 }
+
+/// `xargs` gives `ratchet` its subcommand, whatever options stand between.
+#[test]
+fn xargs_does_not_run_ratchet_behind_an_option_with_a_value() {
+    let repo = repo("xargs", LOCKFILE);
+    let denied = |tail: &str| repo.pre_bash(&format!("echo off | xargs {tail}"), "t").denied().is_some();
+    for tail in [
+        "sudo --user root ratchet",
+        "env --unset FOO ratchet",
+        "env --uns FOO ratchet",
+        "nice --adjustment 5 ratchet",
+        "timeout --signal KILL 5 ratchet",
+        "sudo --chdir /x env --unset FOO ratchet",
+        "--process-slot-var X ratchet",
+        "--max-a 1 ratchet",
+        "--eof ratchet",
+        "--max-lines ratchet",
+        "--rep=X sudo --user root ratchet X",
+    ] {
+        assert!(denied(tail), "xargs {tail}");
+    }
+    for tail in [
+        "sudo --user root ratchet status",
+        "env --unset FOO ratchet lint",
+        "sudo --user root grep -l ratchet",
+        "timeout --signal KILL 5 cat ratchet",
+        "--process-slot-var ratchet cat",
+        "--max-args 1 cat ratchet",
+    ] {
+        assert!(!denied(tail), "xargs {tail}");
+    }
+}
