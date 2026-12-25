@@ -235,6 +235,14 @@ const UNSCOPED_WORDS: &[&str] = &[
     "work", "working", "develop", "developing", "development", "build", "builds", "building", "script", "scripts",
     "command", "commands", "task", "tasks", "test", "tests", "testing", "unit", "lint", "linting", "javascript",
     "typescript", "js", "ts", "node", "python", "general", "consistency", "simplicity", "speed", "now", "times", "doubt",
+    "cases", "circumstances", "platforms", "environments", "root", "anything", "node.js", "nodejs",
+    "javascript/typescript", "typescript/javascript", "js/ts", "ts/js",
+];
+
+/// Clauses that limit nothing, though one of their words alone would.
+const UNSCOPED_CLAUSES: &[&str] = &[
+    "in short", "in brief", "in summary", "in other words", "in practice", "in any case", "in every case",
+    "for reference", "for performance", "for reproducibility",
 ];
 
 const STANCE_ILLUSTRATIVE: &[&str] = &["e.g.", "for example", "for instance", "such as", "example:"];
@@ -309,6 +317,9 @@ fn leaves_negation_open(clause: &str) -> bool {
 fn names_a_scope(clause: &str) -> bool {
     if clause.starts_with('`') && clause.ends_with('`') && clause.contains('/') {
         return true;
+    }
+    if UNSCOPED_CLAUSES.contains(&clause) {
+        return false;
     }
     let mut words = clause.split_whitespace().skip_while(|w| matches!(*w, "only" | "but" | "and"));
     words.next().is_some_and(|w| SCOPE_LEADS.contains(&w))

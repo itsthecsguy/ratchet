@@ -47,10 +47,18 @@ fn a_preference_for_one_place_is_not_one_for_the_repository() {
         "- **For the docs site**, use yarn.",
         "- `apps/web`: use npm.",
         "Use npm in `docs/`.",
+        "Use npm In `docs/`.",
+        "Use pnpm, or for the docs site, use npm, and use npm.",
+        "In this case, use npm.",
+        "For other packages, use npm.",
+        "For everything else, use npm.",
+        "In `scripts/`, use npm.",
+        "In scripts/, use npm.",
     ] {
         assert_eq!(w106(scoped), Vec::<String>::new(), "{scoped}");
     }
     for general in [
+        "In `docs/`, use pnpm; use npm.",
         "In this repository, use npm.",
         "For all packages, use npm.",
         "For package management, use npm.",
@@ -58,6 +66,16 @@ fn a_preference_for_one_place_is_not_one_for_the_repository() {
         "Package manager: use npm.",
         "As a rule, use npm.",
         "Use npm in all packages.",
+        "In all cases, use npm.",
+        "In any case, use npm.",
+        "On all platforms, use npm.",
+        "From the repository root, use npm.",
+        "In short, use npm.",
+        "In other words, use npm.",
+        "For performance, use npm.",
+        "For anything new, use npm.",
+        "For Node.js dependencies, use npm.",
+        "For JavaScript/TypeScript packages, use npm.",
     ] {
         assert_eq!(w106(general).len(), 1, "{general}");
     }
@@ -75,6 +93,7 @@ fn a_ban_is_read_with_a_typographic_apostrophe_and_only_where_it_holds() {
         let found = w106(ban);
         assert!(found.len() == 1 && found[0].contains("`AGENTS.md` forbids `npm`"), "{ban}: {found:?}");
     }
+    assert_eq!(w106("Under any circumstances, never use npm.").len(), 1);
     assert_eq!(w106("In `docs/`, don't use npm."), Vec::<String>::new());
 }
 
