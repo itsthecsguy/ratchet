@@ -56,6 +56,7 @@ clap_complete = { version = "4", default-features = false }
 anyhow = "1"
 thiserror = "2"
 sha2 = "0.10"
+memchr = "2"
 
 # Small and fast. `main_entry` installs a re-entrancy-guarded panic hook that
 # writes valid fail-open/fail-closed output and exits 0/2 before aborting.
@@ -81,6 +82,11 @@ opt-level = "z"
 opt-level = "s"
 
 [profile.release.package.memchr]
+opt-level = 3
+
+# At "z" the SHA instructions are calls, for every 64 bytes. A test run and a
+# Stop hash up to 400 untracked files.
+[profile.release.package.sha2]
 opt-level = 3
 
 # The regex engine is the hot loop of a `pattern:` rule in the hook and of the
