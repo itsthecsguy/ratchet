@@ -304,3 +304,23 @@ fn the_messages_of_check_stand_in_one_column() {
         assert!(out.contains(&format!("\n  enforce  no-dbg  src/{file}.rs:1  no no-dbg\n")), "{file}: {out}");
     }
 }
+
+/// The release `--version` names is not said to be the latest, and one that
+/// is older than this binary is not said to be installed.
+#[test]
+fn update_check_of_a_named_version_speaks_of_that_version() {
+    let repo = repo("update");
+    let current = concat!("v", env!("CARGO_PKG_VERSION"));
+    for (tag, text, newer, installed) in [
+        ("v0.0.9", "Run `ratchet update --version v0.0.9` to go back to it.", false, false),
+        (current, "is already installed.", false, true),
+        ("v999.0.0", "Run `ratchet update --version v999.0.0` to install.", true, false),
+    ] {
+        let out = repo.ok(&["update", "--check", "--version", tag]);
+        assert!(out.contains(text) && !out.contains("latest"), "{tag}: {out}");
+        let json = repo.run(&["update", "--check", "--json", "--version", tag]).json();
+        assert_eq!(json["target_version"], tag);
+        assert!(json["latest"].is_null(), "{json}");
+        assert_eq!((&json["update_available"], &json["up_to_date"]), (&newer.into(), &installed.into()), "{json}");
+    }
+}
