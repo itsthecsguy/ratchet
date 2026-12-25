@@ -4910,6 +4910,8 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                         i += 1;
                         continue;
                     }
+                    let full = full_long_option("sed", arg);
+                    let arg = full.as_ref();
                     if arg == "--in-place" || arg.starts_with("--in-place=") {
                         in_place = true;
                         i += 1;
@@ -5437,9 +5439,10 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
-/// Every long option of the launchers that read them with getopt_long,
-/// which takes an option by any start that is unique among them (`env --ch
-/// dir` is `env --chdir dir`). Sorted.
+/// Every long option of the launchers that read them with getopt_long, and
+/// of `sed`, which writes files with one of them. getopt_long takes an
+/// option by any start that is unique among them (`env --ch dir` is `env
+/// --chdir dir`). Sorted.
 const GETOPT_LONG: &[(&str, &[&str])] = &[
     (
         "env",
@@ -5457,6 +5460,29 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
             "--split-string",
             "--unset",
             "--version",
+        ],
+    ),
+    (
+        "sed",
+        &[
+            "--binary",
+            "--debug",
+            "--expression",
+            "--file",
+            "--follow-symlinks",
+            "--help",
+            "--in-place",
+            "--line-length",
+            "--null-data",
+            "--posix",
+            "--quiet",
+            "--regexp-extended",
+            "--sandbox",
+            "--separate",
+            "--silent",
+            "--unbuffered",
+            "--version",
+            "--zero-terminated",
         ],
     ),
     (

@@ -203,3 +203,22 @@ fn wget_takes_the_option_that_names_the_file_by_its_start() {
     assert!(writes("curl --output-doc .env https://x/y").is_empty());
     assert_eq!(writes("curl --output-dir d -O https://x/y"), ["d/y"]);
 }
+
+#[test]
+fn sed_takes_a_long_option_by_its_start() {
+    // Each of these edits `.env` with GNU sed 4.10.
+    for line in [
+        "sed --in-pl s/a/b/ .env",
+        "sed --i=.bak s/a/b/ .env",
+        "sed -i --expr=s/a/b/ .env",
+        "sed -i --expr s/a/b/ .env",
+        "sed --in-pl --fi=x.sed .env",
+        "sed --in-place --expression=s/a/b/ .env",
+    ] {
+        assert_eq!(writes(line), [".env"], "{line}");
+    }
+    // `--f` could be `--follow-symlinks`: sed stops.
+    for line in ["sed --expr=s/a/b/ .env", "sed --quiet p .env", "sed --in-pl"] {
+        assert!(writes(line).is_empty(), "{line}");
+    }
+}
