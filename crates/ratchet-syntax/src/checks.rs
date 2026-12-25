@@ -78,28 +78,37 @@ const TOO_DEEP: &str = "flow collections nested more than 128 deep";
 /// Finds the first anchor (`&a`), alias (`*a`) or tag (`!t`) in the text, or
 /// the first flow collection nested deeper than `MAX_FLOW_DEPTH`:
 /// `(1-based line, what)`. A line scanner, not a YAML parser: it tracks
-/// quotes, comments, flow collections and block scalars, which is enough
-/// because those indicators cannot start a plain scalar.
+/// quotes, comments, flow collections, block scalars and plain scalars that
+/// go on over several lines, which is enough because those indicators
+/// cannot start a plain scalar.
 pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
     let mut in_single = false;
     let mut in_double = false;
     let mut flow_depth = 0usize;
+    // The line before ended inside a plain scalar.
+    let mut in_plain = false;
+    // The column of the innermost `- ` or key: its value is indented deeper.
+    let mut parent: Option<usize> = None;
     // Lines indented deeper than this belong to a block scalar.
     let mut block_scalar: Option<usize> = None;
 
     for (number, line) in text.lines().enumerate() {
         let indent = line.len() - line.trim_start_matches(' ').len();
-        if let Some(parent) = block_scalar {
-            if line.trim().is_empty() || indent > parent {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(column) = block_scalar {
+            if indent > column {
                 continue;
             }
             block_scalar = None;
         }
+        in_plain &= flow_depth > 0 || parent.is_some_and(|column| indent > column);
         let chars: Vec<char> = line.chars().collect();
         let mut i = indent;
-        let mut token_start = !in_single && !in_double;
-        let mut key_col = indent;
-        let mut seen_content = false;
+        let mut token_start = !in_single && !in_double && !in_plain;
+        // Where the first token after the `- ` of this line starts.
+        let mut key_col: Option<usize> = None;
         while i < chars.len() {
             let c = chars[i];
             let next = chars.get(i + 1).copied();
@@ -111,14 +120,21 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                     _ => {}
                 }
             } else if in_single {
-                if c == '\'' {
-                    in_single = false;
+                match c {
+                    // An apostrophe is written twice.
+                    '\'' if next == Some('\'') => i += 1,
+                    '\'' => in_single = false,
+                    _ => {}
                 }
             } else if c == '#' && (i == 0 || matches!(chars[i - 1], ' ' | '\t')) {
+                in_plain = false;
                 break;
             } else if c == ' ' || c == '\t' {
                 // Spaces keep the current token state.
+            } else if token_start && flow_depth == 0 && matches!(c, '-' | '?' | ':') && next_is_space {
+                parent = Some(i);
             } else if token_start {
+                key_col.get_or_insert(i);
                 match c {
                     '&' | '*' | '!' if !next_is_space => {
                         let what = match c {
@@ -128,11 +144,6 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                         };
                         return Some((number + 1, what));
                     }
-                    '-' | '?' if next_is_space && flow_depth == 0 => {
-                        if !seen_content {
-                            key_col = i + 2;
-                        }
-                    }
                     '[' | '{' => {
                         flow_depth += 1;
                         if flow_depth > MAX_FLOW_DEPTH {
@@ -140,6 +151,7 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                         }
                     }
                     ']' | '}' => flow_depth = flow_depth.saturating_sub(1),
+                    ',' if flow_depth > 0 => {}
                     '"' => {
                         in_double = true;
                         token_start = false;
@@ -152,17 +164,25 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                         let rest: String = chars[i + 1..].iter().collect();
                         let rest = rest.split(" #").next().unwrap_or("").trim();
                         if rest.chars().all(|r| matches!(r, '+' | '-' | '0'..='9')) {
-                            block_scalar = Some(key_col);
+                            block_scalar = Some(parent.unwrap_or(0));
                             break;
                         }
                         token_start = false;
                     }
-                    _ => token_start = false,
+                    _ => {
+                        token_start = false;
+                        in_plain = true;
+                    }
                 }
-                seen_content = true;
             } else {
                 match c {
-                    ':' if next_is_space => token_start = true,
+                    ':' if next_is_space => {
+                        token_start = true;
+                        in_plain = false;
+                        if flow_depth == 0 {
+                            parent = key_col.or(Some(indent));
+                        }
+                    }
                     ',' | '[' | '{' if flow_depth > 0 => {
                         if c != ',' {
                             flow_depth += 1;
@@ -171,9 +191,13 @@ pub(crate) fn forbidden_syntax(text: &str) -> Option<(usize, &'static str)> {
                             }
                         }
                         token_start = true;
+                        in_plain = false;
                     }
-                    ']' | '}' if flow_depth > 0 => flow_depth -= 1,
-                    '"' if flow_depth > 0 && matches!(chars[i - 1], ' ' | ',' | '[' | '{' | ':') => in_double = true,
+                    ']' | '}' if flow_depth > 0 => {
+                        flow_depth -= 1;
+                        in_plain = false;
+                    }
+                    '"' if flow_depth > 0 && !in_plain && matches!(chars[i - 1], ' ' | ',' | '[' | '{' | ':') => in_double = true,
                     _ => {}
                 }
             }
@@ -1166,9 +1190,8 @@ fn reads_back(s: &str) -> bool {
 /// `scope`/`check`, `when`/`require`); `tests` shape fits the kind;
 /// `level: warn|enforce` requires fixtures of both polarities.
 ///
-/// `check: { ast: .. }` and `check: { command: .. }` parse to
-/// `ArtifactCheck::Unsupported` with a warning (`ci:` is accepted and
-/// ignored). A `ratchet:` version above `SCHEMA_VERSION` keeps the rules
+/// `check: { ast: .. }` parses to `ArtifactCheck::Unsupported` with a
+/// warning (`ci:` is accepted and ignored). A `ratchet:` version above `SCHEMA_VERSION` keeps the rules
 /// this binary understands and adds a warning.
 ///
 /// Returns every error found (sorted by rule order), not just the first.
@@ -1596,8 +1619,8 @@ fn render_rule_with_indent(rule: &Rule, indent: &str, include_from: bool, out: &
 /// parses back to the same rules with `parse_checks`.
 ///
 /// Notes: a freshness rule's scope is written as `when.changed` (its
-/// `scope` is not written), an action rule's `scope` is not written, and
-/// the body of an unsupported check is written as `{}`.
+/// `scope` is not written), and the body of an unsupported check is written
+/// as `{}`.
 pub fn render_checks(rules: &[Rule], left_as_prose: &[String]) -> String {
     let mut out = format!("ratchet: {SCHEMA_VERSION}\n");
     if rules.is_empty() {
@@ -1663,9 +1686,11 @@ pub(crate) fn key_value(content: &str, key: &str) -> Option<(std::ops::Range<usi
             let mut end = None;
             let mut escaped = false;
             for (i, c) in value.char_indices().skip(1) {
+                // Between `'` an apostrophe is written twice.
+                let doubled = q == '\'' && c == q && value[i + 1..].starts_with(q);
                 if escaped {
                     escaped = false;
-                } else if c == '\\' && q == '"' {
+                } else if (c == '\\' && q == '"') || doubled {
                     escaped = true;
                 } else if c == q {
                     end = Some(i + 1);
@@ -1682,6 +1707,7 @@ pub(crate) fn key_value(content: &str, key: &str) -> Option<(std::ops::Range<usi
     };
     let raw = &value[..len];
     let unquoted = match quote {
+        Some('\'') => raw[1..raw.len() - 1].replace("''", "'"),
         Some(_) => raw[1..raw.len() - 1].to_owned(),
         None => raw.to_owned(),
     };
@@ -2191,6 +2217,46 @@ checks:
         assert_eq!(rule.fix.as_deref(), Some("use pnpm, *really*"));
     }
 
+    /// `*`, `&` and `!` at the start of a line that goes on with a text are
+    /// characters of the text, in each way YAML writes one.
+    #[test]
+    fn indicators_on_a_continuation_line_are_text() {
+        let fix = |yaml: &str| {
+            let text = action(yaml);
+            parse_checks(text.as_bytes()).unwrap_or_else(|e| panic!("{yaml}: {e:?}")).plan.rules[0].fix.clone().unwrap()
+        };
+        for (yaml, want) in [
+            ("    fix: Use pnpm and\n      *never* npm\n\n      &more\n", "Use pnpm and *never* npm\n&more"),
+            ("    fix:\n      Use pnpm,\n      *never* npm\n", "Use pnpm, *never* npm"),
+            ("    fix: 'it''s: *never* npm'\n", "it's: *never* npm"),
+            ("    fix: 'it''s\n      *never* npm'\n", "it's *never* npm"),
+        ] {
+            assert_eq!(fix(yaml), want, "{yaml}");
+        }
+        for item in ["- |\n        *p = 1;", "- >-\n        &a\n        *p", "- x\n        *p", "-   |\n        !p\n      - x: |", "[a\n        *p, 'b'\n        ]"] {
+            let yaml = format!("    tests:\n      match:\n      {item}\n");
+            assert_eq!(forbidden_syntax(&yaml), None, "{yaml}");
+        }
+        // What is an alias to the parser is still one here.
+        for (yaml, line) in [
+            ("a: x\n*b : y\n", 2),
+            ("a: x\nb:\n  *c\n", 3),
+            ("- x\n- *b\n", 2),
+            ("- a: x\n  *b : y\n", 2),
+            ("- a: |\n  *b : y\n", 2),
+            ("-   a: |\n    *b : y\n", 2),
+            ("- |\n  x\n- *b\n", 3),
+            ("a: [x,\n  *b]\n", 2),
+            ("a: [[x]\n  , *b]\n", 2),
+            ("a: 'it''s'\nb: *c\n", 2),
+            ("a: ''\nb: *c\n", 2),
+            ("---\n  *b : y\n", 2),
+            ("a: x\n\n*b : y\n", 3),
+        ] {
+            assert_eq!(forbidden_syntax(yaml), Some((line, "aliases")), "{yaml}");
+        }
+    }
+
     #[test]
     fn unknown_and_duplicate_keys_are_rejected() {
         assert_error(&action("    severity: high\n"), "pnpm-only: unknown key `severity` in `check`");
@@ -2359,6 +2425,20 @@ checks:
         assert!(again.replace("\r\n", "\n").contains("    level: shadow\n    reason: \"still noisy\"\n"));
         let back = set_level(&again, "pnpm-only", Level::Enforce, None).unwrap();
         assert_eq!(back, EXAMPLE);
+    }
+
+    /// Between `'` an apostrophe is written twice, and is one value with
+    /// what follows it.
+    #[test]
+    fn set_level_replaces_a_quoted_reason_with_an_apostrophe() {
+        for old in ["'it''s noisy'", "'''quoted'''", "''''", "'noisy'", "\"it's \\\"noisy\\\"\""] {
+            let text = action("").replace("level: shadow", &format!("level: shadow\n    reason: {old} # since May"));
+            let edited = set_level(&text, "pnpm-only", Level::Shadow, Some("why")).unwrap_or_else(|e| panic!("{old}: {e}"));
+            assert_eq!(edited, text.replace(old, "\"why\""));
+        }
+        assert_eq!(key_value("id: 'it''s' # x\n", "id"), Some((4..11, String::from("it's"))));
+        assert_eq!(key_value("id: '' # x\n", "id"), Some((4..6, String::new())));
+        assert_eq!(key_value("id: 'open''\n", "id"), None);
     }
 
     #[test]

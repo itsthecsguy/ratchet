@@ -190,7 +190,7 @@ Use the `kind:` escape hatch for any of these; it covers everything checks.yaml 
 
 - Artifact diff checks (`check.diff`: `modified_or_deleted`, `added`, `existed_at`) and their diff fixtures. "Migrations are append-only" is a `kind:` block.
 - `deny` items that are not a full cross product in one rule, or a command that must carry two flags at once (except switches of `rm`, `git clean` and `git rm` written as one cluster: `deny: git clean -fd` needs both `-f` and `-d`, in any spelling).
-- Check types this build parses but does not evaluate (`ast`, `command`) and the `ci:` key.
+- Command checks (`check: { command: .. }`), check types this build parses but does not evaluate (`ast`), and the `ci:` key.
 - A `from` that points somewhere other than the prose above the block.
 - Trace steps with an exit status other than 0 or 1.
 

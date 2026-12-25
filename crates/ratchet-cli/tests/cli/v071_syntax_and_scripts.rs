@@ -1,0 +1,42 @@
+//! 0.7.1: what the parsers of `ratchet-syntax` make of a checks file and a
+//! guidance file, what counts as a weakening, and the scripts of `scripts/`.
+
+use crate::common::{is_deny, TestRepo};
+
+fn pnpm_repo(tag: &str, guide: &str) -> TestRepo {
+    let repo = TestRepo::new("v071", tag);
+    repo.write("package.json", "{\"name\":\"x\",\"packageManager\":\"pnpm@9.0.0\"}\n");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.write("AGENTS.md", guide);
+    repo.commit("init");
+    repo
+}
+
+/// A checks file that YAML accepts is in force: neither a text that goes on
+/// over a line starting with `*` nor a list item `- |` is an alias.
+#[test]
+fn a_text_over_several_lines_leaves_the_checks_in_force() {
+    let repo = pnpm_repo("continuation", "# Guide\n\nUse pnpm.\n");
+    let text = "ratchet: 1\nchecks:\n  - id: pnpm-only\n    kind: action\n    from: { source: AGENTS.md, quote: \"Use pnpm.\" }\n    level: enforce\n    match: { program: [npm] }\n    message: Use pnpm and\n      *never* npm\n    tests:\n      match:\n        - |\n          npm i\n      no_match: [pnpm i]\n";
+    repo.write(".ratchet/checks.yaml", text);
+    repo.ok(&["test"]);
+    let out = repo.pre_bash("npm install zod", "t1");
+    assert!(is_deny(&out), "{}", out.combined());
+    assert!(out.stdout.contains("Use pnpm and *never* npm"), "{}", out.stdout);
+    repo.write(".ratchet/checks.yaml", &text.replace("[npm]", "[*npm]"));
+    let out = repo.run(&["test"]);
+    assert_eq!(out.code, 2, "{}", out.combined());
+    assert!(out.combined().contains("line 7: YAML aliases are not allowed"), "{}", out.combined());
+}
+
+#[test]
+fn a_rule_with_an_apostrophe_in_its_quoted_reason_can_be_demoted() {
+    let repo = pnpm_repo("apostrophe", "# Guide\n\nUse pnpm.\n");
+    repo.write(
+        ".ratchet/checks.yaml",
+        "ratchet: 1\nchecks:\n  - id: a\n    kind: action\n    from: { source: AGENTS.md, quote: \"Use pnpm.\" }\n    level: warn\n    reason: 'it''s noisy'\n    match: { program: [npm] }\n    message: m\n    tests: { match: [npm i], no_match: [pnpm i] }\n",
+    );
+    repo.ok(&["demote", "a", "--to", "shadow", "--reason", "why"]);
+    let after = repo.read(".ratchet/checks.yaml");
+    assert!(after.contains("    level: shadow\n    reason: \"why\"\n    match:"), "{after}");
+}
