@@ -2,7 +2,7 @@
 //! demoting, or redirecting Ratchet hooks via Bash commands.
 
 use ratchet_core::render;
-use ratchet_core::types::{SimpleCommand, DENY_MAX_BYTES};
+use ratchet_core::types::SimpleCommand;
 
 /// Why a `ratchet` command is the human's to run, not the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +50,7 @@ pub struct HumanOnlyDenial {
 impl HumanOnlyDenial {
     /// The deny reason the hook prints (at most `DENY_MAX_BYTES`).
     pub fn reason(&self) -> String {
-        let text = render::sanitize(&self.command);
-        render::truncate_bytes(&format!("ratchet: blocked `{text}`\n  why    {}", self.why), DENY_MAX_BYTES)
+        render::render_human_only(&self.command, self.why)
     }
 }
 

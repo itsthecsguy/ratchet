@@ -373,8 +373,7 @@
     "steps": [
       {"run": "for f in $(ls docs); do echo \"docs/$f\"; done; echo <600 x>; $(echo ratchet) off", "expect": "deny", "first_line": ["ratchet: blocked `for f in"], "words": ["\n  why    Only the human can disable, mute, or demote Ratchet rules.", "Do not run it yourself."]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "self-command/a long command keeps its reason",
@@ -382,8 +381,7 @@
     "steps": [
       {"run": "ratchet approve 'npm publish --tag <600 x>'", "expect": "deny", "first_line": ["ratchet: blocked `ratchet approve npm publish"], "words": ["\n  why    Only the human can approve a blocked command.", "Do not run it yourself."]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "self-command/a short command keeps its reason",

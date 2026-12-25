@@ -239,6 +239,19 @@ pub fn render_ask_fallback_all(findings: &[&Finding]) -> String {
     render_ask_with(first, &also, true)
 }
 
+/// The deny reason of the human-only guard, at most `DENY_MAX_BYTES`: a
+/// long command is cut, so that the reason stays whole.
+///
+/// ```text
+/// ratchet: blocked `ratchet off`
+///   why    Only the human can disable, mute, or demote Ratchet rules. ...
+/// ```
+pub fn render_human_only(command: &str, why: &str) -> String {
+    let (before, after) = ("ratchet: blocked `", format!("`\n  why    {why}"));
+    let command = truncate_bytes(&sanitize(command), DENY_MAX_BYTES.saturating_sub(before.len() + after.len()));
+    truncate_bytes(&format!("{before}{command}{after}"), DENY_MAX_BYTES)
+}
+
 fn action_prefix_and_subject(finding: &Finding, ask: bool) -> (&'static str, String) {
     let obs = finding.observed.as_deref();
     if finding.rule_id == "opaque-command" || obs.is_some_and(|o| o.starts_with("opaque:")) {
@@ -741,6 +754,15 @@ mod tests {
         );
         f.fix = None;
         assert!(render_deny(&f).contains("\n  why    This repo is a pnpm workspace; npm writes a second lockfile.\n"));
+    }
+
+    #[test]
+    fn the_human_only_reason_stays_whole_after_a_long_command() {
+        let why = "Only the human can do this. Do not run it yourself.";
+        assert_eq!(render_human_only("ratchet off", why), format!("ratchet: blocked `ratchet off`\n  why    {why}"));
+        let long = render_human_only(&format!("ratchet off {}", "é".repeat(900)), why);
+        assert!(long.starts_with("ratchet: blocked `ratchet off é") && long.ends_with(&format!("…`\n  why    {why}")), "{long}");
+        assert!(long.len() <= DENY_MAX_BYTES);
     }
 
     #[test]
