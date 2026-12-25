@@ -5,7 +5,7 @@ name: Rerun jobs that never got a runner
 # failed job is left alone.
 on:
   workflow_run:
-    workflows: [CI, Release]
+    workflows: [CI, Installers, Release]
     types: [completed]
 
 permissions: {}

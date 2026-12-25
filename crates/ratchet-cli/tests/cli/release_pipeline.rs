@@ -713,3 +713,94 @@ fn the_required_checks_of_ci_pass_only_when_every_job_behind_them_did() {
         "{tests}"
     );
 }
+
+/// Nothing is published before the preflight job has seen CI pass, although
+/// the archives are built while it waits.
+#[test]
+fn a_release_is_published_only_after_the_preflight_and_the_builds() {
+    let yml = release_yml();
+    assert!(!job(&yml, "build").contains("    needs:"), "{}", job(&yml, "build"));
+    // It runs before the tag is checked, so it can write nothing.
+    assert!(yml.contains("\npermissions:\n  contents: read\n"), "{yml}");
+    assert!(!job(&yml, "build").contains("write"), "{}", job(&yml, "build"));
+    assert!(!job(&yml, "build").contains("secrets."), "{}", job(&yml, "build"));
+    assert!(job(&yml, "publish").contains("    needs: [preflight, build]\n"), "{}", job(&yml, "publish"));
+    let preflight = job(&yml, "preflight");
+    step(preflight, "Verify the tag is on main and CI passed on its commit");
+    assert!(!preflight.contains("continue-on-error"), "{preflight}");
+}
+
+/// `scripts/release-preflight.sh` against a `gh` that answers each poll with
+/// the next of a list of check runs, and the last one from then on.
+#[cfg(unix)]
+#[test]
+fn the_release_preflight_waits_for_ci_and_stops_at_a_failure() {
+    use crate::common::git;
+    let green = "Test (ubuntu-latest)\tcompleted\tsuccess\nTest (macos-latest)\tcompleted\tsuccess\nTest (windows-latest)\tcompleted\tsuccess\n";
+    let gate_red = green.replace("\tsuccess", "\tfailure");
+    let run = |name: &str, polls: &[&str], wait: &str, on_main: bool| {
+        let scratch = scratch(name);
+        let dir = &scratch.path;
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "."]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        if !on_main {
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        }
+        git(&repo, &["tag", "v1.2.3"]);
+        for (n, poll) in polls.iter().enumerate() {
+            fs::write(dir.join(format!("poll-{n}")), poll).unwrap();
+        }
+        fs::write(dir.join("last"), polls.last().unwrap()).unwrap();
+        write_executable(
+            &dir.join("bin/gh"),
+            "#!/bin/sh\nn=0; [ ! -f \"$FAKE/n\" ] || n=$(cat \"$FAKE/n\")\necho $((n + 1)) > \"$FAKE/n\"\n\
+             if [ -f \"$FAKE/poll-$n\" ]; then cat \"$FAKE/poll-$n\"; else cat \"$FAKE/last\"; fi\n",
+        );
+        let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+        let out = output(
+            Command::new("bash")
+                .arg(workspace_root().join("scripts/release-preflight.sh"))
+                .arg("v1.2.3")
+                .current_dir(&repo)
+                .env("PATH", path)
+                .env("FAKE", dir)
+                .env("GITHUB_REPOSITORY", "itsthecsguy/ratchet")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("RATCHET_PREFLIGHT_POLL", "0")
+                .env("RATCHET_PREFLIGHT_WAIT", wait),
+        );
+        let asked = fs::read_to_string(dir.join("n")).map_or(0, |n| n.trim().parse::<u32>().unwrap());
+        (out, asked)
+    };
+
+    let (out, asked) = run("pf-green", &[green], "60", true);
+    assert_eq!((out.code, asked), (0, 1), "{}{}", out.stdout, out.stderr);
+
+    // Not started, then running, then green.
+    let running = green.replace("completed\tsuccess", "in_progress\tnull");
+    let (out, asked) = run("pf-wait", &["", &running, green], "60", true);
+    assert_eq!((out.code, asked), (0, 3), "{}{}", out.stdout, out.stderr);
+
+    // A job behind the checks failed: no more waiting.
+    let failed = format!("Run tests (macos-latest all)\tcompleted\tfailure\n{gate_red}");
+    let (out, asked) = run("pf-red", &[&failed, green], "60", true);
+    assert_eq!((out.code, asked), (1, 1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("'Test (macos-latest)'"), "{}", out.stderr);
+
+    // The checks are red because one job got no runner; it is run again.
+    let unassigned = format!("Run tests (macos-latest all)\tcompleted\tcancelled\n{gate_red}");
+    let (out, asked) = run("pf-runner", &[&unassigned, green], "60", true);
+    assert_eq!((out.code, asked), (0, 2), "{}{}", out.stdout, out.stderr);
+
+    // CI never comes: the wait ends, and it ends as a failure.
+    let (out, _) = run("pf-never", &[""], "0", true);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+
+    // A commit that is not on main is refused before CI is asked about.
+    let (out, asked) = run("pf-branch", &[green], "60", false);
+    assert_eq!((out.code, asked), (1, 0), "{}{}", out.stdout, out.stderr);
+}

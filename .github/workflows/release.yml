@@ -21,6 +21,7 @@ jobs:
   preflight:
     name: Verify tag version
     runs-on: ubuntu-latest
+    timeout-minutes: 50
     permissions:
       contents: read
       checks: read
@@ -41,12 +42,6 @@ jobs:
           path: .release-tools
           sparse-checkout: scripts
           persist-credentials: false
-
-      - name: Verify the tag is on main and CI passed on its commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.crates_tag || github.ref_name }}
-        run: bash .release-tools/scripts/release-preflight.sh "$RELEASE_TAG"
 
       - name: Verify release tag matches Cargo.toml workspace version
         env:
@@ -83,6 +78,12 @@ jobs:
           print(f"Verified release tag '{tag}' matches Cargo.toml [workspace.package] version '{version}'.")
           PY
 
+      - name: Verify the tag is on main and CI passed on its commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.crates_tag || github.ref_name }}
+        run: bash .release-tools/scripts/release-preflight.sh "$RELEASE_TAG"
+
       # A tag with a semver prerelease part (v0.4.0-rc.1) is published as a
       # GitHub prerelease, which /releases/latest never names, so the
       # installers and `ratchet update` stay on the last release. It leaves
@@ -103,7 +104,7 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    needs: preflight
+    timeout-minutes: 20
     if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
@@ -167,6 +168,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
+    timeout-minutes: 10
     needs: [preflight, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
@@ -224,6 +226,7 @@ jobs:
 
   homebrew:
     name: Update Homebrew Tap
+    timeout-minutes: 10
     needs: [preflight, publish]
     if: github.event_name == 'push' && needs.preflight.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
@@ -265,6 +268,7 @@ jobs:
 
   crates:
     name: Publish to crates.io
+    timeout-minutes: 40
     needs: [preflight, publish]
     if: always() && needs.preflight.result == 'success' && ((needs.publish.result == 'success' && needs.preflight.outputs.prerelease == 'false') || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
     runs-on: ubuntu-latest
