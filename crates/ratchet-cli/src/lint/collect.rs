@@ -123,15 +123,26 @@ const WALK_GUIDANCE_SKIP_DIRS: [&str; 15] = [
 const WALK_GUIDANCE_MAX_DEPTH: usize = 7;
 
 /// How many levels below the child `name` of the directory `rel` are walked,
-/// when `left` are left at `rel`. Discovery counts the levels of a skills or
-/// rules directory from that directory, wherever it is.
-fn levels_below(rel: &str, name: &str, left: usize) -> usize {
+/// when `left` are left at `rel`; `None` when it is not entered. Discovery
+/// counts the levels of a skills or rules directory it reads from that
+/// directory, however deep it is in the repository.
+fn levels_below(rel: &str, name: &str, left: usize) -> Option<usize> {
+    let file = match name {
+        HIDDEN_SKILLS_DIR => SKILL_FILE_NAME,
+        "rules" | "instructions" => "x.instructions.md",
+        _ => return left.checked_sub(1),
+    };
     let in_hidden = rel.rsplit('/').next().is_some_and(|parent| parent.starts_with('.'));
-    if in_hidden && matches!(name, HIDDEN_SKILLS_DIR | "rules" | "instructions") {
-        MAX_SKILL_DEPTH.max(left - 1)
-    } else {
-        left - 1
+    if in_hidden && skills::classify_guidance(&format!("{rel}/{name}/{file}")).is_some() {
+        return Some(MAX_SKILL_DEPTH);
     }
+    left.checked_sub(1)
+}
+
+/// The same for the `skills` directory of `rel`, an unknown hidden directory
+/// (`Enter::SkillsOnly`), when `left` are left at the parent of `rel`.
+fn levels_below_hidden(rel: &str, left: usize) -> Option<usize> {
+    left.checked_sub(1).map(|left| levels_below(rel, HIDDEN_SKILLS_DIR, left).unwrap_or(0))
 }
 
 /// A directory to walk: its path, its path from where the walk started, and
@@ -149,18 +160,20 @@ fn scan_guidance_level(path: &Path, rel: &str, left: usize, out: &mut Vec<String
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
-            if left == 0 {
-                continue;
-            }
             let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             match enter(&name) {
                 Enter::No => {}
-                Enter::Yes => subdirs.push((entry.path(), child, levels_below(rel, &name, left))),
+                Enter::Yes => {
+                    if let Some(below) = levels_below(rel, &name, left) {
+                        subdirs.push((entry.path(), child, below));
+                    }
+                }
                 Enter::SkillsOnly => {
+                    let Some(below) = levels_below_hidden(&child, left) else { continue };
                     // Not a link: `symlink_metadata`, as `file_type` above.
                     let skills = entry.path().join(HIDDEN_SKILLS_DIR);
                     if std::fs::symlink_metadata(&skills).is_ok_and(|meta| meta.is_dir()) {
-                        subdirs.push((skills, format!("{child}/{HIDDEN_SKILLS_DIR}"), MAX_SKILL_DEPTH));
+                        subdirs.push((skills, format!("{child}/{HIDDEN_SKILLS_DIR}"), below));
                     }
                 }
             }
@@ -177,27 +190,28 @@ fn scan_guidance_level(path: &Path, rel: &str, left: usize, out: &mut Vec<String
 /// strings at every directory.
 fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, left: usize, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(&*path) else { return };
-    let mut subdirs: Vec<String> = Vec::new();
+    let mut subdirs: Vec<(String, usize)> = Vec::new();
     let mut skills_only: Vec<String> = Vec::new();
     for entry in entries.flatten() {
         let Ok(kind) = entry.file_type() else { continue };
         let Ok(name) = entry.file_name().into_string() else { continue };
         if kind.is_dir() {
-            if left > 0 {
-                match enter(&name) {
-                    Enter::No => {}
-                    Enter::Yes => subdirs.push(name),
-                    Enter::SkillsOnly => skills_only.push(name),
+            match enter(&name) {
+                Enter::No => {}
+                Enter::Yes => {
+                    if let Some(below) = levels_below(rel, &name, left) {
+                        subdirs.push((name, below));
+                    }
                 }
+                Enter::SkillsOnly => skills_only.push(name),
             }
         } else if kind.is_file() && is_guidance_file(rel, &name) {
             let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
             out.push(child);
         }
     }
-    for name in subdirs {
+    for (name, below) in subdirs {
         path.push(&name);
-        let below = levels_below(rel, &name, left);
         let prev_len = rel.len();
         if !rel.is_empty() {
             rel.push('/');
@@ -216,9 +230,12 @@ fn walk_guidance_dfs(path: &mut PathBuf, rel: &mut String, left: usize, out: &mu
                 rel.push('/');
             }
             rel.push_str(&name);
+            let below = levels_below_hidden(rel, left);
             rel.push('/');
             rel.push_str(HIDDEN_SKILLS_DIR);
-            walk_guidance_dfs(path, rel, MAX_SKILL_DEPTH, out);
+            if let Some(below) = below {
+                walk_guidance_dfs(path, rel, below, out);
+            }
             rel.truncate(prev_len);
         }
         path.pop();

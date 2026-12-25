@@ -137,6 +137,31 @@ fn a_named_directory_is_walked_as_deep_as_discovery_goes() {
     assert_eq!(linted(&[".claude"]), &files[..2]);
 }
 
+/// The deepest directory discovery looks into is one the walk of `.` looks
+/// into, and what it does not read is not walked further than before.
+#[test]
+fn a_walk_goes_below_its_general_limit_only_where_discovery_does() {
+    let repo = TestRepo::new("v071-lint", "depth-nested");
+    let read = ["a/b/c/d/e/f/.agents/rules/x/r.md", "a/b/c/d/e/f/.claude/skills/x/1/2/3/4/5/SKILL.md"];
+    let not_read = [
+        "a/b/c/d/e/f/.claude/other/x/SKILL.md",
+        "a/b/c/d/e/f/.codex/skills/x/SKILL.md",
+        "a/b/c/d/e/f/.foo/skills/x/SKILL.md",
+        "a/b/c/d/e/f/g/.claude/skills/x/SKILL.md",
+        "a/b/c/.foo/skills/1/2/3/SKILL.md",
+    ];
+    // Not read by discovery, and within seven levels.
+    let within = "a/b/c/.foo/skills/1/2/SKILL.md";
+    for file in read.iter().chain(&not_read).chain([&within]) {
+        repo.write(file, "Never do this.\n");
+    }
+    let linted = |args: &[&str]| -> Vec<String> {
+        repo.found("W102", args).into_iter().map(|(at, _)| at.split(':').next().unwrap().to_owned()).collect()
+    };
+    assert_eq!(linted(&[]), read);
+    assert_eq!(linted(&["."]), [within, read[0], read[1]]);
+}
+
 #[test]
 fn fix_writes_the_file_it_reports_from_a_subdirectory() {
     let repo = TestRepo::new("v071-lint", "fix");
