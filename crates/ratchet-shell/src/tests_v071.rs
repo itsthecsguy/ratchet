@@ -185,3 +185,21 @@ fn a_value_attached_to_a_git_option_takes_no_path_with_it() {
     }
     assert_eq!(writes("git checkout -bBB main .env"), [".env"]);
 }
+
+#[test]
+fn wget_takes_the_option_that_names_the_file_by_its_start() {
+    for line in [
+        "wget --output-doc=.env https://x/y",
+        "wget --output-doc .env https://x/y",
+        "wget --output-d .env https://x/y",
+        "wget --output-document=.env https://x/y",
+        "wget --directory-pre=. https://x/.env",
+        "wget --directory . https://x/.env",
+    ] {
+        assert_eq!(writes(line), [".env"], "{line}");
+    }
+    // The log, and what curl refuses.
+    assert_eq!(writes("wget --output-file=log https://x/y"), ["y"]);
+    assert!(writes("curl --output-doc .env https://x/y").is_empty());
+    assert_eq!(writes("curl --output-dir d -O https://x/y"), ["d/y"]);
+}

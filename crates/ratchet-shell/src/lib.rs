@@ -4592,6 +4592,19 @@ fn wget_spider_off(arg: &str) -> bool {
     }
 }
 
+/// `--output-document` or `--directory-prefix` in full: wget takes a long
+/// option by any start no other option has (`--output-file` and
+/// `--directories` here). curl does not.
+fn full_wget_option(option: &str) -> &str {
+    if option.len() >= "--output-d".len() && "--output-document".starts_with(option) {
+        "--output-document"
+    } else if option.len() >= "--directory".len() && "--directory-prefix".starts_with(option) {
+        "--directory-prefix"
+    } else {
+        option
+    }
+}
+
 /// `curl -o file`, `curl -O url`, `wget -O file`, `wget url`. `wget
 /// --spider` checks that a page is there and saves nothing, unless it
 /// recurses (`-r`, `-m`) or fetches what a page needs (`-p`): then it
@@ -4610,7 +4623,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
         let arg = args[i].as_str();
         let next = args.get(i + 1).map(String::as_str);
         if let Some((option, value)) = arg.split_once('=').filter(|(o, _)| o.starts_with("--")) {
-            match option {
+            match if curl { option } else { full_wget_option(option) } {
                 "--output" | "--output-document" => named.push(value),
                 "--output-dir" | "--directory-prefix" => dir = Some(value),
                 _ if !curl && option.len() >= 4 && "--execute".starts_with(option) => recursive = true,
@@ -4620,6 +4633,7 @@ fn extract_download_targets(program: &str, args: &[String], out: &mut Vec<String
             }
             i += 1;
         } else if arg.starts_with("--") {
+            let arg = if curl { arg } else { full_wget_option(arg) };
             match arg {
                 "--output" | "--output-document" => named.extend(next),
                 "--output-dir" | "--directory-prefix" => dir = next,
