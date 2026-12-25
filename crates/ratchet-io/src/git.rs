@@ -1157,6 +1157,9 @@ fn commit_log_batch(
         &skip_arg,
         "--no-merges",
         "--min-parents=1",
+        // With `log.showSignature` git would start gpg or ssh-keygen for
+        // every signed commit.
+        "--no-show-signature",
         "--format=RATCHET_COMMIT_HDR:%H%x1f%ct%x1f%s",
         "-p",
         "-U0",
@@ -1735,6 +1738,8 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool) -> Vec<FileChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::testutil::script;
     use crate::testutil::{git, temp_dir, write};
 
     fn far() -> Instant {
@@ -2169,6 +2174,39 @@ index 587be6b..0000000
         // No time left: nothing is read, and the scan says why.
         let scan = scan_recent_commits(&dir, 20, Instant::now(), &mut |_| {}).unwrap();
         assert_eq!(scan, CommitScan { read: 0, too_large: 0, out_of_time: true });
+    }
+
+    /// `log.showSignature` in the user's configuration makes `git log` check
+    /// the signature of every commit, and nobody reads the answer here.
+    #[cfg(unix)]
+    #[test]
+    fn signatures_are_not_checked() {
+        let dir = repo("git-scan-signed");
+        // Signs anything, and notes each check of a signature.
+        let gpg = script(
+            &dir,
+            "gpg.sh",
+            "case \"$*\" in *--verify*) : > \"$0.checked\"; exit 1;; esac\n\
+             cat > /dev/null\n\
+             printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+             echo '-----BEGIN PGP SIGNATURE-----'; echo; echo x; echo '-----END PGP SIGNATURE-----'\n",
+        );
+        let checked = dir.join("gpg.sh.checked");
+        git(&dir, &["config", "gpg.program", &gpg.to_string_lossy()]);
+        for n in 1..=3 {
+            write(&dir, "a.txt", &format!("{n}\n"));
+            git(&dir, &["add", "a.txt"]);
+            git(&dir, &["commit", "-qm", &format!("commit {n}"), "-S"]);
+        }
+        git(&dir, &["config", "log.showSignature", "true"]);
+        // git by itself does check here.
+        git(&dir, &["log", "-1"]);
+        assert!(std::fs::remove_file(&checked).is_ok());
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits(&dir, 10, far(), &mut |c| seen.push(c.subject)).unwrap();
+        assert_eq!((scan.read, seen), (2, vec!["commit 3".to_owned(), "commit 2".to_owned()]));
+        assert!(!checked.exists(), "git log checked a signature");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
