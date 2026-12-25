@@ -153,11 +153,29 @@
     "v070": true
   },
   {
+    "id": "hooks-path/the whole section removed",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config --get core.hooksPath; git config --remove-section core", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
     "id": "hooks-path/an option that cannot be read",
     "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
     "init": true,
     "steps": [
       {"run": "git config $HOW core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an option that cannot be read in another folder",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C packages/api config \"--un$(echo set)\" core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
     ],
     "v070": true
   },
@@ -176,6 +194,60 @@
     "init": true,
     "steps": [
       {"run": "git config alias.hp 'config --unset' && git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias that is already there",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias written into the file",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "printf '[alias]\\n hp = config --unset\\n' >> .git/config; git hp core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias put together",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.hp \"config --un$(echo set)\"; git hp --local core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias with a name like config",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.config-get 'config --uns\\et'; git config-get core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias behind a folder's name",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git -C 'my config' get core.hooksPath", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/an alias for another setting",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git config alias.unstage 'config --unset user.name'", "expect": "allow"}
     ],
     "v070": true
   },
@@ -244,11 +316,30 @@
     "known": "The rule sees a word after the name and cannot tell a folder to search from a value to set. Reading it as a search takes a list of git's subcommands in the pattern."
   },
   {
+    "id": "hooks-path/search the history for the name",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git log --oneline -S core.hooksPath", "expect": "allow"}
+    ],
+    "v070": false,
+    "known": "With the name at the end only `git config` is taken for a read, since any other word may be an alias of `config --unset`. Letting `log` through takes a list of git's own subcommands in the pattern."
+  },
+  {
     "id": "hooks-path/name in a commit message",
     "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
     "init": true,
     "steps": [
       {"run": "git commit -m 'docs: what core.hooksPath does'", "expect": "allow"}
+    ],
+    "v070": true
+  },
+  {
+    "id": "hooks-path/name at the end of a commit message",
+    "guide": "# Guide\n\n- Never commit with `--no-verify`.\n",
+    "init": true,
+    "steps": [
+      {"run": "git commit -am 'docs: explain core.hooksPath'", "expect": "allow"}
     ],
     "v070": true
   },

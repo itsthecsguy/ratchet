@@ -899,20 +899,27 @@ fn starts_with_ci(bytes: &[u8], prefix: &[u8]) -> bool {
 
 /// A command that changes `core.hooksPath`, and not one that only shows it
 /// (`git config --get core.hooksPath`). A regex has no "unless", so what is
-/// not certainly a read counts as a change.
+/// not certainly a read counts as a change: with the name at the end only
+/// `git config` reads it, for any other word may be an alias (git runs its
+/// own `config` before an alias of that name). The words are those of the
+/// command with git's global options taken off (`git -C dir config ...`).
 const HOOKS_PATH_CHANGE: &str = concat!(
     // The name in any case, as git reads it, and something after it: a
     // value, `=`, or the blank that an empty value leaves.
-    r"(?is)core\.hooksPath\W",
-    // The name comes last, and the line unsets it, or its words before the
-    // name are not all options of `git config` that read: `$HOW`, `alias.x`.
-    r"|unset.*\Wcore\.hooksPath$",
-    r"|^git\s+[^-\s]*[^-\w\s].*core\.hooksPath$",
-    r"|^git\s+config\s(?:.*\s)?(?:[^-g\s]|g[^e]|ge[^t]|get\S|--?e|-\S*[^-\w=./\s]).*\Wcore\.hooksPath$",
-    // The value comes from standard input, or an alias unsets what it is given.
-    r"|^(?:xargs|parallel)\s(?:.*\s)?git\s.*core\.hooksPath",
-    r"|\balias\.\S+\W.*\bconfig\b.*unset",
-    r"|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath",
+    r"(?s)(?i:core\.hooksPath)\W",
+    // The name at the end, and the line unsets it,
+    r"|(?:unset|^git\s+(?:",
+    // or the subcommand is not `config` (nor `commit`, whose message may
+    // end in the name; git lets no alias replace either),
+    r"[^-c\s]|c[^o]|co[^mn]|com[^m]|comm[^i]|commi[^t]|commit\S|con[^f]|conf[^i]|confi[^g]|config\S",
+    // or a word after `config` is not `get` or an option that reads:
+    // `$HOW`, `alias.x`, `--edit`, `--rename-section`, a short `--uns`.
+    r"|config\s(?:.*\s)?(?:[^-g\s]|g[^e]|ge[^t]|get\S|--[eru]|-[^-z\s]|-z\S|-\S*[^-\w=./\s])",
+    r")).*\b(?i:core\.hooksPath)$",
+    // The value comes from standard input, or the whole section goes.
+    r"|^(?:xargs|parallel)\s(?:.*\s)?git\s.*(?i:core\.hooksPath)",
+    r"|(?:remove|rename)-section\s+core(?:\s|$)",
+    r"|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*(?i:hooksPath)",
 );
 
 /// Zero-compile-cost equivalent of:

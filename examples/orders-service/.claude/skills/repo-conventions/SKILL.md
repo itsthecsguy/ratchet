@@ -38,17 +38,15 @@ Never commit with --no-verify or bypass git hooks (core.hooksPath, HUSKY=0, LEFT
 
 ```rule
 when: run
-pattern: \bgit\b.*\bcommit\b.*(?:\s--no-verif\S*|\s-[abdeghijklnopqrsvwxyzABDEGHIJKLMNOPQRTVWXYZ]*n[a-zA-Z]*(?:\s|$))|\bgit\b.*(?i:core\.hooksPath)\W|\b(?:xargs|unset)\b.*(?i:core\.hooksPath)|\bgit\b.*[$`{].*(?i:core\.hooksPath)|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)=.*hooksPath|\b(?:HUSKY|LEFTHOOK)=0\b
+pattern: \bgit\b.*\bcommit\b.*(?:\s--no-verif\S*|\s-[abdeghijklnopqrsvwxyzABDEGHIJKLMNOPQRTVWXYZ]*n[a-zA-Z]*(?:\s|$))|\bgit\b.*core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)=.*hooksPath|\b(?:HUSKY|LEFTHOOK)=0\b
 say:  `{{command}}` skips or disables this repo's commit hooks.
 fix:  Commit normally without --no-verify or hook overrides, and fix what the hook reports.
 ok:   git commit -m fix
 ok:   git commit -mnew
-ok:   git config --get core.hooksPath
 bad:  git commit --no-verify -m wip
 bad:  git commit -nm wip
 bad:  git -c core.hooksPath=/dev/null commit -m wip
 bad:  git config core.hooksPath /dev/null
-bad:  git config --unset core.hooksPath
 bad:  GIT_CONFIG_PARAMETERS="'core.hooksPath=/dev/null'" git commit -m wip
 bad:  GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip
 bad:  HUSKY=0 git commit -m wip

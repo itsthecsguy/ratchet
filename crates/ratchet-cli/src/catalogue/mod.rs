@@ -1925,7 +1925,10 @@ mod tests {
             "git config get --show-scope core.hooksPath",
             "git config --type=path --get-all core.hookspath",
             "git -C \"$REPO\" --no-pager config --file=.git/config core.hooksPath || true",
+            "git -C 'my config' config -z --local core.hooksPath",
             "git commit -m 'unset core.hooksPath'",
+            "git commit -am 'what is core.hooksPath'",
+            "git config alias.unstage 'config --unset user.name'",
         ] {
             assert!(!hit(read), "{read}");
         }
@@ -1940,6 +1943,21 @@ mod tests {
             "git con$REST core.hooksPath",
             "git config -e core.hooksPath",
             "git config alias.x '!git config core.hooksPath'",
+            "git -C . config --\"$HOW\" core.hooksPath",
+            "git config --uns core.hooksPath",
+            "git config --rename-section core core.hooksPath",
+            "git config --remove-section core",
+            // Any other subcommand may be an alias of `config --unset`.
+            "git gg core.hooksPath",
+            "git gg --local core.hooksPath",
+            "git --no-pager gg core.hooksPath",
+            "git c core.hooksPath",
+            "git conf core.hooksPath",
+            "git CONFIG core.hooksPath",
+            "git config-get core.hooksPath",
+            "git commits core.hooksPath",
+            "git -C 'my config' get core.hooksPath",
+            "git --git-dir config gg core.hooksPath",
             "echo /dev/null | xargs git config core.hooksPath",
             "git clone -c core.hooksPath=/dev/null a b",
         ] {
