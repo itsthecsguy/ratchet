@@ -1089,7 +1089,7 @@ struct Tokenizer<'a> {
     arith_until: usize,
     /// For the `(( ... ))` test, made at the first `((`.
     parens: Option<ParenMemo>,
-    /// For `scan_balanced`.
+    /// For `scan_balanced` and `read_heredocs`.
     scan_misses: usize,
     opaque: &'a mut BTreeSet<Opaque>,
 }
@@ -1196,10 +1196,13 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn read_heredocs(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        for PendingHeredoc { idx, delim, strip_tabs, quoted } in pending {
+        let mut pending = std::mem::take(&mut self.pending).into_iter();
+        while let Some(PendingHeredoc { idx, delim, strip_tabs, quoted }) = pending.next() {
             let mut body = String::new();
             let mut closed = false;
+            // The first line that starts with the delimiter and has a `)`
+            // further on: the length of the body, and where the line goes on.
+            let mut in_group: Option<(usize, usize)> = None;
             while self.i < self.b.len() {
                 let end = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
                 let line = self.slice(self.i, end);
@@ -1209,11 +1212,24 @@ impl<'a> Tokenizer<'a> {
                     closed = true;
                     break;
                 }
+                if in_group.is_none() && cmp.strip_prefix(delim.as_str()).is_some_and(|rest| rest.contains(')')) {
+                    in_group = Some((body.len(), end - cmp.len() + delim.len()));
+                }
                 body.push_str(line);
                 body.push('\n');
             }
             if !closed {
                 self.opaque.insert(Opaque::Unterminated);
+                // In a `$( ... )` bash ends the body there (`(cat <<EOF`,
+                // the text, `EOF) | sh`), and `scan_balanced` has: the
+                // commands after it are not part of the body. Another
+                // here-document of the line starts after the next line break.
+                if let Some((len, at)) = in_group.filter(|_| self.scan_misses < MAX_SCAN_MISSES) {
+                    self.scan_misses += 1;
+                    body.truncate(len);
+                    self.i = at;
+                    self.pending = pending.by_ref().collect();
+                }
             }
             let subs = if quoted { Vec::new() } else { body_substitutions(&body, self.opaque) };
             if let Some(slot) = self.heredocs.get_mut(idx) {

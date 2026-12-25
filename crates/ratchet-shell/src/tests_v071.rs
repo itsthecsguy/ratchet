@@ -141,6 +141,23 @@ fn a_substitution_that_only_closes_in_a_comment_hides_nothing_and_is_opaque() {
 }
 
 #[test]
+fn a_here_document_closed_right_before_the_parenthesis_of_a_group_hides_nothing() {
+    // Each of these runs `npm` and `yarn` in bash 5.3.
+    for line in [
+        "x=\"$( (cat <<'EOF'\nit's 1)\nEOF) | npm i\n)\" && yarn add y",
+        "x=$( (cat <<-EOF\n\t1) first\n\tEOF) && npm i\n)\nyarn add y",
+        "x=$( (cat <<A <<B\n:(\nA\nB) ; npm i\n)\nyarn add y",
+    ] {
+        let all = programs(line);
+        assert!(all.iter().any(|p| p == "npm") && all.iter().any(|p| p == "yarn"), "{line:?}: {all:?}");
+        assert!(!all.iter().any(|p| p == "first" || p == "1"), "{line:?}: {all:?}");
+        assert!(lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}");
+    }
+    // A line that closes it comes first.
+    assert_eq!(programs("cat <<EOF\nEOF) npm i\nEOF\nyarn"), ["cat", "yarn"]);
+}
+
+#[test]
 fn a_here_document_ends_with_the_substitution_it_is_in() {
     // bash 5.3 ends the first one at its `)`, so the line break in the
     // second substitution starts no body, and the last line closes nothing.
@@ -150,7 +167,7 @@ fn a_here_document_ends_with_the_substitution_it_is_in() {
 
 #[test]
 fn many_here_documents_that_never_close_are_read_in_linear_time() {
-    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n", "$(a #)\n", "$(a # <<x) ", "x=(#)\n", "$(((((((#"] {
+    for each in ["$(a<<x\n) ", "<<x $(b\n", "$(a <<x <<x\n", "`$(a<<x\n)` ", "$((a <<x\n", "$(a #)\n", "$(a # <<x) ", "x=(#)\n", "$(((((((#", "a<<E\nE)\n", "a<<E <<E\nE)\n"] {
         let line = each.repeat(MAX_COMMAND_BYTES / each.len());
         let started = std::time::Instant::now();
         lex(&line);
