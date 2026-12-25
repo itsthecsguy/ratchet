@@ -578,9 +578,8 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{git, scratch};
     use std::path::PathBuf;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     const PUBLISH_AND_MIGRATIONS: &str = r#"ratchet: 1
 checks:
@@ -925,24 +924,9 @@ checks:
     }
 
     fn temp_write_rule_repo(tag: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ratchet-codex-unit-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = scratch(tag);
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(&dir)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
+        git(&dir, &["init", "-q"]);
         std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
         std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
         std::fs::write(
@@ -970,8 +954,8 @@ checks:
 "#,
         )
         .unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
         dir
     }
 

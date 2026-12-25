@@ -2,59 +2,13 @@
 //! files (`scripts/corpus.sh`), each reduced to the smallest repository
 //! that shows it, next to a reference of the same shape that is stale.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Dir {
-    path: PathBuf,
-}
+use common::{Out, TestRepo};
 
-impl Dir {
-    fn repo(name: &str) -> Dir {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ratchet-v020-precision-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        let dir = Dir { path };
-        let out = Command::new("git").arg("-C").arg(&dir.path).args(["init", "-q", "-b", "main"]).output().unwrap();
-        assert!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
-        dir
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.path.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    /// The W103 messages of `ratchet lint .`.
-    fn stale(&self) -> Vec<String> {
-        stale_in(&self.path)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn stale_in(cwd: &Path) -> Vec<String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-        .args(["lint", "--json", "."])
-        .current_dir(cwd)
-        .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let json: serde_json::Value =
-        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON ({e}): {stdout:?} {:?}", String::from_utf8_lossy(&out.stderr)));
-    json["diagnostics"]
+/// The W103 messages of `ratchet lint .`.
+fn stale(dir: &TestRepo) -> Vec<String> {
+    dir.lint(&["--json", "."]).json()["diagnostics"]
         .as_array()
         .unwrap()
         .iter()
@@ -65,7 +19,7 @@ fn stale_in(cwd: &Path) -> Vec<String> {
 
 #[test]
 fn a_directory_ignored_by_a_directory_pattern_is_not_stale() {
-    let dir = Dir::repo("ignored-dir");
+    let dir = TestRepo::new("v020-precision", "ignored-dir");
     dir.write(".gitignore", ".kb/workspace/\n/src/data/\n");
     dir.write(".kb/config.toml", "");
     dir.write("src/lib/main.ts", "");
@@ -76,12 +30,12 @@ fn a_directory_ignored_by_a_directory_pattern_is_not_stale() {
          - Do not edit the `src/data/` exports directly.\n\
          - Shared helpers are in `src/helpers/`.\n",
     );
-    assert_eq!(dir.stale(), ["`src/helpers/` does not exist"]);
+    assert_eq!(stale(&dir), ["`src/helpers/` does not exist"]);
 }
 
 #[test]
 fn a_path_pattern_is_not_a_file() {
-    let dir = Dir::repo("pattern");
+    let dir = TestRepo::new("v020-precision", "pattern");
     dir.write("docs/Chap01/1.1.md", "");
     dir.write("logs/2026-01-01.md", "");
     dir.write(
@@ -92,12 +46,12 @@ fn a_path_pattern_is_not_a_file() {
          - `logs/YYYY-MM-DD.md`: one file a day.\n\
          - `docs/Chap02/2.1.md`: the next section.\n",
     );
-    assert_eq!(dir.stale(), ["`docs/Chap02/2.1.md` does not exist"]);
+    assert_eq!(stale(&dir), ["`docs/Chap02/2.1.md` does not exist"]);
 }
 
 #[test]
 fn a_file_the_skills_own_script_writes_is_not_stale() {
-    let dir = Dir::repo("skill-output");
+    let dir = TestRepo::new("v020-precision", "skill-output");
     dir.write("assets/logo.png", "");
     dir.write(
         "scripts/make_assets.py",
@@ -110,12 +64,12 @@ fn a_file_the_skills_own_script_writes_is_not_stale() {
          - Fetched comments are archived under `assets/comments/`.\n\
          - Then read `assets/outline.json` and `scripts/render.py`.\n",
     );
-    assert_eq!(dir.stale(), ["`assets/outline.json` does not exist", "`scripts/render.py` does not exist"]);
+    assert_eq!(stale(&dir), ["`assets/outline.json` does not exist", "`scripts/render.py` does not exist"]);
 }
 
 #[test]
 fn a_script_naming_a_missing_script_or_page_does_not_vouch_for_it() {
-    let dir = Dir::repo("skill-own-files");
+    let dir = TestRepo::new("v020-precision", "skill-own-files");
     dir.write("references/layout.md", "");
     dir.write(
         "scripts/build.py",
@@ -131,12 +85,12 @@ fn a_script_naming_a_missing_script_or_page_does_not_vouch_for_it() {
     );
     // `references/` and `scripts/` are there and the files are not: stale.
     // `work/notes/` is not there either: the script makes it.
-    assert_eq!(dir.stale(), ["`references/charts.md` does not exist", "`scripts/verify.py` does not exist"]);
+    assert_eq!(stale(&dir), ["`references/charts.md` does not exist", "`scripts/verify.py` does not exist"]);
 }
 
 #[test]
 fn a_longer_name_in_the_script_does_not_vouch_for_a_shorter_one() {
-    let dir = Dir::repo("skill-output-names");
+    let dir = TestRepo::new("v020-precision", "skill-output-names");
     dir.write("assets/logo.png", "");
     // `tsconfig.json` ends in `config.json`; `old-reports/` ends in `reports/`.
     dir.write("scripts/build.py", "cfg = root / \"tsconfig.json\"\nout = \"assets/old-reports/\"\n");
@@ -146,12 +100,12 @@ fn a_longer_name_in_the_script_does_not_vouch_for_a_shorter_one() {
          - Settings are read from `assets/config.json`.\n\
          - Reports land in `assets/reports/`.\n",
     );
-    assert_eq!(dir.stale(), ["`assets/config.json` does not exist", "`assets/reports/` does not exist"]);
+    assert_eq!(stale(&dir), ["`assets/config.json` does not exist", "`assets/reports/` does not exist"]);
 }
 
 #[test]
 fn a_variable_the_build_files_set_is_not_an_env_var() {
-    let dir = Dir::repo("build-var");
+    let dir = TestRepo::new("v020-precision", "build-var");
     dir.write(".env.example", "ACME_API_KEY=\nACME_BASE_URL=\n");
     dir.write("Makefile", "GO_VERSION ?= 1.24\n\nbuild:\n\tgo build ./...\n");
     dir.write(".github/workflows/ci.yml", "env:\n  NODE_MAJOR: 22\n");
@@ -162,12 +116,12 @@ fn a_variable_the_build_files_set_is_not_an_env_var() {
          - `NODE_MAJOR=22` is what CI installs.\n\
          - Set `ACME_SECRET_KEY=...` in your `.env` before running.\n",
     );
-    assert_eq!(dir.stale(), ["env var `ACME_SECRET_KEY` is not declared in `.env.example`"]);
+    assert_eq!(stale(&dir), ["env var `ACME_SECRET_KEY` is not declared in `.env.example`"]);
 }
 
 #[test]
 fn a_line_about_another_repository_is_not_checked_against_this_one() {
-    let dir = Dir::repo("other-repo");
+    let dir = TestRepo::new("v020-precision", "other-repo");
     dir.write("package.json", "{ \"scripts\": { \"build\": \"tsc\" } }\n");
     dir.write("scripts/release.ts", "");
     dir.write(
@@ -176,49 +130,31 @@ fn a_line_about_another_repository_is_not_checked_against_this_one() {
          - When a tool lands, run `npm run build:catalog` in the website repo (`scripts/build-catalog.ts`).\n\
          - After that, run `npm run build:docs` here (`scripts/build-docs.ts`).\n",
     );
-    assert_eq!(dir.stale(), ["`npm run build:docs`: no script `build:docs` in package.json", "`scripts/build-docs.ts` does not exist"]);
-}
-
-fn lint(cwd: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-        .arg("lint")
-        .args(args)
-        .current_dir(cwd)
-        .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
-        .env("NO_COLOR", "1")
-        // A report is the same wherever the tests run.
-        .env_remove("GITHUB_ACTIONS")
-        .output()
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+    assert_eq!(stale(&dir), ["`npm run build:docs`: no script `build:docs` in package.json", "`scripts/build-docs.ts` does not exist"]);
 }
 
 /// 29 of the 80 corpus repositories are a skill with its `SKILL.md` at the
 /// top; `ratchet lint` there said "no guidance files found".
 #[test]
 fn a_repository_that_is_a_skill_is_linted_without_a_path() {
-    let dir = Dir::repo("root-skill");
+    let dir = TestRepo::new("v020-precision", "root-skill");
     dir.write("scripts/run.py", "print('ok')\n");
     dir.write(
         "SKILL.md",
         "---\nname: deck\ndescription: Builds a slide deck from an outline.\n---\n\n# Deck\n\nRun `scripts/render.py` first.\n",
     );
-    let (code, stdout, stderr) = lint(&dir.path, &[]);
+    let Out { code, stdout, stderr } = dir.lint(&[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("SKILL.md:8:6: warning[W103]: `scripts/render.py` does not exist"), "{stdout}");
     assert!(stderr.contains("linting the 1 guidance file found in this repository"), "{stderr}");
     assert!(!stderr.contains("no guidance files found"), "{stderr}");
     // The same findings as naming the directory.
-    assert_eq!(lint(&dir.path, &["."]).1, stdout);
+    assert_eq!(dir.lint(&["."]).stdout, stdout);
 
     // A repository with guidance where hooks read it is linted as before:
     // the files of the plan, without the note.
     dir.write("AGENTS.md", "# Notes\n\nKeep changes small.\n");
-    let (code, stdout, stderr) = lint(&dir.path, &[]);
+    let Out { code, stdout, stderr } = dir.lint(&[]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(!stdout.contains("W103") && !stderr.contains("linting the"), "{stdout}{stderr}");
 }
@@ -228,7 +164,7 @@ fn a_repository_that_is_a_skill_is_linted_without_a_path() {
 /// in it. The span was skipped whole, so a stale one was never reported.
 #[test]
 fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
-    let dir = Dir::repo("suffix");
+    let dir = TestRepo::new("v020-precision", "suffix");
     dir.write("src/main.rs", "fn main() {}\n");
     dir.write("docs/a.md", "# A\n");
     dir.write("tests/t.py", "def test_y(): pass\n");
@@ -243,7 +179,7 @@ fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
          - The `parse` function is in `src/main.rs:1`.\n\
          - Not paths: `localhost:3000`, `std::io::Read`, `owner/repo#12`, `HEAD:src/gone.rs`.\n",
     );
-    let (_, stdout, stderr) = lint(&dir.path, &["AGENTS.md"]);
+    let Out { stdout, stderr, .. } = dir.lint(&["AGENTS.md"]);
     let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
     assert_eq!(
         w103,
@@ -263,7 +199,7 @@ fn a_path_with_a_line_an_anchor_or_a_test_after_it_is_checked() {
 /// three words before a path were read, so these were reported as stale.
 #[test]
 fn a_file_the_reader_is_told_to_write_copy_or_create_is_not_stale() {
-    let dir = Dir::repo("told-to-create");
+    let dir = TestRepo::new("v020-precision", "told-to-create");
     dir.write(".claude/skills/weekly/templates/base.md", "# Base\n");
     dir.write("docs/index.md", "# Docs\n");
     dir.write("reports/.gitkeep", "");
@@ -288,7 +224,7 @@ fn a_file_the_reader_is_told_to_write_copy_or_create_is_not_stale() {
          - We store the numbers. They go to `reports/gone.md`.\n\
          - Write unit tests in `tests/unit/`.\n",
     );
-    let (_, stdout, stderr) = lint(&dir.path, &["."]);
+    let Out { stdout, stderr, .. } = dir.lint(&["."]);
     let w103: Vec<&str> = stdout.lines().filter(|l| l.contains("[W103]")).collect();
     assert_eq!(
         w103,

@@ -2,80 +2,21 @@
 //! deny) and W111 (a rule that never runs), each next to the shapes that
 //! must stay quiet.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Dir {
-    path: PathBuf,
-}
+use common::TestRepo;
 
-impl Dir {
-    fn repo(name: &str) -> Dir {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ratchet-v020-skills-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        let out = Command::new("git").arg("-C").arg(&path).args(["init", "-q", "-b", "main"]).output().unwrap();
-        assert!(out.status.success(), "git init: {}", String::from_utf8_lossy(&out.stderr));
-        Dir { path }
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.path.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn skill(&self, rel: &str, name: &str) {
-        self.write(rel, &format!("---\nname: {name}\ndescription: Does one thing when asked to.\n---\n\n# Skill\n"));
-    }
-
-    /// `file:line:col: message` and the hint of every diagnostic with `code`.
-    fn found(&self, code: &str, args: &[&str]) -> Vec<(String, String)> {
-        let mut all = vec!["lint", "--json", "--all"];
-        all.extend(args);
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(&all)
-            .current_dir(&self.path)
-            .env("RATCHET_STATE_DIR", self.path.join("no-such-state"))
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let json: serde_json::Value =
-            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {stdout}{}", String::from_utf8_lossy(&out.stderr)));
-        json["diagnostics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|d| d["code"] == code)
-            .map(|d| {
-                (
-                    format!("{}:{}:{}: {}", d["file"].as_str().unwrap(), d["line"], d["col"], d["message"].as_str().unwrap()),
-                    d["hint"].as_str().unwrap_or("").to_owned(),
-                )
-            })
-            .collect()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
+fn skill(dir: &TestRepo, rel: &str, name: &str) {
+    dir.write(rel, &format!("---\nname: {name}\ndescription: Does one thing when asked to.\n---\n\n# Skill\n"));
 }
 
 #[test]
 fn a_skill_name_is_a_slug_and_its_directory() {
-    let dir = Dir::repo("name");
-    dir.skill(".claude/skills/pdf-forms/SKILL.md", "pdf-forms");
-    dir.skill(".claude/skills/gosec-fix-issue/SKILL.md", "Fix Gosec Bug From Issue");
-    dir.skill(".claude/skills/Deploy_Tool/SKILL.md", "\"deploy tool\"");
-    dir.skill(".agents/skills/notes/SKILL.md", "note-taker");
+    let dir = TestRepo::new("v020-skills", "name");
+    skill(&dir, ".claude/skills/pdf-forms/SKILL.md", "pdf-forms");
+    skill(&dir, ".claude/skills/gosec-fix-issue/SKILL.md", "Fix Gosec Bug From Issue");
+    skill(&dir, ".claude/skills/Deploy_Tool/SKILL.md", "\"deploy tool\"");
+    skill(&dir, ".agents/skills/notes/SKILL.md", "note-taker");
     let found = dir.found("W109", &["."]);
     let messages: Vec<&str> = found.iter().map(|(m, _)| m.as_str()).collect();
     assert_eq!(
@@ -95,15 +36,15 @@ fn a_skill_name_is_a_slug_and_its_directory() {
 
 #[test]
 fn a_skill_no_harness_finds_by_its_directory_keeps_its_name() {
-    let dir = Dir::repo("name-quiet");
+    let dir = TestRepo::new("v020-skills", "name-quiet");
     // The repository is the skill.
-    dir.skill("SKILL.md", "deck-builder");
+    skill(&dir, "SKILL.md", "deck-builder");
     // Packaged for an installer that puts it somewhere else.
-    dir.skill("src/pkg/claude_skill/SKILL.md", "long-task-callback");
-    dir.skill("templates/general/SKILL.md", "abaqus-general");
+    skill(&dir, "src/pkg/claude_skill/SKILL.md", "long-task-callback");
+    skill(&dir, "templates/general/SKILL.md", "abaqus-general");
     assert_eq!(dir.found("W109", &["."]), []);
     // A name that is no name is one wherever the file is.
-    dir.skill("templates/general/SKILL.md", "Abaqus General");
+    skill(&dir, "templates/general/SKILL.md", "Abaqus General");
     assert_eq!(dir.found("W109", &["."]).len(), 1);
 }
 
@@ -111,7 +52,7 @@ const RULE: &str = "```rule\nwhen: run\nlevel: enforce\ndeny: npm publish *\nok:
 
 #[test]
 fn an_instruction_the_rules_deny_is_reported_once_for_the_file() {
-    let dir = Dir::repo("blocked");
+    let dir = TestRepo::new("v020-skills", "blocked");
     dir.write(
         "AGENTS.md",
         &format!(
@@ -138,7 +79,7 @@ fn an_instruction_the_rules_deny_is_reported_once_for_the_file() {
 
 #[test]
 fn the_rule_in_prose_is_not_a_conflict_with_the_rule() {
-    let dir = Dir::repo("blocked-quiet");
+    let dir = TestRepo::new("v020-skills", "blocked-quiet");
     dir.write(
         "AGENTS.md",
         &format!(
@@ -161,7 +102,7 @@ fn the_rule_in_prose_is_not_a_conflict_with_the_rule() {
 
 #[test]
 fn only_a_rule_that_denies_a_command_outright_can_block_one() {
-    let dir = Dir::repo("blocked-levels");
+    let dir = TestRepo::new("v020-skills", "blocked-levels");
     let told = "## Releasing\n\nTo cut a release, run `npm publish --access public`.\n";
     // A warning does not stop the agent, and a write rule is about files.
     for rule in [
@@ -185,7 +126,7 @@ fn checks(check: &str) -> String {
 
 #[test]
 fn a_rule_with_a_check_this_build_does_not_evaluate_is_reported() {
-    let dir = Dir::repo("never-runs");
+    let dir = TestRepo::new("v020-skills", "never-runs");
     dir.write(".claude/skills/clock/SKILL.md", CLOCK);
     dir.write("src/a.ts", "export const a = 1;\n");
     dir.write(".ratchet/checks.yaml", &checks("{ ast: { language: typescript, rule: { pattern: \"Date.now()\" } } }"));
@@ -217,7 +158,7 @@ fn a_rule_with_a_check_this_build_does_not_evaluate_is_reported() {
 
 #[test]
 fn a_rule_with_a_check_that_is_evaluated_is_not() {
-    let dir = Dir::repo("runs");
+    let dir = TestRepo::new("v020-skills", "runs");
     dir.write(".claude/skills/clock/SKILL.md", CLOCK);
     dir.write("src/a.ts", "export const a = 1;\n");
     for check in ["{ line: { pattern: 'Date\\.now\\(\\)' } }", "{ command: \"grep -rL 'Date.now()' src\" }"] {
@@ -228,46 +169,32 @@ fn a_rule_with_a_check_that_is_evaluated_is_not() {
 
 #[test]
 fn rules_in_the_checks_file_are_counted_and_the_file_is_not_guidance() {
-    let dir = Dir::repo("checks-file");
+    let dir = TestRepo::new("v020-skills", "checks-file");
     dir.write(".claude/skills/clock/SKILL.md", CLOCK);
     dir.write("src/a.ts", "export const a = 1;\n");
     dir.write(".ratchet/checks.yaml", &checks("{ line: { pattern: 'Date\\.now\\(\\)' } }"));
-    let lint = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .arg("lint")
-            .args(args)
-            .current_dir(&dir.path)
-            .env("RATCHET_STATE_DIR", dir.path.join("no-such-state"))
-            .env("NO_COLOR", "1")
-            // A report is the same wherever the tests run.
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
-    };
     // "0 rules" would read as "nothing is enforced here".
-    let (code, stdout, _) = lint(&[]);
-    assert_eq!(code, Some(0), "{stdout}");
-    assert!(stdout.ends_with("1 rule (1 in .ratchet/checks.yaml), 0 examples run, 0 unchecked claims, 0 stale references.\n"), "{stdout}");
+    let out = dir.lint(&[]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(out.stdout.ends_with("1 rule (1 in .ratchet/checks.yaml), 0 examples run, 0 unchecked claims, 0 stale references.\n"), "{}", out.stdout);
     // The count of rule blocks keeps its meaning in the JSON.
-    let (_, json, _) = lint(&["--json"]);
-    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let json = dir.lint(&["--json"]).json();
     assert_eq!((&json["summary"]["rules"], &json["summary"]["checks_file_rules"]), (&serde_json::json!(0), &serde_json::json!(1)));
     // Linted as markdown, the file would be a page of prose without a rule.
-    let (code, stdout, stderr) = lint(&[".ratchet/checks.yaml"]);
-    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
-    assert!(stderr.contains(".ratchet/checks.yaml is not a guidance file") && stderr.contains("run `ratchet lint`"), "{stderr}");
+    let out = dir.lint(&[".ratchet/checks.yaml"]);
+    assert_eq!((out.code, out.stdout.as_str()), (2, ""), "{}", out.stderr);
+    assert!(out.stderr.contains(".ratchet/checks.yaml is not a guidance file") && out.stderr.contains("run `ratchet lint`"), "{}", out.stderr);
     // Without a checks file the summary is what it was.
-    std::fs::remove_file(dir.path.join(".ratchet/checks.yaml")).unwrap();
-    let (_, stdout, _) = lint(&[]);
+    std::fs::remove_file(dir.path().join(".ratchet/checks.yaml")).unwrap();
+    let stdout = dir.lint(&[]).stdout;
     assert!(stdout.ends_with("\n0 rules, 0 examples run, 1 unchecked claim, 0 stale references.\n"), "{stdout}");
-    let (_, json, _) = lint(&["--json"]);
+    let json = dir.lint(&["--json"]).stdout;
     assert!(!json.contains("checks_file_rules"), "{json}");
 }
 
 #[test]
 fn a_named_rules_directory_is_linted_as_the_rule_files_it_holds() {
-    let dir = Dir::repo("named-rules-dir");
+    let dir = TestRepo::new("v020-skills", "named-rules-dir");
     dir.write("src/a.ts", "export const a = 1;\n");
     dir.write(".claude/rules/ruby.md", "---\npaths: [\"lib/**/*.rb\"]\n---\n# Ruby\n\nKeep methods short.\n");
     dir.write(".claude/rules/notes/draft.txt", "not guidance\n");

@@ -5,19 +5,14 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
 
-use common::{git, Out, ScratchDir, TestRepo, BIN};
+use common::{git, ratchet, write_executable, Out, ScratchDir, TestRepo};
 
-fn ratchet_with_xdg_state(dir: &Path, state: &Path, args: &[&str], path_prefix: Option<&Path>) -> Out {
-    let mut cmd = Command::new(BIN);
-    cmd.current_dir(dir)
-        .args(args)
-        .env_remove("RATCHET_STATE_DIR")
-        .env("XDG_STATE_HOME", state)
-        .env("RATCHET_DEADLINE_SCALE", "20");
+/// `ratchet` with its state where `XDG_STATE_HOME` says, as a user has it.
+fn ratchet_with_xdg_state(top: &ScratchDir, dir: &Path, args: &[&str], path_prefix: Option<&Path>) -> Out {
+    let mut cmd = ratchet(&top.path, dir, args);
+    cmd.env_remove("RATCHET_STATE_DIR").env("XDG_STATE_HOME", top.path.join("xdg"));
     if let Some(prefix) = path_prefix {
         let path = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{}:{path}", prefix.display()));
@@ -43,10 +38,9 @@ fn model_test_never_writes_through_a_symlinked_hooks_file_or_into_real_state() {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "base"]);
     let claude = fake.join("claude");
-    fs::write(&claude, "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"total_cost_usd\":0.0}'\n").unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&claude, "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"num_turns\":1,\"total_cost_usd\":0.0}'\n");
 
-    let out = ratchet_with_xdg_state(&repo, &state, &["test", "--models", "claude:test-model", "--runs", "1"], Some(&fake));
+    let out = ratchet_with_xdg_state(&top, &repo, &["test", "--models", "claude:test-model", "--runs", "1"], Some(&fake));
     assert!(out.combined().contains("pnpm-only"), "{}", out.combined());
     assert_eq!(fs::read_to_string(&victim).unwrap(), original, "the link target outside the sandbox was rewritten");
     assert_eq!(fs::read_dir(&state).unwrap().count(), 0, "the runner left files in the real state directory");
@@ -78,7 +72,7 @@ fn lint_rejects_a_glob_inside_a_flag() {
         "AGENTS.md",
         "## no-force\nNever force push.\n```rule\nwhen: run\ndeny: git push --force*\nok: git push origin main\nbad: git push --force origin main\n```\n",
     );
-    let out = ratchet_with_xdg_state(&top.path, &top.path.join("xdg"), &["lint", file.to_str().unwrap()], None);
+    let out = ratchet_with_xdg_state(&top, &top.path, &["lint", file.to_str().unwrap()], None);
     assert_eq!(out.code, 1, "{}", out.combined());
     assert!(out.combined().contains("error[E001]") && out.combined().contains("--force*"), "{}", out.combined());
 }
@@ -90,7 +84,7 @@ fn lint_reports_a_rule_fence_inside_an_ordered_list_item() {
         "CLAUDE.md",
         "## Steps\n1. ```rule\nwhen: run\ndeny: npm\n```\n\n## Other\nNever use npm.\n",
     );
-    let out = ratchet_with_xdg_state(&top.path, &top.path.join("xdg"), &["lint", file.to_str().unwrap()], None);
+    let out = ratchet_with_xdg_state(&top, &top.path, &["lint", file.to_str().unwrap()], None);
     assert_eq!(out.code, 1, "{}", out.combined());
     assert!(out.combined().contains(":2:") && out.combined().contains("error[E001]"), "{}", out.combined());
 }

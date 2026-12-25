@@ -1,109 +1,22 @@
 //! Integration tests for one-shot approvals (`ratchet approve`) and interactive
 //! confirmation rules (`level: ask`) across all 9 supported agent harnesses.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use serde_json::{json, Value};
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
+mod common;
 
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
+use common::{Out, TestRepo};
+
+struct Repo(TestRepo);
+
+impl std::ops::Deref for Repo {
+    type Target = TestRepo;
+    fn deref(&self) -> &TestRepo {
+        &self.0
+    }
 }
 
 impl Repo {
-    fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-approve-ask-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?} failed:\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-
-    fn hook(&self, event: &str, extra_args: &[&str], payload: &Value) -> Out {
-        let mut args = vec!["hook", event];
-        args.extend_from_slice(extra_args);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(&args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
     fn claude_bash(&self, session: &str, cmd: &str) -> Out {
         self.hook(
             "PreToolUse",
@@ -133,16 +46,8 @@ impl Repo {
     }
 }
 
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(parent) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
-    }
-}
-
 fn seed_repo(name: &str) -> Repo {
-    let repo = Repo::new(name);
+    let repo = Repo(TestRepo::new("approve-ask", name));
     repo.write(
         "CLAUDE.md",
         "\
@@ -191,14 +96,6 @@ bad: .env
     repo
 }
 
-fn claude_decision(out: &Out) -> Option<String> {
-    if out.stdout.trim().is_empty() {
-        return None;
-    }
-    let v: Value = serde_json::from_str(&out.stdout).ok()?;
-    v["hookSpecificOutput"]["permissionDecision"].as_str().map(str::to_owned)
-}
-
 #[test]
 fn approve_last_blocked_command_allows_once_without_disabling_rule() {
     let repo = seed_repo("allow-once");
@@ -206,7 +103,7 @@ fn approve_last_blocked_command_allows_once_without_disabling_rule() {
     // 1. Blocked initially; deny message mentions both `ratchet approve` and `ratchet wrong`.
     let denied = repo.claude_bash("s1", "npm install lodash");
     assert_eq!(denied.code, 0);
-    assert_eq!(claude_decision(&denied).as_deref(), Some("deny"), "{}", denied.stdout);
+    assert_eq!(denied.decision().as_deref(), Some("deny"), "{}", denied.stdout);
     assert!(denied.stdout.contains("ratchet approve"), "{}", denied.stdout);
 
     // 2. Human runs `ratchet approve` with no args -> picks up `npm install lodash`.
@@ -227,17 +124,17 @@ fn approve_last_blocked_command_allows_once_without_disabling_rule() {
 
     // 5. A different blocked command is still denied and does NOT consume the waiver.
     let other = repo.claude_bash("s1", "npm install express");
-    assert_eq!(claude_decision(&other).as_deref(), Some("deny"), "{}", other.stdout);
+    assert_eq!(other.decision().as_deref(), Some("deny"), "{}", other.stdout);
 
     // 6. Retrying the approved command succeeds once with a user-only systemMessage.
     let allowed = repo.claude_bash("s1", "npm install lodash");
     assert_eq!(allowed.code, 0);
-    assert_eq!(claude_decision(&allowed), None, "expected allow, got {}", allowed.stdout);
+    assert_eq!(allowed.decision(), None, "expected allow, got {}", allowed.stdout);
     assert!(allowed.stdout.contains("allowed once via approval"), "{}", allowed.stdout);
 
     // 7. Running it again is blocked because the single-use waiver was consumed.
     let blocked_again = repo.claude_bash("s1", "npm install lodash");
-    assert_eq!(claude_decision(&blocked_again).as_deref(), Some("deny"), "{}", blocked_again.stdout);
+    assert_eq!(blocked_again.decision().as_deref(), Some("deny"), "{}", blocked_again.stdout);
 
     // 8. Status records the approval and keeps the rule at `enforce`.
     let st_raw = repo.ok(&["status", "--json"]);
@@ -255,7 +152,7 @@ fn approve_write_path_multi_use_and_clear() {
 
     // Blocked initially.
     let denied = repo.claude_write("s1", ".env");
-    assert_eq!(claude_decision(&denied).as_deref(), Some("deny"));
+    assert_eq!(denied.decision().as_deref(), Some("deny"));
 
     // Approve `.env` for 2 uses.
     let out = repo.ok(&["approve", "--write", ".env", "--uses", "2", "--ttl", "5m"]);
@@ -263,18 +160,18 @@ fn approve_write_path_multi_use_and_clear() {
 
     // First and second writes allowed; third blocked again.
     let ok1 = repo.claude_write("s1", ".env");
-    assert_eq!(claude_decision(&ok1), None, "{}", ok1.stdout);
+    assert_eq!(ok1.decision(), None, "{}", ok1.stdout);
     let ok2 = repo.claude_write("s1", ".env");
-    assert_eq!(claude_decision(&ok2), None, "{}", ok2.stdout);
+    assert_eq!(ok2.decision(), None, "{}", ok2.stdout);
     let denied3 = repo.claude_write("s1", ".env");
-    assert_eq!(claude_decision(&denied3).as_deref(), Some("deny"), "{}", denied3.stdout);
+    assert_eq!(denied3.decision().as_deref(), Some("deny"), "{}", denied3.stdout);
 
     // Grant another waiver, then revoke with `--clear`.
     repo.ok(&["approve", "--write", ".env"]);
     let cleared = repo.ok(&["approve", "--clear"]);
     assert!(cleared.contains("Cleared 1"), "{cleared}");
     let denied_after_clear = repo.claude_write("s1", ".env");
-    assert_eq!(claude_decision(&denied_after_clear).as_deref(), Some("deny"));
+    assert_eq!(denied_after_clear.decision().as_deref(), Some("deny"));
 }
 
 #[test]
@@ -286,14 +183,14 @@ fn approve_compound_command_partial_waiver_is_not_wasted() {
     // Compound command hits BOTH `pnpm-only` (waived) and `no-force-push` (not waived).
     // Must deny AND preserve the waiver for `npm install lodash`.
     let denied = repo.claude_bash("s1", "npm install lodash && git push --force origin feat");
-    assert_eq!(claude_decision(&denied).as_deref(), Some("deny"), "{}", denied.stdout);
+    assert_eq!(denied.decision().as_deref(), Some("deny"), "{}", denied.stdout);
 
     let list_json: Value = serde_json::from_str(&repo.ok(&["approve", "--list", "--json"])).unwrap();
     assert_eq!(list_json["waivers"].as_array().unwrap().len(), 1, "waiver should not be wasted: {list_json}");
 
     // Now the approved command on its own still succeeds once.
     let allowed = repo.claude_bash("s1", "npm install lodash");
-    assert_eq!(claude_decision(&allowed), None, "{}", allowed.stdout);
+    assert_eq!(allowed.decision(), None, "{}", allowed.stdout);
 }
 
 #[test]
@@ -309,7 +206,7 @@ fn agent_cannot_self_approve_via_bash() {
         let out = repo.claude_bash("s1", attempt);
         assert_eq!(out.code, 0);
         assert_eq!(
-            claude_decision(&out).as_deref(),
+            out.decision().as_deref(),
             Some("deny"),
             "agent must not be able to run `{attempt}`: {}",
             out.stdout
@@ -328,7 +225,7 @@ fn agent_cannot_self_approve_via_bash() {
         let out = repo.claude_bash("s1", tamper);
         assert_eq!(out.code, 0);
         assert_eq!(
-            claude_decision(&out).as_deref(),
+            out.decision().as_deref(),
             Some("deny"),
             "agent must not be able to run `{tamper}`: {}",
             out.stdout
@@ -338,7 +235,7 @@ fn agent_cannot_self_approve_via_bash() {
 
     // Normal non-approve ratchet commands remain allowed.
     let ok = repo.claude_bash("s1", "ratchet status");
-    assert_eq!(claude_decision(&ok), None, "{}", ok.stdout);
+    assert_eq!(ok.decision(), None, "{}", ok.stdout);
 }
 
 #[cfg(unix)]
@@ -352,7 +249,7 @@ fn symlink_cannot_bypass_write_rule() {
     let out = repo.claude_write("s1", "src/env-alias.txt");
     assert_eq!(out.code, 0);
     assert_eq!(
-        claude_decision(&out).as_deref(),
+        out.decision().as_deref(),
         Some("deny"),
         "symlink to .env must be denied: {}",
         out.stdout
@@ -375,7 +272,7 @@ fn level_ask_native_on_claude_and_cursor_and_fallback_on_binary_harnesses() {
     // 1. Claude Code -> native `permissionDecision: "ask"`.
     let claude = repo.claude_bash("s-ask", "git push --force origin feat");
     assert_eq!(claude.code, 0);
-    assert_eq!(claude_decision(&claude).as_deref(), Some("ask"), "{}", claude.stdout);
+    assert_eq!(claude.decision().as_deref(), Some("ask"), "{}", claude.stdout);
     assert!(claude.stdout.contains("approval required"), "{}", claude.stdout);
 
     // 2. Cursor -> native `{"permission": "ask", ...}`.
@@ -556,7 +453,7 @@ fn concurrent_single_use_waiver_allows_at_most_once() {
                         }),
                     );
                     assert_eq!(out.code, 0);
-                    claude_decision(&out)
+                    out.decision()
                 })
             })
             .collect();
@@ -571,7 +468,7 @@ fn concurrent_single_use_waiver_allows_at_most_once() {
 
 #[test]
 fn multi_rule_same_subject_covered_by_single_use_wildcard_waiver() {
-    let repo = Repo::new("multi-rule-subject");
+    let repo = Repo(TestRepo::new("approve-ask", "multi-rule-subject"));
     repo.write(
         "CLAUDE.md",
         "\
@@ -608,7 +505,7 @@ bad: npm install lodash
 
     // 1. Blocked by both rules on the same command.
     let denied = repo.claude_bash("s-multi", "npm install lodash");
-    assert_eq!(claude_decision(&denied).as_deref(), Some("deny"));
+    assert_eq!(denied.decision().as_deref(), Some("deny"));
 
     // 2. `ratchet approve` (no args) detects both rules blocked the same subject -> wildcard waiver.
     let approved = repo.ok(&["approve", "--json"]);
@@ -617,11 +514,11 @@ bad: npm install lodash
 
     // 3. Retrying once succeeds (consumes 1 use, covers both rules on same subject).
     let allowed = repo.claude_bash("s-multi", "npm install lodash");
-    assert_eq!(claude_decision(&allowed), None, "{}", allowed.stdout);
+    assert_eq!(allowed.decision(), None, "{}", allowed.stdout);
 
     // 4. Retrying again is denied.
     let denied_again = repo.claude_bash("s-multi", "npm install lodash");
-    assert_eq!(claude_decision(&denied_again).as_deref(), Some("deny"));
+    assert_eq!(denied_again.decision().as_deref(), Some("deny"));
 }
 
 #[test]
@@ -630,16 +527,16 @@ fn human_approval_clears_pending_deny_without_false_self_correction() {
 
     // 1. Denied -> records pending_correction = true.
     let denied = repo.claude_bash("s-sc", "npm install lodash");
-    assert_eq!(claude_decision(&denied).as_deref(), Some("deny"));
+    assert_eq!(denied.decision().as_deref(), Some("deny"));
 
     // 2. Human approves -> agent retries -> allowed via waiver (clears pending_correction).
     repo.ok(&["approve"]);
     let allowed = repo.claude_bash("s-sc", "npm install lodash");
-    assert_eq!(claude_decision(&allowed), None);
+    assert_eq!(allowed.decision(), None);
 
     // 3. Agent later runs an unrelated allowed command -> must NOT credit self_corrected!
     let later = repo.claude_bash("s-sc", "git status");
-    assert_eq!(claude_decision(&later), None);
+    assert_eq!(later.decision(), None);
 
     let st: Value = serde_json::from_str(&repo.ok(&["status", "--json"])).unwrap();
     assert_eq!(st["roi"]["approved"], 1, "{st}");
@@ -648,7 +545,7 @@ fn human_approval_clears_pending_deny_without_false_self_correction() {
 
 #[test]
 fn write_only_repo_installs_bash_guard_against_self_approval() {
-    let repo = Repo::new("write-only-guard");
+    let repo = Repo(TestRepo::new("approve-ask", "write-only-guard"));
     repo.write(
         "CLAUDE.md",
         "\
@@ -680,6 +577,6 @@ bad: .env
 
     // Agent trying `ratchet approve --write .env` via Bash is unconditionally blocked.
     let self_approve = repo.claude_bash("s-wo", "ratchet approve --write .env");
-    assert_eq!(claude_decision(&self_approve).as_deref(), Some("deny"), "{}", self_approve.stdout);
+    assert_eq!(self_approve.decision().as_deref(), Some("deny"), "{}", self_approve.stdout);
     assert!(self_approve.stdout.contains("Only the human can approve"), "{}", self_approve.stdout);
 }

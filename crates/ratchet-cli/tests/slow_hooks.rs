@@ -4,9 +4,7 @@
 
 mod common;
 
-use std::fs;
-
-use common::TestRepo;
+use common::{write_executable, TestRepo};
 use serde_json::{json, Value};
 
 #[test]
@@ -126,7 +124,6 @@ checks:
 
 #[test]
 fn slow_hook_override_records_general_hook_latency_and_respects_disable() {
-    use std::os::unix::fs::PermissionsExt;
 
     let repo = TestRepo::new("slow", "slow-general");
     repo.write(
@@ -147,14 +144,10 @@ fn slow_hook_override_records_general_hook_latency_and_respects_disable() {
         .find(|p| p.is_file())
         .expect("git on PATH");
     let shim_dir = repo.base.join("slow-git-bin");
-    fs::create_dir_all(&shim_dir).unwrap();
-    let git_shim = shim_dir.join("git");
-    fs::write(
-        &git_shim,
-        format!("#!/bin/sh\nsleep 0.04\nexec '{}' \"$@\"\n", real_git.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&git_shim, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &shim_dir.join("git"),
+        &format!("#!/bin/sh\nsleep 0.04\nexec '{}' \"$@\"\n", real_git.display()),
+    );
     let slow_path = format!("{}:{orig_path}", shim_dir.display());
 
     // Start a session cleanly.

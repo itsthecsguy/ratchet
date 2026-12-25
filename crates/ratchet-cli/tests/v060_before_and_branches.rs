@@ -213,7 +213,7 @@ fn the_first_commit_is_not_held_to_a_branch_rule() {
 #[test]
 fn a_reftable_repository_has_branches_too() {
     let scratch = common::ScratchDir::new("v060", "reftable");
-    let probe = std::process::Command::new("git").args(["init", "-q", "-b", "main", "--ref-format=reftable"]).arg(&scratch.path).output().unwrap();
+    let probe = common::git_command(&scratch.path).args(["init", "-q", "-b", "main", "--ref-format=reftable"]).output().unwrap();
     if !probe.status.success() {
         return;
     }

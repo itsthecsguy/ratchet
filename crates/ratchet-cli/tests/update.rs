@@ -6,12 +6,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
+mod common;
+
+#[cfg(unix)]
+use common::write_executable;
+use common::{ratchet, Out, ScratchDir, BIN};
 
 fn current_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -33,6 +36,7 @@ fn binary_filename() -> &'static str {
 }
 
 struct Mirror {
+    scratch: ScratchDir,
     root: PathBuf,
     install_dir: PathBuf,
     target_bin: PathBuf,
@@ -40,25 +44,18 @@ struct Mirror {
 
 impl Mirror {
     fn new(name: &str) -> Self {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-update-test-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let scratch = ScratchDir::new("update-test", name);
+        let base = &scratch.path;
         let root = base.join("mirror");
         let install_dir = base.join("bin");
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&install_dir).unwrap();
         let target_bin = install_dir.join(binary_filename());
-        fs::write(&target_bin, "#!/bin/sh\necho 'ratchet 0.0.1'\n").unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        Self { root, install_dir, target_bin }
+        write_executable(&target_bin, "#!/bin/sh\necho 'ratchet 0.0.1'\n");
+        #[cfg(not(unix))]
+        fs::write(&target_bin, "#!/bin/sh\necho 'ratchet 0.0.1'\n").unwrap();
+        Self { root, install_dir, target_bin, scratch }
     }
 
     fn publish_release(&self, tag: &str, binary_script: &str, corrupt_sha: bool) {
@@ -83,15 +80,8 @@ impl Mirror {
                 fs::copy(BIN, &bin_path).unwrap();
             }
         }
-        #[cfg(not(windows))]
-        {
-            fs::write(&bin_path, binary_script).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
-            }
-        }
+        #[cfg(unix)]
+        write_executable(&bin_path, binary_script);
 
         let archive_name = if cfg!(windows) {
             format!("{pkg_name}.zip")
@@ -154,8 +144,8 @@ impl Mirror {
     }
 
     fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
-        let out = Command::new(BIN)
-            .args(args)
+        let base = &self.scratch.path;
+        let out = ratchet(base, base, args)
             .env("RATCHET_UPDATE_URL", format!("file://{}", self.root.display()))
             .env("RATCHET_UPDATE_TARGET", &self.target_bin)
             .env_remove("RATCHET_UPDATE_GH")
@@ -163,11 +153,8 @@ impl Mirror {
             .envs(env.iter().copied())
             .output()
             .unwrap();
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+        let Out { code, stdout, stderr } = Out::from_output(out);
+        (code, stdout, stderr)
     }
 
     fn installed_bytes(&self) -> Vec<u8> {
@@ -184,14 +171,6 @@ impl Mirror {
             .unwrap()
             .filter_map(Result::ok)
             .all(|e| e.file_name() == expected)
-    }
-}
-
-impl Drop for Mirror {
-    fn drop(&mut self) {
-        if let Some(parent) = self.root.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
     }
 }
 
@@ -304,18 +283,15 @@ fn update_rejects_checksum_mismatch_and_broken_binary_without_bricking() {
 #[cfg(unix)]
 #[test]
 fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
-    use std::os::unix::fs::PermissionsExt;
     let m = Mirror::new("attestation");
     m.publish_release("v9.9.9", "#!/bin/sh\necho 'ratchet 9.9.9'\n", false);
     let gh = m.root.join("fake-gh");
     let log = m.root.join("gh.log");
-    fs::write(
+    write_executable(
         &gh,
         "#!/bin/sh\ncase \"$*\" in *--help*) exit 0 ;; esac\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\n\
          [ \"$FAKE_GH_EXIT\" = 0 ] || echo 'Error: HTTP 404: Not Found' >&2\nexit \"$FAKE_GH_EXIT\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let (gh, log_path) = (gh.to_str().unwrap().to_owned(), log.to_str().unwrap().to_owned());
     let with = |exit: &'static str| [("RATCHET_UPDATE_GH", gh.clone()), ("GH_LOG", log_path.clone()), ("FAKE_GH_EXIT", exit.to_owned())];
     let run = |args: &[&str], env: &[(&str, String)]| {
@@ -372,12 +348,10 @@ fn update_installs_what_gh_verifies_and_stops_at_what_it_refuses() {
 #[cfg(unix)]
 #[test]
 fn update_with_require_attestation_installs_only_what_gh_verified() {
-    use std::os::unix::fs::PermissionsExt;
     let m = Mirror::new("require-attestation");
     m.publish_release("v9.9.9", "#!/bin/sh\necho 'ratchet 9.9.9'\n", false);
     let gh = m.root.join("fake-gh");
-    fs::write(&gh, "#!/bin/sh\ncase \"$*\" in *--help*) exit 0 ;; esac\nexit \"$FAKE_GH_EXIT\"\n").unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&gh, "#!/bin/sh\ncase \"$*\" in *--help*) exit 0 ;; esac\nexit \"$FAKE_GH_EXIT\"\n");
     let gh = gh.to_str().unwrap();
 
     for (args, env, why) in [

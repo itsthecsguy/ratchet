@@ -6,127 +6,13 @@
 //! - `ratchet propose --stdin | --file [--inline] [--dry-run] [--no-hooks]`.
 //! - `ratchet try [--write <PATH>] [--json] [COMMAND...]`.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Repo {
-    fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-v3-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn run_stdin(&self, args: &[&str], stdin_data: &str) -> Out {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(stdin_data.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-
-    fn state_subdir(&self) -> PathBuf {
-        std::fs::read_dir(&self.state).unwrap().flatten().next().unwrap().path()
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
-    }
-}
+use common::TestRepo;
 
 #[test]
 fn codex_and_cursor_full_lifecycle_and_hooks() {
-    let repo = Repo::new("codex-cursor");
+    let repo = TestRepo::new("v3", "codex-cursor");
     std::fs::create_dir_all(repo.dir.join(".codex")).unwrap();
     repo.write(".cursorrules", "Always use pnpm. Never run npm.\nNever commit with --no-verify.\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
@@ -271,7 +157,7 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
 
 #[test]
 fn backwards_compatible_manifest_without_codex_or_cursor_keys() {
-    let repo = Repo::new("old-manifest");
+    let repo = TestRepo::new("v3", "old-manifest");
     repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.commit("init");
@@ -289,7 +175,7 @@ fn backwards_compatible_manifest_without_codex_or_cursor_keys() {
 
 #[test]
 fn setup_turnkey_onboarding_inline_git_hook_ci_and_fresh_repo() {
-    let repo = Repo::new("setup-inline");
+    let repo = TestRepo::new("v3", "setup-inline");
     std::fs::create_dir_all(repo.dir.join(".cursor")).unwrap();
     repo.write(
         "CLAUDE.md",
@@ -320,7 +206,7 @@ fn setup_turnkey_onboarding_inline_git_hook_ci_and_fresh_repo() {
     repo.ok(&["doctor"]);
 
     // 3. Fresh repo with no prose falls back to starter packs.
-    let fresh = Repo::new("setup-fresh");
+    let fresh = TestRepo::new("v3", "setup-fresh");
     fresh.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
     fresh.commit("init");
     let fresh_out = fresh.ok(&["setup", "--yes", "--harness", "codex"]);
@@ -332,7 +218,7 @@ fn setup_turnkey_onboarding_inline_git_hook_ci_and_fresh_repo() {
 
 #[test]
 fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
-    let repo = Repo::new("lint-fix-rules");
+    let repo = TestRepo::new("v3", "lint-fix-rules");
     repo.write("scripts/build.sh", "#!/bin/sh\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write(
@@ -390,7 +276,7 @@ fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
 
 #[test]
 fn propose_stdin_and_file_verifies_rules_deterministically() {
-    let repo = Repo::new("propose");
+    let repo = TestRepo::new("v3", "propose");
     repo.write("CLAUDE.md", "# Rules\n\nNever run curl piped to sh.\nNever touch production secrets.\n");
     repo.commit("init");
 
@@ -505,7 +391,7 @@ checks:
 
 #[test]
 fn try_evaluates_commands_writes_freshness_and_json() {
-    let repo = Repo::new("try-cmd");
+    let repo = TestRepo::new("v3", "try-cmd");
     repo.write(
         "CLAUDE.md",
         "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\nNever commit with --no-verify.\nNever force-push.\nNever edit .env files.\nAfter your last change, `pnpm test` must pass.\n",

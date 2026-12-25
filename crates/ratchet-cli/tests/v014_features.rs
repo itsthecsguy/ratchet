@@ -8,17 +8,15 @@
 mod common;
 
 use std::fs;
-#[cfg(unix)]
-use std::io::Write;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use common::{TestRepo, BIN};
 #[cfg(unix)]
-use common::Out;
+use common::{feed, isolate, Out};
 #[cfg(unix)]
 use serde_json::{json, Value};
 
@@ -82,25 +80,10 @@ fn build_minimal_path_without_ratchet(dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn run_shell_hook(cwd: &Path, cmd: &str, payload: &str, path_env: &str, state_dir: &Path) -> Out {
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", cmd])
-        .current_dir(cwd)
-        .env("PATH", path_env)
-        .env("RATCHET_STATE_DIR", state_dir)
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
+fn run_shell_hook(repo: &TestRepo, cmd: &str, payload: &str, path_env: &str) -> Out {
+    let mut sh = Command::new("/bin/sh");
+    sh.args(["-c", cmd]).current_dir(&repo.dir).env("PATH", path_env);
+    feed(isolate(&mut sh, &repo.base), payload)
 }
 
 #[cfg(unix)]
@@ -333,43 +316,43 @@ fn sync_shared_multi_harness_fail_open_and_enforce() {
         ("windsurf", windsurf_cmd, &windsurf_payload),
         ("gemini", gemini_cmd, &gemini_payload),
     ] {
-        let miss = run_shell_hook(&repo.dir, cmd, payload, &no_ratchet_path, &repo.state);
+        let miss = run_shell_hook(&repo, cmd, payload, &no_ratchet_path);
         assert_eq!(miss.code, 0, "{name} miss should exit 0, stderr: {}", miss.stderr);
         assert!(miss.stdout.is_empty(), "{name} miss stdout should be empty, got: {}", miss.stdout);
         assert!(miss.stderr.is_empty(), "{name} miss stderr should be empty, got: {}", miss.stderr);
     }
 
     // (b) `ratchet` on PATH -> every harness enforces and denies `npm install lodash`.
-    let claude_hit = run_shell_hook(&repo.dir, claude_cmd, &claude_payload, &with_ratchet_path, &repo.state);
+    let claude_hit = run_shell_hook(&repo, claude_cmd, &claude_payload, &with_ratchet_path);
     assert_eq!(claude_hit.code, 0, "claude stderr: {}", claude_hit.stderr);
     let claude_out: Value = serde_json::from_str(&claude_hit.stdout).unwrap();
     assert_eq!(claude_out["hookSpecificOutput"]["permissionDecision"], "deny", "{}", claude_hit.stdout);
     assert!(claude_hit.stdout.contains("no-npm"), "{}", claude_hit.stdout);
 
-    let agy_hit = run_shell_hook(&repo.dir, agy_cmd, &agy_payload, &with_ratchet_path, &repo.state);
+    let agy_hit = run_shell_hook(&repo, agy_cmd, &agy_payload, &with_ratchet_path);
     assert_eq!(agy_hit.code, 0, "antigravity stderr: {}", agy_hit.stderr);
     let agy_out: Value = serde_json::from_str(&agy_hit.stdout).unwrap();
     assert_eq!(agy_out["decision"], "deny", "{}", agy_hit.stdout);
     assert!(agy_hit.stdout.contains("no-npm"), "{}", agy_hit.stdout);
 
-    let cursor_hit = run_shell_hook(&repo.dir, cursor_cmd, &cursor_payload, &with_ratchet_path, &repo.state);
+    let cursor_hit = run_shell_hook(&repo, cursor_cmd, &cursor_payload, &with_ratchet_path);
     assert_eq!(cursor_hit.code, 0, "cursor stderr: {}", cursor_hit.stderr);
     let cursor_out: Value = serde_json::from_str(&cursor_hit.stdout).unwrap();
     assert_eq!(cursor_out["permission"], "deny", "{}", cursor_hit.stdout);
     assert!(cursor_hit.stdout.contains("no-npm"), "{}", cursor_hit.stdout);
 
-    let codex_hit = run_shell_hook(&repo.dir, codex_cmd, &codex_payload, &with_ratchet_path, &repo.state);
+    let codex_hit = run_shell_hook(&repo, codex_cmd, &codex_payload, &with_ratchet_path);
     assert_eq!(codex_hit.code, 0, "codex stderr: {}", codex_hit.stderr);
     let codex_out: Value = serde_json::from_str(&codex_hit.stdout).unwrap();
     assert_eq!(codex_out["hookSpecificOutput"]["permissionDecision"], "deny", "{}", codex_hit.stdout);
     assert!(codex_hit.stdout.contains("no-npm"), "{}", codex_hit.stdout);
 
-    let windsurf_hit = run_shell_hook(&repo.dir, windsurf_cmd, &windsurf_payload, &with_ratchet_path, &repo.state);
+    let windsurf_hit = run_shell_hook(&repo, windsurf_cmd, &windsurf_payload, &with_ratchet_path);
     assert_eq!(windsurf_hit.code, 2, "windsurf deny must exit 2, stdout={} stderr={}", windsurf_hit.stdout, windsurf_hit.stderr);
     assert!(windsurf_hit.stdout.is_empty(), "windsurf deny stdout should be empty: {}", windsurf_hit.stdout);
     assert!(windsurf_hit.stderr.contains("no-npm"), "windsurf stderr: {}", windsurf_hit.stderr);
 
-    let gemini_hit = run_shell_hook(&repo.dir, gemini_cmd, &gemini_payload, &with_ratchet_path, &repo.state);
+    let gemini_hit = run_shell_hook(&repo, gemini_cmd, &gemini_payload, &with_ratchet_path);
     assert_eq!(gemini_hit.code, 0, "gemini stderr: {}", gemini_hit.stderr);
     let gemini_out: Value = serde_json::from_str(&gemini_hit.stdout).unwrap();
     assert_eq!(gemini_out["decision"], "deny", "{}", gemini_hit.stdout);
@@ -522,22 +505,10 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": { "command": "echo hi" }
-    })
-    .to_string();
-    let mut child = Command::new(BIN)
-        .args(["hook", "PreToolUse", "--stamp", "0000000000000000"])
-        .current_dir(&repo.dir)
-        .env("RATCHET_STATE_DIR", &repo.state)
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-    let hook_out = child.wait_with_output().unwrap();
-    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
-    assert!(hook_out.status.success(), "stale hook failed: {}", String::from_utf8_lossy(&hook_out.stderr));
+    });
+    let hook_out = repo.hook("PreToolUse", &["--stamp", "0000000000000000"], &payload);
+    let hook_stdout = &hook_out.stdout;
+    assert_eq!(hook_out.code, 0, "stale hook failed: {}", hook_out.stderr);
     assert!(
         hook_stdout.contains("ratchet sync --shared"),
         "expected stale shared-hooks hint in hook output:\n{hook_stdout}"
@@ -557,21 +528,10 @@ fn shared_hooks_survive_doctor_status_fix_and_stale_hook_fire() {
             "name": "run_command",
             "args": { "CommandLine": "echo hi" }
         }
-    })
-    .to_string();
-    let mut agy_child = Command::new(BIN)
-        .args(["hook", "PreToolUse", "--harness", "antigravity", "--stamp", "0000000000000000"])
-        .current_dir(&repo.dir)
-        .env("RATCHET_STATE_DIR", &repo.state)
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    agy_child.stdin.take().unwrap().write_all(agy_stale_payload.as_bytes()).unwrap();
-    let agy_stale_out = agy_child.wait_with_output().unwrap();
-    assert!(agy_stale_out.status.success(), "stale agy hook failed: {}", String::from_utf8_lossy(&agy_stale_out.stderr));
+    });
+    let agy_stale_out =
+        repo.hook("PreToolUse", &["--harness", "antigravity", "--stamp", "0000000000000000"], &agy_stale_payload);
+    assert_eq!(agy_stale_out.code, 0, "stale agy hook failed: {}", agy_stale_out.stderr);
     assert_eq!(
         repo.read(".agents/hooks.json"),
         before_agy,

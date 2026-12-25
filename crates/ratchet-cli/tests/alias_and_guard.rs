@@ -12,19 +12,23 @@
 
 #![cfg(unix)]
 
-use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde_json::{json, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
+mod common;
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
+use common::{feed, is_deny, TestRepo};
+
+struct Repo(TestRepo);
+
+impl std::ops::Deref for Repo {
+    type Target = TestRepo;
+    fn deref(&self) -> &TestRepo {
+        &self.0
+    }
 }
 
 /// What the harness would have done with one tool call.
@@ -53,60 +57,11 @@ impl Called {
 
 impl Repo {
     fn new(name: &str, guidance: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-alias-guard-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("repo")).unwrap();
-        // The macOS temp directory is itself reached through a symlink
-        // (`/var` -> `/private/var`): use the real path, as a harness does.
-        let base = base.canonicalize().unwrap();
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        repo.git(&["init", "-q", "-b", "main"]);
+        let repo = Repo(TestRepo::resolved("alias-guard", name));
         repo.write("CLAUDE.md", guidance);
         repo.write("src/app.ts", "export const ok = true;\n");
-        repo.git(&["add", "-A"]);
-        repo.git(&["commit", "-q", "-m", "init"]);
+        repo.commit("init");
         repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(BIN);
-        cmd.args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", BIN)
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS");
-        cmd
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.command(args).output().unwrap();
-        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(out.status.success(), "ratchet {args:?} failed:\nstdout: {stdout}\nstderr: {stderr}");
-        stdout.into_owned()
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -167,17 +122,11 @@ impl Repo {
                     "tool_use_id": tool_use_id,
                 });
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let mut child =
-                    self.command(&arg_refs).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-                child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-                let out = child.wait_with_output().unwrap();
-                assert_eq!(out.status.code(), Some(0), "the hook must exit 0");
-                let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                let decision = serde_json::from_str::<Value>(&stdout)
-                    .ok()
-                    .and_then(|v| v["hookSpecificOutput"]["permissionDecision"].as_str().map(str::to_owned));
+                let out = feed(&mut self.cmd(&arg_refs), &payload.to_string());
+                assert_eq!(out.code, 0, "the hook must exit 0");
+                let decision = out.decision();
                 if decision.is_some() || result == Called::NotStarted {
-                    result = Called::Decision(decision, stdout);
+                    result = Called::Decision(decision, out.stdout);
                 }
             }
         }
@@ -191,14 +140,6 @@ impl Repo {
 
     fn bash(&self, command: &str) -> Called {
         self.call_as_claude("Bash", json!({ "command": command }))
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.state.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
     }
 }
 
@@ -248,7 +189,7 @@ fn file_links_dangling_links_and_links_from_outside_are_judged_by_their_target()
     // A loop must end, and with nothing protected behind it, allow.
     symlink("loop-b", repo.dir.join("src/loop-a")).unwrap();
     symlink("loop-a", repo.dir.join("src/loop-b")).unwrap();
-    let outside = repo.state.parent().unwrap().join("outside");
+    let outside = repo.base.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     symlink(repo.dir.join(".env"), outside.join("link.txt")).unwrap();
     repo.ok(&["sync", "--harness", "claude"]);
@@ -437,7 +378,7 @@ fn a_missing_component_and_dot_dot_do_not_hide_a_symlinked_directory() {
         let typed = format!("{}/{path}", repo.dir.display());
         let out = repo.call_as_claude("Write", json!({ "file_path": typed, "content": "x" }));
         assert!(out.is_deny(), "{path}: {out:?}");
-        let tried = repo.command(&["try", "--write", path]).output().unwrap();
+        let tried = repo.cmd(&["try", "--write", path]).output().unwrap();
         assert_eq!(tried.status.code(), Some(1), "try --write {path}: {}", String::from_utf8_lossy(&tried.stdout));
     }
     assert!(repo.write_tool("Write", "nope/../src/new.ts").is_allow());
@@ -527,15 +468,8 @@ fn a_stale_hooks_block_is_repaired_by_the_first_hook_call_in_a_write_only_plan()
         "session_id": "s1", "cwd": repo.dir, "hook_event_name": "PreToolUse",
         "tool_name": "Bash", "tool_input": { "command": "ls" },
     });
-    let mut child = repo
-        .command(&["hook", "PreToolUse", "--stamp", "0123456789abcdef"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
+    let out = repo.hook("PreToolUse", &["--stamp", "0123456789abcdef"], &payload);
+    assert_eq!(out.code, 0);
 
     let after = repo.pre_tool_handlers();
     assert!(after.iter().all(|(_, filter, _)| filter.is_none()), "{after:?}");
@@ -593,16 +527,8 @@ fn hooks_written_by_an_older_version_are_rewritten_without_the_filter() {
         "session_id": "s1", "cwd": repo.dir, "hook_event_name": "PreToolUse",
         "tool_name": "Write", "tool_input": { "file_path": repo.dir.join("src/alias.txt") },
     });
-    let mut child = repo
-        .command(&["hook", "PreToolUse", "--stamp", "0123456789abcdef", "--pattern", "**/.env*"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains("\"deny\""));
+    let out = repo.hook("PreToolUse", &["--stamp", "0123456789abcdef", "--pattern", "**/.env*"], &payload);
+    assert!(is_deny(&out), "{}", out.stdout);
 }
 
 #[test]
@@ -612,19 +538,19 @@ fn try_reports_what_the_hook_would_do_for_an_aliased_path() {
     symlink("../.env", repo.dir.join("src/alias.txt")).unwrap();
     symlink("../.env.local", repo.dir.join("src/dangling.txt")).unwrap();
     for path in ["src/alias.txt", "src/dangling.txt", ".env"] {
-        let out = repo.command(&["try", "--write", path]).output().unwrap();
+        let out = repo.cmd(&["try", "--write", path]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(1), "try --write {path}: {text}");
         assert!(text.contains("no-env-edits"), "{text}");
     }
-    let out = repo.command(&["try", "--write", "src/app.ts"]).output().unwrap();
+    let out = repo.cmd(&["try", "--write", "src/app.ts"]).output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stdout));
 
     // From a subdirectory a relative path is read from there, as the hook
     // reads a tool call with that working directory.
-    let from_src = repo.command(&["try", "--write", "alias.txt"]).current_dir(repo.dir.join("src")).output().unwrap();
+    let from_src = repo.cmd(&["try", "--write", "alias.txt"]).current_dir(repo.dir.join("src")).output().unwrap();
     assert_eq!(from_src.status.code(), Some(1), "{}", String::from_utf8_lossy(&from_src.stdout));
-    let plain = repo.command(&["try", "--write", "app.ts"]).current_dir(repo.dir.join("src")).output().unwrap();
+    let plain = repo.cmd(&["try", "--write", "app.ts"]).current_dir(repo.dir.join("src")).output().unwrap();
     assert_eq!(plain.status.code(), Some(0), "{}", String::from_utf8_lossy(&plain.stdout));
 }
 
@@ -650,7 +576,7 @@ fn a_path_through_more_links_than_a_hook_call_resolves_is_denied_by_the_hook_and
         let input = json!({ "file_path": repo.dir.join("l0").to_str().unwrap(), "content": "x" });
         let hook = repo.call_as_claude(tool, input);
         assert!(hook.is_deny() && hook.text().contains("more symbolic links than one hook call resolves"), "{tool}: {hook:?}");
-        let out = repo.command(&["try", flag, "l0"]).output().unwrap();
+        let out = repo.cmd(&["try", flag, "l0"]).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(1), "try {flag} l0: {stdout}");
         assert!(stdout.contains("more symbolic links than one hook call resolves"), "try {flag} l0: {stdout}");
@@ -696,10 +622,10 @@ fn shell_writes_and_reads_through_a_link_are_judged_by_their_target() {
 
     // `try` agrees with the hook.
     for args in [["try", "--read", "src/alias.txt"], ["try", "--write", "src/dangling.txt"]] {
-        let out = repo.command(&args).output().unwrap();
+        let out = repo.cmd(&args).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{args:?}: {}", String::from_utf8_lossy(&out.stdout));
     }
-    let out = repo.command(&["try", "echo X > src/alias.txt"]).output().unwrap();
+    let out = repo.cmd(&["try", "echo X > src/alias.txt"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
@@ -1149,16 +1075,8 @@ fn a_shadow_read_rule_records_a_shell_read_without_blocking() {
         "tool_name": "Bash", "tool_input": { "command": "cat .env" },
     });
     let stamp = repo.settings()["hooks"]["PreToolUse"][0]["hooks"][0]["args"][3].as_str().unwrap().to_owned();
-    let mut child = repo
-        .command(&["hook", "PreToolUse", "--stamp", &stamp, "--async"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    let out = repo.hook("PreToolUse", &["--stamp", &stamp, "--async"], &payload);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
     let log = repo.ok(&["log"]);
     assert!(log.contains("no-env-reads"), "the shadow hit is recorded: {log}");
 }
@@ -1249,7 +1167,7 @@ fn approve_keeps_a_commands_own_flags_and_reads_ratchets_only_after_a_quoted_com
     assert_eq!(subs, ["git push origin main"]);
     assert_eq!(v["ttl_secs"].as_u64(), Some(300));
     // A bad value there is an error, not a silent part of the command.
-    let bad = repo.command(&["approve", "git push origin main", "--uses", "many"]).output().unwrap();
+    let bad = repo.cmd(&["approve", "git push origin main", "--uses", "many"]).output().unwrap();
     assert!(!bad.status.success());
     // A command no rule blocks is stored as written, with a note.
     let said = repo.ok(&["approve", "ls", "-la"]);
@@ -1277,13 +1195,13 @@ fn try_reports_the_human_only_denials_the_hook_gives() {
     ] {
         let hook = repo.bash(line);
         assert!(hook.is_deny() && hook.text().contains(why), "hook on `{line}`: {hook:?}");
-        let out = repo.command(&["try", line]).output().unwrap();
+        let out = repo.cmd(&["try", line]).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(1), "try `{line}`: {stdout}");
         assert!(stdout.contains("human-only") && stdout.contains(why), "try `{line}`: {stdout}");
         assert!(stdout.contains("deny (dry-run"), "try `{line}`: {stdout}");
 
-        let out = repo.command(&["try", "--json", line]).output().unwrap();
+        let out = repo.cmd(&["try", "--json", line]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "try --json `{line}`");
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["decision"], "deny", "{doc}");
@@ -1301,7 +1219,7 @@ fn try_reports_the_human_only_denials_the_hook_gives() {
         "uv run pytest",
     ] {
         assert!(repo.bash(line).is_allow(), "hook on `{line}`");
-        let out = repo.command(&["try", line]).output().unwrap();
+        let out = repo.cmd(&["try", line]).output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(0), "try `{line}`: {stdout}");
         assert!(stdout.contains("allow"), "try `{line}`: {stdout}");

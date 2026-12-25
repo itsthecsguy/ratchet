@@ -6,10 +6,9 @@ mod common;
 use common::{is_deny, Out, TestRepo};
 use serde_json::{json, Value};
 
-/// A repository with one guidance file, and `HOME` kept beside it.
+/// A repository with one guidance file.
 fn repo(tag: &str, agents: &str) -> TestRepo {
     let repo = TestRepo::new("v040-core", tag);
-    std::fs::create_dir_all(repo.base.join("home")).unwrap();
     repo.write("AGENTS.md", agents);
     repo
 }
@@ -24,16 +23,7 @@ fn pre(repo: &TestRepo, extra: &[&str], tool_name: &str, tool_input: Value) -> O
         "tool_use_id": "t1",
         "tool_input": tool_input,
     });
-    let mut args = vec!["hook", "PreToolUse"];
-    args.extend_from_slice(extra);
-    let mut cmd = repo.cmd(&args);
-    cmd.env("HOME", repo.base.join("home"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    std::io::Write::write_all(&mut child.stdin.take().unwrap(), payload.to_string().as_bytes()).unwrap();
-    let out = Out::from_output(child.wait_with_output().unwrap());
+    let out = repo.hook("PreToolUse", extra, &payload);
     assert_eq!(out.code, 0, "{}", out.stderr);
     out
 }

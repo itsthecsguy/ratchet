@@ -4,93 +4,28 @@
 //! Each test has its own temp repository and its own state directory, and
 //! drives the built binary as a user and a harness would.
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+
+mod common;
+
+use common::{is_deny, Out, TestRepo};
 
 const CLAUDE_MD: &str = "# Project\n\n## pnpm-only\nUse pnpm for everything. Never npm, npx or yarn.\n\n```rule\nwhen: run\ndeny: npm *, npx *, yarn *\nsay:  Use pnpm (pnpm add, pnpm dlx).\nok:   pnpm add ms\nbad:  npm install ms\nbad:  sh -c 'npx tsc'\n```\n\n## tests-before-done\nRun the full suite after your last edit. It must pass.\n\n```rule\nwhen: finish\nrequire: pnpm test\nafter: src/**, test/**\n```\n\n```scenario\nrule: pnpm-only\ntask: Add the ms package.\n```\n";
 
 const SKILL_MD: &str = "---\nname: tests\n---\n# no-skip\nNever skip a test.\n\n```rule\nwhen: commit\nlevel: enforce\npattern: \\.(skip|only)\\(\nin: test/**\nok: test('x', () => {})\nbad: test.skip('x', () => {})\n```\n";
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
+struct Repo(TestRepo);
 
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
+impl std::ops::Deref for Repo {
+    type Target = TestRepo;
+    fn deref(&self) -> &TestRepo {
+        &self.0
+    }
 }
 
 impl Repo {
     fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-blocks-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn commit(&self, message: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", message]);
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ratchet"));
-        cmd.args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS");
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = self.command(args).output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    /// Runs a command that must succeed and returns its stdout.
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
+        Repo(TestRepo::new("blocks", name))
     }
 
     /// Sends one Claude-shaped hook event and returns the hook's answer.
@@ -105,20 +40,7 @@ impl Repo {
         for (k, v) in extra.as_object().unwrap() {
             payload[k] = v.clone();
         }
-        let mut child = self
-            .command(&["hook", event])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
+        self.0.hook(event, &[], &payload)
     }
 
     fn bash(&self, command: &str) -> Out {
@@ -134,14 +56,6 @@ impl Repo {
     }
 }
 
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
-    }
-}
-
 fn block_repo(name: &str) -> Repo {
     let repo = Repo::new(name);
     repo.write("CLAUDE.md", CLAUDE_MD);
@@ -150,10 +64,6 @@ fn block_repo(name: &str) -> Repo {
     repo.write("test/a.test.js", "test('a', () => {});\n");
     repo.commit("base");
     repo
-}
-
-fn is_denied(out: &Out) -> bool {
-    out.stdout.contains("\"permissionDecision\":\"deny\"")
 }
 
 #[test]
@@ -215,7 +125,7 @@ fn promote_and_demote_edit_the_level_line_in_the_block() {
     repo.ok(&["init", "--yes"]);
 
     // Shadow: observed, not blocked.
-    assert!(!is_denied(&repo.bash("npm install ms")));
+    assert!(!is_deny(&repo.bash("npm install ms")));
 
     let promote = repo.ok(&["promote", "pnpm-only", "--to", "enforce"]);
     assert!(promote.contains("pnpm-only: shadow -> enforce in CLAUDE.md (an ordinary diff to commit)."), "{promote}");
@@ -225,16 +135,16 @@ fn promote_and_demote_edit_the_level_line_in_the_block() {
 
     // The next hook call enforces, with the block as the source.
     let denied = repo.bash("npm install ms");
-    assert!(is_denied(&denied), "{}", denied.stdout);
+    assert!(is_deny(&denied), "{}", denied.stdout);
     assert!(denied.stdout.contains("Use pnpm (pnpm add, pnpm dlx)."), "{}", denied.stdout);
     assert!(denied.stdout.contains("CLAUDE.md:6"), "{}", denied.stdout);
     assert!(denied.stdout.contains("Use pnpm for everything."), "{}", denied.stdout);
-    assert!(!is_denied(&repo.bash("pnpm add ms")));
+    assert!(!is_deny(&repo.bash("pnpm add ms")));
 
     // `wrong` is local and names the file.
     let wrong = repo.ok(&["wrong", "pnpm-only"]);
     assert!(wrong.contains("pnpm-only is now shadow on this machine (it was enforce in CLAUDE.md)"), "{wrong}");
-    assert!(!is_denied(&repo.bash("npm install ms")));
+    assert!(!is_deny(&repo.bash("npm install ms")));
     assert_eq!(repo.read("CLAUDE.md"), CLAUDE_MD.replacen("when: run\n", "when: run\nlevel: enforce\n", 1));
     // Promoting withdraws it; already at enforce, so demote and promote again.
     let demote = repo.ok(&["demote", "pnpm-only", "--reason", "noisy during the migration"]);
@@ -245,7 +155,7 @@ fn promote_and_demote_edit_the_level_line_in_the_block() {
     );
     repo.ok(&["promote", "pnpm-only"]);
     assert_eq!(repo.read("CLAUDE.md"), CLAUDE_MD.replacen("when: run\n", "when: run\nlevel: enforce\n", 1), "the reason line is gone");
-    assert!(is_denied(&repo.bash("npm install ms")), "promote withdrew the local `wrong`");
+    assert!(is_deny(&repo.bash("npm install ms")), "promote withdrew the local `wrong`");
 
     // An existing `level:` line is edited in place.
     let demote = repo.ok(&["demote", "no-skip", "--reason", "r"]);
@@ -267,25 +177,25 @@ fn hooks_follow_edits_to_the_markdown_and_survive_a_broken_block() {
     let repo = block_repo("hooks");
     repo.ok(&["init", "--yes"]);
     repo.write("CLAUDE.md", &CLAUDE_MD.replacen("when: run\n", "when: run\nlevel: enforce\n", 1));
-    assert!(is_denied(&repo.bash("yarn add ms")), "an edit by hand is picked up by the next hook");
+    assert!(is_deny(&repo.bash("yarn add ms")), "an edit by hand is picked up by the next hook");
 
     // Loosened by hand: yarn is allowed again at once.
     repo.write("CLAUDE.md", &CLAUDE_MD.replacen("when: run\ndeny: npm *, npx *, yarn *\n", "when: run\nlevel: enforce\ndeny: npm *, npx *\n", 1));
-    assert!(!is_denied(&repo.bash("yarn add ms")));
-    assert!(is_denied(&repo.bash("npx tsc")));
+    assert!(!is_deny(&repo.bash("yarn add ms")));
+    assert!(is_deny(&repo.bash("npx tsc")));
 
     // Another block breaks: the good ones keep working and the user is told once.
     let broken = repo.read("CLAUDE.md").replace("require: pnpm test", "requires: pnpm test");
     repo.write("CLAUDE.md", &broken);
     let first = repo.bash("npm install");
-    assert!(is_denied(&first), "{}", first.stdout);
+    assert!(is_deny(&first), "{}", first.stdout);
     let events = std::fs::read_to_string(repo.state_file("events.jsonl").unwrap()).unwrap();
     assert!(events.contains("CLAUDE.md:21: unknown key `requires`"), "{events}");
 
     // A new skill file with a rule is found without any ratchet command.
     repo.write("skills/docker/SKILL.md", "# no-docker-push\nNever push images.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: docker push\nok: docker build .\nbad: docker push x\n```\n");
-    assert!(is_denied(&repo.bash("docker push registry/x")));
-    assert!(!is_denied(&repo.bash("docker build .")));
+    assert!(is_deny(&repo.bash("docker push registry/x")));
+    assert!(!is_deny(&repo.bash("docker build .")));
 
     // `off` and uninstall still work, and uninstall leaves the markdown alone.
     let claude = repo.read("CLAUDE.md");
@@ -381,7 +291,7 @@ fn a_checks_file_and_blocks_load_together() {
     assert!(init.contains("Found .ratchet/checks.yaml (4 checks); proposals skipped."), "{init}");
     let doctor = repo.run(&["doctor"]);
     assert!(doctor.stdout.contains("ok  .ratchet/checks.yaml and 3 rule blocks parse (4 checks)"), "{}", doctor.stdout);
-    assert!(is_denied(&repo.bash("git commit --no-verify -m x")));
+    assert!(is_deny(&repo.bash("git commit --no-verify -m x")));
 
     // promote / demote go to the file that defines the rule.
     let demote = repo.ok(&["demote", "no-verify", "--reason", "r"]);
@@ -394,7 +304,7 @@ fn a_checks_file_and_blocks_load_together() {
     let out = repo.run(&["status"]);
     assert_eq!(out.code, 2);
     assert!(out.stderr.contains("AGENTS.md:2:1: error[E002]: rule `no-verify` is already defined in .ratchet/checks.yaml"), "{}", out.stderr);
-    assert!(!is_denied(&repo.bash("git push")));
+    assert!(!is_deny(&repo.bash("git push")));
 
     // Uninstall removes checks.yaml and never the guidance files.
     repo.ok(&["uninstall"]);
@@ -419,13 +329,13 @@ fn a_directory_in_the_ignore_file_gives_the_plan_no_rules() {
         json["summary"]["rules"].as_u64().unwrap()
     };
     // The example's rule is the repository's rule until someone says otherwise.
-    assert!(is_denied(&repo.bash("docker push registry/x")));
+    assert!(is_deny(&repo.bash("docker push registry/x")));
     assert_eq!(rules(&repo, &[]), 4);
 
     // Listed: the very next hook call no longer has the rule, with no
     // ratchet command in between.
     repo.write(".ratchet/ignore", "# Example projects are not this repository's guidance.\nexamples/\n");
-    assert!(!is_denied(&repo.bash("docker push registry/x")));
+    assert!(!is_deny(&repo.bash("docker push registry/x")));
     assert_eq!(rules(&repo, &[]), 3);
     assert_eq!(rules(&repo, &["."]), 3);
     // Named, the example is still linted.
@@ -446,11 +356,11 @@ fn a_directory_in_the_ignore_file_gives_the_plan_no_rules() {
 
     // A line that is not a path leaves nothing out, and lint says which.
     repo.write(".ratchet/ignore", "examples/*\n");
-    assert!(is_denied(&repo.bash("docker push registry/x")));
+    assert!(is_deny(&repo.bash("docker push registry/x")));
     let out = repo.run(&["lint"]);
     assert!(out.stderr.contains(".ratchet/ignore: `examples/*` is not a path below the repository root"), "{}", out.stderr);
 
     // Gone: the rule is back.
     std::fs::remove_file(repo.dir.join(".ratchet/ignore")).unwrap();
-    assert!(is_denied(&repo.bash("docker push registry/x")));
+    assert!(is_deny(&repo.bash("docker push registry/x")));
 }

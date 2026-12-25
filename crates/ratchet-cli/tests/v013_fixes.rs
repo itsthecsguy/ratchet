@@ -162,7 +162,7 @@ fn auto_resync_debounce_is_not_poisoned_by_manual_sync() {
     assert_ne!(s1, s2);
 
     // 2. Remove personal rule and run manual `ratchet sync` (settings -> S1).
-    fs::remove_file(repo.xdg_config.join("ratchet/rules.md")).unwrap();
+    fs::remove_file(repo.home.join(".config/ratchet/rules.md")).unwrap();
     repo.ok(&["sync", "--harness", "claude"]);
     assert_eq!(read_stamp(), s1);
 

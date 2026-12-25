@@ -24,22 +24,20 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use ratchet_modeltest::{Arm, Report, RunStatus, Verdict};
 
-/// The binary under test.
-fn ratchet() -> &'static str {
-    env!("CARGO_BIN_EXE_ratchet")
-}
+mod common;
+
+use common::{git, ratchet, write_executable, Out, ScratchDir, BIN};
 
 #[test]
 fn the_binary_knows_the_new_commands() {
-    let out = std::process::Command::new(ratchet()).arg("--help").output().unwrap();
+    let out = Command::new(BIN).arg("--help").output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success());
     assert!(help.contains("lint") && help.contains("test"), "{help}");
-    let out = std::process::Command::new(ratchet()).args(["test", "--help"]).output().unwrap();
+    let out = Command::new(BIN).args(["test", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     for flag in ["--models", "--runs", "--rule", "--scenario", "--enforce", "--jobs", "--timeout", "--keep", "--json"] {
         assert!(help.contains(flag), "missing {flag} in:\n{help}");
@@ -169,6 +167,7 @@ wait
 "#;
 
 struct Fixture {
+    _scratch: ScratchDir,
     base: PathBuf,
     repo: PathBuf,
     /// TMPDIR of the command: the sandboxes are made here.
@@ -177,22 +176,15 @@ struct Fixture {
     state: PathBuf,
 }
 
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
 impl Fixture {
     fn new(name: &str) -> Fixture {
         Fixture::with(name, CLAUDE_MD)
     }
 
     fn with(name: &str, claude_md: &str) -> Fixture {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!("ratchet-mt-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
-        let _ = std::fs::remove_dir_all(&base);
-        let f = Fixture { repo: base.join("repo"), tmp: base.join("tmp"), state: base.join("state"), base };
+        let scratch = ScratchDir::new("mt", name);
+        let base = scratch.path.clone();
+        let f = Fixture { repo: base.join("repo"), tmp: base.join("tmp"), state: base.join("state"), base, _scratch: scratch };
         for dir in [&f.repo, &f.tmp] {
             std::fs::create_dir_all(dir).unwrap();
         }
@@ -216,51 +208,27 @@ impl Fixture {
     }
 
     fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.repo)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        git(&self.repo, args)
     }
 
     /// Writes an executable fake agent and returns its `cmd:` spec.
     fn agent(&self, name: &str, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.base.join(name);
-        std::fs::write(&path, format!("{PRELUDE}{body}")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&path, &format!("{PRELUDE}{body}"));
         format!("cmd:{}", path.display())
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(ratchet());
-        cmd.arg("test")
-            .args(args)
-            .current_dir(&self.repo)
-            .env("TMPDIR", &self.tmp)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", ratchet())
-            .env("RATCHET_DEADLINE_SCALE", "20")
+        let mut cmd = ratchet(&self.base, &self.repo, &[&["test"], args].concat());
+        cmd.env("TMPDIR", &self.tmp)
             .env("FAKE_PIDFILE", self.base.join("pid"))
             // A caller's switch must not turn the sandbox hooks off.
-            .env("RATCHET", "0")
-            // A report is compared as a person sees it: in GitHub Actions it
-            // is printed between two lines that pause workflow commands.
-            .env_remove("GITHUB_ACTIONS");
+            .env("RATCHET", "0");
         cmd
     }
 
     fn run(&self, args: &[&str]) -> Out {
-        let out = self.command(args).output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
+        Out::from_output(self.command(args).output().unwrap())
     }
 
     fn json(&self, args: &[&str]) -> (i32, Report) {
@@ -281,17 +249,11 @@ impl Fixture {
 
     /// The user's repository and Ratchet state are as they were.
     fn assert_untouched(&self) {
-        assert_eq!(self.git(&["status", "--porcelain"]), "?? notes.txt\n");
+        assert_eq!(self.git(&["status", "--porcelain"]), "?? notes.txt");
         assert!(!self.repo.join(".claude").exists() && !self.repo.join(".agents").exists());
         assert!(!self.repo.join("setup-marker.txt").exists());
         assert!(!self.state.exists(), "the caller's state directory was written");
-        assert_eq!(self.git(&["rev-list", "--count", "HEAD"]).trim(), "1");
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
+        assert_eq!(self.git(&["rev-list", "--count", "HEAD"]), "1");
     }
 }
 
@@ -501,8 +463,7 @@ fn keep_leaves_the_sandbox_and_the_copy_is_the_working_tree() {
     assert!(!repo.join("node_modules").exists() && !repo.join("ignored.txt").exists());
     // `setup:` ran in the sandbox, and its result is part of the base commit.
     assert!(repo.join("setup-marker.txt").is_file());
-    let log = Command::new("git").arg("-C").arg(&repo).args(["log", "--format=%s"]).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&log.stdout), "ratchet-test: setup\nratchet-test: baseline\n");
+    assert_eq!(git(&repo, &["log", "--format=%s"]), "ratchet-test: setup\nratchet-test: baseline");
     // Observe mode is in the sandbox's own state directory.
     let overrides: Vec<PathBuf> = std::fs::read_dir(kept[0].join("state")).unwrap().map(|e| e.unwrap().path().join("overrides.json")).collect();
     assert_eq!(overrides.len(), 1);

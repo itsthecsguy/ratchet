@@ -9,102 +9,13 @@
 //! - `doctor --fix --json` and `lint --fix [--dry-run]`.
 //! - Shallow-repo note in `audit` / `init` and zero `pack:` quote warnings.
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Repo {
-    fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-seamless-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-
-    fn state_subdir(&self) -> PathBuf {
-        std::fs::read_dir(&self.state).unwrap().flatten().next().unwrap().path()
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
-    }
-}
+use common::{git, TestRepo};
 
 #[test]
 fn status_json_quietly_resyncs_stale_hooks_and_emits_valid_json() {
-    let repo = Repo::new("status-json");
+    let repo = TestRepo::new("seamless", "status-json");
     repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.commit("init");
@@ -133,7 +44,7 @@ fn status_json_quietly_resyncs_stale_hooks_and_emits_valid_json() {
 
 #[test]
 fn check_staged_with_no_rules_exits_zero() {
-    let repo = Repo::new("staged-empty");
+    let repo = TestRepo::new("seamless", "staged-empty");
     repo.write("README.md", "# hello\n");
     repo.commit("init");
     repo.write("README.md", "# hello world\n");
@@ -153,7 +64,7 @@ fn check_staged_with_no_rules_exits_zero() {
 #[test]
 fn init_inline_dry_run_merge_and_starter_pack_fallback() {
     // 1. --dry-run writes nothing, --inline inserts ```rule blocks into CLAUDE.md, --merge adds new rules.
-    let repo = Repo::new("init-inline");
+    let repo = TestRepo::new("seamless", "init-inline");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write(
         "CLAUDE.md",
@@ -188,7 +99,7 @@ fn init_inline_dry_run_merge_and_starter_pack_fallback() {
     repo.ok(&["test"]);
 
     // 2. Fresh repo with NO prose triggers starter-pack fallback on `init --yes`.
-    let fresh = Repo::new("fresh-fallback");
+    let fresh = TestRepo::new("seamless", "fresh-fallback");
     fresh.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
     fresh.commit("init");
     let out = fresh.ok(&["init", "--yes", "--no-hooks"]);
@@ -206,7 +117,7 @@ fn init_inline_dry_run_merge_and_starter_pack_fallback() {
 
 #[test]
 fn add_pack_inline_and_clean_messages_without_pack_quote_warnings() {
-    let repo = Repo::new("add-inline");
+    let repo = TestRepo::new("seamless", "add-inline");
     repo.write("AGENTS.md", "# Agents\n\nKeep commits small.\n");
     repo.commit("init");
 
@@ -232,7 +143,7 @@ fn add_pack_inline_and_clean_messages_without_pack_quote_warnings() {
 
 #[test]
 fn smart_harness_autodetect_and_custom_bin_flag() {
-    let repo = Repo::new("gemini-only");
+    let repo = TestRepo::new("seamless", "gemini-only");
     repo.write("GEMINI.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.commit("init");
@@ -251,7 +162,7 @@ fn smart_harness_autodetect_and_custom_bin_flag() {
     assert!(out.contains("differs from the currently invoked binary"), "{out}");
 
     // Antigravity repo (.agents/) auto-detects antigravity without littering .claude/.
-    let agy_repo = Repo::new("agy-only");
+    let agy_repo = TestRepo::new("seamless", "agy-only");
     std::fs::create_dir_all(agy_repo.dir.join(".agents")).unwrap();
     agy_repo.write("AGENTS.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     agy_repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
@@ -265,7 +176,7 @@ fn smart_harness_autodetect_and_custom_bin_flag() {
 
 #[test]
 fn git_hook_ci_init_doctor_fix_and_lint_fix() {
-    let repo = Repo::new("full-flow");
+    let repo = TestRepo::new("seamless", "full-flow");
     repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\nSee `scripts/Build.sh`.\n\n## Indented\n\n    ```rule\n    when: run\n    deny: yarn *\n    ok: pnpm install\n    bad: yarn add x\n    ```\n");
     repo.write("scripts/build.sh", "#!/bin/sh\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
@@ -365,7 +276,7 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
 
 #[test]
 fn audit_reports_shallow_clone_note() {
-    let repo = Repo::new("shallow-audit");
+    let repo = TestRepo::new("seamless", "shallow-audit");
     repo.write("package.json", "{}\n");
     repo.write("CLAUDE.md", "# Rules\n\nNever add @ts-ignore.\n");
     repo.write("src/a.ts", "// @ts-ignore\nexport const x = 1;\n");
@@ -382,47 +293,20 @@ fn audit_reports_shallow_clone_note() {
 
 const NO_YARN: &str = "## no-yarn\nUse bun.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: bun add ms\nbad: yarn add ms\n```\n";
 
-/// Feeds one shell call to the `PreToolUse` hook and returns what it printed.
-fn pre_tool_use(repo: &Repo, command: &str) -> String {
-    use std::io::Write;
-    let input = serde_json::json!({
-        "session_id": "s1",
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": command },
-        "cwd": repo.dir,
-    });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-        .args(["hook", "PreToolUse"])
-        .current_dir(&repo.dir)
-        .env("RATCHET_STATE_DIR", &repo.state)
-        .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .env_remove("RATCHET")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
-    let out = child.wait_with_output().unwrap();
-    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
-}
-
 #[test]
 fn the_singular_agent_directory_is_scanned_like_agents() {
-    let repo = Repo::new("agent-dir");
+    let repo = TestRepo::new("seamless", "agent-dir");
     repo.write("README.md", "# hi\n");
     repo.commit("init");
     // Nothing yet: the hook builds a plan cache with no rules in it.
-    assert!(!pre_tool_use(&repo, "yarn add ms").contains("no-yarn"));
+    assert!(!repo.pre_bash("yarn add ms", "t1").combined().contains("no-yarn"));
 
     // A rule file appearing under `.agent/rules` is picked up by the next
     // hook call, without a command in between.
     repo.write(".agent/rules/pm.md", NO_YARN);
-    let denied = pre_tool_use(&repo, "yarn add ms");
+    let denied = repo.pre_bash("yarn add ms", "t2").combined();
     assert!(denied.contains("no-yarn") && denied.contains(".agent/rules/pm.md"), "{denied}");
-    assert!(!pre_tool_use(&repo, "bun add ms").contains("no-yarn"));
+    assert!(!repo.pre_bash("bun add ms", "t3").combined().contains("no-yarn"));
 
     // Skills and subdirectories too, in lint and in the plan.
     repo.write(".agent/skills/deploy/SKILL.md", &format!("---\nname: deploy\ndescription: d\n---\n\n{}", NO_YARN.replace("no-yarn", "no-yarn-skill")));
@@ -446,7 +330,7 @@ fn the_singular_agent_directory_is_scanned_like_agents() {
 
 #[test]
 fn lint_does_not_look_for_a_script_after_a_cd() {
-    let repo = Repo::new("lint-cd");
+    let repo = TestRepo::new("seamless", "lint-cd");
     repo.write("scripts/build.js", "x\n");
     repo.write(
         "AGENTS.md",
@@ -461,7 +345,7 @@ fn lint_does_not_look_for_a_script_after_a_cd() {
 
 #[test]
 fn approve_refuses_list_after_a_quoted_command() {
-    let repo = Repo::new("approve-list");
+    let repo = TestRepo::new("seamless", "approve-list");
     repo.write("AGENTS.md", NO_YARN);
     repo.commit("init");
     for args in [&["approve", "yarn add ms", "--list"][..], &["approve", "yarn add ms", "--uses", "2", "--clear"]] {
@@ -475,24 +359,17 @@ fn approve_refuses_list_after_a_quoted_command() {
 #[test]
 fn lint_root_checks_a_workspace_file_that_is_in_no_repository() {
     // <base>/ws is not a repository; <base>/ws/app is.
-    let repo = Repo::new("lint-root");
-    let ws = repo.dir.parent().unwrap().join("ws");
+    let repo = TestRepo::new("seamless", "lint-root");
+    let ws = repo.base.join("ws");
     let app = ws.join("app");
     std::fs::create_dir_all(app.join("scripts")).unwrap();
     std::fs::write(app.join("scripts/build.js"), "x\n").unwrap();
     std::fs::write(app.join("AGENTS.md"), "# app\n\nRun `node scripts/build.js`.\n").unwrap();
     std::fs::write(ws.join("AGENTS.md"), "# ws\n\nSee `app/scripts/build.js` and `app/scripts/gone.js`.\n").unwrap();
-    let init = Command::new("git").arg("-C").arg(&app).args(["init", "-q", "-b", "main"]).output().unwrap();
-    assert!(init.status.success());
+    git(&app, &["init", "-q", "-b", "main"]);
     let lint = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .arg("lint")
-            .args(args)
-            .current_dir(&ws)
-            .env("RATCHET_STATE_DIR", &repo.state)
-            .output()
-            .unwrap();
-        (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+        let out = repo.run_in(&ws, &[&["lint"], args].concat());
+        (out.code, out.combined())
     };
     // Without a root the workspace file has nothing to be checked against.
     let (_, plain) = lint(&[]);
@@ -519,7 +396,7 @@ fn a_test_sentence_that_names_the_runner_of_the_test_script_gets_tests_fresh() {
         ("runner-jest", "Always run the tests (`jest`) before you finish.", "jest", "package-lock.json", "npm test"),
         ("runner-pnpm-vitest", "Run the test suite with `pnpm vitest` before you finish.", "vitest", "pnpm-lock.yaml", "pnpm test"),
     ] {
-        let repo = Repo::new(name);
+        let repo = TestRepo::new("seamless", name);
         repo.write("package.json", &format!("{{\"name\":\"p\",\"scripts\":{{\"test\":\"{script}\"}}}}"));
         repo.write(lockfile, "");
         repo.write("AGENTS.md", &format!("# P\n\n## Testing\n\n{sentence}\n\n## Release\n\nNever run `make deploy`.\n"));
@@ -536,7 +413,7 @@ fn a_test_sentence_that_names_the_runner_of_the_test_script_gets_tests_fresh() {
 
 #[test]
 fn japanese_migrations_guidance_triggers_migration_dir_detection() {
-    let repo = Repo::new("ja-migrations");
+    let repo = TestRepo::new("seamless", "ja-migrations");
     repo.write("db/migrations/0001_init.sql", "CREATE TABLE t (id INT);\n");
     repo.write("CLAUDE.md", "# Rules\n\n- マイグレーションは編集しない。\n");
     repo.commit("init");

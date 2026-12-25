@@ -1,96 +1,9 @@
 //! Integration tests for universal 9-harness support, unified guidance
 //! discovery, and `ratchet test --list-models` (+ `.ratchet/models.yaml`).
 
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Repo {
-    fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-universal-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env("XDG_CONFIG_HOME", self.dir.parent().unwrap().join("xdg-config"))
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
-    }
-}
+use common::TestRepo;
 
 const ALL_NINE_HOOK_FILES: [&str; 9] = [
     ".claude/settings.local.json",
@@ -106,7 +19,7 @@ const ALL_NINE_HOOK_FILES: [&str; 9] = [
 
 #[test]
 fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
-    let repo = Repo::new("all-nine");
+    let repo = TestRepo::new("universal", "all-nine");
     repo.write(
         "AGENTS.md",
         "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\nNever edit .env files.\nAfter your last change, `pnpm test` must pass.\n",
@@ -189,7 +102,7 @@ fn setup_sync_doctor_off_on_and_uninstall_across_all_nine_harnesses() {
 
 #[test]
 fn test_list_models_and_custom_models_yaml() {
-    let repo = Repo::new("list-models");
+    let repo = TestRepo::new("universal", "list-models");
     repo.write("README.md", "# demo\n");
     repo.commit("init");
 
@@ -277,7 +190,7 @@ drivers:
 
 #[test]
 fn unified_guidance_discovery_across_all_nine_harnesses() {
-    let repo = Repo::new("all-guidance");
+    let repo = TestRepo::new("universal", "all-guidance");
     repo.write("CLAUDE.local.md", "# Local\nNever one.\n");
     repo.write("AGENT.md", "# Agent\nNever two.\n");
     repo.write("AGENTS.override.md", "# Override\nNever three.\n");

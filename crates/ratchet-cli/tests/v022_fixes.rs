@@ -1,136 +1,9 @@
 //! Fixes of 0.2.2, each driven through the binary the way a user or a
 //! harness reaches it. A hook payload always arrives on a pipe.
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Dir {
-    /// Holds `repo/`, `state/`, `home/` and whatever a test puts beside them.
-    base: PathBuf,
-    path: PathBuf,
-}
-
-impl Dir {
-    fn repo(name: &str) -> Dir {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-v022-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join("repo")).unwrap();
-        std::fs::create_dir_all(base.join("home")).unwrap();
-        let base = base.canonicalize().unwrap();
-        let dir = Dir { path: base.join("repo"), base };
-        dir.git(&["init", "-q", "-b", "main"]);
-        dir
-    }
-
-    fn git(&self, args: &[&str]) -> String {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.path)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    }
-
-    fn commit(&self, message: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-qm", message]);
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.path.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ratchet"));
-        cmd.args(args)
-            .current_dir(&self.path)
-            .env("RATCHET_STATE_DIR", self.base.join("state"))
-            .env("HOME", self.base.join("home"))
-            .env("USERPROFILE", self.base.join("home"))
-            .env("XDG_CONFIG_HOME", self.base.join("home/.config"))
-            .env("NO_COLOR", "1")
-            // A debug build on a busy machine.
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS");
-        cmd
-    }
-
-    fn run(&self, args: &[&str]) -> Ran {
-        Ran::of(self.command(args).output().unwrap())
-    }
-
-    /// `ratchet hook PreToolUse` for a Bash call, the payload on a pipe.
-    fn hook(&self, command: &str) -> Ran {
-        let payload = serde_json::json!({
-            "session_id": "s1",
-            "cwd": self.path.to_str().unwrap(),
-            "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": { "command": command },
-            "tool_use_id": "t1",
-        });
-        let mut child = self
-            .command(&["hook", "PreToolUse"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut pipe = child.stdin.take().unwrap();
-        let _ = pipe.write_all(payload.to_string().as_bytes());
-        drop(pipe);
-        Ran::of(child.wait_with_output().unwrap())
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
-    }
-}
-
-struct Ran {
-    code: Option<i32>,
-    stdout: String,
-    stderr: String,
-}
-
-impl Ran {
-    fn of(out: Output) -> Ran {
-        Ran {
-            code: out.status.code(),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    /// The deny reason of a hook answer, or `None` when the call is allowed.
-    fn denied(&self) -> Option<String> {
-        assert_eq!(self.code, Some(0), "{}", self.stderr);
-        if self.stdout.trim().is_empty() {
-            return None;
-        }
-        let v: serde_json::Value =
-            serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("not JSON ({e}): {}", self.stdout));
-        let h = &v["hookSpecificOutput"];
-        (h["permissionDecision"] == "deny").then(|| h["permissionDecisionReason"].as_str().unwrap_or("").to_owned())
-    }
-}
+use common::{Out, TestRepo};
 
 /// A guidance file with one enforced `when: run` rule made of `body` lines.
 fn run_rule(id: &str, sentence: &str, body: &str) -> String {
@@ -144,7 +17,7 @@ const LOOSE_NPM: &str = "deny: npm *\nok: pnpm install\nbad: npm install\n";
 #[test]
 fn a_rule_reads_its_command_behind_more_shells_and_launchers() {
     // No `on_opaque` anywhere: the rule itself has to see the command.
-    let dir = Dir::repo("shells");
+    let dir = TestRepo::resolved("v022", "shells");
     dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", LOOSE_NPM));
     for line in [
         "csh -c 'npm install lodash'",
@@ -173,7 +46,7 @@ fn a_rule_reads_its_command_behind_more_shells_and_launchers() {
         "sudo setpriv --nnp csh -c 'npm install lodash'",
         "csh <<'EOF'\nnpm install lodash\nEOF",
     ] {
-        let reason = dir.hook(line).denied().unwrap_or_else(|| panic!("{line} was allowed"));
+        let reason = dir.pre_bash(line, "t1").denied().unwrap_or_else(|| panic!("{line} was allowed"));
         assert!(reason.contains("no-npm"), "{line}: {reason}");
         // The rule answers itself: nothing here is a guess.
         assert!(!reason.contains("may run"), "{line}: {reason}");
@@ -188,11 +61,11 @@ fn a_rule_reads_its_command_behind_more_shells_and_launchers() {
         "prlimit --pid 1234 --nofile=1024",
         "fish -c 'echo npm install'",
     ] {
-        assert_eq!(dir.hook(line).denied(), None, "{line}");
+        assert_eq!(dir.pre_bash(line, "t1").denied(), None, "{line}");
     }
     // `ratchet try` says what the hook does.
-    assert_eq!(dir.run(&["try", "csh -c 'npm install lodash'"]).code, Some(1));
-    assert_eq!(dir.run(&["try", "csh -c 'pnpm install'"]).code, Some(0));
+    assert_eq!(dir.run(&["try", "csh -c 'npm install lodash'"]).code, 1);
+    assert_eq!(dir.run(&["try", "csh -c 'pnpm install'"]).code, 0);
 }
 
 #[test]
@@ -204,25 +77,25 @@ fn a_script_in_another_shells_syntax_is_left_to_on_opaque() {
         "xonsh -c '$[npm install]'",
         "elvish -c 'e:npm install'",
     ];
-    let loose = Dir::repo("other-syntax-loose");
+    let loose = TestRepo::resolved("v022", "other-syntax-loose");
     loose.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", LOOSE_NPM));
     for line in hidden {
-        assert_eq!(loose.hook(line).denied(), None, "{line}");
+        assert_eq!(loose.pre_bash(line, "t1").denied(), None, "{line}");
     }
-    let strict = Dir::repo("other-syntax-strict");
+    let strict = TestRepo::resolved("v022", "other-syntax-strict");
     strict.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", STRICT_NPM));
     for line in hidden.iter().chain(&["fish -c 'ls'", "csh -c 'ls'"]) {
-        assert!(strict.hook(line).denied().is_some(), "{line} was allowed");
+        assert!(strict.pre_bash(line, "t1").denied().is_some(), "{line} was allowed");
     }
     // A POSIX shell is read in full, so nothing is opaque about it.
     for line in ["sh -c 'ls'", "mksh -c 'ls'", "bash -lc 'pnpm install'"] {
-        assert_eq!(strict.hook(line).denied(), None, "{line}");
+        assert_eq!(strict.pre_bash(line, "t1").denied(), None, "{line}");
     }
 }
 
 #[test]
 fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() {
-    let dir = Dir::repo("behind-unknown-script");
+    let dir = TestRepo::resolved("v022", "behind-unknown-script");
     dir.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", STRICT_NPM));
     for line in [
         "xyzsh -c 'npm install'",
@@ -236,7 +109,7 @@ fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() 
         "watchexec 'npm test'",
         "hyperfine 'pnpm install' 'npm install'",
     ] {
-        let reason = dir.hook(line).denied().unwrap_or_else(|| panic!("{line} was allowed"));
+        let reason = dir.pre_bash(line, "t1").denied().unwrap_or_else(|| panic!("{line} was allowed"));
         assert!(reason.contains("no-npm"), "{line}: {reason}");
         assert!(reason.contains("may run `npm") && reason.contains("on_opaque: deny"), "{line}: {reason}");
     }
@@ -260,7 +133,7 @@ fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() 
         // One word after `=` is a name or a value, as in 0.2.1.
         "mytool --registry=npm install",
     ] {
-        assert_eq!(dir.hook(line).denied(), None, "{line}");
+        assert_eq!(dir.pre_bash(line, "t1").denied(), None, "{line}");
     }
     // Text the lexer cannot read in full is read word by word: the command
     // does not hide behind more commands than the lexer lists, or in
@@ -272,27 +145,27 @@ fn a_strict_rule_reads_a_quoted_script_behind_a_program_ratchet_does_not_know() 
         "tmux new 'f() { npm install; }; f'",
         "mytool --note \"don't run npm install here\"",
     ] {
-        let reason = dir.hook(line).denied().unwrap_or_else(|| panic!("{:.60} was allowed", line));
+        let reason = dir.pre_bash(line, "t1").denied().unwrap_or_else(|| panic!("{:.60} was allowed", line));
         assert!(reason.contains("no-npm") && reason.contains("may run `npm"), "{reason:.300}");
     }
-    assert_eq!(dir.hook(&format!("tmux new '{}pnpm install'", "a b; ".repeat(6000))).denied(), None);
-    assert_eq!(dir.hook("mytool --note \"don't run this here\"").denied(), None);
+    assert_eq!(dir.pre_bash(&format!("tmux new '{}pnpm install'", "a b; ".repeat(6000)), "t1").denied(), None);
+    assert_eq!(dir.pre_bash("mytool --note \"don't run this here\"", "t1").denied(), None);
 
     // `gh` is read as text only where its words are text.
-    assert!(dir.hook("gh extension exec foo 'npm install'").denied().is_some());
+    assert!(dir.pre_bash("gh extension exec foo 'npm install'", "t1").denied().is_some());
 
     // A rule that does not ask is not strict, and `ratchet try` agrees
     // with the hook.
-    let loose = Dir::repo("behind-unknown-script-loose");
+    let loose = TestRepo::resolved("v022", "behind-unknown-script-loose");
     loose.write("AGENTS.md", &run_rule("no-npm", "Use pnpm, never npm.", LOOSE_NPM));
-    assert_eq!(loose.hook("tmux new 'npm install'").denied(), None);
-    assert_eq!(dir.run(&["try", "tmux new 'npm install'"]).code, Some(1));
-    assert_eq!(dir.run(&["try", "tmux new 'pnpm install'"]).code, Some(0));
+    assert_eq!(loose.pre_bash("tmux new 'npm install'", "t1").denied(), None);
+    assert_eq!(dir.run(&["try", "tmux new 'npm install'"]).code, 1);
+    assert_eq!(dir.run(&["try", "tmux new 'pnpm install'"]).code, 0);
 }
 
 #[test]
 fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
-    let dir = Dir::repo("audit-counts");
+    let dir = TestRepo::resolved("v022", "audit-counts");
     dir.git(&["commit", "--allow-empty", "-qm", "init"]);
     dir.write(
         ".ratchet/checks.yaml",
@@ -306,7 +179,7 @@ fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
         dir.commit(&format!("commit {i}"));
     }
     let ran = dir.run(&["audit", "--commits", "20", "--no-sessions", "--json"]);
-    assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
+    assert_eq!(ran.code, 0, "{}{}", ran.stdout, ran.stderr);
     let v: serde_json::Value = serde_json::from_str(&ran.stdout).unwrap_or_else(|e| panic!("{e}: {}", ran.stdout));
     assert_eq!(v["commits_requested"], 20, "{}", ran.stdout);
     // The six commits and the one that added the rules; the root has no parent.
@@ -316,7 +189,7 @@ fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
     assert_eq!(v["total_hits"], 6, "{}", ran.stdout);
 
     let text = dir.run(&["audit", "--commits", "3", "--no-sessions"]);
-    assert_eq!(text.code, Some(0), "{}{}", text.stdout, text.stderr);
+    assert_eq!(text.code, 0, "{}{}", text.stdout, text.stderr);
     assert!(text.stdout.contains("across 3 commits: 3 historical violations found."), "{}", text.stdout);
     assert!(!text.stdout.contains("Note:"), "{}", text.stdout);
 }
@@ -325,19 +198,19 @@ fn audit_says_how_many_commits_it_was_asked_for_and_what_it_left_out() {
 #[cfg(debug_assertions)]
 #[test]
 fn an_internal_error_is_reported_without_a_control_character_or_a_workflow_command() {
-    let dir = Dir::repo("panic");
+    let dir = TestRepo::resolved("v022", "panic");
     let message = "##[error]forged\n::warning::forged too\n  ::notice::and this\n\u{1b}[2Jgone";
     let panicked = |actions: bool| {
-        let mut cmd = dir.command(&["status"]);
+        let mut cmd = dir.cmd(&["status"]);
         cmd.env("RATCHET_DEBUG_PANIC", message).env_remove("RUST_BACKTRACE");
         if actions {
             cmd.env("GITHUB_ACTIONS", "true");
         }
-        Ran::of(cmd.output().unwrap())
+        Out::from_output(cmd.output().unwrap())
     };
 
     let ran = panicked(false);
-    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert_eq!(ran.code, 101, "{}", ran.stderr);
     assert!(ran.stdout.is_empty(), "{}", ran.stdout);
     assert!(ran.stderr.starts_with("ratchet: internal error: "), "{}", ran.stderr);
     assert!(ran.stderr.contains("please report this"), "{}", ran.stderr);
@@ -345,16 +218,16 @@ fn an_internal_error_is_reported_without_a_control_character_or_a_workflow_comma
     assert!(!ran.stderr.contains('\u{1b}') && ran.stderr.contains("\\u001b[2Jgone"), "{}", ran.stderr);
 
     let ran = panicked(true);
-    assert_eq!(ran.code, Some(101), "{}", ran.stderr);
+    assert_eq!(ran.code, 101, "{}", ran.stderr);
     assert!(ran.stderr.starts_with("ratchet: internal error: "), "{}", ran.stderr);
     assert!(!ran.stderr.contains("##["), "{}", ran.stderr);
     assert!(ran.stderr.lines().all(|line| !line.trim_start().starts_with("::")), "{}", ran.stderr);
     assert!(ran.stderr.contains("forged too") && !ran.stderr.contains('\u{1b}'), "{}", ran.stderr);
 
     // The hook path has its own exit discipline and never gets here.
-    let mut hook = dir.command(&["hook", "PreToolUse"]);
-    hook.env("RATCHET_DEBUG_PANIC", message).stdin(Stdio::null());
-    let ran = Ran::of(hook.output().unwrap());
-    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    let mut hook = dir.cmd(&["hook", "PreToolUse"]);
+    hook.env("RATCHET_DEBUG_PANIC", message).stdin(std::process::Stdio::null());
+    let ran = Out::from_output(hook.output().unwrap());
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert!(!ran.stderr.contains("internal error"), "{}", ran.stderr);
 }

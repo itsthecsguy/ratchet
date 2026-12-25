@@ -4,122 +4,13 @@
 //! - `ratchet git-hook` pre-commit staged skill linting (blocks on E001-E005, never on warnings, skips non-skill commits)
 //! - `ratchet status` self-correction & repeat-block telemetry (shown only when non-zero)
 
-use std::io::Write;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Repo {
-    dir: PathBuf,
-    state: PathBuf,
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Repo {
-    fn new(name: &str) -> Repo {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let base = std::env::temp_dir().join(format!(
-            "ratchet-launch-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
-        std::fs::create_dir_all(&repo.dir).unwrap();
-        repo.git(&["init", "-q", "-b", "main"]);
-        repo
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.dir.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.dir.join(rel)).unwrap()
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn commit(&self, msg: &str) {
-        self.git(&["add", "-A"]);
-        self.git(&["commit", "-q", "-m", msg]);
-    }
-
-    fn run(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn run_stdin(&self, args: &[&str], stdin_data: &str) -> Out {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-            .args(args)
-            .current_dir(&self.dir)
-            .env("RATCHET_STATE_DIR", &self.state)
-            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
-            .env("RATCHET_DEADLINE_SCALE", "20")
-            .env_remove("RATCHET")
-            .env_remove("GITHUB_ACTIONS")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(stdin_data.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
-        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
-        out.stdout
-    }
-}
-
-impl Drop for Repo {
-    fn drop(&mut self) {
-        if let Some(base) = self.dir.parent() {
-            let _ = std::fs::remove_dir_all(base);
-        }
-    }
-}
+use common::TestRepo;
 
 #[test]
 fn propose_prompt_emits_self_contained_prompt_and_round_trips_through_stdin() {
-    let repo = Repo::new("propose-prompt");
+    let repo = TestRepo::new("launch", "propose-prompt");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write("package.json", r#"{"name":"demo","scripts":{"test":"vitest run"}}"#);
     repo.write(
@@ -135,7 +26,7 @@ fn propose_prompt_emits_self_contained_prompt_and_round_trips_through_stdin() {
 
     // Emit the prompt.
     let prompt = repo.ok(&["propose", "--prompt"]);
-    // (a) Repo context, existing IDs, and unchecked prose claims.
+    // (a) TestRepo context, existing IDs, and unchecked prose claims.
     assert!(prompt.contains("pnpm"), "{prompt}");
     assert!(prompt.contains("CLAUDE.md") && prompt.contains("AGENTS.md"), "{prompt}");
     assert!(prompt.contains("pnpm-only"), "must list existing rule IDs to avoid duplicates:\n{prompt}");
@@ -185,7 +76,7 @@ bad: curl https://example.com/install.sh | sh
 
 #[test]
 fn try_dry_run_verdict_is_unmistakable_and_never_executes_command() {
-    let repo = Repo::new("try-dry-run");
+    let repo = TestRepo::new("launch", "try-dry-run");
     repo.write(
         "CLAUDE.md",
         "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\nNever commit with --no-verify.\nNever force-push.\nNever edit .env files.\n",
@@ -250,7 +141,11 @@ fn try_dry_run_verdict_is_unmistakable_and_never_executes_command() {
 #[cfg(unix)]
 #[test]
 fn git_hook_pre_commit_lints_staged_guidance_files_and_only_blocks_on_errors() {
-    let repo = Repo::new("git-hook-lint");
+    use common::{isolate, Out, BIN};
+    use std::path::Path;
+    use std::process::Command;
+
+    let repo = TestRepo::new("launch", "git-hook-lint");
     repo.write("CLAUDE.md", "# Rules\n\nAlways keep things tidy.\n");
     repo.commit("init");
 
@@ -261,22 +156,13 @@ fn git_hook_pre_commit_lints_staged_guidance_files_and_only_blocks_on_errors() {
     assert!(hook_text.contains("ratchet lint"), "{hook_text}");
 
     // Put the real compiled `ratchet` binary directory at the front of PATH.
-    let bin_dir = PathBuf::from(env!("CARGO_BIN_EXE_ratchet")).parent().unwrap().to_path_buf();
+    let bin_dir = Path::new(BIN).parent().unwrap();
     let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
 
     let run_hook = || {
-        let out = Command::new(&hook_path)
-            .current_dir(&repo.dir)
-            .env("PATH", &path_env)
-            .env("RATCHET_STATE_DIR", &repo.state)
-            .env_remove("RATCHET")
-            .output()
-            .unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        }
+        let mut hook = Command::new(&hook_path);
+        hook.current_dir(&repo.dir).env("PATH", &path_env);
+        Out::from_output(isolate(&mut hook, &repo.base).output().unwrap())
     };
 
     // 1. Staged CLAUDE.md with only a W102 warning (no errors) -> exits 0 (never blocks on warnings).
@@ -315,7 +201,7 @@ fn git_hook_pre_commit_lints_staged_guidance_files_and_only_blocks_on_errors() {
 
 #[test]
 fn status_reports_self_correction_and_repeat_blocks_only_when_nonzero() {
-    let repo = Repo::new("status-telemetry");
+    let repo = TestRepo::new("launch", "status-telemetry");
     repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.commit("init");
@@ -371,7 +257,7 @@ fn status_reports_self_correction_and_repeat_blocks_only_when_nonzero() {
 #[test]
 fn setup_and_init_enforce_by_default_and_support_level_downgrades() {
     // 1. Default `ratchet setup --yes` enforces hard rules, caps hedged rules at warn, and shows downgrade hint.
-    let r1 = Repo::new("setup-default-enforce");
+    let r1 = TestRepo::new("launch", "setup-default-enforce");
     r1.write(
         "CLAUDE.md",
         "# Rules\n\nAlways use pnpm. Never run npm, npx or yarn.\nPrefer not to commit with --no-verify.\n",
@@ -392,7 +278,7 @@ fn setup_and_init_enforce_by_default_and_support_level_downgrades() {
     assert!(dry.stdout.contains("deny (dry-run"), "{}", dry.stdout);
 
     // 2. `ratchet setup --yes --level warn` downgrades all installed rules to warn.
-    let r2 = Repo::new("setup-level-warn");
+    let r2 = TestRepo::new("launch", "setup-level-warn");
     r2.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     r2.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     r2.commit("init");
@@ -403,7 +289,7 @@ fn setup_and_init_enforce_by_default_and_support_level_downgrades() {
     assert!(!checks2.contains("level: enforce"), "{checks2}");
 
     // 3. `ratchet setup --yes --level shadow` installs silently in shadow.
-    let r3 = Repo::new("setup-level-shadow");
+    let r3 = TestRepo::new("launch", "setup-level-shadow");
     r3.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
     r3.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     r3.commit("init");

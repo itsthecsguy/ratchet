@@ -4,79 +4,13 @@
 //!   and stale env-var references against `.env.example`/`.env.sample`/`.env.template` (`W103`)
 //! - False-positive guards across every new check.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+mod common;
 
-struct Dir {
-    path: PathBuf,
-}
+use common::TestRepo;
 
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-impl Dir {
-    fn repo(name: &str) -> Dir {
-        static N: AtomicU32 = AtomicU32::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "ratchet-lint-gaps-{name}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        let dir = Dir { path };
-        dir.git(&["init", "-q", "-b", "main"]);
-        dir
-    }
-
-    fn git(&self, args: &[&str]) {
-        let out = Command::new("git").arg("-C").arg(&self.path).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn write(&self, rel: &str, text: &str) {
-        let path = self.path.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-    }
-
-    fn lint(&self, args: &[&str]) -> Out {
-        lint_in(&self.path, args)
-    }
-
-    fn lint_json(&self, args: &[&str]) -> (i32, serde_json::Value) {
-        let mut full = vec!["--json"];
-        full.extend_from_slice(args);
-        let out = self.lint(&full);
-        let val: serde_json::Value = serde_json::from_str(&out.stdout)
-            .unwrap_or_else(|e| panic!("invalid JSON ({e}): stdout={:?} stderr={:?}", out.stdout, out.stderr));
-        (out.code, val)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
-fn lint_in(cwd: &Path, args: &[&str]) -> Out {
-    let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
-        .arg("lint")
-        .args(args)
-        .current_dir(cwd)
-        .env("RATCHET_STATE_DIR", cwd.join("no-such-state"))
-        .output()
-        .unwrap();
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
+fn lint_json(dir: &TestRepo, args: &[&str]) -> (i32, serde_json::Value) {
+    let out = dir.lint(&[&["--json"], args].concat());
+    (out.code, out.json())
 }
 
 fn diags_with_code<'a>(json: &'a serde_json::Value, code: &str) -> Vec<&'a serde_json::Value> {
@@ -94,7 +28,7 @@ fn diags_with_code<'a>(json: &'a serde_json::Value, code: &str) -> Vec<&'a serde
 
 #[test]
 fn e006_unclosed_and_malformed_frontmatter() {
-    let dir = Dir::repo("e006-malformed");
+    let dir = TestRepo::new("lint-gaps", "e006-malformed");
     dir.write("src/app.ts", "export const ok = true;\n");
     dir.write(
         ".cursor/rules/unclosed.mdc",
@@ -113,7 +47,7 @@ fn e006_unclosed_and_malformed_frontmatter() {
         "---\napplyTo: [\"src/**/*.ts\"\n---\n# Body\n",
     );
 
-    let (code, json) = dir.lint_json(&[]);
+    let (code, json) = lint_json(&dir, &[]);
     assert_eq!(code, 1, "E006 must exit 1: {json}");
     let e006 = diags_with_code(&json, "E006");
     assert!(e006.len() >= 5, "expected >= 5 E006 diagnostics, got: {e006:#?}");
@@ -127,7 +61,7 @@ fn e006_unclosed_and_malformed_frontmatter() {
 
 #[test]
 fn e006_duplicate_keys_and_skill_md_required_fields() {
-    let dir = Dir::repo("e006-dup-and-skill");
+    let dir = TestRepo::new("lint-gaps", "e006-dup-and-skill");
     dir.write("src/app.ts", "export const ok = true;\n");
     dir.write(
         ".cursor/rules/dup.mdc",
@@ -146,7 +80,7 @@ fn e006_duplicate_keys_and_skill_md_required_fields() {
         "---\nname: \"\"\ndescription:\n---\n# Empty\n",
     );
 
-    let (code, json) = dir.lint_json(&[]);
+    let (code, json) = lint_json(&dir, &[]);
     assert_eq!(code, 1, "{json}");
     let e006 = diags_with_code(&json, "E006");
     assert_eq!(e006.len(), 5, "expected 5 E006 diagnostics: {e006:#?}");
@@ -172,7 +106,7 @@ fn e006_duplicate_keys_and_skill_md_required_fields() {
 
 #[test]
 fn e006_false_positive_guards() {
-    let dir = Dir::repo("e006-guards");
+    let dir = TestRepo::new("lint-gaps", "e006-guards");
     dir.write("src/app.ts", "export const ok = true;\n");
     // Bare SKILL.md without frontmatter must NOT emit E006.
     dir.write(".claude/skills/bare/SKILL.md", "# Bare Skill\n\nUse clean helpers.\n");
@@ -200,7 +134,7 @@ fn e006_false_positive_guards() {
         "---\npaths:\n- src/**/*.ts\n---\n# Valid indent-0 list\n",
     );
 
-    let (code, json) = dir.lint_json(&["--strict"]);
+    let (code, json) = lint_json(&dir, &["--strict"]);
     assert_eq!(code, 0, "expected clean lint, got: {json}");
     assert!(diags_with_code(&json, "E006").is_empty(), "{json}");
     assert!(diags_with_code(&json, "W108").is_empty(), "{json}");
@@ -212,7 +146,7 @@ fn e006_false_positive_guards() {
 
 #[test]
 fn w108_dead_frontmatter_and_rule_scope_globs() {
-    let dir = Dir::repo("w108-dead");
+    let dir = TestRepo::new("lint-gaps", "w108-dead");
     dir.write("src/billing.ts", "export function createBillingClient() {}\n");
 
     dir.write(
@@ -260,9 +194,9 @@ bad: edit old_src/a.ts -> stop
 ",
     );
 
-    let (code_default, json) = dir.lint_json(&[]);
+    let (code_default, json) = lint_json(&dir, &[]);
     assert_eq!(code_default, 0, "W108 alone should exit 0 without --strict: {json}");
-    let (code_strict, _) = dir.lint_json(&["--strict"]);
+    let (code_strict, _) = lint_json(&dir, &["--strict"]);
     assert_eq!(code_strict, 1, "W108 must exit 1 with --strict");
 
     let w108 = diags_with_code(&json, "W108");
@@ -280,7 +214,7 @@ bad: edit old_src/a.ts -> stop
 fn w108_empty_repo_and_valid_glob_false_positive_guards() {
     // 1. Empty repo (0 source files): generic `**/*.ts` and rule `after: src/**` stay quiet,
     //    while explicit non-existent directory prefix `src/legacy/**` in frontmatter IS flagged.
-    let empty = Dir::repo("w108-empty");
+    let empty = TestRepo::new("lint-gaps", "w108-empty");
     empty.write(
         ".claude/rules/generic.md",
         "---\npaths: [\"**/*.ts\"]\n---\n# TS\n",
@@ -294,21 +228,21 @@ fn w108_empty_repo_and_valid_glob_false_positive_guards() {
         "## tests\n\n```rule\nwhen: finish\nrequire: pnpm test\nafter: src/**\nok: edit src/a.ts -> run pnpm test -> stop\nbad: edit src/a.ts -> stop\n```\n",
     );
 
-    let (_, json) = empty.lint_json(&[]);
+    let (_, json) = lint_json(&empty, &[]);
     let w108 = diags_with_code(&json, "W108");
     assert_eq!(w108.len(), 1, "only explicit non-existent dir prefix should fire in empty repo: {w108:#?}");
     assert_eq!(w108[0]["file"], ".cursor/rules/explicit-dead.mdc");
 
     // 2. Populated repo with valid globs (bare `*.ts`, brace expansion, multi-glob with one hit,
     //    negated exclusion, distributable skill under `skills/`).
-    let populated = Dir::repo("w108-valid");
+    let populated = TestRepo::new("lint-gaps", "w108-valid");
     populated.write("src/billing.ts", "export const x = 1;\n");
     populated.write(".cursor/rules/bare.mdc", "---\ndescription: Bare\nglobs: \"*.ts\"\n---\n# Bare\n");
     populated.write(".claude/rules/brace.md", "---\npaths: [\"src/**/*.{ts,tsx}\", \"!src/gen/**\"]\n---\n# Brace\n");
     populated.write(".github/instructions/multi.instructions.md", "---\napplyTo: \"src/**/*.ts,lib/**/*.js\"\n---\n# Multi\n");
     populated.write("skills/portable/SKILL.md", "---\nname: portable\ndescription: For other repos\nglobs: other_repo/**\n---\n# Portable\n");
 
-    let (code, json) = populated.lint_json(&["--strict"]);
+    let (code, json) = lint_json(&populated, &["--strict"]);
     assert_eq!(code, 0, "valid globs should produce 0 warnings: {json}");
     assert!(diags_with_code(&json, "W108").is_empty(), "{json}");
 }
@@ -319,7 +253,7 @@ fn w108_empty_repo_and_valid_glob_false_positive_guards() {
 
 #[test]
 fn w103_stale_symbols_in_local_source_files() {
-    let dir = Dir::repo("w103-symbols");
+    let dir = TestRepo::new("lint-gaps", "w103-symbols");
     dir.write(
         "src/billing.ts",
         "\
@@ -351,7 +285,7 @@ export function createBillingClient(apiKey: string) {
 ",
     );
 
-    let (_, json) = dir.lint_json(&[]);
+    let (_, json) = lint_json(&dir, &[]);
     let w103 = diags_with_code(&json, "W103");
     assert_eq!(w103.len(), 4, "expected 4 stale symbol W103 diagnostics: {w103:#?}");
     assert_eq!(json["summary"]["stale_references"], 4);
@@ -363,7 +297,7 @@ export function createBillingClient(apiKey: string) {
 
 #[test]
 fn w103_symbol_false_positive_guards() {
-    let dir = Dir::repo("w103-symbol-guards");
+    let dir = TestRepo::new("lint-gaps", "w103-symbol-guards");
     dir.write(
         "src/billing.ts",
         "\
@@ -394,7 +328,7 @@ export function createBillingClient() { return new BillingClient(); }
 ",
     );
 
-    let (_, json) = dir.lint_json(&[]);
+    let (_, json) = lint_json(&dir, &[]);
     let w103 = diags_with_code(&json, "W103");
     assert!(w103.is_empty(), "expected 0 W103 false positives, got: {w103:#?}");
 }
@@ -405,7 +339,7 @@ export function createBillingClient() { return new BillingClient(); }
 
 #[test]
 fn w103_stale_env_vars_and_typo_hints() {
-    let dir = Dir::repo("w103-env");
+    let dir = TestRepo::new("lint-gaps", "w103-env");
     dir.write(
         ".env.example",
         "\
@@ -426,7 +360,7 @@ DATABASE_URL=postgres://localhost/app
 ",
     );
 
-    let (_, json) = dir.lint_json(&[]);
+    let (_, json) = lint_json(&dir, &[]);
     let w103 = diags_with_code(&json, "W103");
     assert_eq!(w103.len(), 4, "expected 4 stale env-var W103 diagnostics: {w103:#?}");
     assert!(w103.iter().any(|d| d["message"] == "env var `STRIPE_WEBHOOK_KEY` is not declared in `.env.example`"));
@@ -438,18 +372,18 @@ DATABASE_URL=postgres://localhost/app
     assert!(w103.iter().any(|d| d["message"] == "env var `CUSTOM_MISSING_VAR` is not declared in `.env.example`"));
 
     // Also verify `.env.sample` and `.env.template` support.
-    let sample = Dir::repo("w103-env-sample");
+    let sample = TestRepo::new("lint-gaps", "w103-env-sample");
     sample.write(".env.sample", "ACME_API_KEY=demo\n");
     sample.write("CLAUDE.md", "# Env\n\nSet `ACME_OLD_KEY` in your env file.\n");
-    let (_, sjson) = sample.lint_json(&[]);
+    let (_, sjson) = lint_json(&sample, &[]);
     let sw103 = diags_with_code(&sjson, "W103");
     assert_eq!(sw103.len(), 1, "{sw103:#?}");
     assert_eq!(sw103[0]["message"], "env var `ACME_OLD_KEY` is not declared in `.env.sample`");
 
-    let template = Dir::repo("w103-env-template");
+    let template = TestRepo::new("lint-gaps", "w103-env-template");
     template.write(".env.template", "ACME_API_KEY=demo\n");
     template.write("CLAUDE.md", "# Env\n\nConfigure `ACME_LEGACY_URL` variable.\n");
-    let (_, tjson) = template.lint_json(&[]);
+    let (_, tjson) = lint_json(&template, &[]);
     let tw103 = diags_with_code(&tjson, "W103");
     assert_eq!(tw103.len(), 1, "{tw103:#?}");
     assert_eq!(tw103[0]["message"], "env var `ACME_LEGACY_URL` is not declared in `.env.template`");
@@ -459,7 +393,7 @@ DATABASE_URL=postgres://localhost/app
 fn w103_env_var_false_positive_guards() {
     // 1. Repo WITH `.env.example`: valid vars, commented optional vars, standard vars,
     //    and non-env ALL_CAPS constants without env context must NOT trigger W103.
-    let dir = Dir::repo("w103-env-guards");
+    let dir = TestRepo::new("lint-gaps", "w103-env-guards");
     dir.write(
         ".env.example",
         "STRIPE_SECRET_KEY=sk_test_123\n# OPTIONAL_SENTRY_DSN=https://sentry.io\n",
@@ -475,12 +409,12 @@ fn w103_env_var_false_positive_guards() {
 - Example env var: e.g. `FAKE_WEBHOOK_KEY` or `YOUR_API_KEY` in `.env`.
 ",
     );
-    let (_, json) = dir.lint_json(&[]);
+    let (_, json) = lint_json(&dir, &[]);
     assert!(diags_with_code(&json, "W103").is_empty(), "{json}");
 
     // 2. Repo WITHOUT any `.env.example`/`.env.sample`/`.env.template`: env vars stay quiet.
-    let no_env = Dir::repo("w103-no-env-template");
+    let no_env = TestRepo::new("lint-gaps", "w103-no-env-template");
     no_env.write("CLAUDE.md", "# Config\n\nSet `STRIPE_WEBHOOK_KEY` in `.env`.\n");
-    let (_, json2) = no_env.lint_json(&[]);
+    let (_, json2) = lint_json(&no_env, &[]);
     assert!(diags_with_code(&json2, "W103").is_empty(), "{json2}");
 }

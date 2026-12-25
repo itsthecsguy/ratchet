@@ -22,7 +22,9 @@ pub fn temp_dir(name: &str) -> PathBuf {
 /// is under it. A test binary has no teardown, so the root outlives the
 /// process; the next process removes the roots of the ones that have ended
 /// (see [`sweep`]). Before, each run left its repositories behind, and a day
-/// of runs filled the inodes of a tmpfs `/tmp`.
+/// of runs filled the inodes of a tmpfs `/tmp`. The git this process starts
+/// reads no configuration of whoever runs the tests: a global
+/// `core.hooksPath` is where `githook` installs.
 fn process_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
@@ -31,6 +33,8 @@ fn process_root() -> &'static Path {
         let root = tmp.join(format!("{ROOT_PREFIX}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("GIT_CONFIG_GLOBAL", GIT_NULL_CONFIG);
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         root
     })
 }

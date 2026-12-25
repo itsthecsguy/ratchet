@@ -4,8 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ratchet_core::types::{
@@ -16,48 +15,9 @@ use serde_json::{json, Value};
 
 mod support;
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
-static INIT: Once = Once::new();
-
-fn scratch(name: &str) -> PathBuf {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = support::process_root().join(format!("{n}-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
-}
-
-/// One state root for every in-process test; each repo has its own id
-/// below it.
-fn state_root() -> PathBuf {
-    let dir = support::process_root().join("state");
-    INIT.call_once(|| {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("RATCHET_STATE_DIR", &dir);
-        // Debug build, parallel tests: stretch the internal deadlines.
-        std::env::set_var("RATCHET_DEADLINE_SCALE", "20");
-    });
-    dir
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let output = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&output.stderr));
-}
-
-fn write(dir: &Path, rel: &str, content: &str) {
-    let path = dir.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, content).unwrap();
-}
+#[cfg(unix)]
+use support::write_executable;
+use support::{git, git_command, scratch, write};
 
 struct Levels {
     npm: &'static str,
@@ -141,7 +101,6 @@ const AGENTS: &str = "# Rules\n\nAlways use pnpm, never npm.\nDo not use yarn.\n
 
 /// A committed repo with the rules and one source file.
 fn repo(name: &str, levels: &Levels) -> PathBuf {
-    state_root();
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, ".ratchet/checks.yaml", &checks(levels));
@@ -176,7 +135,7 @@ fn start(dir: &Path, session: &str) -> HookOutput {
 
 fn bash_payload(dir: &Path, session: &str, command: &str) -> Vec<u8> {
     // Every tool call has its own id, as in the harness.
-    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let id = format!("toolu_{}", support::next());
     with(
         common(dir, session, "PreToolUse"),
         json!({ "tool_name": "Bash", "tool_input": { "command": command }, "tool_use_id": id }),
@@ -189,7 +148,7 @@ fn bash(dir: &Path, session: &str, command: &str) -> HookOutput {
 
 /// The same call sent through Claude Code's `PowerShell` tool (Windows).
 fn powershell(dir: &Path, session: &str, command: &str) -> HookOutput {
-    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let id = format!("toolu_{}", support::next());
     let payload = with(
         common(dir, session, "PreToolUse"),
         json!({ "tool_name": "PowerShell", "tool_input": { "command": command }, "tool_use_id": id }),
@@ -663,14 +622,9 @@ fn a_rewrite_is_read_from_the_reflog_not_from_dates_or_remote_refs() {
     let dir = repo("amend-backdated", &ENFORCE);
     start(&dir, "s1");
     write(&dir, "src/a.ts", "export const a = 2;\n");
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(&dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+    let status = git_command(&dir)
         .args(["commit", "-qa", "--amend", "--no-edit"])
         .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:01Z")
-        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-        .env("GIT_CONFIG_NOSYSTEM", "1")
         .status()
         .unwrap();
     assert!(status.success());
@@ -1066,7 +1020,6 @@ fn one_failing_call_counts_once_toward_the_breaker() {
 /// `pattern` rule matched inside commit messages.
 #[test]
 fn option_values_and_quoted_prose_are_not_denied() {
-    state_root();
     let dir = scratch("flags");
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, "AGENTS.md", "Never commit with --no-verify.\nNever force-push.\n");
@@ -1134,18 +1087,22 @@ fn corrupt_state_and_odd_payloads_never_fail() {
     assert!(out.exit_code == 0 || out.exit_code == 2);
 
     for payload in [
-        &b""[..],
-        b"not json",
-        b"\xff\xfe\x00",
-        b"[]",
-        b"null",
-        br#"{"cwd":"/"}"#,
-        br#"{"session_id":7,"cwd":[]}"#,
+        &br#"{"cwd":"/"}"#[..],
         br#"{"session_id":"s","cwd":"/definitely/not/a/dir","tool_name":"Bash","tool_input":{"command":"npm i"}}"#,
         br#"{"session_id":"s","cwd":"/","tool_name":"Bash","tool_input":"npm i"}"#,
     ] {
         for event in HookEventName::ALL {
             assert_eq!(ratchet_hook::handle(event, payload, None), HookOutput::silent(), "{event:?}");
+        }
+    }
+    // Without a directory in the payload the hook reads the repository its
+    // process is in. In this process that is the checkout, where a file that
+    // changes meanwhile is a reason to block; so these go to one outside it.
+    let state = scratch("corrupt-state");
+    for payload in [&b""[..], b"not json", b"\xff\xfe\x00", b"[]", b"null", br#"{"session_id":7,"cwd":[]}"#] {
+        for event in HookEventName::ALL {
+            let what = format!("{event:?} on {}", String::from_utf8_lossy(payload));
+            assert_silent(&run_entry(&[&format!("{event:?}")], payload, &[], &state), &what);
         }
     }
 }
@@ -1154,19 +1111,88 @@ fn corrupt_state_and_odd_payloads_never_fail() {
 // Fault injection on a real process
 // ---------------------------------------------------------------------------
 
-fn entry_binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let name = if cfg!(windows) { "hook_entry.exe" } else { "hook_entry" };
-    // Walk upward from current_exe() so both classic Cargo layout
-    // (`target/<profile>/deps/hooks-<hash>`) and Cargo 1.94+ build-dir layout
-    // (`target/<profile>/build/<pkg>/<hash>/deps/hooks-<hash>`) find `examples/hook_entry`.
-    for anc in exe.ancestors().skip(1) {
-        let cand = anc.join("examples").join(name);
-        if cand.is_file() {
-            return cand;
+/// The `hook_entry` example Cargo built next to this test. `cargo test` for
+/// the whole crate builds it; `cargo test --test <name>` does not, and would
+/// run the tests below against the program an earlier build left behind.
+fn entry_binary() -> &'static Path {
+    static ENTRY: OnceLock<PathBuf> = OnceLock::new();
+    ENTRY.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap();
+        let name = if cfg!(windows) { "hook_entry.exe" } else { "hook_entry" };
+        // Walk upward from current_exe() so both classic Cargo layout
+        // (`target/<profile>/deps/hooks-<hash>`) and Cargo 1.94+ build-dir layout
+        // (`target/<profile>/build/<pkg>/<hash>/deps/hooks-<hash>`) find `examples/hook_entry`.
+        let found = exe.ancestors().skip(1).map(|dir| dir.join("examples").join(name)).find(|p| p.is_file());
+        let problem = match &found {
+            Some(entry) => out_of_date(entry),
+            None => Some(format!("there is no `examples/{name}` above {}", exe.display())),
+        };
+        if let Some(problem) = problem {
+            panic!("{problem}; `cargo build -p ratchet-hook --example hook_entry` builds it (add `--release` for a release test)");
         }
+        found.unwrap()
+    })
+}
+
+/// Why `entry` may not be what its sources say now: one of the files its
+/// Cargo dep-info names (`hook_entry.d`, next to it) is newer or gone. A
+/// change to a `Cargo.toml` alone is not in that file.
+fn out_of_date(entry: &Path) -> Option<String> {
+    let deps = entry.with_extension("d");
+    let Ok(text) = std::fs::read_to_string(&deps) else {
+        return Some(format!("cannot read {}, which names the sources of the example", deps.display()));
+    };
+    let built = entry.metadata().and_then(|m| m.modified()).unwrap();
+    // `<program>: <source> <source>...`, a space in a path as `\ `.
+    let sources = text.lines().next().and_then(|line| line.split_once(": ")).map_or("", |(_, sources)| sources);
+    let sources = sources.replace("\\ ", "\0");
+    let mut sources = sources.split_whitespace().map(|s| PathBuf::from(s.replace('\0', " "))).peekable();
+    if sources.peek().is_none() {
+        return Some(format!("{} names no source of the example", deps.display()));
     }
-    panic!("example binary `{name}` not found above {}", exe.display());
+    sources
+        .find(|source| !source.metadata().and_then(|m| m.modified()).is_ok_and(|changed| changed <= built))
+        .map(|source| format!("{} is older than its source {}", entry.display(), source.display()))
+}
+
+#[test]
+fn a_hook_entry_older_than_a_source_or_without_its_list_of_sources_is_not_run() {
+    let dir = scratch("entry dep info");
+    let (entry, source, other) = (dir.join("hook_entry"), dir.join("lib.rs"), dir.join("main.rs"));
+    let at = |path: &Path, seconds: u64| {
+        let file = std::fs::File::options().write(true).create(true).truncate(false).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000 + seconds)).unwrap();
+    };
+    at(&entry, 10);
+    at(&source, 5);
+    at(&other, 10);
+    let says = |what: &str| {
+        let problem = out_of_date(&entry);
+        assert!(problem.as_deref().is_some_and(|p| p.contains(what)), "{what}: {problem:?}");
+    };
+    says("cannot read");
+    write(&dir, "hook_entry.d", &format!("{}:\n", entry.display()));
+    says("names no source");
+    let quoted = |path: &Path| path.display().to_string().replace(' ', "\\ ");
+    write(&dir, "hook_entry.d", &format!("{}: {} {}\n", quoted(&entry), quoted(&source), quoted(&other)));
+    assert_eq!(out_of_date(&entry), None);
+    at(&other, 11);
+    says("main.rs");
+    std::fs::remove_file(&other).unwrap();
+    says("main.rs");
+}
+
+/// The hook as its own process, in `cwd` as a harness starts it, with the
+/// environment `support::process_root` sets and a state directory of its own.
+fn entry(cwd: &Path, state: &Path) -> Command {
+    support::process_root();
+    let mut cmd = Command::new(entry_binary());
+    cmd.current_dir(cwd)
+        .env("RATCHET_STATE_DIR", state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 struct Ran {
@@ -1177,14 +1203,15 @@ struct Ran {
 }
 
 fn run_entry(args: &[&str], stdin: &[u8], env: &[(&str, &str)], state: &Path) -> Ran {
-    let mut cmd = Command::new(entry_binary());
-    cmd.args(args)
-        .env("RATCHET_STATE_DIR", state)
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .env_remove("RATCHET")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // At the deadline the watchdog looks for the repository from the
+    // directory of the process, which is not always the one it was given.
+    let cwd = serde_json::from_slice::<Value>(stdin)
+        .ok()
+        .and_then(|v| v["cwd"].as_str().map(PathBuf::from))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| support::process_root().to_path_buf());
+    let mut cmd = entry(&cwd, state);
+    cmd.args(args);
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -1290,14 +1317,9 @@ fn watchdog_ends_a_stuck_process_with_exit_zero() {
     let state = scratch("watchdog-state");
     // Stdin is a pipe that never closes: PreToolUse must still exit 0 at the
     // watchdog deadline (100 ms).
-    let mut child = Command::new(entry_binary())
+    let mut child = entry(&state, &state)
         .arg("PreToolUse")
-        .env("RATCHET_STATE_DIR", &state)
-        .env_remove("RATCHET")
         .env_remove("RATCHET_DEADLINE_SCALE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let started = Instant::now();
@@ -1318,7 +1340,6 @@ fn watchdog_ends_a_stuck_process_with_exit_zero() {
 
 /// A repository with one enforced rule against `npm`, and `extra` lines on it.
 fn npm_repo(name: &str, extra: &str) -> PathBuf {
-    state_root();
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
     write(
@@ -1367,17 +1388,11 @@ fn a_call_that_cannot_be_checked_in_time_is_denied_only_under_on_opaque_deny() {
     // Stdin never closes, so the hook reaches its deadline with nothing
     // evaluated. `on_opaque: deny` asks for a deny; nothing else does.
     let stuck = |dir: &Path, state: &Path, event: &str| {
-        let mut child = Command::new(entry_binary())
+        let mut child = entry(dir, state)
             .arg(event)
-            .current_dir(dir)
-            .env("RATCHET_STATE_DIR", state)
-            .env_remove("RATCHET")
             // A debug build on a busy machine: the watchdog compiles the
             // plan itself here, within four deadlines.
             .env("RATCHET_DEADLINE_SCALE", "5")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let started = Instant::now();
@@ -3422,7 +3437,6 @@ fn repeat_deny_escalates_and_self_correction_is_counted_once() {
 // ---------------------------------------------------------------------------
 
 fn custom_repo(name: &str, checks_yaml: &str) -> PathBuf {
-    state_root();
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, ".ratchet/checks.yaml", checks_yaml);
@@ -3678,17 +3692,11 @@ checks:
     // Real subprocess watchdog timeout with `fail_closed: true` denies `PreToolUse` (exit 0 + deny JSON)
     // and blocks `Stop` (exit 2 + stderr).
     let fc_state = scratch("gap2-fc-watchdog-state");
-    let mut child = Command::new(entry_binary())
+    let mut child = entry(&fc_dir, &fc_state)
         .arg("PreToolUse")
-        .current_dir(&fc_dir)
-        .env("RATCHET_STATE_DIR", &fc_state)
-        .env_remove("RATCHET")
         // A debug build on a busy machine: the watchdog compiles the plan
         // itself here, within four deadlines.
         .env("RATCHET_DEADLINE_SCALE", "5")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let started = Instant::now();
@@ -5182,8 +5190,7 @@ fn codex_capture_exit_does_not_let_the_command_decide_its_own_status() {
     let dir = codex_repo("codex-trap", true, "cx-trap");
     // A fake `pnpm` that fails, printing its summary unless told not to.
     let bin = scratch("codex-trap-bin");
-    write(&bin, "pnpm", "#!/bin/sh\n[ -n \"$QUIET\" ] || printf 'test result: FAILED. 1 passed; 2 failed; 0 ignored\\n'\nexit 101\n");
-    Command::new("chmod").args(["+x", bin.join("pnpm").to_str().unwrap()]).status().unwrap();
+    write_executable(&bin.join("pnpm"), "#!/bin/sh\n[ -n \"$QUIET\" ] || printf 'test result: FAILED. 1 passed; 2 failed; 0 ignored\\n'\nexit 101\n");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
     write(&dir, "src/a.ts", "export const a = 2;\n");
 
@@ -5271,8 +5278,7 @@ fn codex_capture_exit_records_the_exit_status_of_a_wrapped_test_run() {
 
     // A fake `pnpm` that prints a passing summary and exits with `$PNPM_EXIT`.
     let bin = scratch("codex-capture-bin");
-    write(&bin, "pnpm", "#!/bin/sh\nprintf 'ℹ tests 9\\nℹ pass 9\\nℹ fail 0\\n'\nexit \"$PNPM_EXIT\"\n");
-    Command::new("chmod").args(["+x", bin.join("pnpm").to_str().unwrap()]).status().unwrap();
+    write_executable(&bin.join("pnpm"), "#!/bin/sh\nprintf 'ℹ tests 9\\nℹ pass 9\\nℹ fail 0\\n'\nexit \"$PNPM_EXIT\"\n");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
 
     let run = |id: &str, exit: &str| {

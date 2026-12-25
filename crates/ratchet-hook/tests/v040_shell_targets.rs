@@ -3,56 +3,13 @@
 //! repos, under the default `on_opaque` policy.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Once;
 
 use ratchet_core::types::{HookEventName, HookOutput};
 use serde_json::{json, Value};
 
 mod support;
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
-static INIT: Once = Once::new();
-
-fn scratch(name: &str) -> PathBuf {
-    let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = support::process_root().join(format!("{n}-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
-}
-
-fn state_root() {
-    let dir = support::process_root().join("state");
-    INIT.call_once(|| {
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("RATCHET_STATE_DIR", &dir);
-        // Debug build, parallel tests: stretch the internal deadlines.
-        std::env::set_var("RATCHET_DEADLINE_SCALE", "20");
-    });
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let status = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
-        .args(args)
-        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "git {args:?} failed");
-}
-
-fn write(dir: &Path, rel: &str, content: &str) {
-    let path = dir.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, content).unwrap();
-}
+use support::{git, scratch, write};
 
 const CHECKS: &str = r#"ratchet: 1
 checks:
@@ -85,7 +42,6 @@ fn repo(name: &str) -> PathBuf {
 }
 
 fn repo_with(name: &str, checks: &str) -> PathBuf {
-    state_root();
     let dir = scratch(name);
     git(&dir, &["init", "-q", "-b", "main"]);
     write(&dir, ".ratchet/checks.yaml", checks);
@@ -98,7 +54,7 @@ fn repo_with(name: &str, checks: &str) -> PathBuf {
 }
 
 fn bash(dir: &Path, command: &str) -> HookOutput {
-    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    let id = format!("toolu_{}", support::next());
     let payload = json!({
         "session_id": "s1",
         "transcript_path": "/nowhere/transcript.jsonl",

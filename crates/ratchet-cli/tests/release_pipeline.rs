@@ -9,9 +9,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ratchet");
+mod common;
+
+#[cfg(unix)]
+use common::write_executable;
+use common::{ratchet, Out, ScratchDir};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf()
@@ -104,39 +107,12 @@ fn step_run(step: &str) -> String {
     script
 }
 
-fn scratch(name: &str) -> PathBuf {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "ratchet-pipeline-{name}-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::SeqCst)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-struct Out {
-    code: i32,
-    stdout: String,
-    stderr: String,
+fn scratch(name: &str) -> ScratchDir {
+    ScratchDir::new("pipeline", name)
 }
 
 fn output(cmd: &mut Command) -> Out {
-    let out = cmd.output().unwrap();
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-    }
-}
-
-#[cfg(unix)]
-fn write_executable(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    Out::from_output(cmd.output().unwrap())
 }
 
 /// `releases/latest` answers with the tag in `serve/latest`; the raw
@@ -191,17 +167,19 @@ exit 0
 #[cfg(unix)]
 struct FakeGitHub {
     root: PathBuf,
+    _scratch: ScratchDir,
 }
 
 #[cfg(unix)]
 impl FakeGitHub {
     fn new(name: &str) -> Self {
-        let root = scratch(name);
+        let scratch = scratch(name);
+        let root = scratch.path.clone();
         write_executable(&root.join("fakebin/curl"), FAKE_CURL);
         write_executable(&root.join("fakebin/gh"), FAKE_GH);
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(root.join("runner-temp")).unwrap();
-        Self { root }
+        Self { root, _scratch: scratch }
     }
 
     fn target() -> &'static str {
@@ -265,15 +243,15 @@ impl FakeGitHub {
         dirs.join(":")
     }
 
-    /// `program args` with nothing of this process's environment but PATH,
-    /// so a token of the machine running the tests is not `gh`'s.
+    /// `program args` with nothing of this process's environment but PATH and
+    /// TMPDIR, so a token of the machine running the tests is not `gh`'s.
     fn run(&self, path: &str, program: &str, args: &[&str], env: &[(String, String)]) -> Out {
-        output(
-            Command::new(program)
+        output(Command::new(program)
                 .args(args)
                 .current_dir(&self.root)
                 .env_clear()
                 .env("PATH", path)
+                .envs(std::env::var_os("TMPDIR").map(|dir| ("TMPDIR", dir)))
                 .env("HOME", self.root.join("home"))
                 .env("FAKE_ROOT", &self.root)
                 .env("RUNNER_TEMP", self.runner_temp())
@@ -289,26 +267,12 @@ impl FakeGitHub {
     }
 }
 
-#[cfg(unix)]
-impl Drop for FakeGitHub {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // The workflow `ratchet ci init` writes.
 
 fn ci_template() -> String {
-    let home = scratch("ci-home");
-    let out = output(
-        Command::new(BIN)
-            .args(["ci", "init", "--print"])
-            .current_dir(&home)
-            .env("HOME", &home)
-            .env("RATCHET_STATE_DIR", home.join("state")),
-    );
-    let _ = fs::remove_dir_all(&home);
+    let dir = scratch("ci-home");
+    let out = output(&mut ratchet(&dir.path, &dir.path, &["ci", "init", "--print"]));
     assert_eq!(out.code, 0, "{}", out.stderr);
     out.stdout
 }
@@ -454,21 +418,6 @@ fn ci_init_gives_the_token_to_the_install_step_only() {
     assert!(!template.contains("command -v ratchet"), "{template}");
 }
 
-/// `git` with no configuration of the machine running the tests.
-#[cfg(unix)]
-fn git(dir: &Path, args: &[&str]) {
-    let out = output(
-        Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0"),
-    );
-    assert_eq!(out.code, 0, "git {args:?}: {}", out.stderr);
-}
-
 /// The checkout leaves the job's token out of the workspace's git config,
 /// where the later steps, which read the files of the pull request, could
 /// find it. `check --ci` needs the full history and nothing else: it
@@ -485,10 +434,13 @@ fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
 
     // What a full-history checkout of a pull request leaves: the base
     // branch as `origin/main`. The remote is then out of reach.
-    let dir = scratch("ci-no-fetch");
+    use common::git;
+
+    let scratch = scratch("ci-no-fetch");
+    let dir = &scratch.path;
     let upstream = dir.join("upstream");
     fs::create_dir_all(&upstream).unwrap();
-    git(&upstream, &["init", "-q"]);
+    git(&upstream, &["init", "-q", "-b", "main"]);
     let rule = "# Agents\n\n## no-local-publish\n\nNever publish by hand.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: cargo publish *\nok: cargo build\nbad: cargo publish -p x\n```\n";
     fs::write(upstream.join("AGENTS.md"), rule).unwrap();
     git(&upstream, &["add", "AGENTS.md"]);
@@ -498,26 +450,13 @@ fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
     git(&upstream, &["add", "notes.txt"]);
     git(&upstream, &["commit", "-q", "-m", "change"]);
     let work = dir.join("work");
-    git(&dir, &["clone", "-q", "--branch", "feature", upstream.to_str().unwrap(), work.to_str().unwrap()]);
+    git(dir, &["clone", "-q", "--branch", "feature", upstream.to_str().unwrap(), work.to_str().unwrap()]);
     git(&work, &["remote", "set-url", "origin", dir.join("gone.git").to_str().unwrap()]);
     fs::remove_dir_all(&upstream).unwrap();
 
-    let out = output(
-        Command::new(BIN)
-            .args(["check", "--ci"])
-            .current_dir(&work)
-            .env("HOME", dir.join("home"))
-            .env("RATCHET_STATE_DIR", dir.join("state"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GITHUB_BASE_REF", "main")
-            .env_remove("GITHUB_ACTIONS")
-            .env_remove("GITHUB_EVENT_BEFORE"),
-    );
+    let out = output(ratchet(dir, &work, &["check", "--ci"]).env("GIT_TERMINAL_PROMPT", "0").env("GITHUB_BASE_REF", "main"));
     assert_eq!(out.code, 0, "stdout={}\nstderr={}", out.stdout, out.stderr);
     assert!(out.stdout.contains("origin/main"), "{}", out.stdout);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -638,7 +577,8 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     let create = step(publish, "Create GitHub Release");
     assert!(step_env(create).contains(&("PRERELEASE".to_owned(), "${{ needs.preflight.outputs.prerelease }}".to_owned())), "{create}");
 
-    let dir = scratch("release-steps");
+    let scratch = scratch("release-steps");
+    let dir = &scratch.path;
     write_executable(&dir.join("bin/gh"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_LOG\"\n");
     fs::write(dir.join("kind.sh"), step_run(kind)).unwrap();
     fs::write(dir.join("create.sh"), step_run(create)).unwrap();
@@ -646,10 +586,9 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     let bash = |script: &str, env: &[(&str, &str)]| {
         let _ = fs::remove_file(dir.join("out"));
         let _ = fs::remove_file(dir.join("gh.log"));
-        let out = output(
-            Command::new("bash")
+        let out = output(Command::new("bash")
                 .args(["-e", script])
-                .current_dir(&dir)
+                .current_dir(dir)
                 .env_clear()
                 .env("PATH", &path)
                 .env("GITHUB_OUTPUT", dir.join("out"))
@@ -676,7 +615,6 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     let (out, _, asked) = bash("create.sh", &[("PRERELEASE", ""), ("GITHUB_REF_NAME", "v0.4.0")]);
     assert_ne!(out.code, 0);
     assert!(asked.is_empty(), "{asked}");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// A release whose archives could not be attested is not published: the
@@ -724,7 +662,8 @@ fn a_prerelease_tag_leaves_the_homebrew_tap_and_crates_io_alone() {
 #[cfg(unix)]
 #[test]
 fn the_homebrew_formula_is_rendered_for_releases_only() {
-    let dir = scratch("homebrew");
+    let scratch = scratch("homebrew");
+    let dir = &scratch.path;
     let sums: String = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
         .iter()
         .flat_map(|t| ["v0.4.0", "v0.4.0-rc.1"].map(|tag| format!("{}  ratchet-{tag}-{t}.tar.gz\n", "0".repeat(64))))
@@ -740,5 +679,4 @@ fn the_homebrew_formula_is_rendered_for_releases_only() {
     let out = render("v0.4.0-rc.1");
     assert_ne!(out.code, 0, "{}", out.stdout);
     assert!(out.stdout.is_empty() && out.stderr.contains("v0.4.0-rc.1 is a prerelease"), "{}", out.stderr);
-    let _ = fs::remove_dir_all(&dir);
 }
