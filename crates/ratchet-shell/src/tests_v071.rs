@@ -81,3 +81,19 @@ fn many_here_documents_that_never_close_are_read_in_linear_time() {
         assert!(took < std::time::Duration::from_secs(4), "{each:?} took {took:?}");
     }
 }
+
+fn writes(line: &str) -> Vec<String> {
+    parse(line).into_iter().flat_map(|c| c.write_targets).collect()
+}
+
+#[test]
+fn a_quoted_double_bracket_is_a_program_and_its_redirect_a_write() {
+    // bash 5.3 says `[[: command not found` and empties the file.
+    for line in ["\"[[\" > .env", "\"[[\" a > .env", "\\[[ > .env", "'[['>.env"] {
+        assert_eq!(writes(line), [".env"], "{line}");
+    }
+    assert_eq!(parse("\"[[\" < .env")[0].input_files, [".env"]);
+    assert!(writes("[[ a > .env ]]").is_empty());
+    assert!(writes("[[ a > .env && b < c ]]").is_empty());
+    assert_eq!(writes("[[ a > b ]] > .env"), [".env"]);
+}

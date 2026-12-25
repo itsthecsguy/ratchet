@@ -2713,7 +2713,8 @@ struct Cur {
 }
 
 impl Cur {
-    /// Inside `[[ ... ]]`, where `&&`, `||` and parentheses are not operators.
+    /// Inside `[[ ... ]]`, where `&&`, `||` and parentheses are not
+    /// operators, and `<` and `>` compare strings.
     fn in_test(&self) -> bool {
         self.words.first().is_some_and(|w| w.plain() && w.text == "[[") && !self.words.iter().any(|w| w.text == "]]")
     }
@@ -2880,11 +2881,6 @@ impl Frame {
         &mut self.ctxs[last]
     }
 
-    /// True inside `[[ ... ]]`, where `<` and `>` compare strings.
-    fn in_double_bracket_test(&self) -> bool {
-        self.cur.words.first().is_some_and(|w| w.text == "[[") && !self.cur.words.iter().any(|w| w.text == "]]")
-    }
-
     /// True when a redirect here belongs to the group or loop that just
     /// closed (`done < file`, `(cmd) > out`), and so to the commands
     /// already emitted. It is then recorded on the last of them without
@@ -2908,7 +2904,7 @@ impl Frame {
     }
 
     fn note_input_file(&mut self, out: &mut [SimpleCommand], source: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
-        if is_ignored_input_file(&source) || self.in_double_bracket_test() {
+        if is_ignored_input_file(&source) || self.cur.in_test() {
             return;
         }
         for (n, source) in self.with_bound(source, carry, opaque).into_iter().enumerate() {
@@ -2937,7 +2933,7 @@ impl Frame {
     /// A path held in a variable the line binds (`> "$f"`) is recorded as
     /// typed and with each value put in.
     fn note_write_target(&mut self, out: &mut [SimpleCommand], target: String, carry: &mut Carry, opaque: &mut BTreeSet<Opaque>) {
-        if is_ignored_write_target(&target) || self.in_double_bracket_test() {
+        if is_ignored_write_target(&target) || self.cur.in_test() {
             return;
         }
         for (n, target) in self.with_bound(target, carry, opaque).into_iter().enumerate() {
