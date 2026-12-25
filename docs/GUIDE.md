@@ -239,7 +239,7 @@ before: git commit, gh pr create
 
 - The branch is the one checked out where the command runs, so `git -C ../wt commit`, `cd ../wt && git commit` and linked worktrees are judged by their own.
 - A switch earlier on the line counts, and is taken to succeed: `git switch -c fix/a && git commit -m x` goes through on `main`, and `git switch main && git commit -m x` is stopped on `fix/a`. So does a rename of the branch (`git branch -M main`, since 0.7.1).
-- A line that makes a branch which is there already, or renames one, may go on under the old name: a later command is then judged by both names, and by the new one alone where `&&` joins it (since 0.7.1).
+- A line that makes a branch when one is in the way (`topic`, or `topic/a` for `topic`), or renames one, may go on under the old name: a later command is then judged by both names, and by the new one alone where `&&` lets it run only after the branch was made or renamed (since 0.7.1).
 - The rule does not apply on a detached `HEAD`, in a repository with no commit yet, outside a repository, or where the directory is not spelled out (`git -C "$DIR" commit`) or the repository is named by `--git-dir` or `GIT_DIR`.
 - It is about the branch that is checked out, not one the command names. For "never push to `main`" use a `pattern:` on the target too; `ratchet init` writes both rules.
 - An `ok:` or `bad:` example is matched as if the branch were one of those named. `ratchet audit` cannot know which branch a past command ran on: it leaves these rules out and names them under "Not judged".

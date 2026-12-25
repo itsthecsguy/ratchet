@@ -1,10 +1,11 @@
 //! What is checked out where a command runs, for `on_branch` rules: read from
 //! the repository's own files, so that a hook starts no `git` for it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ratchet_core::branch::{places, Branches};
+use ratchet_core::branch::{parts_apart, places, Branches};
 use ratchet_core::types::SimpleCommand;
 
 use crate::{git, paths};
@@ -103,34 +104,44 @@ impl Branches for Checkouts<'_> {
         })
     }
 
-    fn taken(&self, dir: &str, name: &str) -> bool {
+    fn in_the_way(&self, dir: &str, name: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
         if !plain_ref_name(name) {
-            return false;
+            return found;
         }
-        let Some(top) = self.top(dir) else { return false };
-        let Some(git_dir) = git::git_dir(&top) else { return false };
-        // A branch `a` leaves no room for `a/b`, nor the other way round.
-        let below = |whole: &str, part: &str| whole.strip_prefix(part).is_some_and(|rest| rest.starts_with('/'));
-        let in_the_way = |branch: &str| branch == name || below(branch, name) || below(name, branch);
+        let Some(top) = self.top(dir) else { return found };
+        let Some(git_dir) = git::git_dir(&top) else { return found };
+        let bars = |branch: &&str| *branch == name || parts_apart(branch, name);
         if std::fs::read_to_string(git_dir.join("HEAD")).is_ok_and(|h| h.trim().ends_with(REFTABLE_HEAD)) {
             let list = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
-            return git::run(&top, &list, self.deadline).is_ok_and(|out| out.ok() && out.text().lines().any(in_the_way));
+            if let Some(out) = git::run(&top, &list, self.deadline).ok().filter(|out| out.ok()) {
+                found.extend(out.text().lines().filter(bars).map(str::to_owned));
+            }
+            return found;
         }
         let common = git::common_dir(&git_dir);
         let heads = common.join("refs/heads");
-        if holds_a_file(&heads.join(name)) || name.match_indices('/').any(|(at, _)| heads.join(&name[..at]).is_file()) {
-            return true;
+        add_refs(&heads.join(name), name, &mut found);
+        let above = name.match_indices('/').map(|(at, _)| &name[..at]);
+        found.extend(above.filter(|above| heads.join(above).is_file()).map(str::to_owned));
+        if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+            let branches = packed.lines().filter_map(|line| line.split_once(' ')?.1.strip_prefix("refs/heads/"));
+            found.extend(branches.filter(bars).map(str::to_owned));
         }
-        std::fs::read_to_string(common.join("packed-refs")).is_ok_and(|packed| {
-            packed.lines().filter_map(|line| line.split_once(' ')?.1.strip_prefix("refs/heads/")).any(in_the_way)
-        })
+        found
     }
 }
 
-/// Is `path` a file, or a directory with one somewhere below it? Git leaves
-/// empty directories behind.
-fn holds_a_file(path: &Path) -> bool {
-    path.is_file() || std::fs::read_dir(path).is_ok_and(|entries| entries.flatten().any(|e| holds_a_file(&e.path())))
+/// Adds the branch `name` when `path` is its file, or those below it when it
+/// is a directory. Git leaves empty directories behind.
+fn add_refs(path: &Path, name: &str, found: &mut BTreeSet<String>) {
+    if path.is_file() {
+        found.insert(name.to_owned());
+    } else if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            add_refs(&entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()), found);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +216,7 @@ mod tests {
         check();
     }
 
-    /// Against git itself: `taken` says when `git branch name` fails.
+    /// Against git itself: `git branch name` fails when one is in the way.
     #[test]
     fn knows_when_a_branch_cannot_be_made() {
         for format in ["files", "reftable"] {
@@ -233,9 +244,11 @@ mod tests {
                     if made.status.success() {
                         git(&dir, &["branch", "-D", name]);
                     }
-                    let taken = Checkouts::new(&dir, soon()).taken("", name);
-                    assert_eq!(taken, !made.status.success(), "{format}, packed {packed}: {name}");
+                    let there = Checkouts::new(&dir, soon()).in_the_way("", name);
+                    assert_eq!(!there.is_empty(), !made.status.success(), "{format}, packed {packed}: {name}");
                 }
+                let there = Checkouts::new(&dir, soon()).in_the_way("", "topic");
+                assert_eq!(there, BTreeSet::from(["topic/a".to_owned()]), "{format}, packed {packed}");
                 git(&dir, &["pack-refs", "--all"]);
             }
         }

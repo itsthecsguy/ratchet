@@ -216,6 +216,17 @@ fn a_branch_that_may_not_be_made_leaves_the_line_where_it_was() {
         "NAME=x; git checkout -b \"$NAME\"; git commit -m x",
         "git checkout -b \"fix-$(date +%s)\"\ngit commit -m x",
         "git branch -m fix/a && git commit -m x",
+        "git switch topic || git switch -c topic && git commit -m x",
+        "git show-ref -q fix/a || git checkout -b fix/a && git commit -m x",
+        "git show-ref -q topic || { git checkout -b topic && git commit -m x; }",
+        "if git show-ref -q topic; then git checkout topic; else git checkout -b topic; fi; git commit -m x",
+        // The names are not on the line, or are parts of the new one.
+        "B=topic; git branch -D $B; git checkout -b topic; git commit -m x",
+        "git branch -D $(git branch --list 'top*'); git checkout -b topic; git commit -m x",
+        "git branch | grep -v main | xargs git branch -D; git checkout -b topic; git commit -m x",
+        "for b in topic; do git branch -D \"$b\"; done; git checkout -b topic; git commit -m x",
+        "git branch -D team/a; git checkout -b team; git commit -m x",
+        "git switch -C topic; git commit -m x",
     ] {
         assert_eq!(denied(&repo, line), None, "{line}");
     }
@@ -228,6 +239,15 @@ fn a_branch_that_may_not_be_made_leaves_the_line_where_it_was() {
         "git branch -m topic; git commit -m x",
         "git branch -m topic || true; git commit -m x",
         "git switch @ --; git commit -m x",
+        "git switch -C team; git commit -m x",
+        "git switch -C a..b; git commit -m x",
+        // `&&` runs the commit where the guard before `||` succeeds.
+        "git show-ref -q topic || git branch -m topic && git commit -m x",
+        "git rev-parse -q --verify topic || git branch -M topic && git add . && git commit -m x",
+        "test -d src || git branch -m new && git commit -m x",
+        "git rev-parse -q --verify topic || git checkout -b topic && git commit -m x",
+        "test -d src || sh -c 'git add . && git branch -m new' && git commit -m x",
+        "[ -n \"$(git branch --list topic)\" ] || git checkout -b topic && git commit -m x",
     ] {
         assert_eq!(denied(&repo, line), main, "{line}");
     }
