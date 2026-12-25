@@ -277,13 +277,16 @@ pub fn run_backtest(root: &Path, rules: &[Rule], opts: &BacktestOptions) -> Back
                 report.record(&finding.rule_id, BacktestSource::Git, where_str, sample);
             }
         };
-        if let Ok(scan) = git::scan_recent_commits(root, opts.max_commits, deadline, &mut each) {
-            report.commits_scanned = scan.read;
-            report.commits_too_large = scan.too_large;
-            report.commits_out_of_time = scan.out_of_time;
-            if scan.read == 0 && scan.too_large == 0 && git::is_shallow_repo(root) {
-                report.shallow_repo = true;
+        match git::scan_recent_commits(root, opts.max_commits, deadline, &mut each) {
+            Ok(scan) => {
+                report.commits_scanned = scan.read;
+                report.commits_too_large = scan.too_large;
+                report.commits_out_of_time = scan.out_of_time;
+                if scan == git::CommitScan::default() && git::is_shallow_repo(root) {
+                    report.shallow_repo = true;
+                }
             }
+            Err(_) => report.commits_out_of_time = Instant::now() >= deadline,
         }
     }
 
@@ -460,6 +463,32 @@ mod tests {
         assert_eq!(report.commits_scanned, 0);
         assert!(report.shallow_repo);
         assert_eq!(report.total_hits(), 0);
+    }
+
+    #[test]
+    fn a_history_that_could_not_be_read_in_time_is_not_reported_as_an_empty_one() {
+        let root = temp_dir("backtest-out-of-time");
+        run_git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "src/api.ts", "export const x = 1;\n");
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-qm", "root commit"]);
+        write(&root, "src/api.ts", "// @ts-ignore\nexport const x = 1;\n");
+        run_git(&root, &["commit", "-qam", "second commit"]);
+        let rules = vec![line_rule("no-ts-ignore", &["**/*.ts"], r"@ts-ignore")];
+        let mut opts = BacktestOptions { scan_sessions: false, timeout: Duration::ZERO, ..BacktestOptions::default() };
+        let report = run_backtest(&root, &rules, &opts);
+        assert_eq!((report.commits_scanned, report.commits_out_of_time, report.shallow_repo), (0, true, false));
+        // The same where HEAD is a kind of ref that only git can read, and
+        // in a shallow clone, which has history all the same.
+        write(&root, ".git/shallow", "");
+        std::fs::rename(root.join(".git/HEAD"), root.join(".git/HEAD.kept")).unwrap();
+        let report = run_backtest(&root, &rules, &opts);
+        assert_eq!((report.commits_scanned, report.commits_out_of_time, report.shallow_repo), (0, true, false));
+        std::fs::rename(root.join(".git/HEAD.kept"), root.join(".git/HEAD")).unwrap();
+        std::fs::remove_file(root.join(".git/shallow")).unwrap();
+        opts.timeout = Duration::from_secs(60);
+        let report = run_backtest(&root, &rules, &opts);
+        assert_eq!((report.commits_scanned, report.commits_out_of_time, report.total_hits()), (1, false, 1));
     }
 
     #[test]

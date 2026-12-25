@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -941,12 +941,23 @@ impl CommitDiff {
 const MAX_BACKTEST_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const COMMIT_MARKER: &[u8] = b"RATCHET_COMMIT_HDR:";
 
-/// Runs a read-only git child and returns up to `max_bytes` of stdout
-/// (truncating gracefully if the output exceeds the cap).
-fn run_bounded(root: &Path, args: &[&str], max_bytes: u64, deadline: Instant) -> Result<Output> {
+/// Whether `run_bounded` returns all of a child's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    No,
+    /// It is longer than what was asked for.
+    Bytes,
+    /// The deadline passed first.
+    Time,
+}
+
+/// Runs a read-only git child and returns up to `max_bytes` of what it has
+/// printed by `deadline`, and whether that is all of it.
+fn run_bounded(root: &Path, args: &[&str], max_bytes: u64, deadline: Instant) -> Result<(Output, Cut)> {
+    let at_deadline = |stdout| Ok((Output { code: Some(0), stdout }, Cut::Time));
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        return at_deadline(Vec::new());
     }
     let name = args.first().copied().unwrap_or("");
     let mut child = Command::new("git")
@@ -965,37 +976,49 @@ fn run_bounded(root: &Path, args: &[&str], max_bytes: u64, deadline: Instant) ->
         .with_context(|| format!("git {name}: could not start"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("git {name}: no stdout"))?;
     let (tx, rx) = mpsc::channel();
+    // Kept where it can be taken before its end: a `git fetch` that git has
+    // started for the missing blobs of a partial clone keeps the pipe open
+    // after git itself is killed.
+    let so_far: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let kept = Arc::clone(&so_far);
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout.take(max_bytes).read_to_end(&mut buf);
-        let _ = tx.send(res.map(|_| buf));
+        let mut stdout = stdout.take(max_bytes);
+        let mut piece = vec![0u8; 64 * 1024];
+        let res = loop {
+            match stdout.read(&mut piece) {
+                Ok(0) => break Ok(()),
+                Ok(n) => kept.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&piece[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(res);
     });
-    let stdout = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-        Ok(Ok(buf)) => buf,
+    let done = rx.recv_timeout(deadline.saturating_duration_since(now));
+    let out = std::mem::take(&mut *so_far.lock().unwrap_or_else(PoisonError::into_inner));
+    let cut = match done {
+        Ok(Ok(())) if out.len() as u64 >= max_bytes => Cut::Bytes,
+        Ok(Ok(())) => Cut::No,
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(e).with_context(|| format!("git {name}: read failed"));
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("git {name}: deadline exceeded");
-        }
+        Err(_) => Cut::Time,
     };
-    if stdout.len() as u64 >= max_bytes {
+    if cut != Cut::No {
         let _ = child.kill();
         let _ = child.wait();
-        return Ok(Output { code: Some(0), stdout });
+        return Ok((Output { code: Some(0), stdout: out }, cut));
     }
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Output { code: status.code(), stdout }),
+            Ok(Some(status)) => return Ok((Output { code: status.code(), stdout: out }, cut)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(200)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("git {name}: deadline exceeded");
+                return at_deadline(out);
             }
             Err(e) => return Err(e).with_context(|| format!("git {name}: wait failed")),
         }
@@ -1071,7 +1094,10 @@ pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Resu
     if limit == 0 || head(root, deadline)?.is_none() {
         return Ok(Vec::new());
     }
-    Ok(commit_log_batch(root, limit, 0, MAX_BACKTEST_LOG_BYTES, deadline)?.0)
+    match commit_log_batch(root, limit, 0, MAX_BACKTEST_LOG_BYTES, deadline)? {
+        (_, Cut::Time) => bail!("git log: deadline exceeded"),
+        (commits, _) => Ok(commits),
+    }
 }
 
 /// Hands `each` the recent non-merge, non-root commits, newest first, with
@@ -1081,7 +1107,8 @@ pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Resu
 /// that ends inside a commit is read again from that commit, so a commit is
 /// handed on whole or not at all, and a large history is read to its end
 /// with one part in memory at a time. A commit whose patch alone is larger
-/// than a part is counted in `CommitScan::too_large` and left out.
+/// than a part is counted in `CommitScan::too_large` and left out. Where the
+/// time runs out in a part, the commits read in full by then are handed on.
 pub fn scan_recent_commits(
     root: &Path,
     limit: usize,
@@ -1105,24 +1132,8 @@ fn scan_recent_commits_in_parts(
     // Commits of the log already dealt with, read or left out.
     let mut done = 0usize;
     while done < limit {
-        if Instant::now() >= deadline {
-            scan.out_of_time = true;
-            break;
-        }
-        let (commits, cut) = match commit_log_batch(root, limit - done, done, part_bytes, deadline) {
-            Ok(batch) => batch,
-            // The first part failing is an error; a later one running out
-            // of time is a scan that stopped early.
-            Err(_) if done > 0 && Instant::now() >= deadline => {
-                scan.out_of_time = true;
-                break;
-            }
-            Err(e) => return Err(e),
-        };
-        if commits.is_empty() {
-            if !cut {
-                break;
-            }
+        let (commits, cut) = commit_log_batch(root, limit - done, done, part_bytes, deadline)?;
+        if commits.is_empty() && cut == Cut::Bytes {
             // The next commit does not fit in a part by itself.
             scan.too_large += 1;
             done += 1;
@@ -1131,7 +1142,8 @@ fn scan_recent_commits_in_parts(
         done += commits.len();
         scan.read += commits.len();
         commits.into_iter().for_each(&mut *each);
-        if !cut {
+        scan.out_of_time = cut == Cut::Time;
+        if cut != Cut::Bytes {
             break;
         }
     }
@@ -1139,15 +1151,15 @@ fn scan_recent_commits_in_parts(
 }
 
 /// One `git log` of up to `limit` commits after the first `skip`, reading at
-/// most `max_bytes`. Returns the commits read in full, and whether the
-/// output was cut: the commit it was cut in is not among them.
+/// most `max_bytes` until `deadline`. Returns the commits read in full, and
+/// whether the output was cut: the commit it was cut in is not among them.
 fn commit_log_batch(
     root: &Path,
     limit: usize,
     skip: usize,
     max_bytes: u64,
     deadline: Instant,
-) -> Result<(Vec<CommitDiff>, bool)> {
+) -> Result<(Vec<CommitDiff>, Cut)> {
     let limit_str = limit.to_string();
     let skip_arg = format!("--skip={skip}");
     let args = [
@@ -1170,13 +1182,12 @@ fn commit_log_batch(
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];
-    let out = run_bounded(root, &args, max_bytes, deadline)?;
+    let (out, cut) = run_bounded(root, &args, max_bytes, deadline)?;
     if !out.ok() {
         bail!("git log: exit {:?}", out.code);
     }
-    let cut = out.stdout.len() as u64 >= max_bytes;
     let mut commits = parse_commit_log(&out.stdout);
-    if cut {
+    if cut != Cut::No {
         // The last commit of a cut output is missing the rest of its patch.
         commits.pop();
     }
@@ -2140,7 +2151,7 @@ index 587be6b..0000000
         // The one-part reader returns what it read in full, never the
         // commit its output was cut in.
         let (first, cut) = commit_log_batch(&dir, 20, 2, 8 * 1024, far()).unwrap();
-        assert!(cut);
+        assert_eq!(cut, Cut::Bytes);
         assert!(!first.is_empty() && first.iter().all(has_todo), "{:?}", subjects(&first));
 
         // A history with a merge in it: merges are not shown, and the
@@ -2206,6 +2217,43 @@ index 587be6b..0000000
         let scan = scan_recent_commits(&dir, 10, far(), &mut |c| seen.push(c.subject)).unwrap();
         assert_eq!((scan.read, seen), (2, vec!["commit 3".to_owned(), "commit 2".to_owned()]));
         assert!(!checked.exists(), "git log checked a signature");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A partial clone with the blobs of the last two commits, whose remote
+    /// does not answer for more: what was read by the deadline counts, but
+    /// for the commit nothing has followed yet, which may be cut, and the
+    /// scan says that it stopped. git's own `git fetch` outlives it here and keeps
+    /// its output open, whose end must not be waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_that_runs_out_of_time_keeps_what_it_read_and_says_so() {
+        let origin = repo("git-scan-origin");
+        for n in 1..=4 {
+            write(&origin, "a.txt", &format!("TODO {n}\n"));
+            git(&origin, &["add", "a.txt"]);
+            git(&origin, &["commit", "-qm", &format!("commit {n}")]);
+        }
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let dir = temp_dir("git-scan-partial");
+        let url = format!("file://{}", origin.display());
+        git(&dir, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
+        git(&dir, &["show", "--format=", "HEAD", "HEAD~1"]);
+        let slow = script(
+            &origin,
+            "slow.sh",
+            "n=0; while [ ! -e \"$0.done\" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n",
+        );
+        git(&dir, &["config", "remote.origin.uploadpack", &slow.to_string_lossy()]);
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits(&dir, 10, started + Duration::from_secs(3), &mut |c| seen.push(c)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "waited for the fetch: {:?}", started.elapsed());
+        assert_eq!(scan, CommitScan { read: 1, too_large: 0, out_of_time: true });
+        assert_eq!(seen[0].subject, "commit 4");
+        assert_eq!(seen[0].files[0].lines[0].text, "TODO 4");
+        write(&origin, "slow.sh.done", "");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

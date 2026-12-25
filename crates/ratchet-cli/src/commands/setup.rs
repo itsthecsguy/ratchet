@@ -3,11 +3,10 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
-use std::time::Duration;
 
 use anyhow::Result;
 use ratchet_core::types::{Level, Rule};
-use ratchet_io::{backtest, paths, plan as plan_io};
+use ratchet_io::{paths, plan as plan_io};
 use ratchet_syntax::guidance;
 
 use crate::catalogue::{self, Proposal};
@@ -17,8 +16,8 @@ use crate::commands::harness::{resolve_targets, sync_now, DetectedHarnesses};
 use crate::commands::init::{describe_write_targets, WriteTargetOpts};
 use crate::commands::shared::{
     apply_starting_level, detect_toolchain_fast, effective_starting_level, find_root, format_level_counts,
-    level_guidance_line, load, parse_level, plural, prose_comments, short_source, add_starter_packs,
-    write_inline_proposals, write_or_merge_checks_yaml,
+    level_guidance_line, load, onboarding_backtest, parse_level, plural, prose_comments, short_source, add_starter_packs,
+    stopped_early_note, write_inline_proposals, write_or_merge_checks_yaml,
 };
 use crate::detect;
 use crate::style::{self, out, outln};
@@ -136,16 +135,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     let bt = if audit_rules.is_empty() {
         None
     } else {
-        Some(backtest::run_backtest(
-            &root,
-            &audit_rules,
-            &backtest::BacktestOptions {
-                max_commits: backtest::DEFAULT_MAX_COMMITS,
-                scan_sessions: true,
-                transcript_dirs: None,
-                timeout: Duration::from_secs(5),
-            },
-        ))
+        Some(onboarding_backtest(&root, &audit_rules))
     };
 
     let mut tc_parts = Vec::new();
@@ -170,6 +160,9 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
             plural(bt.commits_scanned, "commit", "commits"),
             plural(bt.sessions_scanned, "session", "sessions"),
         );
+        if let Some(note) = stopped_early_note(bt) {
+            outln!("{note}");
+        }
     }
 
     let harness_list = det.names().join(", ");
