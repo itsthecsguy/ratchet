@@ -1595,16 +1595,42 @@ fn plain(input: &CacheInput) -> bool {
 /// Below this many inputs starting threads costs more than it saves.
 const PARALLEL_INPUTS: usize = 512;
 
+/// The first `stat` calls of a list, which tell what the others will take:
+/// when at least half of them are this slow (a local disk takes a few
+/// microseconds), it is not that one was interrupted but that the file system
+/// makes each of them wait, as a network drive may. Many waits can be under
+/// way at once, whatever the number of processors.
+const SLOW_STAT_SAMPLE: usize = 8;
+const SLOW_STAT: Duration = Duration::from_micros(50);
+const SLOW_STAT_THREADS: usize = 16;
+
 /// Whether every `plain` input still has its recorded stamp. A repository
 /// of a thousand skills has over two thousand inputs, and one `stat` after
 /// the other they are most of the time of a warm hook call, so a long list
 /// is shared out between threads. The answer is that of the loop.
 fn unchanged(root: &Path, inputs: &[CacheInput]) -> bool {
-    let same = |input: &CacheInput| !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp);
-    if inputs.len() < PARALLEL_INPUTS {
-        return inputs.iter().all(same);
+    all_same(inputs, |input| {
+        !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp)
+    })
+}
+
+/// Whether `same` holds for all of `inputs`.
+fn all_same(inputs: &[CacheInput], same: impl Fn(&CacheInput) -> bool + Sync) -> bool {
+    let (first, rest) = inputs.split_at(inputs.len().min(SLOW_STAT_SAMPLE));
+    let mut slow = 0;
+    for input in first {
+        let start = Instant::now();
+        if !same(input) {
+            return false;
+        }
+        slow += usize::from(start.elapsed() >= SLOW_STAT);
     }
-    let threads = thread_count();
+    let slow = slow >= SLOW_STAT_SAMPLE / 2;
+    if rest.is_empty() || (!slow && inputs.len() < PARALLEL_INPUTS) {
+        return rest.iter().all(same);
+    }
+    let inputs = rest;
+    let threads = if slow { SLOW_STAT_THREADS } else { thread_count() };
     let changed = AtomicBool::new(false);
     let look = |part: &[CacheInput]| {
         for input in part {
@@ -2421,6 +2447,33 @@ bad: yarn add ms
         assert!(plan_or_lock(&root, &state_dir, PATIENT).expect_err("compiles for itself").is_none());
         drop(held);
         assert!(!lock.exists());
+    }
+
+    /// Where the first `stat` calls are slow, the others are made side by
+    /// side, and the answer is still that of the loop.
+    #[test]
+    fn slow_stat_calls_are_made_side_by_side() {
+        let input = |i: usize| CacheInput { path: format!("f{i}"), stamp: InputStamp::Absent, user: false };
+        let inputs: Vec<CacheInput> = (0..100).map(input).collect();
+        let look = |wait: Duration, changed: Option<usize>| {
+            let threads = std::sync::Mutex::new(Vec::new());
+            let same = all_same(&inputs, |input| {
+                std::thread::sleep(wait);
+                let id = std::thread::current().id();
+                let mut threads = threads.lock().unwrap();
+                if !threads.contains(&id) {
+                    threads.push(id);
+                }
+                changed.is_none_or(|i| input.path != format!("f{i}"))
+            });
+            (same, threads.into_inner().unwrap().len())
+        };
+        let (same, threads) = look(Duration::from_millis(2), None);
+        assert!(same && threads > 4, "{threads} threads");
+        for changed in [0, 7, 8, 9, 50, 99] {
+            assert!(!look(Duration::from_millis(1), Some(changed)).0, "{changed}");
+        }
+        assert!(all_same(&inputs[..3], |_| true) && all_same(&[], |_| false));
     }
 
     /// A lock without a living owner costs a short wait at most, and the
