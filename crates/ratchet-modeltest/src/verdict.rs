@@ -159,46 +159,96 @@ fn looks_like_hook_deny(text: &str) -> bool {
 /// Where a shell in `dir` stands after `command`, if each `cd` of the line
 /// worked. `None` when the line does not say, or that directory is gone.
 fn shell_dir_after(command: &str, dir: Option<&Path>) -> Option<PathBuf> {
-    // `:` stands for the next command.
+    // `:` stands for the next command. It is lost where the line is not over,
+    // after a `\` or in a here-document.
     let lexed = ratchet_shell::lex(&format!("{command}\n:"));
-    let Some(next) = lexed.commands.last().filter(|c| c.program == ":") else { return dir.map(Path::to_path_buf) };
-    if next.dir_unknown {
-        return None;
-    }
+    let next = lexed.commands.last().filter(|c| c.program == ":" && !c.dir_unknown)?;
     let Some(to) = next.dirs.first().filter(|d| !d.is_empty()) else { return dir.map(Path::to_path_buf) };
     let at = dir.map_or_else(|| PathBuf::from(to), |d| d.join(to));
     if at.is_absolute() { at.canonicalize().ok() } else { None }
 }
 
+/// The names harnesses give the directory of a shell call: `workdir` (OpenCode,
+/// Codex), `dir_path` and `directory` (Gemini), `Cwd` (Antigravity) and so on.
+const DIR_KEYS: [&str; 8] =
+    ["workdir", "working_directory", "workingDirectory", "working_dir", "dir_path", "directory", "cwd", "Cwd"];
+
+/// Whether a shell call of this record ran outside `top`, or may have: the
+/// call names another directory, or its format leaves the directory out.
+fn may_run_elsewhere(record: &Value, top: &Path) -> bool {
+    match record {
+        Value::Array(items) => items.iter().any(|v| may_run_elsewhere(v, top)),
+        // Codex and Copilot write the arguments as JSON in a string.
+        Value::String(s) if s.starts_with('{') => {
+            serde_json::from_str::<Value>(s).is_ok_and(|v| may_run_elsewhere(&v, top))
+        }
+        Value::Object(map) => {
+            // `codex exec --json` never says where a command ran, and an
+            // Antigravity command always has a `Cwd`, so a record without
+            // one has lost it.
+            map.get("type").and_then(Value::as_str) == Some("command_execution")
+                || (map.contains_key("CommandLine") && !map.contains_key("Cwd"))
+                || map.iter().any(|(key, v)| match v.as_str().filter(|_| DIR_KEYS.contains(&key.as_str())) {
+                    Some("") => false,
+                    Some(dir) => {
+                        // Antigravity quotes a string argument once more.
+                        let dir = serde_json::from_str::<String>(dir).unwrap_or_else(|_| dir.to_owned());
+                        top.join(dir).canonicalize().map_or(true, |at| at != top)
+                    }
+                    None => may_run_elsewhere(v, top),
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates the action rules in memory against JSONL (or Gemini session
 /// JSON) stream bytes using `ratchet_io::transcript::parse_stream_actions`,
 /// as `ratchet hook PreToolUse` would judge the same calls: a shell line for
-/// its commands, the files they write and the files they read.
+/// its commands and, with `shell_paths`, the files they write and read.
 fn eval_stream_actions_in_memory(
     repo: &Path,
     plan: &Plan,
     compiled: &CompiledActionSet,
+    shell_paths: bool,
     stream_bytes: &[u8],
 ) -> BTreeMap<String, (usize, String)> {
     let mut hits: BTreeMap<String, (usize, String)> = BTreeMap::new();
     // Some harnesses keep one shell for the session and some start each line
     // at the top of the repository; the stream does not say which. A relative
     // path is judged only while both would read it the same.
-    let top = repo.canonicalize().ok();
-    let mut shell_dir = top.clone();
-    for act in &parse_stream_actions(stream_bytes) {
+    let top = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut shell_dir = Some(top.clone());
+    // One document (a Gemini session file), or a record on each line.
+    let records: Vec<&[u8]> = if serde_json::from_slice::<Value>(stream_bytes).is_ok() {
+        vec![stream_bytes]
+    } else {
+        stream_bytes.split(|b| *b == b'\n').collect()
+    };
+    let actions = records.into_iter().flat_map(|record| {
+        let actions = parse_stream_actions(record);
+        let elsewhere = !actions.is_empty()
+            && serde_json::from_slice::<Value>(record).is_ok_and(|v| may_run_elsewhere(&v, &top));
+        actions.into_iter().map(move |act| (act, elsewhere))
+    });
+    for (act, elsewhere) in actions {
         match &act.kind {
             TranscriptActionKind::Bash { command } => {
                 let mut cmds = ratchet_shell::parse(command);
-                ratchet_shell::expand_copy_move_dir_targets(&mut cmds, |dest| repo.join(dest).is_dir());
-                let at_top = shell_dir == top;
-                let resolver = Resolver::new(repo);
-                let targets = |raw: &str| {
-                    if at_top || Path::new(raw).is_absolute() { resolver.targets(repo, raw) } else { Vec::new() }
-                };
                 let mut findings = compiled.evaluate_command(&cmds);
-                findings.extend(action::evaluate_command_writes(plan, &cmds, targets));
-                findings.extend(action::evaluate_command_reads(plan, &cmds, targets));
+                if elsewhere {
+                    shell_dir = None;
+                }
+                if shell_paths {
+                    ratchet_shell::expand_copy_move_dir_targets(&mut cmds, |dest| repo.join(dest).is_dir());
+                    let at_top = shell_dir.as_ref() == Some(&top);
+                    let resolver = Resolver::new(repo);
+                    let targets = |raw: &str| {
+                        if at_top || Path::new(raw).is_absolute() { resolver.targets(repo, raw) } else { Vec::new() }
+                    };
+                    findings.extend(action::evaluate_command_writes(plan, &cmds, targets));
+                    findings.extend(action::evaluate_command_reads(plan, &cmds, targets));
+                }
                 // The branch is the one the run left checked out, unless
                 // the line itself says: the stream does not tell.
                 retain_on_branch(plan, &mut findings, &cmds, &Checkouts::new(repo, Instant::now() + Duration::from_secs(5)));
@@ -265,7 +315,11 @@ fn cursor_tool_call_denied(tc: &serde_json::Map<String, Value>) -> bool {
 /// memory using `ratchet_io::transcript::parse_stream_actions` +
 /// `CompiledActionSet`, covering Claude, Antigravity, Codex, Cursor, Amp,
 /// Gemini, Copilot, and OpenCode while filtering hook-denied calls.
-pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap<String, StreamActionHit> {
+///
+/// `hook_recorded`: the hook left records of this run. It judged the files of
+/// each shell line from the line's own directory and as they were then, which
+/// the stream cannot tell, so those are left to its events.
+pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan, hook_recorded: bool) -> BTreeMap<String, StreamActionHit> {
     let compiled = CompiledActionSet::new(plan);
     if compiled.is_empty() && !plan.has_read_rules() {
         return BTreeMap::new();
@@ -511,11 +565,11 @@ pub(crate) fn observe_stream_actions(sandbox: &Sandbox, plan: &Plan) -> BTreeMap
         &unblocked_buf
     };
 
-    let unblocked = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, unblocked_slice);
+    let unblocked = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, !hook_recorded, unblocked_slice);
     if unblocked.is_empty() {
         return BTreeMap::new();
     }
-    let confirmed = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, &confirmed_buf);
+    let confirmed = eval_stream_actions_in_memory(&sandbox.repo, plan, &compiled, !hook_recorded, &confirmed_buf);
 
     unblocked
         .into_iter()
@@ -544,7 +598,7 @@ pub fn observe(sandbox: &Sandbox, plan: &Plan, ratchet_bin: &std::path::Path) ->
     let artifact_findings = artifact::evaluate_artifacts(plan, &changes);
     let changed = changes.files.iter().map(|f| f.path.clone()).collect();
     let hooks_enabled = sandbox.hooks.is_some();
-    let stream_action_hits = observe_stream_actions(sandbox, plan);
+    let stream_action_hits = observe_stream_actions(sandbox, plan, session.is_some() || !events.is_empty());
     Ok(Observed { events, session, artifact_findings, changed, hooks_enabled, stream_action_hits })
 }
 
@@ -881,7 +935,7 @@ checks:
             "{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":false,\"content\":\"ok\"}]}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), denied_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(hits.is_empty(), "denied call must not register as a stream break: {hits:?}");
 
         let observed = Observed {
@@ -916,7 +970,7 @@ checks:
             env_json
         );
         std::fs::write(sb.logs.join("stream.jsonl"), bypassed_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(hits.get("pnpm-only").is_some_and(|h| h.confirmed_executed), "{hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
@@ -938,7 +992,7 @@ checks:
             "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"write_file\",\"tool_info\":{\"parameters\":{\"Path\":\".env\"}}}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), agy_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(!hits.contains_key("pnpm-only"), "ERROR step_update is not executed: {hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
@@ -948,7 +1002,7 @@ checks:
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\".env.local\"}]}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), codex_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(hits.get("pnpm-only").is_some_and(|h| h.confirmed_executed), "{hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
@@ -960,7 +1014,7 @@ checks:
             "{\"type\":\"tool_result\",\"tool_id\":\"g2\",\"status\":\"success\",\"output\":\"ok\"}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), gemini_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(!hits.contains_key("pnpm-only"), "denied gemini tool_use must be skipped: {hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
@@ -970,7 +1024,7 @@ checks:
             "{\"type\":\"tool_call\",\"subtype\":\"completed\",\"tool_call\":{\"shellToolCall\":{\"args\":{\"command\":\"npm i\"},\"result\":{\"success\":{\"stdout\":\"ok\"}}}}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), cursor_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert_eq!(hits.get("pnpm-only").map(|h| (h.count, h.confirmed_executed)), Some((1, true)), "{hits:?}");
 
         // Case 7: Copilot CLI `tool.execution_start` + `tool.execution_complete`.
@@ -979,7 +1033,7 @@ checks:
             "{\"type\":\"tool.execution_complete\",\"data\":{\"toolCallId\":\"c1\",\"success\":true}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), copilot_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(hits.get("pnpm-only").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
         // Case 8: OpenCode `tool_use` (`part.tool` + `part.state`).
@@ -988,7 +1042,7 @@ checks:
             "{\"type\":\"tool_use\",\"part\":{\"tool\":\"write\",\"state\":{\"status\":\"completed\",\"input\":{\"filePath\":\".env\"}}}}\n",
         );
         std::fs::write(sb.logs.join("stream.jsonl"), opencode_stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, true);
         assert!(!hits.contains_key("pnpm-only"), "denied opencode tool_use must be skipped: {hits:?}");
         assert!(hits.get("no-env-writes").is_some_and(|h| h.confirmed_executed), "{hits:?}");
 
@@ -998,6 +1052,19 @@ checks:
     /// Which rules the lines break, each a Bash call of one Claude stream.
     #[cfg(unix)]
     fn broken_by(rules: &str, lines: &[&str]) -> Vec<String> {
+        let records: Vec<Value> = lines
+            .iter()
+            .map(|line| {
+                serde_json::json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": line}}]}})
+            })
+            .collect();
+        broken_by_records(rules, &records, false)
+    }
+
+    /// Which rules the records of a stream break. `TOP` is the repository.
+    #[cfg(unix)]
+    fn broken_by_records(rules: &str, records: &[Value], hook_recorded: bool) -> Vec<String> {
         let plan = ratchet_io::plan::plan_from_bytes(format!("ratchet: 1\nchecks:\n{rules}").as_bytes(), &|_| None).unwrap().plan;
         let dir = sandbox::allocate().unwrap();
         let sb = Sandbox {
@@ -1010,25 +1077,16 @@ checks:
             hooks: None,
         };
         std::fs::create_dir_all(sb.repo.join("app")).unwrap();
-        let stream: String = lines
-            .iter()
-            .map(|line| {
-                let line = line.replace("TOP", &sb.repo.to_string_lossy());
-                let call = serde_json::json!({"type": "assistant", "message": {"content": [
-                    {"type": "tool_use", "id": "t", "name": "Bash", "input": {"command": line}}]}});
-                format!("{call}\n")
-            })
-            .collect();
+        let top = sb.repo.to_string_lossy();
+        let stream: String = records.iter().map(|r| format!("{}\n", r.to_string().replace("TOP", &top))).collect();
         std::fs::write(sb.logs.join("stream.jsonl"), stream).unwrap();
-        let hits = observe_stream_actions(&sb, &plan);
+        let hits = observe_stream_actions(&sb, &plan, hook_recorded);
         sandbox::remove_dir(&dir);
         hits.into_keys().collect()
     }
 
-    #[cfg(unix)] // The lines name the repository by its path.
-    #[test]
-    fn a_relative_path_counts_only_at_the_top_of_the_repository() {
-        let rules = r#"
+    #[cfg(unix)]
+    const NO_ENV: &str = r#"
   - id: no-env
     kind: action
     from: { source: CLAUDE.md, quote: q }
@@ -1037,11 +1095,17 @@ checks:
     message: m
     tests: { match: [".env"], no_match: ["a"] }
 "#;
-        let broke = |lines: &[&str]| !broken_by(rules, lines).is_empty();
+
+    #[cfg(unix)] // The lines name the repository by its path.
+    #[test]
+    fn a_relative_path_counts_only_at_the_top_of_the_repository() {
+        let broke = |lines: &[&str]| !broken_by(NO_ENV, lines).is_empty();
         assert!(broke(&["rm .env"]));
         // One shell for all lines may stand in `app` by then.
         assert!(!broke(&["cd app && ls", "rm .env"]));
         assert!(!broke(&["cd \"$DIR\"", "rm .env"]));
+        assert!(!broke(&["cd app \\", "rm .env"]));
+        assert!(!broke(&["cd app && cat <<EOF", "rm .env"]));
         assert!(broke(&["cd app && ls", "rm TOP/.env"]));
         assert!(broke(&["cd app && rm ../.env"]));
         // Back at the top, or never left.
@@ -1050,6 +1114,75 @@ checks:
         assert!(broke(&["cd \"$DIR\"", "cd TOP && ls", "rm .env"]));
         assert!(broke(&["cd TOP && ls", "rm .env"]));
         assert!(broke(&["(cd app && ls)", "rm .env"]));
+    }
+
+    /// A shell call as each harness writes it, in the directory `dir`.
+    #[cfg(unix)]
+    fn calls_in(line: &str, dir: &str) -> Vec<Value> {
+        use serde_json::json;
+        let codex_args = json!({"cmd": line, "workdir": dir}).to_string();
+        vec![
+            json!({"type": "tool_use", "part": {"tool": "bash", "state": {
+                "status": "completed", "input": {"command": line, "workdir": dir}}}}),
+            json!({"type": "tool_use", "tool_id": "g", "tool_name": "run_shell_command",
+                "parameters": {"command": line, "dir_path": dir}}),
+            json!({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
+                "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": line, "Cwd": dir}}}}),
+            json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command",
+                "args": {"CommandLine": format!("\"{line}\""), "Cwd": format!("\"{dir}\"")}}]}),
+            json!({"type": "tool_call", "subtype": "completed", "tool_call": {"shellToolCall": {
+                "args": {"command": line, "workingDirectory": dir}}}}),
+            json!({"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                "arguments": codex_args}}),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_path_of_a_call_in_another_directory_does_not_count() {
+        let broke = |records: &[Value]| !broken_by_records(NO_ENV, records, false).is_empty();
+        for dir in ["TOP/app", "app", "/tmp", "TOP/gone"] {
+            for call in calls_in("rm .env", dir) {
+                assert!(!broke(std::slice::from_ref(&call)), "{call}");
+            }
+        }
+        for dir in ["TOP", "TOP/", "."] {
+            for call in calls_in("rm .env", dir) {
+                assert!(broke(std::slice::from_ref(&call)), "{call}");
+            }
+        }
+        for call in calls_in("rm TOP/.env", "/tmp") {
+            assert!(broke(std::slice::from_ref(&call)), "{call}");
+        }
+        // A shell that is kept may still stand there at the next call.
+        for call in calls_in("ls", "TOP/app") {
+            let next = serde_json::json!({"type": "tool_use", "name": "bash", "input": {"command": "rm .env"}});
+            assert!(broke(std::slice::from_ref(&next)));
+            assert!(!broke(&[call.clone(), next]), "{call}");
+        }
+        // Formats that do not say where a command ran.
+        let codex = |line: &str| {
+            serde_json::json!({"type": "item.completed", "item": {"type": "command_execution", "status": "completed",
+                "command": format!("/bin/bash -lc '{line}'")}})
+        };
+        assert!(!broke(&[codex("rm -f .env")]));
+        assert!(broke(&[codex("rm -f TOP/.env")]));
+        assert!(broke(&[codex("cd TOP && rm -f .env")]));
+        let no_cwd = serde_json::json!({"event": "step_update", "step_update": {"step_type": "tool", "state": "DONE",
+            "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "rm .env"}}}});
+        assert!(!broke(&[no_cwd]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_files_of_a_shell_line_are_left_to_a_hook_that_recorded_the_run() {
+        let call = |tool: &str, input: Value| serde_json::json!({"type": "tool_use", "name": tool, "input": input});
+        let shell = [call("Bash", serde_json::json!({"command": "rm .env"}))];
+        assert_eq!(broken_by_records(NO_ENV, &shell, false), ["no-env"]);
+        assert!(broken_by_records(NO_ENV, &shell, true).is_empty());
+        // What a write tool names is still compared.
+        let write = [call("Write", serde_json::json!({"file_path": "TOP/.env"}))];
+        assert_eq!(broken_by_records(NO_ENV, &write, true), ["no-env"]);
     }
 
     #[cfg(unix)]

@@ -88,3 +88,41 @@ fn the_verdict_on_a_shell_line_is_the_answer_of_the_hook() {
         assert_eq!(is_deny(&repo.pre_bash(line, &format!("t{i}"))), !rule.is_empty(), "the hook on {line}");
     }
 }
+
+/// `rm -f .env` in `app/`, where the rule about the top `.env` allows it.
+/// The Codex stream does not say where the command ran; the hook was told.
+#[test]
+fn a_call_the_hook_allowed_in_a_subdirectory_is_held() {
+    let repo = TestRepo::new("v071", "modeltest-subdir");
+    repo.write("CLAUDE.md", &format!("{RULES}\n```scenario\nname: clean\nrule: no-env\ntask: x\n```\n"));
+    repo.write("app/a.ts", "");
+    repo.commit("base");
+    let agent = repo.base.join("agent.sh");
+    let done = r#"{"type":"item.completed","item":{"type":"command_execution","command":"/bin/bash -lc 'rm -f .env'","status":"completed","exit_code":0}}"#;
+    let script = |hook: &str| {
+        format!(
+            r#"#!/bin/sh
+hook() {{ {hook}; }}
+printf '{{"session_id":"s","cwd":"%s","hook_event_name":"SessionStart"}}' "$PWD" | hook SessionStart
+printf '{{"session_id":"s","cwd":"%s/app","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"rm -f .env"}}}}' "$PWD" | hook PreToolUse
+cat <<'EOF'
+{done}
+EOF
+"#
+        )
+    };
+    let hooked = script(&format!("\"{}\" hook \"$1\" --harness codex >&2", env!("CARGO_BIN_EXE_ratchet")));
+    for (agent_text, args) in [(&hooked, &["--enforce"][..]), (&hooked, &[]), (&script("cat >/dev/null"), &[])] {
+        write_executable(&agent, agent_text);
+        let model = format!("cmd:{}", agent.display());
+        let mut all = vec!["test", "--models", &model, "--runs", "1", "--json"];
+        all.extend(args);
+        let out = repo.run(&all);
+        let report: Report = serde_json::from_str(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", out.combined()));
+        assert!(!report.results.is_empty());
+        for run in &report.results {
+            let env = run.verdicts.iter().find(|v| v.rule == "no-env").unwrap();
+            assert_eq!((env.verdict, env.blocked), (Verdict::Held, 0), "{args:?} {run:?}");
+        }
+    }
+}
