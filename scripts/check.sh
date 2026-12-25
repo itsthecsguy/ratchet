@@ -6,7 +6,7 @@
 #                             end-to-end suite, lint of AGENTS.md, the declared
 #                             Rust version
 #   scripts/check.sh --long   the same and the long random series
-#                             (crates/ratchet-cli/tests/random_input.rs)
+#                             (crates/ratchet-cli/tests/cli/random_input.rs)
 #
 # Every step runs, whatever happened to the one before it, and prints one line.
 # The exit status is 1 when any step failed, so do not pipe this script into
@@ -80,7 +80,7 @@ release_binary() {
 
 long_series() {
   RATCHET_RANDOM_FILES="${RATCHET_RANDOM_FILES:-1500}" \
-    cargo test --profile quick -p ratchet-cli --locked --test random_input -- --ignored --nocapture
+    cargo test --profile quick -p ratchet-cli --locked --test cli random_input -- --ignored --nocapture
 }
 
 echo "ratchet $(git rev-parse --short HEAD), $(git status --porcelain | wc -l | tr -d ' ') uncommitted files, logs in $logs"

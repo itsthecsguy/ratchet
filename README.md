@@ -220,7 +220,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-D warnings" cargo test --workspace   # 796 unit & integration tests
+RUSTFLAGS="-D warnings" cargo test --workspace   # unit & integration tests
 cargo build --release                            # target/release/ratchet (~8 MB)
 bash scripts/e2e.sh target/release/ratchet       # 597 end-to-end checks across all 9 harnesses
 ```

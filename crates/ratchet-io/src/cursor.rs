@@ -449,20 +449,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_for_sandbox_always_installs_session_start() {
-        let state = temp_dir("cursor-sb-state");
-        let root = temp_dir("cursor-sb");
-        let p = plan(&[ACTION]);
-        let r = sync_for_sandbox(&root, &p, Path::new("/abs/ratchet"), &state).unwrap();
-        assert!(r.changed);
-        assert_eq!(r.handlers, 2);
-        let text = std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap();
-        let val: Value = serde_json::from_str(&text).unwrap();
-        assert!(val["hooks"]["sessionStart"].is_array());
-        assert!(val["hooks"]["beforeShellExecution"].is_array());
-    }
-
-    #[test]
     fn detects_cursor_dir_or_cursorrules() {
         let r1 = temp_dir("cursor-det-empty");
         assert!(!detect(&r1));

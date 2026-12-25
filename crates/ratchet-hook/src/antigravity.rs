@@ -396,30 +396,14 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::testutil::{git, scratch};
 
     #[test]
     fn stop_blocks_again_on_execution_num_after_failing_test() {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ratchet-agy-unit-{}-{n}", std::process::id()));
+        let dir = scratch("agy");
         let artifacts = dir.join("artifacts");
-        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(&dir)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        git(&["init", "-q"]);
+        git(&dir, &["init", "-q"]);
         std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
         std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
         std::fs::write(
@@ -427,8 +411,8 @@ mod tests {
             "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}).\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
         )
         .unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "init"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
 
         let opts = Options { harness: Harness::Antigravity, ..Options::default() };
         let start = json!({ "conversationId": "c1", "cwd": dir });
