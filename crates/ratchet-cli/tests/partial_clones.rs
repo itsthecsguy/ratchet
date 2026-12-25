@@ -1,0 +1,173 @@
+//! `check --ci` in a clone made with `--filter=blob:none`, with and without
+//! a sparse checkout: what is missing is fetched together, not file by file,
+//! and the report is that of a full clone.
+#![cfg(unix)]
+
+mod common;
+
+use common::{git, Out, TestRepo};
+use std::path::{Path, PathBuf};
+
+const FILES: usize = 40;
+
+fn rule(id: &str, scope: &str) -> String {
+    format!("# Rules\n\n## {id}\n\n```rule\nwhen: commit\nlevel: enforce\n{scope}pattern: TODO\nok: done\nbad: TODO\n```\n")
+}
+
+/// `main` with a root guide and one in each of `FILES` packages, and
+/// `topic`, which changes every source file and `asset.txt`.
+fn origin(tag: &str, scope: &str) -> TestRepo {
+    let repo = TestRepo::new("partial", tag);
+    repo.write("AGENTS.md", &rule("no-todo", scope));
+    repo.write(".ratchet/ignore", "vendored\n");
+    repo.write("asset.txt", "0\n");
+    for i in 0..FILES {
+        repo.write(&format!("pkg/p{i}/AGENTS.md"), &rule(&format!("no-todo-{i}"), "in: src/**\n"));
+        repo.write(&format!("src/f{i}.ts"), &format!("const a = {i};\n"));
+    }
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    repo.write("asset.txt", "1\n");
+    for i in 0..FILES {
+        repo.write(&format!("src/f{i}.ts"), &format!("const a = {i};\nconst b = {i};\n"));
+    }
+    repo.write("src/f7.ts", "// TODO\nTODO();\n");
+    repo.commit("topic");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    repo
+}
+
+fn blobless(origin: &TestRepo, name: &str, more: &[&str]) -> PathBuf {
+    let url = format!("file://{}", origin.dir.display());
+    let dir = origin.base.join(name);
+    let mut args = vec!["clone", "-q", "--filter=blob:none"];
+    args.extend_from_slice(more);
+    args.extend_from_slice(&[&url, dir.to_str().unwrap()]);
+    git(&origin.base, &args);
+    dir
+}
+
+/// The report of `check --ci` in `dir`, and how many times git fetched.
+fn check(origin: &TestRepo, dir: &Path) -> (Out, usize) {
+    let trace = origin.base.join("trace");
+    let _ = std::fs::remove_file(&trace);
+    let mut cmd = origin.cmd_in(dir, &["check", "--ci", "--base", "origin/main"]);
+    let out = Out::from_output(cmd.env("GIT_TRACE", &trace).output().unwrap());
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    (out, trace.lines().filter(|l| l.contains("built-in: git fetch")).count())
+}
+
+fn report_of_a_full_clone(origin: &TestRepo) -> Out {
+    let dir = origin.base.join("full");
+    git(&origin.base, &["clone", "-q", origin.dir.to_str().unwrap(), dir.to_str().unwrap()]);
+    let (full, fetches) = check(origin, &dir);
+    assert_eq!((full.code, fetches), (1, 0), "{}", full.combined());
+    assert!(full.stdout.contains("src/f7.ts:2") && full.stdout.contains("41 files changed"), "{}", full.stdout);
+    full
+}
+
+#[test]
+fn a_blobless_clone_fetches_once() {
+    // A rule that reads every file, and one that leaves `asset.txt` out.
+    for (tag, scope) in [("every", ""), ("some", "in: src/**\n")] {
+        let origin = origin(tag, scope);
+        let full = report_of_a_full_clone(&origin);
+        let clone = blobless(&origin, "blobless", &[]);
+        let (out, fetches) = check(&origin, &clone);
+        assert_eq!((out.code, &out.stdout, &out.stderr), (1, &full.stdout, &full.stderr));
+        // The old side of the changed files; the guides are checked out.
+        assert_eq!(fetches, 1, "{tag}");
+        assert_eq!(check(&origin, &clone).1, 0, "{tag}: everything is here now");
+    }
+}
+
+#[test]
+fn guides_outside_a_sparse_checkout_are_fetched_together() {
+    let origin = origin("sparse", "in: src/**\n");
+    let full = report_of_a_full_clone(&origin);
+    let clone = blobless(&origin, "sparse", &["--sparse"]);
+    assert!(!clone.join("pkg").exists() && clone.join("AGENTS.md").exists());
+    let (out, fetches) = check(&origin, &clone);
+    assert_eq!((out.code, &out.stdout, &out.stderr), (1, &full.stdout, &full.stderr));
+    // The guides with `.ratchet`, then both sides of the changed files.
+    assert_eq!(fetches, 2);
+}
+
+#[test]
+fn a_guide_that_cannot_be_fetched_is_not_a_guide_without_rules() {
+    let origin = origin("gone", "in: src/**\n");
+    let clone = blobless(&origin, "sparse", &["--sparse"]);
+    git(&clone, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+    let (out, _) = check(&origin, &clone);
+    assert_eq!(out.code, 3, "{}", out.combined());
+    assert!(out.stderr.contains("could not evaluate"), "{}", out.stderr);
+}
+
+/// `check --ci` in a clone that has `src` and the files of the root, and not
+/// `.ratchet`: with the remote there, and with the remote gone.
+fn with_and_without_the_remote(base: &[(&str, &str)], topic: &[(&str, &str)], tag: &str) -> (Out, Out) {
+    let repo = TestRepo::new("partial", tag);
+    repo.write("src/a.ts", "const a = 1;\n");
+    for (rel, text) in base {
+        repo.write(rel, text);
+    }
+    repo.commit("base");
+    repo.git(&["checkout", "-q", "-b", "topic"]);
+    // A new file: git needs nothing from the remote for the diff.
+    repo.write("src/new.ts", "const b = 1; // TODO\n");
+    for (rel, text) in topic {
+        repo.write(rel, text);
+    }
+    repo.commit("topic");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let [there, gone] = ["there", "gone"].map(|name| {
+        let clone = blobless(&repo, name, &["--no-checkout"]);
+        git(&clone, &["sparse-checkout", "set", "src"]);
+        git(&clone, &["checkout", "-q", "topic"]);
+        assert!(clone.join("src/new.ts").exists() && !clone.join(".ratchet").exists());
+        if name == "gone" {
+            git(&clone, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+        }
+        check(&repo, &clone).0
+    });
+    (there, gone)
+}
+
+fn checks_yaml(level: &str) -> String {
+    format!(
+        "ratchet: 1\nchecks:\n  - id: no-todo\n    kind: artifact\n    level: {level}\n    scope: {{ paths: ['src/**'] }}\n    \
+         check: {{ line: {{ pattern: TODO }} }}\n    message: '{{{{file}}}}'\n    from: {{ source: AGENTS.md, quote: Rules }}\n    tests: {{ invalid: [TODO], valid: [done] }}\n"
+    )
+}
+
+#[test]
+fn a_file_of_ratchet_that_cannot_be_fetched_is_not_a_missing_one() {
+    const CHECKS: &str = ".ratchet/checks.yaml";
+    const IGNORE: &str = ".ratchet/ignore";
+    const BASELINE: &str = ".ratchet/lint-baseline.json";
+    const NO_ENTRIES: &str = "{ \"version\": 1, \"entries\": [] }\n";
+    let one_entry = "{ \"version\": 1, \"entries\": [{ \"file\": \"AGENTS.md\", \"code\": \"W107\", \"message\": \"m\" }] }\n";
+    let (enforce, warn) = (checks_yaml("enforce"), checks_yaml("warn"));
+    // A rule that finds nothing in `src/new.ts`.
+    let other = rule("other", "in: src/**\n").replace("TODO", "FIXME");
+
+    type Files<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, Files, Files, &str, i32); 6] = [
+        ("only-checks", &[(CHECKS, &enforce)], &[], CHECKS, 3),
+        ("both", &[(CHECKS, &enforce), ("AGENTS.md", &other)], &[], CHECKS, 3),
+        ("lowered", &[(CHECKS, &enforce), ("AGENTS.md", &other)], &[(CHECKS, &warn)], CHECKS, 3),
+        // The base can be read: a head that cannot is one whose rules do not
+        // load, which is an undeclared weakening.
+        ("ignored", &[("AGENTS.md", &other)], &[(IGNORE, "AGENTS.md\n")], IGNORE, 1),
+        ("no-longer-ignored", &[("AGENTS.md", &other), (IGNORE, "docs\n")], &[(IGNORE, "AGENTS.md\n")], IGNORE, 3),
+        ("baseline", &[("AGENTS.md", &other), (BASELINE, NO_ENTRIES)], &[(BASELINE, one_entry)], BASELINE, 3),
+    ];
+    for (tag, base, topic, file, code) in cases {
+        let (there, gone) = with_and_without_the_remote(base, topic, tag);
+        assert_eq!(there.code, 1, "{tag}: {}", there.combined());
+        assert_eq!(gone.code, code, "{tag}: {}", gone.combined());
+        assert!(gone.combined().contains(&format!("{file} is in the commit and git could not read it")), "{tag}: {}", gone.combined());
+    }
+}
