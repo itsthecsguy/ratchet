@@ -252,7 +252,7 @@ fn note_new_links(commands: &[SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
 fn made_links(cmd: &SimpleCommand) -> Vec<String> {
     let makes = match cmd.program.as_str() {
         "ln" => true,
-        "cp" => has_option(&cmd.args, "sl", &["--symbolic-link", "--link"]),
+        "cp" => has_option("cp", &cmd.args, "sl", &["--symbolic-link", "--link"]),
         _ => false,
     };
     if !makes {
@@ -4135,18 +4135,31 @@ fn extract_positional_targets(
     }
 }
 
+/// The short options of `cp`, `mv`, `ln` and `install` that take a value:
+/// what follows one in a cluster is its value and no more options
+/// (`-odaemon`, `-S.bat`).
+fn copy_value_letters(program: &str) -> &'static str {
+    match program {
+        "install" => "mogSt",
+        "cp" | "mv" | "ln" => "St",
+        _ => "",
+    }
+}
+
 /// The `-t` directory and the plain operands of `cp`, `mv`, `ln` or
 /// `install`, each read with its own options that take a value.
 fn copy_operands<'a>(program: &str, args: &'a [String]) -> (Option<&'a str>, Vec<&'a str>) {
-    match program {
-        "install" => parse_copy_args(args, "mogS", &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"]),
-        _ => parse_copy_args(args, "S", &["--suffix"]),
-    }
+    let val_long: &[&str] = match program {
+        "install" => &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"],
+        _ => &["--suffix"],
+    };
+    parse_copy_args(args, copy_value_letters(program), val_long)
 }
 
 /// The `-t` directory and the plain operands of a command that copies its
 /// operands to the last of them (`cp`, `mv`, `ln`, `install`).
-/// `val_short` and `val_long` are its other options that take a value.
+/// `val_short` (with `t`) and `val_long` (without `--target-directory`) are
+/// its options that take a value.
 fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -> (Option<&'a str>, Vec<&'a str>) {
     let mut after_dd = false;
     let mut target_dir: Option<&str> = None;
@@ -4165,7 +4178,7 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 i += 1;
                 continue;
             }
-            if arg == "--target-directory" || arg == "-t" {
+            if arg == "--target-directory" {
                 if let Some(dir) = args.get(i + 1) {
                     target_dir = Some(dir.as_str());
                 }
@@ -4177,23 +4190,17 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 continue;
             }
             if arg.len() > 1 && arg.starts_with('-') {
-                let cluster = &arg[1..];
-                if let Some(pos) = cluster.find('t') {
-                    let rest = &cluster[pos + 1..];
-                    if rest.is_empty() {
-                        if let Some(dir) = args.get(i + 1) {
-                            target_dir = Some(dir.as_str());
-                        }
-                        i += 2;
-                    } else {
-                        target_dir = Some(rest);
+                if let Some(at) = arg.find(|c| val_short.contains(c)) {
+                    let mut value = Some(&arg[at + 1..]);
+                    if at + 1 == arg.len() {
                         i += 1;
+                        value = args.get(i).map(String::as_str);
                     }
-                    continue;
+                    if arg[at..].starts_with('t') {
+                        target_dir = value.or(target_dir);
+                    }
                 }
-                let takes = cluster.chars().position(|c| val_short.contains(c));
-                let last = cluster.chars().count().saturating_sub(1);
-                i += if takes == Some(last) { 2 } else { 1 };
+                i += 1;
                 continue;
             }
         }
@@ -4240,10 +4247,10 @@ pub fn copy_move_pairs(cmd: &SimpleCommand) -> Vec<(&str, &str)> {
     if !matches!(program, "cp" | "mv" | "ln" | "install") {
         return Vec::new();
     }
-    if matches!(program, "ln" | "install") && has_option(&cmd.args, "T", &["--no-target-directory"]) {
+    if matches!(program, "ln" | "install") && has_option(program, &cmd.args, "T", &["--no-target-directory"]) {
         return Vec::new();
     }
-    if program == "install" && has_option(&cmd.args, "d", &["--directory"]) {
+    if program == "install" && has_option(program, &cmd.args, "d", &["--directory"]) {
         return Vec::new();
     }
     let (target_dir, positionals) = copy_operands(program, &cmd.args);
@@ -4356,13 +4363,15 @@ fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
 }
 
 /// True when one of `args` before `--` is the long option `long` or a
-/// cluster of short options with one of `short` in it.
-fn has_option(args: &[String], short: &str, long: &[&str]) -> bool {
+/// cluster of short options with one of `short` in it. (A value that is the
+/// next word, `-o -d`, is read as an option.)
+fn has_option(program: &str, args: &[String], short: &str, long: &[&str]) -> bool {
+    let valued = copy_value_letters(program);
     args.iter().take_while(|a| *a != "--").any(|a| {
         if a.starts_with("--") {
             long.contains(&a.as_str())
         } else {
-            a.len() > 1 && a.starts_with('-') && a[1..].chars().any(|c| short.contains(c))
+            a.len() > 1 && a.starts_with('-') && a[1..].chars().take_while(|c| !valued.contains(*c)).any(|c| short.contains(c))
         }
     })
 }
@@ -4797,7 +4806,7 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             let before = out.len();
             extract_positional_targets(args, "", &[], out);
             // `rm -r dir` removes what is beneath `dir`.
-            if program == "rm" && has_option(args, "rR", &["--recursive"]) {
+            if program == "rm" && has_option(program, args, "rR", &["--recursive"]) {
                 for target in &out[before..] {
                     push_write_target(trees, target.clone());
                 }
@@ -4817,9 +4826,9 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
             let moves = program == "mv";
             // What is put at the destination is a tree when a directory
             // is moved or copied there.
-            let tree = moves || (program == "cp" && has_option(args, "rRa", &["--recursive", "--archive"]));
+            let tree = moves || (program == "cp" && has_option(program, args, "rRa", &["--recursive", "--archive"]));
             // `install -d a b` makes directories and writes no file.
-            if program == "install" && has_option(args, "d", &["--directory"]) {
+            if program == "install" && has_option(program, args, "d", &["--directory"]) {
                 return;
             }
             let mut put = |out: &mut Vec<String>, target: String| {

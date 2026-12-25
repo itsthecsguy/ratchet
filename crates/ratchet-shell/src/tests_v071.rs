@@ -144,3 +144,28 @@ fn cmd_takes_its_switch_with_two_slashes() {
     assert_eq!(programs("cmd //x npm i"), ["cmd"]);
     assert_eq!(programs("cmd ///c npm i"), ["cmd"]);
 }
+
+#[test]
+fn a_value_attached_to_a_copy_option_is_not_read_as_more_options() {
+    for line in [
+        "install -oroot -m600 tmpl .env",
+        "install -oroot tmpl .env",
+        "install -odaemon -gadm tmpl .env",
+        "install -Dm600 -ostaff tmpl .env",
+        "cp -S.bat tmpl .env",
+        "cp -fS.test tmpl .env",
+        "mv -S .bat tmpl .env",
+        "ln -sfS.orig tmpl .env",
+        "cp -S.bat -t . a/.env",
+    ] {
+        assert!(writes(line).iter().any(|t| t == ".env"), "{line}: {:?}", writes(line));
+    }
+    // `-t` is still the directory, wherever the cluster has it.
+    for line in ["cp -t db a.sql", "cp -tdb a.sql", "cp -rt db a.sql", "install -m600 -Dtdb a.sql", "install -Dt db -oroot a.sql", "ln -sfvtdb a.sql"] {
+        assert_eq!(writes(line), ["db/a.sql"], "{line}");
+    }
+    assert!(writes("install -d a b").is_empty());
+    assert!(writes("install -dm755 a b").is_empty());
+    // `-S.sl` makes no link.
+    assert!(!lex("cp -S.sl a b && cat b").is_opaque());
+}
