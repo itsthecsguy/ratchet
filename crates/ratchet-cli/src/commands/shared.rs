@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
-use ratchet_core::types::{EventKind, Level, Plan, Rule};
+use ratchet_core::types::{Event, EventKind, Level, Plan, Rule};
 use ratchet_io::{backtest, paths, plan as plan_io, skills, state};
 use ratchet_syntax::{checks, skill};
 
@@ -636,6 +636,16 @@ pub(crate) fn write_or_merge_checks_yaml(root: &Path, new_rules: &[Rule], commen
     state::write_atomic(&checks_file, text.as_bytes())
         .with_context(|| format!("cannot write {}", checks_file.display()))?;
     Ok(added)
+}
+
+/// The recorded events, for a report that has more to say than them. A file
+/// that cannot be read is told: the report would read as if nothing had ever
+/// happened here.
+pub(crate) fn events_or_note(state_dir: &Path) -> Vec<Event> {
+    state::read_events(state_dir).unwrap_or_else(|e| {
+        style::errln!("ratchet: the recorded events in {} cannot be read, so none are counted: {e:#}", state_dir.display());
+        Vec::new()
+    })
 }
 
 /// Lines `ensure_exclude` may have added for `file`.

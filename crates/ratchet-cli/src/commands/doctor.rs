@@ -478,7 +478,13 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
     }
     report.note(format!("state directory {}", state_dir.display()));
 
-    let events = state::read_events(&state_dir).unwrap_or_default();
+    let (events, events_read) = match state::read_events(&state_dir) {
+        Ok(events) => (events, true),
+        Err(e) => {
+            report.record("warn", format!("the recorded events cannot be read: {e:#}"));
+            (Vec::new(), false)
+        }
+    };
     let recent: Vec<&Event> = events
         .iter()
         .filter(|e| matches!(e.kind, EventKind::FailOpen | EventKind::Deferral))
@@ -486,7 +492,9 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
         .take(20)
         .collect();
     if recent.is_empty() {
-        report.note("no fail-open or deferral events recorded".to_string());
+        if events_read {
+            report.note("no fail-open or deferral events recorded".to_string());
+        }
     } else {
         report.note(format!("last {} fail-open and deferral events (newest first):", recent.len()));
         for e in recent {
@@ -504,7 +512,9 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
     let slow_events: Vec<&Event> = events.iter().filter(|e| e.kind == EventKind::SlowHook).collect();
     let max_slow_ms = slow_events.iter().filter_map(|e| e.duration_ms).max();
     if slow_events.is_empty() {
-        report.note("no slow-hook events recorded".to_string());
+        if events_read {
+            report.note("no slow-hook events recorded".to_string());
+        }
     } else {
         let slowest = slow_events
             .iter()

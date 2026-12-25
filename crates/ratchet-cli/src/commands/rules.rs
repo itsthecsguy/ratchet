@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
 use ratchet_core::types::{Event, EventKind, Level, Plan};
 use ratchet_io::{paths, plan as plan_io, state};
@@ -96,7 +96,8 @@ pub(crate) fn promote_suggested(to: Option<&str>) -> Result<i32> {
     };
     let state_dir = paths::state_dir(&root);
     let overrides = state::load_overrides(&state_dir);
-    let events = state::read_events(&state_dir).unwrap_or_default();
+    let events = state::read_events(&state_dir)
+        .with_context(|| format!("cannot read the recorded events in {}", state_dir.display()))?;
     let hits = aggregate_events(&events).hits;
     let candidates = suggested_promotions(&loaded.plan, &hits, &overrides, requested);
     if candidates.is_empty() {

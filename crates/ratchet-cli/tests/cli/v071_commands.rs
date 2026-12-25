@@ -1,5 +1,7 @@
 //! 0.7.1: what the commands print, and what they leave alone.
 
+use std::fs;
+
 use crate::common::TestRepo;
 
 fn repo(tag: &str) -> TestRepo {
@@ -70,4 +72,33 @@ fn an_odd_duration_is_an_argument_error() {
         let out = repo.run(args);
         assert!(out.code == 2 && out.stderr.contains("invalid duration"), "{args:?}: {} {}", out.code, out.stderr);
     }
+}
+
+/// A log that is there and cannot be read is not an empty one.
+#[test]
+fn an_unreadable_event_log_is_told() {
+    let repo = repo("events");
+    repo.write(".ratchet/checks.yaml", &line_rules(&[("no-dbg", "dbg_x", "    level: warn\n")]));
+    // No file at all is no error.
+    for args in [&["log"][..], &["status"], &["show", "no-dbg"], &["promote", "--suggested"]] {
+        let out = repo.run(args);
+        assert!(out.code == 0 && out.stderr.is_empty(), "{args:?}: {} {}", out.code, out.stderr);
+    }
+    assert!(repo.run(&["doctor"]).stdout.contains("no slow-hook events recorded"));
+    repo.ok(&["wrong", "no-dbg"]);
+    let log = repo.state_subdir().join("events.jsonl");
+    fs::remove_file(&log).unwrap();
+    fs::create_dir(&log).unwrap();
+    for args in [&["log"][..], &["log", "--json"], &["promote", "--suggested"]] {
+        let out = repo.run(args);
+        assert!(out.code == 2 && out.stdout.is_empty() && out.stderr.contains("cannot read the recorded events"), "{args:?}: {}", out.combined());
+    }
+    // These have more to say, and say it.
+    for args in [&["status"][..], &["show", "no-dbg"]] {
+        let out = repo.run(args);
+        assert!(out.code == 0 && out.stdout.contains("no-dbg") && out.stderr.contains("cannot be read, so none are counted"), "{args:?}: {}", out.combined());
+    }
+    assert_eq!(repo.run(&["status", "--json"]).json()["version"], 1);
+    let doctor = repo.run(&["doctor"]).stdout;
+    assert!(doctor.contains("the recorded events cannot be read") && !doctor.contains("events recorded"), "{doctor}");
 }
