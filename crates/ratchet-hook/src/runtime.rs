@@ -1055,16 +1055,38 @@ fn prepare_session_run(
     // Hooks this binary has not yet compared with what it writes (see
     // `PlanCache::hooks_checked`); never under the model-test sandbox.
     let hooks_unchecked = !loaded.sandboxed && !loaded.hooks_checked.contains(options.harness.as_str());
+    // The keys this session was told of, as far as `kind` needs them: a
+    // notice that was logged and shown is all there is to know, and a short
+    // list says so (`state::known_warned`). Otherwise the session file does,
+    // which is read once.
+    #[derive(Default)]
+    struct Told {
+        keys: BTreeSet<String>,
+        whole: bool,
+    }
     fn load_warned<'a>(
-        cache: &'a mut Option<BTreeSet<String>>,
+        told: &'a mut Told,
         state_dir: &Path,
         session_id: &str,
+        kind: SessionNoticeKind,
     ) -> &'a mut BTreeSet<String> {
-        cache.get_or_insert_with(|| {
-            state::load_session_for_call(state_dir, session_id).map(|s| s.warned).unwrap_or_default()
-        })
+        let keys = [kind.logged_key(), kind.shown_key()];
+        let has_both = |set: &BTreeSet<String>| keys.iter().all(|key| set.contains(*key));
+        if !told.whole && !has_both(&told.keys) {
+            let known = state::known_warned(state_dir, session_id);
+            if has_both(&known) {
+                told.keys.extend(known);
+            } else {
+                told.whole = true;
+                told.keys = state::load_session_for_call(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+                if has_both(&told.keys) {
+                    state::note_warned(state_dir, session_id, keys);
+                }
+            }
+        }
+        &mut told.keys
     }
-    let mut warned_cache: Option<BTreeSet<String>> = None;
+    let mut warned_cache = Told::default();
     let plan = match loaded.session_plan {
         plan::SessionPlan::Missing => return Ok(PrepareOutcome::Early(HookOutput::silent())),
         plan::SessionPlan::Invalid(why) => {
@@ -1074,7 +1096,7 @@ fn prepare_session_run(
                 event.as_str(),
                 SessionNoticeKind::Config,
                 &why,
-                load_warned(&mut warned_cache, &state_dir, session_id),
+                load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::Config),
             );
             if due
                 && !options.quiet
@@ -1097,7 +1119,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::PersonalReplaced,
                     &replaced.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::PersonalReplaced),
                 )
             {
                 replaced_line = Some(render::render_replaced_line(replaced.len(), &replaced[0]));
@@ -1111,7 +1133,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::PersonalLocked,
                     &locked_overrides.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::PersonalLocked),
                 )
             {
                 locked_line = Some(render::render_locked_line(locked_overrides.len(), &locked_overrides[0]));
@@ -1124,7 +1146,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::Config,
                     &skipped.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::Config),
                 ) {
                     config_line = Some(render::render_config_line(Some(ids.len()), &skipped[0]));
                 }
@@ -1171,7 +1193,7 @@ fn prepare_session_run(
                 options.quiet,
                 installed,
                 &expected,
-                load_warned(&mut warned_cache, &state_dir, session_id),
+                load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::StaleHooks),
             );
         } else if hooks_unchecked
             && state_dir.is_dir()

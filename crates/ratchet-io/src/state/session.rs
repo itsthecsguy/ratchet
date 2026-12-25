@@ -124,6 +124,35 @@ pub fn load_session_for_call(state_dir: &Path, session_id: &str) -> Result<Sessi
     Ok(SessionState::from_entries(lines.filter_map(parse_entry)))
 }
 
+/// The `SessionEntry::Warned` keys known to be in the session file, from
+/// `sessions/<session-id>.warned`, one on a line. A key gets there only once
+/// it was read from the session file, so one that is found saves reading that
+/// file, which grows with every test run; one that is not says nothing. The
+/// list of a session whose file is gone is removed: it starts over.
+pub fn known_warned(state_dir: &Path, session_id: &str) -> BTreeSet<String> {
+    let path = session_file(state_dir, session_id, "warned");
+    let Ok(text) = fs::read_to_string(&path) else { return BTreeSet::new() };
+    if !session_exists(state_dir, session_id) {
+        let _ = fs::remove_file(&path);
+        return BTreeSet::new();
+    }
+    // What follows the last newline is a key cut short.
+    text.rsplit_once('\n').map(|(whole, _)| whole.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Adds keys that were read from the session file to `known_warned`. Best
+/// effort: without them the session file is read again.
+pub fn note_warned<'a>(state_dir: &Path, session_id: &str, keys: impl IntoIterator<Item = &'a str>) {
+    let mut text = String::new();
+    for key in keys.into_iter().filter(|key| !key.contains(['\n', '\r'])) {
+        text.push_str(key);
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        let _ = append_bytes(&session_file(state_dir, session_id, "warned"), text.as_bytes());
+    }
+}
+
 /// Loads and folds a session file (`SessionState::from_entries`). A missing
 /// file gives the default state (no record).
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState> {

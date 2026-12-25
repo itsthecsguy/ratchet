@@ -626,10 +626,19 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
     let has_enforce = findings.iter().any(|f| f.level == Level::Enforce);
     // Load the session file at most once, and only when needed (a warn line,
     // an enforce deny repeat check, or a pending deny awaiting self-correction).
-    let needs_session =
-        has_warn || has_enforce || (!ctx.quiet && approval_lines.is_empty() && state::has_pending_deny(ctx.state_dir, session_id));
-    let mut session = if needs_session && state::session_exists(ctx.state_dir, session_id) {
-        state::load_session_for_call(ctx.state_dir, session_id).unwrap_or_default()
+    let pending = || !ctx.quiet && approval_lines.is_empty() && state::has_pending_deny(ctx.state_dir, session_id);
+    // Nothing but warn lines, and only their ids to look up: a short list
+    // says which were shown (`state::known_warned`).
+    let only_warn = has_warn && !findings.iter().any(|f| is_gated_level(f.level)) && !pending();
+    let warn_ids: BTreeSet<&str> =
+        findings.iter().filter(|f| only_warn && f.level == Level::Warn).map(|f| f.rule_id.as_str()).collect();
+    let known = if only_warn { state::known_warned(ctx.state_dir, session_id) } else { BTreeSet::new() };
+    let mut session = if only_warn && warn_ids.iter().all(|id| known.contains(*id)) {
+        SessionState { warned: known, ..SessionState::default() }
+    } else if (has_warn || has_enforce || pending()) && state::session_exists(ctx.state_dir, session_id) {
+        let session = state::load_session_for_call(ctx.state_dir, session_id).unwrap_or_default();
+        state::note_warned(ctx.state_dir, session_id, warn_ids.into_iter().filter(|id| session.warned.contains(*id)));
+        session
     } else {
         SessionState::default()
     };

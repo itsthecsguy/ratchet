@@ -38,9 +38,9 @@ pub use overrides::{
     save_overrides, update_overrides,
 };
 pub use session::{
-    append_session, clear_pending_deny_if_empty, has_pending_deny, list_sessions, load_session,
+    append_session, clear_pending_deny_if_empty, has_pending_deny, known_warned, list_sessions, load_session,
     load_session_for_call, load_session_since, mark_session_notice_shown, note_session_notice_once,
-    note_session_notice_with_warned, prune_sessions, record_self_correction_if_pending,
+    note_session_notice_with_warned, note_warned, prune_sessions, record_self_correction_if_pending,
     record_session_deny, session_exists, SessionNoticeKind,
 };
 
@@ -228,6 +228,27 @@ mod tests {
         assert!(!all.evidence.is_empty() && !all.stops.is_empty() && !all.blocked_keys.is_empty());
         let want = SessionState { evidence: Vec::new(), stops: Vec::new(), blocked_keys: Default::default(), ..all };
         assert_eq!(load_session_for_call(&dir, "s").unwrap(), want);
+    }
+
+    #[test]
+    fn known_warned_keys_are_those_of_a_session_that_exists() {
+        let dir = temp_dir("state-warned");
+        let known = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
+        append_session(&dir, "s", &SessionEntry::Warned { key: "a".into() }).unwrap();
+        note_warned(&dir, "s", ["a", "two\nlines", "b"]);
+        note_warned(&dir, "s", []);
+        assert_eq!(known_warned(&dir, "s"), known(&["a", "b"]));
+        // A key cut short is not that shorter key.
+        let list = session_file(&dir, "s", "warned");
+        fs::write(&list, "a\nno-npm").unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&["a"]));
+        // The session file is gone: nothing was said in this session.
+        fs::remove_file(session_file(&dir, "s", "jsonl")).unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
+        assert!(!list.exists());
+        append_session(&dir, "s", &SessionEntry::Warned { key: "b".into() }).unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
     }
 
     #[test]

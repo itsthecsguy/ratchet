@@ -444,6 +444,38 @@ fn warn_speaks_once_per_session_and_shadow_never() {
     assert_eq!(kinds, vec![EventKind::Warn, EventKind::Warn, EventKind::Warn, EventKind::ShadowHit]);
 }
 
+/// A session file grows with every test run. Once a warn line or a "rule
+/// skipped" line is known to have been shown, a call no longer reads it: here
+/// it is emptied, and the lines stay quiet; removed, the session starts over.
+#[test]
+fn a_line_already_shown_is_not_looked_up_in_the_session_file_again() {
+    let dir = repo("warn-known", &ENFORCE);
+    let mut yaml = checks(&ENFORCE);
+    yaml.push_str("  - id: broken\n    kind: action\n    bogus: 1\n");
+    write(&dir, ".ratchet/checks.yaml", &yaml);
+    let file = |ext: &str| state_of(&dir).join(format!("sessions/s1.{ext}"));
+    let first = system_message(&bash(&dir, "s1", "yarn add zod"));
+    assert!(first.contains("[no-yarn]") && first.contains("broken"), "{first}");
+    assert!(!file("warned").exists(), "only what was read from the session file is listed");
+
+    // Another rule denies the same line: that call reads the session file,
+    // and lists nothing of the warn rule.
+    std::fs::write(file("warned"), "").unwrap();
+    assert!(deny_reason(&bash(&dir, "s1", "yarn add zod && npm i")).contains("pnpm-only"));
+    assert!(!std::fs::read_to_string(file("warned")).unwrap().contains("no-yarn"));
+    assert_eq!(bash(&dir, "s1", "pnpm i"), HookOutput::silent());
+
+    assert_eq!(bash(&dir, "s1", "yarn add zod"), HookOutput::silent());
+    let listed = std::fs::read_to_string(file("warned")).unwrap();
+    assert_eq!(listed.lines().collect::<Vec<_>>(), ["config-logged", "config", "no-yarn"]);
+    std::fs::write(file("jsonl"), "").unwrap();
+    assert_eq!(bash(&dir, "s1", "yarn add zod"), HookOutput::silent());
+    assert_eq!(std::fs::read(file("jsonl")).unwrap(), b"");
+
+    std::fs::remove_file(file("jsonl")).unwrap();
+    assert_eq!(system_message(&bash(&dir, "s1", "yarn add zod")), first);
+}
+
 #[test]
 fn path_writes_are_matched_repo_relative() {
     let dir = repo("write", &ENFORCE);
