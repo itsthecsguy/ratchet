@@ -339,6 +339,10 @@ const REFUSED: &str = concat!(
 /// "`--no-verify` is forbidden", "force pushes must never happen": the words
 /// are the subject of what `after`, the rest of the clause, says.
 fn refused_after(after: &[u8]) -> bool {
+    // Nothing but a full stop or a bracket: spares the common sentence the patterns.
+    if !after.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
     static SUBJECT: LazyLock<BytesRegex> = LazyLock::new(|| {
         compile_re(&format!(
             r"(?i)^(?P<own>[^,;:(]*?)\b(?:(?:is|are|be|remains?){REFUSED}|(?:(?:must|should|may|can|shall|will)\s+(?:not|never)|cannot|can't|mustn't)\b)"
@@ -351,6 +355,9 @@ fn refused_after(after: &[u8]) -> bool {
 
 /// "`--no-verify` is fine".
 fn allowed_after(after: &[u8]) -> bool {
+    if !after.iter().any(u8::is_ascii_alphabetic) {
+        return false;
+    }
     static FINE: LazyLock<BytesRegex> =
         LazyLock::new(|| compile_re(r"(?i)^[`*'\x22)]*\s+(?:is|are)\s+(?:\w+\s+)?(?:fine|ok|okay|allowed|permitted|acceptable|encouraged|expected|required)\b"));
     static NOT: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\s(?:not|never|only|hardly|rarely|seldom)\s"));

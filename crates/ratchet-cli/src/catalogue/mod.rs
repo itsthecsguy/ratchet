@@ -60,8 +60,14 @@ pub struct Proposals {
 /// Compiles an ASCII-mode byte regex. Every catalogue pattern matches ASCII
 /// keywords, flags, or identifiers; disabling Unicode tables makes first-use
 /// compilation ~30× faster (~28ms -> <1ms) and speeds up matching on every lint run.
+///
+/// The branch in front matches nothing: no place is a word boundary and none.
+/// It may start and end with any byte, so the regex crate does not collect the
+/// literals of `pattern` for a prefilter, which this build has not got (no
+/// `perf-literal`) and which took most of the time: `(?i)\b(?:unless|until)\b`
+/// compiles in 17 µs, not 130. `^` and `$` keep an anchored pattern anchored.
 pub(super) fn compile_re(pattern: &str) -> BytesRegex {
-    BytesRegexBuilder::new(pattern)
+    BytesRegexBuilder::new(&format!(r"^\b\B(?s:.)$|(?:{pattern})"))
         .unicode(false)
         .build()
         .expect("catalogue regex compiles")
@@ -268,6 +274,20 @@ mod tests {
     use ratchet_core::types::{Fixtures, Kind, Level};
     use regex::Regex;
     use std::collections::BTreeSet;
+
+    /// The branch `compile_re` puts in front of a pattern changes no match.
+    #[test]
+    fn a_compiled_pattern_matches_what_it_says() {
+        let texts: [&[u8]; 9] = [b"", b"a", b" ", b"\n", b"never", b"Never use it, never.\nnever", b"x never", b"never x", b"\xe2\x80\x94 never\xff"];
+        for pattern in [r"(?i)\bnever\b", r"(?i)^never", r"never$", r"^$", r"", r"(?i)^(?P<own>\w*)", r"a|\s|\x{2014}", r"\b", r"\B"] {
+            let plain = BytesRegexBuilder::new(pattern).unicode(false).build().unwrap();
+            for text in texts {
+                let found = |re: &BytesRegex| re.find_iter(text).map(|m| m.range()).collect::<Vec<_>>();
+                assert_eq!(found(&compile_re(pattern)), found(&plain), "{pattern} in {text:?}");
+            }
+        }
+        assert_eq!(&compile_re(r"(?P<own>e+)").captures(b"see").unwrap()["own"], b"ee");
+    }
 
     /// The two shortcuts in front of the templates against a plain search.
     #[test]

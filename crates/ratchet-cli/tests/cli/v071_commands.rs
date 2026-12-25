@@ -33,6 +33,17 @@ fn audit_reads_every_rule_block_the_parser_reads() {
         let audit = repo.run(&["audit", "--no-sessions", "--json"]).json();
         assert_eq!((&audit["configured"], &audit["rules_checked"]), (&true.into(), &1.into()), "{fence}: {audit}");
     }
+    // Too long to look for sentences in, and read for its rules all the same.
+    let long = repo("audit-long");
+    long.write("AGENTS.md", &format!("# Guide\n\n{}\n## no-npm\n\nNot here.\n\n```rule\n{BLOCK}```\n", "Some text.\n".repeat(60_000)));
+    long.commit("init");
+    let audit = long.run(&["audit", "--no-sessions", "--json"]).json();
+    assert_eq!(&audit["configured"], &true, "{audit}");
+    // A block that cannot be used is an error, not a repository without rules.
+    let broken = repo("audit-broken");
+    broken.write("AGENTS.md", "# Guide\n\n```rule\nnonsense: 1\n```\n");
+    broken.commit("init");
+    assert_ne!(broken.run(&["audit", "--no-sessions"]).code, 0);
     let bare = repo("audit-none");
     bare.write("AGENTS.md", "# Guide\n\nKeep it short.\n");
     bare.commit("init");
@@ -163,6 +174,59 @@ fn the_prompt_quotes_a_long_sentence_whole() {
         assert!(!quotes[..n].contains(quote), "twice: {prompt}");
     }
     assert!(quotes.contains(&long) && quotes.contains(&"Never wait..."), "{prompt}");
+}
+
+/// Also in a file that lint reads and `init` does not. What the prompt quotes
+/// makes a rule that `propose` takes.
+#[test]
+fn a_whole_quote_of_any_linted_file_is_accepted() {
+    let repo = repo("prompt-skill");
+    let long = "Never write the generated report to a folder outside of the output directory that was given on the command line, \
+                not even when the user names one in passing, `path/to/it.md` included.";
+    let text = format!("---\nname: report\ndescription: Writes a report.\n---\n\n# Report\n\nIntro. {long} Then stop.\n\n- {long}\n");
+    repo.write("SKILL.md", &text);
+    let prompt = repo.ok(&["propose", "--prompt"]);
+    for line in [8, 10] {
+        assert!(prompt.contains(&format!("- SKILL.md:{line}: \"{long}\"\n")), "{prompt}");
+    }
+    let rule = format!(
+        "ratchet: 1\nchecks:\n  - id: no-report\n    kind: action\n    level: enforce\n    from: {{ source: SKILL.md, quote: {} }}\n    \
+         match: {{ write: [\"report.md\"] }}\n    message: m\n    tests: {{ match: [\"report.md\"], no_match: [\"a.md\"] }}\n",
+        serde_json::Value::from(long)
+    );
+    let out = repo.run_stdin(&["propose", "--stdin", "--dry-run"], &rule);
+    assert!(out.code == 0 && out.stdout.contains("no-report"), "{out:?}");
+}
+
+/// The prompt takes time in proportion to the guide, whether its sentences
+/// have lines of their own or share one: it split the file, and then the line,
+/// once for each long claim.
+#[test]
+fn a_prompt_for_a_long_guide_is_made_at_once() {
+    let repo = repo("prompt-long");
+    let claim = |n: u32| {
+        format!(
+            "Never merge the branch {n} into the release line of module M{n} before the owner of that module has looked at every \
+             file it changes and has said so in writing."
+        )
+    };
+    for (before, between) in [("- ", "\n- "), ("", " ")] {
+        let claims: Vec<String> = (0..3000).map(claim).collect();
+        repo.write("AGENTS.md", &format!("# Guide\n\n{before}{}\n", claims.join(between)));
+        let started = std::time::Instant::now();
+        let prompt = repo.ok(&["propose", "--prompt"]);
+        assert!(prompt.contains(&format!("- AGENTS.md:3: \"{}\"\n", claim(0))), "{prompt}");
+        assert!(!prompt.contains("...\""), "{prompt}");
+        // About a second in a debug build, and minutes before.
+        assert!(started.elapsed().as_secs() < 30, "{between:?}: {:?}", started.elapsed());
+    }
+    // Two sentences of one line that begin alike are both quoted.
+    let start = "Never write the generated report to a folder outside of the output directory that was given on the command line, not even when it is asked for";
+    repo.write("AGENTS.md", &format!("# Guide\n\n{start} once. {start} twice.\n"));
+    let prompt = repo.ok(&["propose", "--prompt"]);
+    for end in ["once", "twice"] {
+        assert!(prompt.contains(&format!("- AGENTS.md:3: \"{start} {end}.\"\n")), "{prompt}");
+    }
 }
 
 /// A log that is there and cannot be read is not an empty one.
