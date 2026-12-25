@@ -97,6 +97,15 @@ fn a_ban_is_read_with_a_typographic_apostrophe_and_only_where_it_holds() {
     assert_eq!(w106("In `docs/`, don't use npm."), Vec::<String>::new());
 }
 
+/// The clauses before a tool are read once, not once for each tool: a line
+/// that names thousands is still read.
+#[test]
+fn a_line_with_thousands_of_tools_keeps_its_first_words() {
+    let many = "use npm, ".repeat(3000);
+    assert_eq!(w106(&format!("In `docs/`, {many}")), Vec::<String>::new());
+    assert_eq!(w106(&format!("In `docs/`, {many}see above; use npm.")).len(), 1);
+}
+
 /// `ratchet lint` and `ratchet lint .` lint the same skills and rule files,
 /// whichever harness they are for.
 #[test]

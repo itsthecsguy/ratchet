@@ -290,18 +290,49 @@ fn stance_clause_after(sentence: &str, at: usize) -> &str {
     &after[..end]
 }
 
-/// The clauses of `sentence` that end before `at`, in lower case: back to
-/// the last `;`, without the unfinished one `at` is in.
-fn clauses_before(sentence: &str, at: usize) -> Vec<String> {
-    let before = &sentence[..at];
-    let part = before.rsplit(';').next().unwrap_or(before);
-    let part = part.replace(" - ", ",").replace('\u{2019}', "'").to_ascii_lowercase();
-    let mut clauses: Vec<String> = part
-        .split([',', ':', '(', ')', '\u{2014}', '\u{2013}'])
-        .map(|clause| strip_list_and_emphasis(clause).trim().to_owned())
-        .collect();
-    clauses.pop();
-    clauses
+/// The clauses of a sentence that end before a stance, back to the last `;`.
+/// The stances are asked about from left to right, so each clause is read
+/// once, however many tools a line names.
+struct ClausesBefore<'a> {
+    sentence: &'a str,
+    /// Where the first clause not read yet starts.
+    from: usize,
+    /// One of them leaves its negation open.
+    negated: bool,
+    /// One of them names a scope.
+    scoped: bool,
+}
+
+impl<'a> ClausesBefore<'a> {
+    fn new(sentence: &'a str) -> Self {
+        ClausesBefore { sentence, from: 0, negated: false, scoped: false }
+    }
+
+    /// Reads the clauses that end before `at`, without the unfinished one
+    /// `at` is in.
+    fn read_to(&mut self, at: usize) {
+        while let Some((len, delimiter)) = clause_end(&self.sentence[self.from..at]) {
+            let clause = &self.sentence[self.from..self.from + len];
+            self.from += len + delimiter.len();
+            if delimiter == ";" {
+                (self.negated, self.scoped) = (false, false);
+                continue;
+            }
+            let clause = clause.replace('\u{2019}', "'").to_ascii_lowercase();
+            let clause = strip_list_and_emphasis(&clause).trim();
+            self.negated |= leaves_negation_open(clause);
+            self.scoped |= names_a_scope(clause);
+        }
+    }
+}
+
+/// The length of the first clause of `text` and the delimiter that ends it.
+fn clause_end(text: &str) -> Option<(usize, &str)> {
+    text.char_indices().find_map(|(at, c)| match c {
+        ',' | ';' | ':' | '(' | ')' | '\u{2014}' | '\u{2013}' => Some((at, &text[at..at + c.len_utf8()])),
+        ' ' if text[at..].starts_with(" - ") => Some((at, &text[at..at + 3])),
+        _ => None,
+    })
 }
 
 /// "Never, under any circumstances, use npm": the clause ends in the
@@ -326,15 +357,13 @@ fn names_a_scope(clause: &str) -> bool {
         && words.any(|w| !UNSCOPED_WORDS.contains(&w.trim_matches(['*', '_', '"', '\''])) && !SCOPE_LEADS.contains(&w))
 }
 
-/// Is a stance at `start..end` of `sentence` limited to a part of the
-/// repository, by a clause before it or by a path after it ("Use npm in
-/// `docs/`")?
-fn is_scoped(sentence: &str, start: usize, end: usize) -> bool {
-    let after = sentence[end..].trim_start().to_ascii_lowercase();
-    let path_after = after
-        .split_once(' ')
-        .is_some_and(|(lead, rest)| SCOPE_LEADS.contains(&lead) && rest.strip_prefix('`').and_then(|r| r.split('`').next()).is_some_and(|p| p.contains('/')));
-    path_after || clauses_before(sentence, start).iter().any(|clause| names_a_scope(clause))
+/// Is a stance limited to a part of the repository by the path in `after`,
+/// the text it is followed by ("Use npm in `docs/`")?
+fn path_follows(after: &str) -> bool {
+    after.trim_start().split_once(' ').is_some_and(|(lead, rest)| {
+        SCOPE_LEADS.iter().any(|scope| lead.eq_ignore_ascii_case(scope))
+            && rest.strip_prefix('`').and_then(|r| r.split('`').next()).is_some_and(|path| path.contains('/'))
+    })
 }
 
 /// The words of the clause before a stance, in lower case.
@@ -404,6 +433,7 @@ pub(super) fn extract_toolchain_stances_from_prose(
 
             // 1. Explicit negative stances (`banned`) — only needed for cross-file comparisons.
             if let Some(neg_re) = neg_re {
+                let mut before = ClausesBefore::new(s);
                 for caps in neg_re.captures_iter(s) {
                     let full = caps.get(0).unwrap();
                     let Some((tool_m, is_bare, match_end)) = match_stance_delim(s, &caps) else { continue };
@@ -417,7 +447,8 @@ pub(super) fn extract_toolchain_stances_from_prose(
                     if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
                         continue;
                     }
-                    if is_scoped(s, full.start(), match_end) {
+                    before.read_to(full.start());
+                    if before.scoped || path_follows(&s[match_end..]) {
                         continue;
                     }
                     let before_lower = strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase();
@@ -439,6 +470,7 @@ pub(super) fn extract_toolchain_stances_from_prose(
             {
                 continue;
             }
+            let mut before = ClausesBefore::new(s);
             for caps in pos_re.captures_iter(s) {
                 let full = caps.get(0).unwrap();
                 let verb = caps.name("verb").map(|m| m.as_str()).unwrap_or("");
@@ -453,7 +485,8 @@ pub(super) fn extract_toolchain_stances_from_prose(
                 if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
                     continue;
                 }
-                if clauses_before(s, full.start()).iter().any(|clause| leaves_negation_open(clause)) || is_scoped(s, full.start(), match_end) {
+                before.read_to(full.start());
+                if before.negated || before.scoped || path_follows(&s[match_end..]) {
                     continue;
                 }
                 let before_lower =
