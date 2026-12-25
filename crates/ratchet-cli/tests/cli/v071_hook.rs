@@ -135,6 +135,29 @@ fn a_command_check_that_times_out_leaves_nothing_running() {
     assert!(!repo.dir.join("late").exists());
 }
 
+/// Two readings of one call (Codex names the directory of a call): the time
+/// `git` takes for a `before:` rule is no slow hook, as for one reading.
+#[cfg(unix)]
+#[test]
+fn a_before_gate_read_from_two_directories_is_not_a_slow_hook() {
+    let repo = repo(
+        "slow-batch",
+        "# tests\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: pnpm test\nafter: src/**\nbefore: git commit\nok: edit src/a.ts -> run pnpm test -> stop\nbad: edit src/a.ts -> stop\n```\n",
+    );
+    let bin = repo.base.join("bin");
+    let path = std::env::var("PATH").unwrap();
+    crate::common::write_executable(&bin.join("git"), &format!("#!/bin/sh\nsleep 0.6\nPATH='{path}' exec git \"$@\"\n"));
+    let path = format!("{}:{path}", bin.display());
+    let payload = json!({ "session_id": "s", "cwd": repo.dir, "tool_name": "Bash",
+        "tool_input": { "command": "git commit -m x", "workdir": "src" } });
+    let started = std::time::Instant::now();
+    let envs = [("PATH", Some(path.as_str())), ("RATCHET_SLOW_HOOK_MS", Some("1000"))];
+    repo.hook_raw("PreToolUse", &["--harness", "codex"], &payload.to_string(), &envs);
+    assert!(started.elapsed().as_millis() >= 1000, "git was not asked");
+    let events = std::fs::read_to_string(repo.state_subdir().join("events.jsonl")).unwrap_or_default();
+    assert!(!events.contains("slow_hook"), "{events}");
+}
+
 /// `xargs` gives `ratchet` its subcommand, whatever options stand between.
 #[test]
 fn xargs_does_not_run_ratchet_behind_an_option_with_a_value() {

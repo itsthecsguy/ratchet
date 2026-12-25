@@ -1376,6 +1376,8 @@ fn dispatch_parsed_batch(
 
     let mut warnings: Vec<String> = Vec::new();
     let mut rewritten: Option<HookOutput> = None;
+    // As `dispatch_parsed` has it, for all items together.
+    let mut cmd_elapsed = Duration::ZERO;
     for item in batch {
         let HookEvent::PreToolUse(input) = &item.event else {
             continue;
@@ -1404,6 +1406,7 @@ fn dispatch_parsed_batch(
             cmd_elapsed: Cell::new(Duration::ZERO),
         };
         let out = pre_tool_use(&ctx, input)?;
+        cmd_elapsed += ctx.cmd_elapsed.get();
         match parse_claude_pre_tool_output(&out) {
             PreToolDecision::Deny(_) | PreToolDecision::Ask(_) => {
                 record_slow_hook_if_needed(
@@ -1411,7 +1414,7 @@ fn dispatch_parsed_batch(
                     first.event.session_id(),
                     HookEventName::PreToolUse,
                     started,
-                    Duration::ZERO,
+                    cmd_elapsed,
                 );
                 return Ok(out);
             }
@@ -1432,7 +1435,7 @@ fn dispatch_parsed_batch(
         first.event.session_id(),
         HookEventName::PreToolUse,
         started,
-        Duration::ZERO,
+        cmd_elapsed,
     );
     match rewritten {
         Some(out) if warnings.is_empty() => Ok(out),
