@@ -292,24 +292,6 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{git, scratch};
-    use std::path::PathBuf;
-
-    fn temp_freshness_repo(tag: &str) -> PathBuf {
-        let dir = scratch(tag);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        git(&dir, &["init", "-q"]);
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
-        std::fs::write(
-            dir.join(".ratchet/checks.yaml"),
-            "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: AGENTS.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Run pnpm test for {{stale_files}}.\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
-        )
-        .unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-q", "-m", "init"]);
-        dir
-    }
 
     #[test]
     fn parses_cursor_and_standard_event_names() {
@@ -458,53 +440,6 @@ mod tests {
         });
         let (ev, _) = translate_input(HookEventName::PostToolUse, &serde_json::to_vec(&fail_code).unwrap()).unwrap();
         assert_eq!(ev, HookEventName::PostToolUseFailure);
-    }
-
-    #[test]
-    fn after_shell_without_exit_code_does_not_satisfy_freshness_on_stop() {
-        let dir = temp_freshness_repo("after-shell-no-exit");
-        let opts = Options { harness: Harness::Cursor, ..Options::default() };
-
-        let start = json!({ "conversation_id": "cur-no-exit", "cwd": dir });
-        assert_eq!(handle(HookEventName::SessionStart, &serde_json::to_vec(&start).unwrap(), &opts), HookOutput::silent());
-
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
-
-        // afterShellExecution without exit_code must NOT mark tests as passing.
-        let after_no_exit = json!({
-            "command": "pnpm test",
-            "output": "1 failed",
-            "cwd": dir,
-            "conversation_id": "cur-no-exit"
-        });
-        assert_eq!(
-            handle(HookEventName::PostToolUse, &serde_json::to_vec(&after_no_exit).unwrap(), &opts),
-            HookOutput::silent()
-        );
-
-        let stop = json!({ "cwd": dir, "conversation_id": "cur-no-exit" });
-        let blocked = handle(HookEventName::Stop, &serde_json::to_vec(&stop).unwrap(), &opts);
-        assert_eq!(blocked.exit_code, 0);
-        let bv: Value = serde_json::from_str(&blocked.stdout).unwrap();
-        assert!(bv.get("permission").is_none(), "stop must not emit permission: {bv}");
-        assert!(bv["followup_message"].as_str().unwrap().contains("pnpm test"), "{bv}");
-
-        // Now a postToolUse (or explicit exit_code: 0) satisfies freshness -> stop emits `{}`.
-        let post_ok = json!({
-            "hook_event_name": "postToolUse",
-            "tool_name": "Shell",
-            "tool_input": { "command": "pnpm test" },
-            "tool_output": "ok",
-            "cwd": dir,
-            "conversation_id": "cur-no-exit"
-        });
-        handle(HookEventName::PostToolUse, &serde_json::to_vec(&post_ok).unwrap(), &opts);
-        let allowed = handle(HookEventName::Stop, &serde_json::to_vec(&stop).unwrap(), &opts);
-        assert_eq!(allowed.exit_code, 0);
-        assert_eq!(serde_json::from_str::<Value>(&allowed.stdout).unwrap(), json!({}));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

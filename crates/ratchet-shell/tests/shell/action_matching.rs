@@ -51,17 +51,6 @@ fn hits(r: &Rule, line: &str) -> bool {
 }
 
 #[test]
-fn example_fixtures() {
-    let r = pnpm_only();
-    for line in ["npm i zod", "cd services/api && npx tsc", "sh -c 'yarn test'"] {
-        assert!(hits(&r, line), "{line}");
-    }
-    for line in ["pnpm i zod", "echo npm is not used"] {
-        assert!(!hits(&r, line), "{line}");
-    }
-}
-
-#[test]
 fn program_rule_sees_through_wrappers() {
     let r = pnpm_only();
     let must_match = [

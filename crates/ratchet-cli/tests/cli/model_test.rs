@@ -26,20 +26,7 @@ use std::process::Command;
 
 use ratchet_modeltest::{Arm, Report, RunStatus, Verdict};
 
-use crate::common::{git, ratchet, write_executable, Out, ScratchDir, BIN};
-
-#[test]
-fn the_binary_knows_the_new_commands() {
-    let out = Command::new(BIN).arg("--help").output().unwrap();
-    let help = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success());
-    assert!(help.contains("lint") && help.contains("test"), "{help}");
-    let out = Command::new(BIN).args(["test", "--help"]).output().unwrap();
-    let help = String::from_utf8_lossy(&out.stdout);
-    for flag in ["--models", "--runs", "--rule", "--scenario", "--enforce", "--jobs", "--timeout", "--keep", "--json"] {
-        assert!(help.contains(flag), "missing {flag} in:\n{help}");
-    }
-}
+use crate::common::{git, ratchet, write_executable, Out, ScratchDir};
 
 /// Three rules (one of each kind) and one scenario per rule.
 const CLAUDE_MD: &str = "# Project

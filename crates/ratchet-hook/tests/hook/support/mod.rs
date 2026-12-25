@@ -5,6 +5,7 @@
 //! every directory a test process makes is under one root of its own, and
 //! the next process removes the roots of the ones that have ended.
 
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

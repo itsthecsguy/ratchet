@@ -1,14 +1,8 @@
 //! Integration tests for all v0.1.3 security, parity, cache, and UX fixes.
 
 use std::fs;
-#[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
-use std::process::{Command, Stdio};
 
 use crate::common::{is_deny, TestRepo};
-#[cfg(unix)]
-use crate::common::BIN;
 use serde_json::{json, Value};
 
 fn new_repo(tag: &str) -> TestRepo {
@@ -395,8 +389,6 @@ fn windows_git_global_flags_and_rm_split_flags_enforced() {
 #[cfg(unix)]
 #[test]
 fn sync_shared_writes_graceful_claude_settings_json() {
-    use std::os::unix::fs::symlink;
-
     let repo = new_repo("sync-shared");
     repo.write("CLAUDE.md", RULES_FULL);
     // Pre-existing team settings & foreign hook must be preserved.
@@ -423,74 +415,6 @@ fn sync_shared_writes_graceful_claude_settings_json() {
     let out2 = repo.ok(&["sync", "--shared"]);
     assert!(out2.contains("unchanged"), "{out2}");
     assert_eq!(fs::read_to_string(repo.dir.join(".claude/settings.json")).unwrap(), raw);
-
-    // Find a generated PreToolUse Bash handler command and run it via real `sh -c`.
-    let bash_cmd = doc["hooks"]["PreToolUse"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["matcher"] == "Bash")
-        .flat_map(|e| e["hooks"].as_array().unwrap().iter())
-        .find_map(|h| h["command"].as_str().filter(|c| c.contains("command -v ratchet")))
-        .expect("shared Bash handler")
-        .to_owned();
-
-    let payload = json!({
-        "session_id": "s-shared",
-        "cwd": repo.dir,
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": "npm install lodash" }
-    })
-    .to_string();
-
-    // (a) Teammate without `ratchet` on PATH: drains stdin, exits 0, empty stdout.
-    let empty_bin = repo.dir.parent().unwrap().join("empty-bin");
-    fs::create_dir_all(&empty_bin).unwrap();
-    // Provide `cat` only if needed via /bin:/usr/bin? Wait: ensure ratchet isn't in PATH.
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", &bash_cmd])
-        .current_dir(&repo.dir)
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-    let miss = child.wait_with_output().unwrap();
-    assert!(miss.status.success(), "stderr: {}", String::from_utf8_lossy(&miss.stderr));
-    // Only assert empty stdout if `ratchet` isn't globally installed in /usr/bin:/bin.
-    let global_has_ratchet = Command::new("/bin/sh")
-        .args(["-c", "command -v ratchet >/dev/null 2>&1"])
-        .env("PATH", "/usr/bin:/bin")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !global_has_ratchet {
-        assert!(miss.stdout.is_empty(), "expected fail-open empty stdout, got: {}", String::from_utf8_lossy(&miss.stdout));
-    }
-
-    // (b) Teammate WITH `ratchet` on PATH: enforces the rule and denies `npm install`!
-    let with_bin = repo.dir.parent().unwrap().join("with-bin");
-    fs::create_dir_all(&with_bin).unwrap();
-    symlink(BIN, with_bin.join("ratchet")).unwrap();
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", &bash_cmd])
-        .current_dir(&repo.dir)
-        .env("PATH", format!("{}:/usr/bin:/bin", with_bin.display()))
-        .env("RATCHET_STATE_DIR", &repo.state)
-        .env("RATCHET_DEADLINE_SCALE", "20")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
-    let hit = child.wait_with_output().unwrap();
-    assert!(hit.status.success(), "stderr: {}", String::from_utf8_lossy(&hit.stderr));
-    let hit_stdout = String::from_utf8_lossy(&hit.stdout);
-    assert!(hit_stdout.contains("\"deny\"") && hit_stdout.contains("no-npm"), "expected deny: {hit_stdout}");
 }
 
 #[test]

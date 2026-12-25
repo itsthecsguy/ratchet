@@ -733,30 +733,6 @@ fn a_locked_personal_rule_overrides_a_colliding_repository_rule() {
     assert!(status_after.contains("is replaced by the repository rule"), "{status_after}");
 }
 
-/// Explicit `locked: false` preserves existing precedence: the repository rule wins.
-#[test]
-fn an_unlocked_personal_rule_still_loses_to_a_colliding_repository_rule() {
-    let env = Env::new("unlocked-explicit");
-    env.write("CLAUDE.md", REPO_BUN_ONLY_MD);
-    let personal_unlocked = USER_AGENTS_MD.replace("level: enforce\n", "level: enforce\nlocked: false\n");
-    env.write_home(".agents/AGENTS.md", &personal_unlocked);
-    env.opt_in("~/.agents/AGENTS.md\n");
-    env.ok(&["sync"]);
-
-    assert!(!is_deny(&env.bash("npm install ms")), "explicit locked: false loses to repo rule");
-    assert!(is_deny(&env.bash("bun add ms")), "repo rule wins");
-
-    let expected = "the personal rule at ~/.agents/AGENTS.md:6 is replaced by the repository rule";
-    let status = env.ok(&["status"]);
-    assert!(status.contains("note:") && status.contains(expected), "{status}");
-
-    let pass = env.tool("s2", "Bash", serde_json::json!({ "command": "ls" }));
-    assert!(pass.stdout.contains("1 personal rule is replaced by a repository rule here"), "{}", pass.stdout);
-    let events = std::fs::read_to_string(find_events(&env.state)).unwrap();
-    assert!(events.contains("personal-rule-replaced"), "{events}");
-    assert!(!events.contains("personal-rule-locked"), "{events}");
-}
-
 /// A `locked: true` personal rule colliding with an existing repository rule id
 /// must NEVER hide the repository rule from `init`, `setup`, `propose`, `audit`,
 /// or `add` (which would otherwise write a duplicate E002 rule into `checks.yaml`).

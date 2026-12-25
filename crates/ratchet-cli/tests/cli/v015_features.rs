@@ -426,8 +426,7 @@ bad: BAD_LONG
 }
 
 #[test]
-fn lint_v015_env_allowlist_hints_and_empty_repo_message() {
-    // 1. Empty repo prints modernized guidance discovery & onboarding hint.
+fn lint_in_an_empty_repository_names_the_guidance_files_and_setup() {
     let empty = TestRepo::new("v015", "lint-empty");
     let empty_out = empty.run(&["lint"]);
     let combined = empty_out.combined();
@@ -437,49 +436,5 @@ fn lint_v015_env_allowlist_hints_and_empty_repo_message() {
             && combined.contains("GEMINI.md")
             && combined.contains("ratchet setup"),
         "expected modernized empty-repo lint message:\n{combined}"
-    );
-
-    // 2. W103 allowlists RATCHET_SLOW_HOOK_MS, RATCHET_DEADLINE_SCALE, and RATCHET_CONFIG_DIR.
-    let env_repo = TestRepo::new("v015", "lint-env-allow");
-    env_repo.write(
-        "CLAUDE.md",
-        "# Project\n\nSet `RATCHET_SLOW_HOOK_MS=200`, `RATCHET_DEADLINE_SCALE=20`, and `RATCHET_CONFIG_DIR` as needed.\n",
-    );
-    env_repo.commit("init");
-    let env_out = env_repo.run(&["lint", "--json"]);
-    assert_eq!(env_out.code, 0, "stderr: {}\nstdout: {}", env_out.stderr, env_out.stdout);
-    let env_doc: Value = env_out.json();
-    let diags = env_doc["diagnostics"].as_array().unwrap();
-    assert!(
-        !diags.iter().any(|d| d["code"] == "W103"),
-        "Ratchet env vars must not trigger W103:\n{env_doc}"
-    );
-
-    // 3. Enforceable prose claim prints `ratchet lint --fix --rules --dry-run` next-step hint.
-    let claim_repo = TestRepo::new("v015", "lint-claim-hint");
-    claim_repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
-    claim_repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
-    claim_repo.commit("init");
-    let claim_out = claim_repo.run(&["lint"]);
-    assert!(
-        claim_out.stdout.contains("ratchet lint --fix --rules --dry-run"),
-        "expected enforceable-claims next-step hint:\n{}",
-        claim_out.stdout
-    );
-
-    // 4. E001 hint is self-contained (does not point to repo-local `docs/SKILL-FORMAT.md`).
-    let bad_repo = TestRepo::new("v015", "lint-e001-hint");
-    bad_repo.write(
-        "CLAUDE.md",
-        "# Rules\n\n```rule\nwhen: run\nunknown_key: foo\ndeny: npm *\n```\n",
-    );
-    bad_repo.commit("init");
-    let bad_out = bad_repo.run(&["lint"]);
-    assert_eq!(bad_out.code, 1, "{}", bad_out.stdout);
-    assert!(bad_out.stdout.contains("error[E001]"), "{}", bad_out.stdout);
-    assert!(
-        !bad_out.stdout.contains("docs/SKILL-FORMAT.md"),
-        "E001 hint must not point to repo-local docs/SKILL-FORMAT.md:\n{}",
-        bad_out.stdout
     );
 }

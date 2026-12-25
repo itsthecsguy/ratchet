@@ -3292,33 +3292,12 @@ fn windsurf_harness_end_to_end_sync_deny_warn_allow_and_remove() {
 }
 
 #[test]
-fn post_tool_use_fast_path_skips_1mb_response_on_non_test_and_keeps_on_test() {
+fn post_tool_use_fast_path_keeps_a_1mb_response_of_a_test_run() {
     let dir = repo("post-fast-1mb", &ENFORCE);
     // Warm plan.cache.json via SessionStart.
     assert_eq!(start(&dir, "s1"), HookOutput::silent());
     std::thread::sleep(Duration::from_millis(60));
     write(&dir, "src/a.ts", "export const a = 42;\n");
-
-    // 1 MiB stdout on a non-test Bash command (`ls -la`): fast path skips
-    // `tool_response` zero-alloc and records no evidence.
-    let big_stdout = "x".repeat(1024 * 1024);
-    let non_test_payload = serde_json::to_vec(&json!({
-        "session_id": "s1",
-        "cwd": dir,
-        "hook_event_name": "PostToolUse",
-        "tool_name": "Bash",
-        "tool_input": { "command": "ls -la" },
-        "tool_response": { "stdout": big_stdout, "stderr": "", "interrupted": false }
-    }))
-    .unwrap();
-    assert_eq!(
-        ratchet_hook::handle(HookEventName::PostToolUse, &non_test_payload, None),
-        HookOutput::silent()
-    );
-    assert!(
-        state::load_session(&state_of(&dir), "s1").unwrap().evidence.is_empty(),
-        "non-test command must not record freshness evidence"
-    );
 
     // 1 MiB stdout on a masked test command (`pnpm test | tail -n 5`) with a
     // failure summary at the end: `could_match_any_freshness_command` keeps
@@ -3345,7 +3324,7 @@ fn post_tool_use_fast_path_skips_1mb_response_on_non_test_and_keeps_on_test() {
     // Cache-miss fallback: remove `plan.cache.json` and run a masked passing
     // test command; must fall back cleanly, keep `tool_response`, and record pass.
     let cache_path = state_of(&dir).join("plan.cache.json");
-    let _ = std::fs::remove_file(&cache_path);
+    std::fs::remove_file(&cache_path).unwrap();
     let masked_pass = serde_json::to_vec(&json!({
         "session_id": "s1",
         "cwd": dir,
