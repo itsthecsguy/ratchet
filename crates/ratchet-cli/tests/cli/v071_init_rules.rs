@@ -184,3 +184,27 @@ fn add_stops_at_a_rule_file_that_does_not_load() {
     assert!(out.code == 2 && out.stderr.contains("unknown level `bogus`"), "{}", out.combined());
     assert!(!repo.path().join(".ratchet/checks.yaml").exists(), "nothing is written");
 }
+
+#[test]
+fn an_inline_target_stays_in_the_repository() {
+    let repo = TestRepo::new("v071", "inline-out");
+    for target in ["../OUTSIDE.md", "docs/../../OUTSIDE.md"] {
+        let out = repo.run(&["add", "rust-hygiene", "--no-hooks", "--inline", target]);
+        assert!(out.code == 2 && out.stderr.contains("is outside the repository"), "{}", out.combined());
+    }
+    assert!(!repo.path().join("../OUTSIDE.md").exists());
+    repo.ok(&["add", "rust-hygiene", "--no-hooks", "--inline", "./docs/../AGENTS.md"]);
+    assert!(repo.read("AGENTS.md").contains("## no-dbg-macro"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inline_target_that_links_out_of_the_repository_is_refused() {
+    let repo = TestRepo::new("v071", "inline-link");
+    let outside = repo.base.join("linked.md");
+    std::fs::write(&outside, "mine\n").unwrap();
+    std::os::unix::fs::symlink(&outside, repo.path().join("AGENTS.md")).unwrap();
+    let out = repo.run(&["add", "rust-hygiene", "--no-hooks", "--inline", "AGENTS.md"]);
+    assert!(out.code == 2 && out.stderr.contains("symbolic link"), "{}", out.combined());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "mine\n");
+}

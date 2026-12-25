@@ -168,14 +168,11 @@ pub(crate) fn add_pack(
         let target_rel = if target_arg.is_empty() {
             default_inline_guidance_file(&root)
         } else {
-            let p = Path::new(target_arg);
-            if p.is_absolute() {
-                paths::repo_relative(&root, &root, target_arg)
-                    .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
-            } else {
-                target_arg.trim_start_matches("./").replace('\\', "/")
-            }
+            let slashes = if Path::new(target_arg).is_absolute() { target_arg.to_string() } else { target_arg.replace('\\', "/") };
+            paths::repo_relative(&root, &root, &slashes)
+                .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
         };
+        paths::refuse_link_out(&root, &target_rel)?;
         append_inline_pack_rules(&root, &target_rel, &added)?;
         if !skills::is_guidance_path(&target_rel) {
             outln!("note: `{target_rel}` is not in Ratchet's default scanned guidance paths (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md, SKILL.md).");
