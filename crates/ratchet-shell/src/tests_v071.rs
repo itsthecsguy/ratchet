@@ -479,6 +479,43 @@ fn an_option_in_full_is_not_a_longer_one_that_starts_with_it() {
     for (program, flag) in COMPLETE_FLAGS {
         assert_eq!(full_long_option(program, &["--strip-program", "--summary-columns"], flag), *flag, "{program}");
     }
+    assert_eq!(writes("install --strip a .env"), [".env"]);
+    assert_eq!(writes("install --strip-p x a .env"), [".env"]);
     assert_eq!(started("strace --summary npm i"), ["npm i"]);
     assert_eq!(started("strace --summary-c time npm i"), ["npm i"]);
+}
+
+#[test]
+fn a_file_command_takes_a_long_option_by_its_start() {
+    let trees = |line: &str| -> Vec<String> { parse(line).into_iter().flat_map(|c| c.write_trees).collect() };
+    for line in ["rm --recurs migrations", "rm --r --forc migrations", "rm --recursive migrations"] {
+        assert_eq!(trees(line), ["migrations"], "{line}");
+    }
+    assert!(trees("rm --forc migrations").is_empty());
+    assert_eq!(trees("cp --recurs a migrations"), ["migrations"]);
+    assert_eq!(trees("cp --arch a migrations"), ["migrations"]);
+    for line in [
+        "cp --target-dir=migrations a",
+        "cp --target-dir migrations a",
+        "cp --t migrations x/a",
+        "ln --sym --targ=migrations a",
+        "install --mo 600 --target-d migrations a",
+        "cp --suff .bak --target-directory migrations a",
+    ] {
+        assert_eq!(writes(line), ["migrations/a"], "{line}");
+    }
+    assert_eq!(writes("mv --targ=migrations a"), ["a", "migrations/a"]);
+    for line in [
+        "cp --suf .bak tmpl .env",
+        "install --own root --gr adm --mode 600 tmpl .env",
+        "install --context tmpl .env",
+        "cp --sparse always tmpl .env",
+        "cp --no-pres mode tmpl .env",
+        "cp --backup tmpl .env",
+    ] {
+        assert_eq!(writes(line), [".env"], "{line}");
+    }
+    // A link made with an option cut short is one.
+    assert!(lex("cp --symb a b && cat b").opaque.contains(&Opaque::NewLink));
+    assert!(writes("install --direc a b").is_empty());
 }

@@ -136,3 +136,42 @@ fn a_command_that_makes_an_array_or_starts_a_group_is_seen() {
         ],
     );
 }
+
+#[test]
+fn a_long_option_cut_short_hides_no_command_and_no_file() {
+    hook_answers(
+        "short-long-options",
+        &[
+            "timeout --kill 1 5 npm i",
+            "nice --adj 5 git push --force origin",
+            "stdbuf --out L npm i",
+            "ls | xargs --eof npm i",
+            "ls | xargs --max-lines npm i",
+            "ls | xargs --max-l timeout --kill 1 5 npm i",
+            "su --comm 'npm i' me",
+            "cp --target-dir=. a/.env",
+            "install --own root --mo 600 tmpl .env",
+            "install --context tmpl .env",
+            "install --strip tmpl .env",
+            "rm --recurs .env",
+        ],
+        &["timeout --kill 1 5 pnpm i", "ls | xargs --eof pnpm i", "cp --target-dir=out .env", "install --mo 600 .env out", "rm --recurs out"],
+    );
+}
+
+#[test]
+fn a_directory_removed_or_copied_over_with_a_long_option_cut_short_is_one() {
+    let repo = TestRepo::new("v071-shell", "trees");
+    repo.write(
+        "AGENTS.md",
+        "# Rules\n\n## no-migrations\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.ts\nbad: migrations/001.sql\n```\n",
+    );
+    repo.write("migrations/001.sql", "x\n");
+    repo.commit("init");
+    for line in ["rm --recurs migrations", "rm --recurs --forc migrations", "cp --recurs new migrations", "cp --target-dir=migrations a", "mv --targ migrations a"] {
+        assert!(is_deny(&repo.pre_bash(line, "toolu_1")), "let through: {line}");
+    }
+    for line in ["rm --recurs dist", "cp --target-dir=dist migrations/001.sql"] {
+        assert!(!is_deny(&repo.pre_bash(line, "toolu_1")), "denied: {line}");
+    }
+}

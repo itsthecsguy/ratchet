@@ -4284,18 +4284,25 @@ fn copy_value_letters(program: &str) -> &'static str {
 /// The `-t` directory and the plain operands of `cp`, `mv`, `ln` or
 /// `install`, each read with its own options that take a value.
 fn copy_operands<'a>(program: &str, args: &'a [String]) -> (Option<&'a str>, Vec<&'a str>) {
+    // `--context[=CTX]`, `--backup[=CONTROL]` and their kind take a value
+    // only after `=`.
     let val_long: &[&str] = match program {
-        "install" => &["--mode", "--owner", "--group", "--suffix", "--strip-program", "--context"],
-        _ => &["--suffix"],
+        "install" => &["--target-directory", "--mode", "--owner", "--group", "--suffix", "--strip-program"],
+        "cp" => &["--target-directory", "--suffix", "--no-preserve", "--sparse"],
+        _ => &["--target-directory", "--suffix"],
     };
-    parse_copy_args(args, copy_value_letters(program), val_long)
+    parse_copy_args(program, args, copy_value_letters(program), val_long)
 }
 
 /// The `-t` directory and the plain operands of a command that copies its
 /// operands to the last of them (`cp`, `mv`, `ln`, `install`).
-/// `val_short` (with `t`) and `val_long` (without `--target-directory`) are
-/// its options that take a value.
-fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -> (Option<&'a str>, Vec<&'a str>) {
+/// `val_short` and `val_long` are its options that take a value.
+fn parse_copy_args<'a>(
+    program: &str,
+    args: &'a [String],
+    val_short: &str,
+    val_long: &[&str],
+) -> (Option<&'a str>, Vec<&'a str>) {
     let mut after_dd = false;
     let mut target_dir: Option<&str> = None;
     let mut positionals: Vec<&str> = Vec::new();
@@ -4308,20 +4315,16 @@ fn parse_copy_args<'a>(args: &'a [String], val_short: &str, val_long: &[&str]) -
                 i += 1;
                 continue;
             }
-            if let Some(dir) = arg.strip_prefix("--target-directory=") {
-                target_dir = Some(dir);
-                i += 1;
-                continue;
-            }
-            if arg == "--target-directory" {
-                if let Some(dir) = args.get(i + 1) {
-                    target_dir = Some(dir.as_str());
-                }
-                i += 2;
-                continue;
-            }
             if arg.starts_with("--") {
-                i += if !arg.contains('=') && val_long.contains(&arg) { 2 } else { 1 };
+                let full = full_long_option(program, val_long, arg);
+                let attached = arg.split_once('=').map(|(_, value)| value);
+                if attached.is_none() && val_long.contains(&full.as_ref()) {
+                    i += 1;
+                }
+                if full.split('=').next() == Some("--target-directory") {
+                    target_dir = attached.or_else(|| args.get(i).map(String::as_str)).or(target_dir);
+                }
+                i += 1;
                 continue;
             }
             if arg.len() > 1 && arg.starts_with('-') {
@@ -4497,14 +4500,15 @@ fn extract_ps_write_targets(args: &[String], out: &mut Vec<String>) {
     }
 }
 
-/// True when one of `args` before `--` is the long option `long` or a
-/// cluster of short options with one of `short` in it. (A value that is the
-/// next word, `-o -d`, is read as an option.)
+/// True when one of `args` before `--` is one of the long options `long`, in
+/// full or by its start (`rm --recurs`), or a cluster of short options with
+/// one of `short` in it. (A value that is the next word, `-o -d`, is read
+/// as an option.)
 fn has_option(program: &str, args: &[String], short: &str, long: &[&str]) -> bool {
     let valued = copy_value_letters(program);
     args.iter().take_while(|a| *a != "--").any(|a| {
         if a.starts_with("--") {
-            long.contains(&a.as_str())
+            starts_long_option(long, a)
         } else {
             a.len() > 1 && a.starts_with('-') && a[1..].chars().take_while(|c| !valued.contains(*c)).any(|c| short.contains(c))
         }
