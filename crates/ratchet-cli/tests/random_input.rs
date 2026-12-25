@@ -177,6 +177,20 @@ fn internal_error(out: &common::Out) -> bool {
     out.stderr.contains("internal error") || out.stderr.contains("panicked") || out.code == 101 || out.code < 0
 }
 
+/// A panic in the hook, which allows the call and says nothing: only the event
+/// log has it. The log is removed, so it holds the last call alone.
+fn hook_panic(repo: &TestRepo) -> Option<String> {
+    let logs = std::fs::read_dir(&repo.state).unwrap().map(|dir| dir.unwrap().path().join("events.jsonl"));
+    let events: String = logs
+        .filter_map(|log| {
+            let events = std::fs::read_to_string(&log).ok()?;
+            let _ = std::fs::remove_file(log);
+            Some(events)
+        })
+        .collect();
+    events.lines().find(|event| event.contains("\"detail\":\"panic")).map(str::to_owned)
+}
+
 /// Command lines tried in each round, next to the one file.
 const COMMANDS: usize = 6;
 
@@ -245,8 +259,10 @@ fn shard(first: usize, step: usize, files: usize, seed: u64) -> Result<(usize, u
         // The hook, on a pipe as a harness calls it, and `try`.
         for _ in 0..COMMANDS {
             let line = command(&mut rng);
-            let out = repo.pre_bash(&line, "toolu_random");
-            if internal_error(&out) || out.code != 0 {
+            let mut out = repo.pre_bash(&line, "toolu_random");
+            let panic = hook_panic(&repo);
+            if internal_error(&out) || out.code != 0 || panic.is_some() {
+                out.stderr.push_str(&panic.unwrap_or_default());
                 return Err(failure("hook PreToolUse", round, &line, &out));
             }
             let out = repo.run(&["try", "--", &line]);
