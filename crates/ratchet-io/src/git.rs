@@ -12,14 +12,15 @@
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
+use ratchet_core::artifact::CompiledArtifactSet;
 use ratchet_core::types::{ChangeSet, ChangedLine, FileChange, FileStatus};
 use sha2::{Digest, Sha256};
 
@@ -123,6 +124,27 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
 
 /// Runs one read-only git child with piped `input` on stdin, killing it at `deadline`.
 fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant) -> Result<Output> {
+    let (code, stdout) = run_reading(root, args, input, deadline, |out| {
+        let mut buf = Vec::new();
+        out.take(MAX_CHILD_OUTPUT + 1).read_to_end(&mut buf).context("read failed")?;
+        if buf.len() as u64 > MAX_CHILD_OUTPUT {
+            bail!("output too large");
+        }
+        Ok(buf)
+    })?;
+    Ok(Output { code, stdout })
+}
+
+/// `run_with_stdin` for a caller that takes the output as it comes: `read`
+/// gets the child's stdout, on a thread of its own. Returns the exit code
+/// and what `read` made of the output.
+fn run_reading<T: Send + 'static>(
+    root: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+    deadline: Instant,
+    read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+) -> Result<(Option<i32>, T)> {
     let now = Instant::now();
     if now >= deadline {
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
@@ -149,21 +171,14 @@ fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant)
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("git {name}: no stdout"))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout.take(MAX_CHILD_OUTPUT + 1).read_to_end(&mut buf);
-        let _ = tx.send(res.map(|_| buf));
+        let _ = tx.send(read(stdout));
     });
-    let stdout = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-        Ok(Ok(buf)) if buf.len() as u64 <= MAX_CHILD_OUTPUT => buf,
-        Ok(Ok(_)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("git {name}: output too large");
-        }
+    let got = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+        Ok(Ok(got)) => got,
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e).with_context(|| format!("git {name}: read failed"));
+            return Err(e).with_context(|| format!("git {name}"));
         }
         Err(_) => {
             let _ = child.kill();
@@ -173,7 +188,7 @@ fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant)
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Output { code: status.code(), stdout }),
+            Ok(Some(status)) => return Ok((status.code(), got)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(200)),
             Ok(None) => {
                 let _ = child.kill();
@@ -880,39 +895,139 @@ pub fn session_changes(
 
 /// CI changes: `git diff -U0 -M <base> <head>` (no worktree, no untracked
 /// files, `pre_session` false). `base` should already be the merge-base.
-pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<ChangeSet> {
+/// For the caller that only evaluates `rules`: see `changes_for`.
+pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet> {
     check_rev(base)?;
     check_rev(head)?;
-    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.push(base);
-    args.push(head);
-    args.push("--");
-    let diff = run(root, &args, deadline)?;
-    if !diff.ok() {
-        bail!("git diff {base} {head}: exit {:?}", diff.code);
-    }
-    let mut files = parse_diff(&diff.stdout);
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let files = changes_for(root, &[base, head], rules, deadline)?;
     Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files })
 }
 
 /// Staged changes: `git diff --cached -U0 -M` (index against HEAD, or against
 /// the empty tree in a repo without commits). Used by `ratchet check --staged`.
-pub fn staged_changes(root: &Path, deadline: Instant) -> Result<ChangeSet> {
+/// For the caller that only evaluates `rules`: see `changes_for`.
+pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet> {
     let head_id = head(root, deadline)?.unwrap_or_default();
+    let sides: &[&str] = if head_id.is_empty() { &["--cached", EMPTY_TREE] } else { &["--cached"] };
+    let files = changes_for(root, sides, rules, deadline)?;
+    Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
+}
+
+/// The files changed between `sides` (the arguments of `git diff` that name
+/// them), sorted by path, as far as `rules` can tell: every file has its
+/// path, status and `old_path`, and a file some line rule reads has its
+/// lines and `binary`. Any other file, a lockfile or a deleted one say, may
+/// be without them, and no file has a `change_hash`.
+fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Result<Vec<FileChange>> {
+    let mut files = match changes_read_by(root, sides, rules, deadline) {
+        Some(files) => files,
+        None => diff_files(root, sides, &[], deadline)?,
+    };
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
+/// `git diff -U0 -M <sides> -- <paths>`, without hashes.
+fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
     let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.push("--cached");
-    if head_id.is_empty() {
-        args.push(EMPTY_TREE);
-    }
+    args.extend_from_slice(sides);
     args.push("--");
+    args.extend(paths.iter().map(String::as_str));
     let diff = run(root, &args, deadline)?;
     if !diff.ok() {
-        bail!("git diff --cached: exit {:?}", diff.code);
+        bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
     }
-    let mut files = parse_diff(&diff.stdout);
-    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
+    Ok(parse_diff_without_hash(&diff.stdout))
+}
+
+/// `changes_for` with a patch of only the files a line rule reads. The
+/// others are listed from `git diff --raw`, which opens no file. `None` when
+/// one patch of everything is needed or is as cheap: every file is read, or
+/// too many to name on a command line; `-M` could pair an added file with a
+/// deleted one, which takes both; a submodule or a file that became a link,
+/// which a patch prints in its own way; and anything unexpected.
+fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Vec<FileChange>> {
+    if rules.reads_every_file() {
+        return None;
+    }
+    let mut args = vec!["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"];
+    args.extend_from_slice(sides);
+    args.push("--");
+    let listed = run(root, &args, deadline).ok().filter(Output::ok)?;
+    let mut files = parse_raw_diff(&listed.stdout)?;
+    let has = |status| files.iter().any(|(f, _)| f.status == status);
+    if has(FileStatus::Added) && has(FileStatus::Deleted) {
+        return None;
+    }
+
+    let mut asked = std::collections::BTreeMap::new();
+    let mut specs = Vec::new();
+    let mut bytes = 0;
+    for (i, (file, new_content)) in files.iter().enumerate() {
+        if *new_content && rules.reads_lines_of(&file.path) {
+            let spec = format!(":(top,literal){}", file.path);
+            bytes += spec.len() + 1;
+            specs.push(spec);
+            asked.insert(file.path.clone(), i);
+        }
+    }
+    if specs.len() > MAX_NAMED_FILES || bytes > MAX_PATHSPEC_BYTES || specs.len() == files.len() {
+        return None;
+    }
+    if !specs.is_empty() {
+        for file in diff_files(root, sides, &specs, deadline).ok()? {
+            let (listed, _) = &mut files[asked.remove(&file.path)?];
+            if listed.status != file.status {
+                return None;
+            }
+            *listed = file;
+        }
+        // A file git left out is not a file without changes.
+        if !asked.is_empty() {
+            return None;
+        }
+    }
+    Some(files.into_iter().map(|(file, _)| file).collect())
+}
+
+/// Parses `git diff --raw -z --no-abbrev --no-renames` into files without
+/// lines, each with whether it has content the old side has not (false for
+/// a deleted file and for a change of mode alone). `None` for a status other
+/// than added, modified and deleted, for a submodule, for a path that is not
+/// UTF-8, and for output of another form.
+fn parse_raw_diff(raw: &[u8]) -> Option<Vec<(FileChange, bool)>> {
+    const SUBMODULE: &str = "160000";
+    let mut files = Vec::new();
+    // `:<old mode> SP <new mode> SP <old object> SP <new object> SP <status> NUL <path> NUL`
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let mut fields = rest.splitn(3, |b| *b == 0);
+        let (meta, path) = (fields.next()?, fields.next()?);
+        rest = fields.next()?;
+        let mut meta = std::str::from_utf8(meta).ok()?.strip_prefix(':')?.split(' ');
+        let (old_mode, new_mode) = (meta.next()?, meta.next()?);
+        let (old, new) = (meta.next()?, meta.next()?);
+        let status = match meta.next()? {
+            "A" => FileStatus::Added,
+            "M" => FileStatus::Modified,
+            "D" => FileStatus::Deleted,
+            _ => return None,
+        };
+        if meta.next().is_some() || old_mode == SUBMODULE || new_mode == SUBMODULE || !is_hex_id(old) || !is_hex_id(new) {
+            return None;
+        }
+        let file = FileChange {
+            path: std::str::from_utf8(path).ok().filter(|p| !p.is_empty())?.to_owned(),
+            status,
+            old_path: None,
+            lines: Vec::new(),
+            change_hash: String::new(),
+            pre_session: false,
+            binary: false,
+        };
+        files.push((file, status != FileStatus::Deleted && old != new));
+    }
+    Some(files)
 }
 
 /// One commit's diff from `recent_commits_diff`.
@@ -940,13 +1055,25 @@ impl CommitDiff {
 /// read are still returned so backtest never fails on a huge repo.
 const MAX_BACKTEST_LOG_BYTES: u64 = 32 * 1024 * 1024;
 const COMMIT_MARKER: &[u8] = b"RATCHET_COMMIT_HDR:";
+const COMMIT_FORMAT: &str = "--format=RATCHET_COMMIT_HDR:%H%x1f%ct%x1f%s";
 
-/// Runs a read-only git child and returns up to `max_bytes` of stdout
-/// (truncating gracefully if the output exceeds the cap).
-fn run_bounded(root: &Path, args: &[&str], max_bytes: u64, deadline: Instant) -> Result<Output> {
+/// Whether `run_bounded` returns all of a child's output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cut {
+    No,
+    /// It is longer than what was asked for.
+    Bytes,
+    /// The deadline passed first.
+    Time,
+}
+
+/// Runs a read-only git child and returns up to `max_bytes` of what it has
+/// printed by `deadline`, and whether that is all of it. `input` is its stdin.
+fn run_bounded(root: &Path, args: &[&str], input: Option<Vec<u8>>, max_bytes: u64, deadline: Instant) -> Result<(Output, Cut)> {
+    let at_deadline = |stdout| Ok((Output { code: Some(0), stdout }, Cut::Time));
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        return at_deadline(Vec::new());
     }
     let name = args.first().copied().unwrap_or("");
     let mut child = Command::new("git")
@@ -958,44 +1085,63 @@ fn run_bounded(root: &Path, args: &[&str], max_bytes: u64, deadline: Instant) ->
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .stdin(Stdio::null())
+        // With it `:(top,literal)` would be part of the name of a file.
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("git {name}: could not start"))?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("git {name}: no stdout"))?;
     let (tx, rx) = mpsc::channel();
+    // Kept where it can be taken before its end: a `git fetch` that git has
+    // started for the missing blobs of a partial clone keeps the pipe open
+    // after git itself is killed.
+    let so_far: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let kept = Arc::clone(&so_far);
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout.take(max_bytes).read_to_end(&mut buf);
-        let _ = tx.send(res.map(|_| buf));
+        let mut stdout = stdout.take(max_bytes);
+        let mut piece = vec![0u8; 64 * 1024];
+        let res = loop {
+            match stdout.read(&mut piece) {
+                Ok(0) => break Ok(()),
+                Ok(n) => kept.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(&piece[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tx.send(res);
     });
-    let stdout = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-        Ok(Ok(buf)) => buf,
+    let done = rx.recv_timeout(deadline.saturating_duration_since(now));
+    let out = std::mem::take(&mut *so_far.lock().unwrap_or_else(PoisonError::into_inner));
+    let cut = match done {
+        Ok(Ok(())) if out.len() as u64 >= max_bytes => Cut::Bytes,
+        Ok(Ok(())) => Cut::No,
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(e).with_context(|| format!("git {name}: read failed"));
         }
-        Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("git {name}: deadline exceeded");
-        }
+        Err(_) => Cut::Time,
     };
-    if stdout.len() as u64 >= max_bytes {
+    if cut != Cut::No {
         let _ = child.kill();
         let _ = child.wait();
-        return Ok(Output { code: Some(0), stdout });
+        return Ok((Output { code: Some(0), stdout: out }, cut));
     }
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Output { code: status.code(), stdout }),
+            Ok(Some(status)) => return Ok((Output { code: status.code(), stdout: out }, cut)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(200)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("git {name}: deadline exceeded");
+                return at_deadline(out);
             }
             Err(e) => return Err(e).with_context(|| format!("git {name}: wait failed")),
         }
@@ -1071,7 +1217,10 @@ pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Resu
     if limit == 0 || head(root, deadline)?.is_none() {
         return Ok(Vec::new());
     }
-    Ok(commit_log_batch(root, limit, 0, MAX_BACKTEST_LOG_BYTES, deadline)?.0)
+    match commit_log_batch(root, limit, 0, MAX_BACKTEST_LOG_BYTES, deadline)? {
+        (_, Cut::Time) => bail!("git log: deadline exceeded"),
+        (commits, _) => Ok(commits),
+    }
 }
 
 /// Hands `each` the recent non-merge, non-root commits, newest first, with
@@ -1081,7 +1230,8 @@ pub fn recent_commits_diff(root: &Path, limit: usize, deadline: Instant) -> Resu
 /// that ends inside a commit is read again from that commit, so a commit is
 /// handed on whole or not at all, and a large history is read to its end
 /// with one part in memory at a time. A commit whose patch alone is larger
-/// than a part is counted in `CommitScan::too_large` and left out.
+/// than a part is counted in `CommitScan::too_large` and left out. Where the
+/// time runs out in a part, the commits read in full by then are handed on.
 pub fn scan_recent_commits(
     root: &Path,
     limit: usize,
@@ -1105,24 +1255,8 @@ fn scan_recent_commits_in_parts(
     // Commits of the log already dealt with, read or left out.
     let mut done = 0usize;
     while done < limit {
-        if Instant::now() >= deadline {
-            scan.out_of_time = true;
-            break;
-        }
-        let (commits, cut) = match commit_log_batch(root, limit - done, done, part_bytes, deadline) {
-            Ok(batch) => batch,
-            // The first part failing is an error; a later one running out
-            // of time is a scan that stopped early.
-            Err(_) if done > 0 && Instant::now() >= deadline => {
-                scan.out_of_time = true;
-                break;
-            }
-            Err(e) => return Err(e),
-        };
-        if commits.is_empty() {
-            if !cut {
-                break;
-            }
+        let (commits, cut) = commit_log_batch(root, limit - done, done, part_bytes, deadline)?;
+        if commits.is_empty() && cut == Cut::Bytes {
             // The next commit does not fit in a part by itself.
             scan.too_large += 1;
             done += 1;
@@ -1131,23 +1265,322 @@ fn scan_recent_commits_in_parts(
         done += commits.len();
         scan.read += commits.len();
         commits.into_iter().for_each(&mut *each);
-        if !cut {
+        scan.out_of_time = cut == Cut::Time;
+        if cut != Cut::Bytes {
             break;
         }
     }
     Ok(scan)
 }
 
+/// `scan_recent_commits` for a caller that reads the added lines of some
+/// files only: of those `reads_lines` says, or of none where it is `None`.
+/// The other files are handed on with an empty `lines`.
+///
+/// Which files a commit changed is in its trees. git reads and compares
+/// contents only for a patch, and that is nearly all the time `git log -p`
+/// takes. So one `git log` lists the changed files, and a second one gives
+/// the patches of the commits whose lines are read. A commit whose patch is
+/// not asked for is handed on whatever its size.
+pub fn scan_recent_commits_reading(
+    root: &Path,
+    limit: usize,
+    deadline: Instant,
+    reads_lines: Option<&dyn Fn(&str) -> bool>,
+    each: &mut dyn FnMut(CommitDiff),
+) -> Result<CommitScan> {
+    scan_reading_in_parts(root, limit, MAX_BACKTEST_LOG_BYTES, deadline, reads_lines, each)
+}
+
+/// How many commits say whether the changed files are worth listing.
+const SAMPLE_COMMITS: usize = 25;
+/// With more paths than this, git is asked for the whole patch of a commit.
+const MAX_PATCH_PATHS: usize = 400;
+
+fn scan_reading_in_parts(
+    root: &Path,
+    limit: usize,
+    part_bytes: u64,
+    deadline: Instant,
+    reads_lines: Option<&dyn Fn(&str) -> bool>,
+    each: &mut dyn FnMut(CommitDiff),
+) -> Result<CommitScan> {
+    let mut scan = CommitScan::default();
+    if limit == 0 {
+        return Ok(scan);
+    }
+    // By its id: HEAD may move between one `git log` and the next.
+    let Some(tip) = head(root, deadline)? else { return Ok(scan) };
+    let wanted = |f: &FileChange| f.status != FileStatus::Deleted && reads_lines.is_some_and(|reads| reads(&f.path));
+
+    let first = if reads_lines.is_some() { limit.min(SAMPLE_COMMITS) } else { limit };
+    let Some((mut commits, mut cut)) = changed_files_log(root, &tip, first, 0, deadline)? else {
+        return scan_recent_commits_in_parts(root, limit, part_bytes, deadline, each);
+    };
+    if cut == Cut::No {
+        // Where the rules read nearly all that changes, one `git log -p` is
+        // the shorter way. A few commits say it roughly, and a wrong guess
+        // costs a tenth or so where a right one can halve the time.
+        let files = || commits.iter().flat_map(|c| &c.files);
+        if files().filter(|f| wanted(f)).count() * 4 > files().count() * 3 {
+            return scan_recent_commits_in_parts(root, limit, part_bytes, deadline, each);
+        }
+        if first < limit && commits.len() == first {
+            let Some((rest, rest_cut)) = changed_files_log(root, &tip, limit - first, first, deadline)? else {
+                return scan_recent_commits_in_parts(root, limit, part_bytes, deadline, each);
+            };
+            commits.extend(rest);
+            cut = rest_cut;
+        }
+    }
+
+    // The commits to ask the patch of, and the files in them.
+    let mut asked: Vec<String> = Vec::new();
+    let mut paths: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut changed = 0usize;
+    for commit in &commits {
+        let mut read = commit.files.iter().filter(|f| wanted(f)).peekable();
+        if read.peek().is_some() {
+            asked.push(commit.hash.clone());
+            changed += commit.files.len();
+        }
+        for f in read {
+            paths.insert(&f.path);
+            paths.extend(f.old_path.as_deref());
+        }
+    }
+    // git tries every path of a tree against every one it is given, so a few
+    // are named and many are not. Nor is one that does not go through as
+    // text on a line.
+    let named = paths.len() <= MAX_PATCH_PATHS
+        && paths.len() * 2 <= changed
+        && !paths.iter().any(|p| p.contains(['\n', '\r', char::REPLACEMENT_CHARACTER]));
+    let paths: Vec<String> = if named { paths.iter().map(|p| format!(":(top,literal){p}")).collect() } else { Vec::new() };
+
+    let mut patches = std::collections::VecDeque::new();
+    // How many of `asked` the loop has come to, and how many were read.
+    let (mut at, mut fetched) = (0usize, 0usize);
+    for mut commit in commits {
+        if asked.get(at) == Some(&commit.hash) {
+            if at == fetched {
+                let (part, cut) = patches_log(root, &asked[at..], &paths, part_bytes, deadline)?;
+                fetched = match (part.last(), cut) {
+                    (_, Cut::No) => asked.len(),
+                    (Some(last), _) => at + 1 + asked[at..].iter().position(|hash| *hash == last.hash).unwrap_or(0),
+                    // The patch of this one does not fit in a part by itself.
+                    (None, Cut::Bytes) => at + 1,
+                    (None, Cut::Time) => at,
+                };
+                if part.is_empty() && cut == Cut::Bytes {
+                    scan.too_large += 1;
+                    at += 1;
+                    continue;
+                }
+                patches = part.into();
+            }
+            if at == fetched {
+                scan.out_of_time = true;
+                return Ok(scan);
+            }
+            at += 1;
+            let patch = if patches.front().is_some_and(|p: &CommitDiff| p.hash == commit.hash) { patches.pop_front() } else { None };
+            if !patch.is_some_and(|patch| take_lines(&mut commit, patch, &wanted)) {
+                // Among fewer paths git can find another rename, or none:
+                // read all of this commit, as `scan_recent_commits` does.
+                let (mut whole, cut) = patches_log(root, std::slice::from_ref(&commit.hash), &[], part_bytes, deadline)?;
+                match (whole.pop(), cut) {
+                    (Some(whole), _) => commit = whole,
+                    (None, Cut::Bytes) => {
+                        scan.too_large += 1;
+                        continue;
+                    }
+                    (None, Cut::Time) => {
+                        scan.out_of_time = true;
+                        return Ok(scan);
+                    }
+                    (None, Cut::No) => bail!("git log: no patch of {}", commit.hash),
+                }
+            }
+        }
+        scan.read += 1;
+        each(commit);
+    }
+    scan.out_of_time = cut == Cut::Time;
+    Ok(scan)
+}
+
+/// Up to `limit` commits before `tip`, after the first `skip`, as
+/// `commit_log_batch` gives them but without `lines`: only which files each
+/// changed, and how. `None` where that is longer than is kept, or not what
+/// this code knows.
+fn changed_files_log(
+    root: &Path,
+    tip: &str,
+    limit: usize,
+    skip: usize,
+    deadline: Instant,
+) -> Result<Option<(Vec<CommitDiff>, Cut)>> {
+    let limit = limit.to_string();
+    let skip = format!("--skip={skip}");
+    let args = [
+        "log",
+        "-n",
+        &limit,
+        &skip,
+        "--no-merges",
+        "--min-parents=1",
+        "--no-show-signature",
+        COMMIT_FORMAT,
+        "--raw",
+        "-z",
+        "--no-color",
+        "--no-ext-diff",
+        "--submodule=short",
+        "-M",
+        tip,
+        "--",
+    ];
+    let (out, cut) = run_bounded(root, &args, None, MAX_BACKTEST_LOG_BYTES, deadline)?;
+    if !out.ok() {
+        bail!("git log: exit {:?}", out.code);
+    }
+    let whole = match cut {
+        Cut::No => &out.stdout[..],
+        Cut::Bytes => return Ok(None),
+        // Up to the last commit that began: it may lack some of its files.
+        Cut::Time => {
+            let start = out.stdout.windows(COMMIT_MARKER.len()).rposition(|w| w == COMMIT_MARKER);
+            &out.stdout[..start.unwrap_or(0)]
+        }
+    };
+    Ok(parse_raw_log(whole).map(|commits| (commits, cut)))
+}
+
+/// The patches of the commits `hashes`, in that order, or of the pathspecs
+/// `paths` in them. As `commit_log_batch`: the commits read in full, and
+/// whether the output was cut.
+fn patches_log(
+    root: &Path,
+    hashes: &[String],
+    paths: &[String],
+    max_bytes: u64,
+    deadline: Instant,
+) -> Result<(Vec<CommitDiff>, Cut)> {
+    let args = [
+        "log",
+        "--no-walk=unsorted",
+        "--stdin",
+        // `log.follow` would go by the names of one path.
+        "--no-follow",
+        "--no-show-signature",
+        COMMIT_FORMAT,
+        "-p",
+        "-U0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--submodule=short",
+        "-M",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ];
+    let mut input = hashes.join("\n");
+    if !paths.is_empty() {
+        input.push_str("\n--\n");
+        input.push_str(&paths.join("\n"));
+    }
+    input.push('\n');
+    let (out, cut) = run_bounded(root, &args, Some(input.into_bytes()), max_bytes, deadline)?;
+    if !out.ok() {
+        bail!("git log: exit {:?}", out.code);
+    }
+    let mut commits = parse_commit_log(&out.stdout);
+    if cut != Cut::No {
+        commits.pop();
+    }
+    Ok((commits, cut))
+}
+
+/// Moves the lines of the `wanted` files of `commit` out of its `patch`.
+/// False where the patch does not have them all as `commit` does, in the
+/// same order.
+fn take_lines(commit: &mut CommitDiff, patch: CommitDiff, wanted: &dyn Fn(&FileChange) -> bool) -> bool {
+    // Each file of the patch is used once: two names that are not UTF-8 can
+    // be the same `path`.
+    let mut patched = patch.files.into_iter();
+    commit.files.iter_mut().filter(|f| wanted(f)).all(|file| {
+        let same = |p: &FileChange| p.path == file.path && p.status == file.status && p.old_path == file.old_path;
+        let Some(from) = patched.find(same) else { return false };
+        file.lines = from.lines;
+        file.binary = from.binary;
+        true
+    })
+}
+
+/// Parses `git log --raw -z -M` output. `None` for anything else.
+fn parse_raw_log(raw: &[u8]) -> Option<Vec<CommitDiff>> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let mut commits: Vec<CommitDiff> = Vec::new();
+    let mut tokens = raw.split(|b| *b == 0);
+    while let Some(token) = tokens.next() {
+        let token = token.strip_prefix(b"\n").unwrap_or(token);
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix(COMMIT_MARKER) {
+            let header = text(rest);
+            let mut parts = header.splitn(3, '\x1f').map(str::trim);
+            commits.push(CommitDiff {
+                hash: parts.next()?.to_owned(),
+                timestamp: parts.next()?.parse().unwrap_or(0),
+                subject: parts.next()?.to_owned(),
+                files: Vec::new(),
+            });
+            continue;
+        }
+        // `:100644 100644 1234567 89abcde R100`, then one path or two.
+        let status = token.strip_prefix(b":")?.rsplit(|b| *b == b' ').next()?.first()?;
+        let path = text(tokens.next()?);
+        let files = &mut commits.last_mut()?.files;
+        let mut push = |path: String, status: FileStatus, old_path: Option<String>| {
+            files.push(FileChange {
+                path,
+                status,
+                old_path,
+                lines: Vec::new(),
+                change_hash: String::new(),
+                pre_session: false,
+                binary: false,
+            });
+        };
+        match status {
+            b'A' => push(path, FileStatus::Added, None),
+            b'M' => push(path, FileStatus::Modified, None),
+            b'D' => push(path, FileStatus::Deleted, None),
+            b'R' => push(text(tokens.next()?), FileStatus::Renamed, Some(path)),
+            b'C' => push(text(tokens.next()?), FileStatus::Added, None),
+            // A patch shows a file that became a link as one deleted and one
+            // added.
+            b'T' => {
+                push(path.clone(), FileStatus::Deleted, None);
+                push(path, FileStatus::Added, None);
+            }
+            _ => return None,
+        }
+    }
+    Some(commits)
+}
+
 /// One `git log` of up to `limit` commits after the first `skip`, reading at
-/// most `max_bytes`. Returns the commits read in full, and whether the
-/// output was cut: the commit it was cut in is not among them.
+/// most `max_bytes` until `deadline`. Returns the commits read in full, and
+/// whether the output was cut: the commit it was cut in is not among them.
 fn commit_log_batch(
     root: &Path,
     limit: usize,
     skip: usize,
     max_bytes: u64,
     deadline: Instant,
-) -> Result<(Vec<CommitDiff>, bool)> {
+) -> Result<(Vec<CommitDiff>, Cut)> {
     let limit_str = limit.to_string();
     let skip_arg = format!("--skip={skip}");
     let args = [
@@ -1157,30 +1590,36 @@ fn commit_log_batch(
         &skip_arg,
         "--no-merges",
         "--min-parents=1",
-        "--format=RATCHET_COMMIT_HDR:%H%x1f%ct%x1f%s",
+        // With `log.showSignature` git would start gpg or ssh-keygen for
+        // every signed commit.
+        "--no-show-signature",
+        COMMIT_FORMAT,
         "-p",
         "-U0",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        // With `diff.submodule=log` a submodule that moved is not a file of
+        // the patch.
+        "--submodule=short",
         "-M",
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ];
-    let out = run_bounded(root, &args, max_bytes, deadline)?;
+    let (out, cut) = run_bounded(root, &args, None, max_bytes, deadline)?;
     if !out.ok() {
         bail!("git log: exit {:?}", out.code);
     }
-    let cut = out.stdout.len() as u64 >= max_bytes;
     let mut commits = parse_commit_log(&out.stdout);
-    if cut {
+    if cut != Cut::No {
         // The last commit of a cut output is missing the rest of its patch.
         commits.pop();
     }
     Ok((commits, cut))
 }
 
-/// `git show <rev>:<path>`. `Ok(None)` when the path does not exist at `rev`.
+/// `git show <rev>:<path>`. `Ok(None)` when the path does not exist at
+/// `rev`, or git cannot read it: see `show_listed`.
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
     check_rev(rev)?;
     let spec = format!("{rev}:{path}");
@@ -1198,158 +1637,151 @@ pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Resul
     }
 }
 
-/// How many files one `git cat-file --batch` is asked for.
-const SHOW_BATCH: usize = 256;
-
-/// `show_file` for many paths of one commit, in one `git cat-file --batch`
-/// per `SHOW_BATCH` paths and not one child per path: on a repository with
-/// 300 guidance files that is the difference between 600 children and 4 for
-/// `ratchet check --ci`. A path that does not exist at `rev`, or is not a
-/// file there, has no entry. An unknown `rev` is an error, as in `show_file`.
-pub fn show_files(
-    root: &Path,
-    rev: &str,
-    paths: &[String],
-    deadline: Instant,
-) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    check_rev(rev)?;
-    let mut found = std::collections::BTreeMap::new();
-    let mut missing = false;
-    // A request is one line, so a path with a newline is asked for alone.
-    let (batched, single): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| !p.contains(['\n', '\r']));
-    for chunk in batched.chunks(SHOW_BATCH) {
-        let mut input = Vec::new();
-        for path in chunk {
-            input.extend_from_slice(format!("{rev}:{path}\n").as_bytes());
-        }
-        let parsed = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
-            .ok()
-            .filter(Output::ok)
-            .and_then(|out| parse_cat_file_batch(&out.stdout, chunk.len()));
-        match parsed {
-            Some(blobs) => {
-                for (path, blob) in chunk.iter().zip(blobs) {
-                    match blob {
-                        Some(bytes) => {
-                            found.insert((*path).clone(), bytes);
-                        }
-                        None => missing = true,
-                    }
-                }
-            }
-            // Output this code does not know, or more of it than one child
-            // may print: ask for each file of the chunk on its own.
-            None => {
-                for path in chunk {
-                    match show_file(root, rev, path, deadline)? {
-                        Some(bytes) => {
-                            found.insert((*path).clone(), bytes);
-                        }
-                        None => missing = true,
-                    }
-                }
-            }
-        }
+/// The contents of `path`, looked up in `tree` (`list_tree` of a commit,
+/// all of it). `Ok(None)` when it is not a file there. An error when it is
+/// and git cannot read it, as in a partial clone whose remote does not
+/// answer. `show_file` cannot tell the two apart, so what must not be
+/// overlooked, the rules of a commit, is read with this.
+pub fn show_listed(root: &Path, tree: &[TreeFile], path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
+    let Ok(at) = tree.binary_search_by(|f| f.path.as_str().cmp(path)) else { return Ok(None) };
+    let out = run(root, &["cat-file", "blob", &tree[at].oid], deadline)?;
+    if !out.ok() {
+        bail!("{path} is in the commit and git could not read it{UNREADABLE_HINT}");
     }
-    for path in single {
-        if let Some(bytes) = show_file(root, rev, path, deadline)? {
-            found.insert(path.clone(), bytes);
-        }
-    }
-    // "No such path" and "no such revision" look the same in a batch.
-    if missing || paths.is_empty() {
-        let commit = format!("{rev}^{{commit}}");
-        if !run(root, &["rev-parse", "--verify", "-q", &commit], deadline)?.ok() {
-            bail!("git: unknown revision {rev}");
-        }
-    }
-    Ok(found)
+    Ok(Some(out.stdout))
 }
 
-/// How many bytes of contents one `git cat-file --batch` of `show_blobs` is
-/// asked for: well under `MAX_CHILD_OUTPUT`, with room for the header lines.
-const SHOW_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-/// How many blobs, whatever their size.
-const SHOW_BLOB_COUNT: usize = 8192;
+const UNREADABLE_HINT: &str =
+    " (a clone made with a filter or a sparse checkout fetches missing files from its remote, which has to be reachable)";
 
-/// The contents of `files` (from `list_tree` of `rev`), by path. Each is
-/// asked for by its object id, which the listing already gave: for
-/// `<rev>:<path>` git walks the tree from the root for every request, and
-/// in a directory of thousands of skills that time grows with the square of
-/// their number. A group git does not answer for in full is read with
-/// `show_files`, which says what is wrong.
+/// What `git cat-file --batch` said of one object.
+#[derive(Debug, PartialEq, Eq)]
+enum Blob {
+    Contents(Vec<u8>),
+    /// Larger than the caller reads.
+    TooLarge,
+    Missing,
+}
+
+/// The contents of `files` (from `list_tree` of `rev`), by path, in one
+/// `git cat-file --batch`. A file over `max` bytes has no entry, and is
+/// passed over without being held in memory. Each is asked for by its
+/// object id, which the listing already gave: for `<rev>:<path>` git walks
+/// the tree from the root for every request, and in a directory of
+/// thousands of skills that time grows with the square of their number. A
+/// file git does not answer for is asked for again by its path, and is an
+/// error when that fails too: it is in the tree.
 pub fn show_blobs(
     root: &Path,
     rev: &str,
     files: &[TreeFile],
+    max: u64,
     deadline: Instant,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
     let mut found = std::collections::BTreeMap::new();
-    let mut rest = files;
-    while !rest.is_empty() {
-        let mut bytes = 0u64;
-        let fits = rest
-            .iter()
-            .take(SHOW_BLOB_COUNT)
-            .take_while(|f| {
-                bytes = bytes.saturating_add(f.size);
-                bytes <= SHOW_BLOB_BYTES
-            })
-            .count();
-        let (group, after) = rest.split_at(fits.max(1));
-        rest = after;
-        let input: Vec<u8> = group.iter().flat_map(|f| [f.oid.as_bytes(), b"\n"].concat()).collect();
-        let blobs = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
-            .ok()
-            .filter(Output::ok)
-            .and_then(|out| parse_cat_file_batch(&out.stdout, group.len()))
-            .and_then(|blobs| blobs.into_iter().collect::<Option<Vec<Vec<u8>>>>());
-        match blobs {
-            Some(blobs) => found.extend(group.iter().map(|f| f.path.clone()).zip(blobs)),
-            None => {
-                let paths: Vec<String> = group.iter().map(|f| f.path.clone()).collect();
-                found.extend(show_files(root, rev, &paths, deadline)?);
+    if files.is_empty() {
+        return Ok(found);
+    }
+    let oids: Vec<String> = files.iter().map(|f| f.oid.clone()).collect();
+    let input: Vec<u8> = oids.iter().flat_map(|oid| [oid.as_bytes(), b"\n"].concat()).collect();
+    let (_, blobs) = run_reading(root, &["cat-file", "--batch", "--buffer"], input, deadline, move |out| {
+        Ok(read_cat_file_batch(out, &oids, max))
+    })?;
+    let mut blobs = blobs.into_iter();
+    for file in files {
+        match blobs.next() {
+            Some(Blob::Contents(bytes)) => {
+                found.insert(file.path.clone(), bytes);
             }
+            Some(Blob::TooLarge) => {}
+            Some(Blob::Missing) | None => match show_file(root, rev, &file.path, deadline)? {
+                Some(bytes) if bytes.len() as u64 <= max => {
+                    found.insert(file.path.clone(), bytes);
+                }
+                Some(_) => {}
+                None => bail!("{} is in the commit and git could not read it{UNREADABLE_HINT}", file.path),
+            },
         }
     }
     Ok(found)
 }
 
-/// The answers of `git cat-file --batch` to `want` requests, in order:
-/// `<object> SP <type> SP <size> LF <contents> LF` for an object, and one
-/// line that does not have that form (`<request> SP missing`) for a request
-/// git has no object for. `Some(bytes)` for a blob and `None` for anything
-/// else. `None` for the whole when the output is not `want` such answers.
-fn parse_cat_file_batch(out: &[u8], want: usize) -> Option<Vec<Option<Vec<u8>>>> {
-    let mut answers = Vec::with_capacity(want);
-    let mut rest = out;
-    while answers.len() < want {
-        let end = rest.iter().position(|b| *b == b'\n')?;
-        let (line, after) = (&rest[..end], &rest[end + 1..]);
-        let header = std::str::from_utf8(line).ok().and_then(|line| {
-            let mut fields = line.split(' ');
-            let (id, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
-            (fields.next().is_none() && is_hex_id(id) && matches!(kind, "blob" | "tree" | "commit" | "tag"))
-                .then_some((kind, size.parse::<usize>().ok()?))
-        });
-        match header {
-            Some((kind, size)) => {
-                if after.len() <= size || after[size] != b'\n' {
-                    return None;
-                }
-                answers.push((kind == "blob").then(|| after[..size].to_vec()));
-                rest = &after[size + 1..];
-            }
-            // `<rev>:<path> missing`, or `<object> missing`: two words, so
-            // neither is a header.
-            None if line.ends_with(b" missing") => {
-                answers.push(None);
-                rest = after;
-            }
-            None => return None,
+/// The answers of `git cat-file --batch` to a request for each of `oids`,
+/// in order: `<oid> SP blob SP <size> LF <contents> LF`, or `<oid> SP
+/// missing LF`. Ends early at an answer of any other form.
+fn read_cat_file_batch(out: impl Read, oids: &[String], max: u64) -> Vec<Blob> {
+    let mut out = BufReader::new(out);
+    oids.iter().map_while(|oid| read_cat_file_answer(&mut out, oid, max)).collect()
+}
+
+fn read_cat_file_answer(out: &mut impl BufRead, oid: &str, max: u64) -> Option<Blob> {
+    // An id, a type and a number fit in this.
+    const MAX_HEADER: u64 = 256;
+    let mut line = Vec::new();
+    out.take(MAX_HEADER).read_until(b'\n', &mut line).ok()?;
+    let answer = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?.strip_prefix(oid)?;
+    if answer == " missing" {
+        return Some(Blob::Missing);
+    }
+    let size: u64 = answer.strip_prefix(" blob ")?.parse().ok()?;
+    let with_newline = size.checked_add(1)?;
+    if size > max {
+        let passed = std::io::copy(&mut out.take(with_newline), &mut std::io::sink()).ok()?;
+        return (passed == with_newline).then_some(Blob::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(with_newline).ok()?);
+    out.take(with_newline).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == with_newline && bytes.pop() == Some(b'\n')).then_some(Blob::Contents(bytes))
+}
+
+/// How many bytes of paths one git child is given as arguments: a command
+/// line on Windows holds 32,767 characters.
+const MAX_PATHSPEC_BYTES: usize = 24 * 1024;
+/// How many files `changes_read_by` names to `git diff`, which holds every
+/// changed file against every name: 300 names cost it about 1 ms more, 1,000
+/// more than 10 ms.
+const MAX_NAMED_FILES: usize = 300;
+
+/// True for a clone made with `--filter`: git fetches what it does not have
+/// when a command asks for it.
+fn is_partial_clone(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    let Ok(config) = std::fs::read_to_string(common_dir(&gd).join("config")) else { return false };
+    let config = config.to_ascii_lowercase();
+    config.contains("promisor") || config.contains("partialclone")
+}
+
+/// Has git fetch the files at `paths` (files or directories) of `rev` that a
+/// partial clone does not have, in one request for up to
+/// `MAX_PATHSPEC_BYTES` of paths. `git cat-file` fetches each missing blob
+/// by itself, so 300 guides outside a sparse checkout were 300 fetches;
+/// `git diff` asks at once for all that a statistic of it may read, and
+/// `--dirstat=files` then reads none of it. In a full clone this does
+/// nothing. A failure is not reported here: reading the files says what is
+/// wrong.
+pub fn fetch_missing(root: &Path, rev: &str, paths: &[&str], deadline: Instant) {
+    if check_rev(rev).is_err() || !is_partial_clone(root) {
+        return;
+    }
+    let specs: Vec<String> = paths.iter().map(|path| format!(":(literal){path}")).collect();
+    let mut rest = specs.as_slice();
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let fits = rest
+            .iter()
+            .take_while(|spec| {
+                bytes += spec.len() + 1;
+                bytes <= MAX_PATHSPEC_BYTES
+            })
+            .count();
+        let (group, after) = rest.split_at(fits.max(1));
+        rest = after;
+        let mut args = vec!["diff", "--dirstat=files", "--no-renames", "--no-ext-diff", "--no-textconv", EMPTY_TREE, rev, "--"];
+        args.extend(group.iter().map(String::as_str));
+        if !run(root, &args, deadline).is_ok_and(|out| out.ok()) {
+            return;
         }
     }
-    rest.is_empty().then_some(answers)
 }
 
 /// One blob of a commit's tree (`list_tree`).
@@ -1359,18 +1791,18 @@ pub struct TreeFile {
     pub path: String,
     /// The object id of the blob.
     pub oid: String,
-    /// Blob size in bytes (for a symlink, the length of its target).
-    pub size: u64,
     /// Mode 120000: the blob is a link target, not file content.
     pub symlink: bool,
 }
 
 /// The blobs of commit `rev` under `paths` (files or directories,
-/// repo-relative), recursively: `git ls-tree -r -l -z <rev> -- <paths>`.
-/// Paths that do not exist at `rev` give nothing. Sorted by path.
+/// repo-relative), recursively: `git ls-tree -r -z <rev> -- <paths>`.
+/// Paths that do not exist at `rev` give nothing. Sorted by path. Sizes are
+/// not asked for (`-l`): git reads every blob's header for them, and in a
+/// partial clone it fetches each missing one, by itself, to learn its size.
 pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>> {
     check_rev(rev)?;
-    let mut args = vec!["ls-tree", "-r", "-l", "-z", rev, "--"];
+    let mut args = vec!["ls-tree", "-r", "-z", rev, "--"];
     args.extend_from_slice(paths);
     let out = run(root, &args, deadline)?;
     if !out.ok() {
@@ -1378,17 +1810,16 @@ pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> R
     }
     let mut files = Vec::new();
     for record in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        // `<mode> SP <type> SP <object> SP+ <size> TAB <path>`
+        // `<mode> SP <type> SP <object> TAB <path>`
         let Some(tab) = record.iter().position(|b| *b == b'\t') else { continue };
         let (Ok(meta), Ok(path)) = (std::str::from_utf8(&record[..tab]), std::str::from_utf8(&record[tab + 1..])) else {
             continue;
         };
         let mut fields = meta.split_ascii_whitespace();
-        let (Some(mode), Some("blob"), Some(oid), Some(size)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+        let (Some(mode), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
-        let Ok(size) = size.parse::<u64>() else { continue };
-        files.push(TreeFile { path: path.to_owned(), oid: oid.to_owned(), size, symlink: mode == "120000" });
+        files.push(TreeFile { path: path.to_owned(), oid: oid.to_owned(), symlink: mode == "120000" });
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -1625,7 +2056,7 @@ pub fn parse_diff(diff: &[u8]) -> Vec<FileChange> {
 
 /// Parses `git diff -U0` output without computing per-file SHA-256 `change_hash`
 /// values (`change_hash` is left empty). Used by backtesting over large commit
-/// logs where `change_hash` is never inspected.
+/// logs and by `ratchet check`, where `change_hash` is never inspected.
 pub fn parse_diff_without_hash(diff: &[u8]) -> Vec<FileChange> {
     parse_diff_impl(diff, false)
 }
@@ -1735,6 +2166,8 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool) -> Vec<FileChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::testutil::script;
     use crate::testutil::{git, temp_dir, write};
 
     fn far() -> Instant {
@@ -1955,7 +2388,7 @@ index 587be6b..0000000
     }
 
     #[test]
-    fn show_files_agrees_with_show_file_on_awkward_blobs() {
+    fn show_blobs_agrees_with_show_file_on_awkward_blobs() {
         let dir = repo("git-batch");
         // Contents that look like an answer of `cat-file --batch`, an empty
         // file, bytes that are not text, and names a line protocol dislikes.
@@ -1967,63 +2400,70 @@ index 587be6b..0000000
         write(&dir, "ends missing", "named like an answer\n");
         write(&dir, "sub/deep/file.md", "deep\n");
         std::fs::write(dir.join("bytes.bin"), [0u8, 10, 255, 10, 10, 0]).unwrap();
-        let mut paths: Vec<String> =
-            ["looks-like-a-header.md", "empty.md", "no-final-newline.md", "with space.md", "ends missing", "sub/deep/file.md", "bytes.bin"]
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect();
-        // More files than one child is asked for.
-        for i in 0..(SHOW_BATCH + 20) {
-            let name = format!("many/f{i}.md");
-            write(&dir, &name, &format!("file {i}\n"));
-            paths.push(name);
+        for i in 0..300 {
+            write(&dir, &format!("many/f{i}.md"), &format!("file {i}\n"));
         }
         #[cfg(unix)]
-        {
-            write(&dir, "line\nbreak.md", "newline in the name\n");
-            paths.push("line\nbreak.md".to_owned());
-        }
+        write(&dir, "line\nbreak.md", "newline in the name\n");
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "c1"]);
         let c1 = head(&dir, far()).unwrap().unwrap();
-        // A directory, a path that is not there, and one under a file.
-        paths.extend(["sub".to_owned(), "sub/deep".to_owned(), "absent.md".to_owned(), "empty.md/child".to_owned()]);
-
-        let all = show_files(&dir, &c1, &paths, far()).unwrap();
-        for path in &paths {
-            assert_eq!(all.get(path), show_file(&dir, &c1, path, far()).unwrap().as_ref(), "{path:?}");
-        }
-        assert_eq!(all.get("empty.md").map(Vec::len), Some(0));
-        assert_eq!(all.get("bytes.bin").map(Vec::as_slice), Some(&[0u8, 10, 255, 10, 10, 0][..]));
-        assert!(!all.contains_key("sub") && !all.contains_key("absent.md"));
-        assert_eq!(all.len(), paths.len() - 4);
-
-        // By object id: the same bytes for every blob of the tree.
         let tree = list_tree(&dir, &c1, &[], far()).unwrap();
-        assert_eq!(tree.len(), all.len());
-        assert_eq!(show_blobs(&dir, &c1, &tree, far()).unwrap(), all);
-        assert!(show_blobs(&dir, &c1, &[], far()).unwrap().is_empty());
-        // An id git does not have: that group is read by path instead.
+        assert_eq!(tree.len(), if cfg!(unix) { 308 } else { 307 });
+
+        let all = show_blobs(&dir, &c1, &tree, MAX_CHILD_OUTPUT, far()).unwrap();
+        assert_eq!(all.len(), tree.len());
+        for file in &tree {
+            assert_eq!(all.get(&file.path), show_file(&dir, &c1, &file.path, far()).unwrap().as_ref(), "{:?}", file.path);
+        }
+        assert_eq!(all["empty.md"], b"");
+        assert_eq!(all["bytes.bin"], [0u8, 10, 255, 10, 10, 0]);
+        assert!(show_blobs(&dir, &c1, &[], 10, far()).unwrap().is_empty());
+
+        // A limit leaves out what is over it and nothing that comes after.
+        let small = show_blobs(&dir, &c1, &tree, 5, far()).unwrap();
+        let want: std::collections::BTreeMap<_, _> = all.clone().into_iter().filter(|(_, bytes)| bytes.len() <= 5).collect();
+        assert_eq!(small.keys().collect::<Vec<_>>(), ["empty.md", "sub/deep/file.md"]);
+        assert_eq!(small, want);
+
+        // An id git does not have: that file is read by its path instead,
+        // under the same limit.
         let mut wrong = tree;
         wrong[0].oid = "0".repeat(40);
-        assert_eq!(show_blobs(&dir, &c1, &wrong, far()).unwrap(), all);
-        assert!(show_blobs(&dir, "no-such-rev", &wrong, far()).is_err());
+        assert_eq!(show_blobs(&dir, &c1, &wrong, MAX_CHILD_OUTPUT, far()).unwrap(), all);
+        assert_eq!(show_blobs(&dir, &c1, &wrong, 5, far()).unwrap(), want);
+        assert!(show_blobs(&dir, "no-such-rev", &wrong, 10, far()).is_err());
+        // Not there by its path either: never "a file without rules".
+        wrong[0].path = "absent.md".into();
+        assert!(show_blobs(&dir, &c1, &wrong, 10, far()).is_err());
     }
 
     #[test]
-    fn cat_file_batch_answers_are_read_or_refused_whole() {
-        let id = "a".repeat(40);
-        let two = format!("{id} blob 3\nabc\nHEAD:nope missing\n");
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 2), Some(vec![Some(b"abc".to_vec()), None]));
-        let tree = format!("{id} tree 2\nxy\n");
-        assert_eq!(parse_cat_file_batch(tree.as_bytes(), 1), Some(vec![None]));
-        // Fewer answers than requests, more, a size past the end, a line of another form.
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 3), None);
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(format!("{id} blob 30\nabc\n").as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(format!("{id} blob 3\nabcd\n").as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(b"HEAD:x ambiguous\n", 1), None);
-        assert_eq!(parse_cat_file_batch(b"", 0), Some(vec![]));
+    fn cat_file_batch_answers_are_read_up_to_one_of_another_form() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let oids = [a.clone(), b.clone()];
+        let read = |out: &str, max| read_cat_file_batch(out.as_bytes(), &oids, max);
+        let abc = || Blob::Contents(b"abc".to_vec());
+        assert_eq!(read(&format!("{a} blob 3\nabc\n{b} missing\n"), 3), [abc(), Blob::Missing]);
+        assert_eq!(read(&format!("{a} blob 4\nabcd\n{b} blob 3\nabc\n"), 3), [Blob::TooLarge, abc()]);
+        // Cut short, a size past the end or too small, another type, another
+        // object, another kind of line.
+        assert_eq!(read(&format!("{a} blob 3\nabc\n"), 3), [abc()]);
+        for out in [
+            format!("{a} blob 30\nabc\n"),
+            format!("{a} blob 30000\nabc\n"),
+            format!("{a} blob 3\nabcd\n"),
+            format!("{a} blob 3\nabc"),
+            format!("{a} blob {}\nabc\n", u64::MAX),
+            format!("{a} blob -1\nabc\n"),
+            format!("{a} tree 3\nabc\n"),
+            format!("{b} blob 3\nabc\n"),
+            format!("{a} ambiguous\n"),
+            format!("{a} missing"),
+            String::new(),
+        ] {
+            assert_eq!(read(&out, 100), [], "{out:?}");
+        }
     }
 
     #[test]
@@ -2046,7 +2486,7 @@ index 587be6b..0000000
         assert_eq!(merge_base(&dir, "main", "feature", far()).unwrap(), c1);
         assert!(merge_base(&dir, "main", "no-such-branch", far()).is_err());
 
-        let cs = range_changes(&dir, &c1, &c2, far()).unwrap();
+        let cs = range_changes(&dir, &c1, &c2, &rules(&[("any", "", "x")]), far()).unwrap();
         let got: Vec<(&str, FileStatus)> = cs.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
         assert_eq!(got, vec![("a.txt", FileStatus::Modified), ("b.txt", FileStatus::Added)]);
         assert_eq!(cs.files[0].lines, vec![ChangedLine { line: 2, text: "2".into() }]);
@@ -2056,17 +2496,14 @@ index 587be6b..0000000
         assert!(show_file(&dir, "no-such-rev", "a.txt", far()).is_err());
         assert!(show_file(&dir, "--output=x", "a.txt", far()).is_err());
 
-        // The same answers from one child for many paths.
-        let want = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<String>>();
-        let at_c2 = show_files(&dir, &c2, &want(&["a.txt", "nope.txt", "b.txt"]), far()).unwrap();
-        assert_eq!(at_c2.get("a.txt").map(Vec::as_slice), Some(&b"1\n2\n"[..]));
-        assert_eq!(at_c2.get("b.txt").map(Vec::as_slice), Some(&b"b\n"[..]));
-        assert_eq!(at_c2.len(), 2, "a path the commit does not have has no entry");
-        assert!(show_files(&dir, &c1, &want(&["b.txt"]), far()).unwrap().is_empty());
-        assert!(show_files(&dir, &c1, &[], far()).unwrap().is_empty());
-        assert!(show_files(&dir, "no-such-rev", &want(&["a.txt"]), far()).is_err());
-        assert!(show_files(&dir, "no-such-rev", &[], far()).is_err());
-        assert!(show_files(&dir, "--output=x", &want(&["a.txt"]), far()).is_err());
+        // From the listing, a file that is not there and one that cannot be
+        // read are two answers.
+        let mut tree = list_tree(&dir, &c2, &[], far()).unwrap();
+        assert_eq!(show_listed(&dir, &tree, "b.txt", far()).unwrap().as_deref(), Some(&b"b\n"[..]));
+        assert_eq!(show_listed(&dir, &tree, "b", far()).unwrap(), None);
+        tree[1].oid = "1".repeat(40);
+        let error = show_listed(&dir, &tree, "b.txt", far()).unwrap_err().to_string();
+        assert!(error.starts_with("b.txt is in the commit and git could not read it"), "{error}");
 
         // Packed refs and a detached HEAD are still read without a child.
         git(&dir, &["pack-refs", "--all"]);
@@ -2074,6 +2511,250 @@ index 587be6b..0000000
         git(&dir, &["checkout", "-q", "--detach", &c1]);
         assert_eq!(head_from_files(&dir), Some(c1));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Line rules `(id, scope, pattern)` and one diff rule on `migrations/`.
+    fn rules(lines: &[(&str, &str, &str)]) -> CompiledArtifactSet {
+        let mut yaml = String::from(
+            "ratchet: 1\nchecks:\n  - id: append-only\n    kind: artifact\n    level: shadow\n    scope: { paths: ['migrations/**'] }\n    \
+             check: { diff: { modified_or_deleted: true, existed_at: base } }\n    message: '{{file}}'\n    from: { source: AGENTS.md, quote: q }\n",
+        );
+        for (id, scope, pattern) in lines {
+            yaml += &format!(
+                "  - id: {id}\n    kind: artifact\n    level: shadow\n    scope: {{ {scope} }}\n    check: {{ line: {{ pattern: '{pattern}' }} }}\n    \
+                 message: '{{{{file}}}}:{{{{line}}}}'\n    from: {{ source: AGENTS.md, quote: q }}\n"
+            );
+        }
+        let parsed = ratchet_syntax::checks::parse_checks(yaml.as_bytes()).unwrap();
+        assert_eq!(parsed.plan.rules.len(), lines.len() + 1);
+        CompiledArtifactSet::new(&parsed.plan)
+    }
+
+    /// Asserts that `changes_for` tells `rules` what one patch of everything
+    /// tells them. Returns the findings and whether the short way was taken.
+    fn assert_same_as_whole_patch(root: &Path, sides: &[&str], rules: &CompiledArtifactSet) -> (usize, bool) {
+        let mut whole = diff_files(root, sides, &[], far()).unwrap();
+        whole.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let got = changes_for(root, sides, rules, far()).unwrap();
+        let names = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone())).collect::<Vec<_>>();
+        assert_eq!(names(&got), names(&whole), "{sides:?}");
+        let read = |f: &FileChange| f.status != FileStatus::Deleted && rules.reads_lines_of(&f.path);
+        for (got, whole) in got.iter().zip(&whole).filter(|(got, _)| read(got)) {
+            assert_eq!(got, whole, "{sides:?}");
+        }
+        let findings = rules.evaluate_files(&whole);
+        assert_eq!(rules.evaluate_files(&got), findings, "{sides:?}");
+        (findings.len(), changes_read_by(root, sides, rules, far()).is_some())
+    }
+
+    #[test]
+    fn only_the_files_a_line_rule_reads_are_printed() {
+        let dir = repo("git-in-scope");
+        let rules = rules(&[("no-todo", "paths: ['src/**'], exclude: ['**/*.gen.ts']", "TODO")]);
+        assert!(!rules.reads_every_file());
+        // Read by its name, not as a pattern. Windows allows no `*` or `?` in one.
+        let odd = if cfg!(windows) { "src/odd [a].ts" } else { "src/odd [a]*?.ts" };
+        write(&dir, "src/a.ts", "a\n");
+        write(&dir, "src/mode.ts", "TODO\n");
+        write(&dir, "src/old.ts", "TODO\nb\n");
+        write(&dir, "migrations/1.sql", "TODO\n");
+        write(&dir, "app.lock", "1\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c1"]);
+        git(&dir, &["tag", "c1"]);
+        write(&dir, "src/a.ts", "a\nTODO a\n");
+        write(&dir, "src/old.ts", "TODO\nB\n");
+        write(&dir, "src/new.gen.ts", "TODO\n");
+        write(&dir, odd, "TODO odd\n");
+        write(&dir, "migrations/1.sql", "TODO 2\n");
+        write(&dir, "app.lock", "TODO\n");
+        write(&dir, "empty.txt", "");
+        git(&dir, &["add", "."]);
+        git(&dir, &["update-index", "--chmod=+x", "src/mode.ts"]);
+
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        let lines: Vec<(&str, usize)> = staged.files.iter().map(|f| (f.path.as_str(), f.lines.len())).collect();
+        assert_eq!(
+            lines,
+            [
+                ("app.lock", 0),
+                ("empty.txt", 0),
+                ("migrations/1.sql", 0),
+                ("src/a.ts", 1),
+                ("src/mode.ts", 0),
+                ("src/new.gen.ts", 0),
+                (odd, 1),
+                ("src/old.ts", 1),
+            ]
+        );
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (3, true));
+        git(&dir, &["commit", "-qm", "c2"]);
+        assert_eq!(range_changes(&dir, "c1", "HEAD", &rules, far()).unwrap().files, staged.files);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["c1", "HEAD"], &rules), (3, true));
+        // The other way round, five files are changed and three deleted.
+        assert!(assert_same_as_whole_patch(&dir, &["HEAD", "c1"], &rules).1);
+        assert!(range_changes(&dir, "c1", "no-such-rev", &rules, far()).is_err());
+
+        // A file moved out of scope or into it: only the whole patch says so.
+        git(&dir, &["mv", "migrations/1.sql", "src/moved.sql"]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (1, false));
+        git(&dir, &["reset", "-q", "--hard"]);
+        // More files than are named one by one.
+        for i in 0..MAX_NAMED_FILES {
+            write(&dir, &format!("src/many/{i}.ts"), "TODO\n");
+        }
+        write(&dir, "app.lock", "2\n");
+        git(&dir, &["add", "."]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES, true));
+        write(&dir, "src/one-more.ts", "TODO\n");
+        git(&dir, &["add", "."]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, false));
+        git(&dir, &["reset", "-q", "--hard"]);
+        // A submodule.
+        git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,src/sub"]);
+        assert!(!assert_same_as_whole_patch(&dir, &["--cached"], &rules).1);
+        git(&dir, &["reset", "-q", "--hard"]);
+        // A file that became a link.
+        write(&dir, "target", "TODO");
+        git(&dir, &["add", "target"]);
+        git(&dir, &["commit", "-qm", "c3"]);
+        let oid = list_tree(&dir, "HEAD", &["target"], far()).unwrap().remove(0).oid;
+        git(&dir, &["update-index", "--cacheinfo", &format!("120000,{oid},src/a.ts")]);
+        assert!(!assert_same_as_whole_patch(&dir, &["--cached"], &rules).1);
+    }
+
+    #[test]
+    fn a_repo_without_commits_has_staged_changes() {
+        let dir = repo("git-staged-first");
+        write(&dir, "src/a.ts", "TODO\n");
+        write(&dir, "b.lock", "TODO\n");
+        git(&dir, &["add", "."]);
+        let rules = rules(&[("no-todo", "paths: ['src/**']", "TODO")]);
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        assert_eq!(rules.evaluate_changes(&staged).len(), 1);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached", EMPTY_TREE], &rules), (1, true));
+    }
+
+    /// Pairs of commits of a history made of every kind of change, under git
+    /// settings that change what a patch looks like.
+    #[test]
+    fn the_short_way_finds_what_the_whole_patch_finds() {
+        let dir = repo("git-both-ways");
+        let rules = rules(&[
+            ("no-todo", "paths: ['src/**'], exclude: ['**/*.gen.ts']", "TODO"),
+            ("ends-so", "paths: ['**/*.md']", "SECRET_[0-9]+$"),
+        ]);
+        let mut state = 7u32;
+        let mut pick = move |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % n
+        };
+        write(&dir, ".gitattributes", "*.nodiff.ts -diff\n*.forced.md diff\n");
+        let mut commits = Vec::new();
+        for c in 0..40 {
+            for _ in 0..1 + pick(6) {
+                let place = ["src", "src/a b", "lib", "migrations", "src/\u{e9}"][pick(5)];
+                let end = ["ts", "gen.ts", "nodiff.ts", "forced.md", "md"][pick(5)];
+                let rel = format!("{place}/f{}.{end}", pick(4));
+                let path = dir.join(&rel);
+                match pick(8) {
+                    // Now and then, so that some ranges have no deleted file.
+                    0 if c % 4 == 0 => {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    1 if c % 4 == 0 && path.exists() => {
+                        std::fs::rename(&path, dir.join(format!("{place}/moved{}.{end}", pick(4)))).unwrap();
+                    }
+                    _ => {
+                        let mut body = std::fs::read(&path).unwrap_or_default();
+                        for _ in 0..1 + pick(4) {
+                            let line: &[u8] = [
+                                &b"TODO this\n"[..],
+                                b"// TODO that\n",
+                                b"key SECRET_1\n",
+                                b"key SECRET_2\r\n",
+                                b"caf\xe9 TODO\n",
+                                b"++ TODO\n",
+                                b"-- a/src/x.ts\n",
+                                b"plain\n",
+                                b"\n",
+                                b"\0",
+                            ][pick(10)];
+                            if pick(3) == 0 {
+                                body.splice(0..0, line.iter().copied());
+                            } else {
+                                body.extend_from_slice(line);
+                            }
+                        }
+                        if pick(5) == 0 {
+                            body.pop();
+                        }
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(path, body).unwrap();
+                    }
+                }
+            }
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
+            commits.push(head(&dir, far()).unwrap().unwrap());
+        }
+        let (mut found, mut short) = (0, 0);
+        for round in 0..90 {
+            if round % 15 == 0 {
+                let (key, value) = [
+                    ("core.quotepath", "true"),
+                    ("diff.renames", "copies"),
+                    ("diff.noprefix", "true"),
+                    ("diff.interHunkContext", "3"),
+                    ("diff.mnemonicPrefix", "true"),
+                    ("diff.algorithm", "histogram"),
+                ][round / 15];
+                git(&dir, &["config", key, value]);
+            }
+            let at = pick(commits.len() - 1);
+            let to = if round % 3 == 0 { pick(commits.len()) } else { at + 1 };
+            let (n, took_it) = assert_same_as_whole_patch(&dir, &[&commits[at], &commits[to]], &rules);
+            found += usize::from(took_it && n > 0);
+            short += usize::from(took_it);
+        }
+        // The comparison says something only where the two ways differ.
+        assert!(short >= 30 && found >= 20, "{short} short, {found} with findings");
+    }
+
+    #[test]
+    fn a_raw_diff_is_read_whole_or_not_at_all() {
+        let (none, a, b) = ("0".repeat(40), "a".repeat(40), "b".repeat(40));
+        let read = |raw: &str| {
+            let files = parse_raw_diff(raw.as_bytes())?;
+            Some(files.into_iter().map(|(f, new)| (f.path, f.status, new)).collect::<Vec<_>>())
+        };
+        let added = format!(":000000 100644 {none} {a} A\0src/a\nb.ts\0");
+        let mode = format!(":100644 100755 {a} {a} M\0m\0");
+        let gone = format!(":100644 000000 {a} {none} D\0d\0");
+        assert_eq!(
+            read(&format!("{added}{mode}{gone}")).unwrap(),
+            [
+                ("src/a\nb.ts".to_owned(), FileStatus::Added, true),
+                ("m".to_owned(), FileStatus::Modified, false),
+                ("d".to_owned(), FileStatus::Deleted, false),
+            ]
+        );
+        assert_eq!(read(""), Some(vec![]));
+        for odd in [
+            format!(":100644 120000 {a} {b} T\0x\0"),
+            format!(":100644 100644 {a} {b} R100\0x\0y\0"),
+            format!(":000000 100644 {none} {none} U\0x\0"),
+            format!(":160000 160000 {a} {b} M\0sub\0"),
+            format!(":000000 160000 {none} {b} A\0sub\0"),
+            format!(":100644 100644 {} {} M\0x\0", &a[..7], &b[..7]),
+            format!("::100644 100644 100644 {a} {b} {b} MM\0x\0"),
+            format!("{mode}{}", gone.trim_end_matches('\0')),
+            format!("{mode}:100644"),
+            format!(":100644 100644 {a} {b} M\0\0"),
+        ] {
+            assert_eq!(read(&odd), None, "{odd:?}");
+        }
+        assert!(parse_raw_diff(&[format!(":100644 100644 {a} {b} M\0").as_bytes(), b"\xe9\0"].concat()).is_none());
     }
 
     #[test]
@@ -2135,7 +2816,7 @@ index 587be6b..0000000
         // The one-part reader returns what it read in full, never the
         // commit its output was cut in.
         let (first, cut) = commit_log_batch(&dir, 20, 2, 8 * 1024, far()).unwrap();
-        assert!(cut);
+        assert_eq!(cut, Cut::Bytes);
         assert!(!first.is_empty() && first.iter().all(has_todo), "{:?}", subjects(&first));
 
         // A history with a merge in it: merges are not shown, and the
@@ -2171,6 +2852,320 @@ index 587be6b..0000000
         assert_eq!(scan, CommitScan { read: 0, too_large: 0, out_of_time: true });
     }
 
+    /// `log.showSignature` in the user's configuration makes `git log` check
+    /// the signature of every commit, and nobody reads the answer here.
+    #[cfg(unix)]
+    #[test]
+    fn signatures_are_not_checked() {
+        let dir = repo("git-scan-signed");
+        // Signs anything, and notes each check of a signature.
+        let gpg = script(
+            &dir,
+            "gpg.sh",
+            "case \"$*\" in *--verify*) : > \"$0.checked\"; exit 1;; esac\n\
+             cat > /dev/null\n\
+             printf '\\n[GNUPG:] SIG_CREATED \\n' >&2\n\
+             echo '-----BEGIN PGP SIGNATURE-----'; echo; echo x; echo '-----END PGP SIGNATURE-----'\n",
+        );
+        let checked = dir.join("gpg.sh.checked");
+        git(&dir, &["config", "gpg.program", &gpg.to_string_lossy()]);
+        for n in 1..=3 {
+            write(&dir, "a.txt", &format!("{n}\n"));
+            git(&dir, &["add", "a.txt"]);
+            git(&dir, &["commit", "-qm", &format!("commit {n}"), "-S"]);
+        }
+        git(&dir, &["config", "log.showSignature", "true"]);
+        // git by itself does check here.
+        git(&dir, &["log", "-1"]);
+        assert!(std::fs::remove_file(&checked).is_ok());
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits(&dir, 10, far(), &mut |c| seen.push(c.subject)).unwrap();
+        assert_eq!((scan.read, seen), (2, vec!["commit 3".to_owned(), "commit 2".to_owned()]));
+        assert!(!checked.exists(), "git log checked a signature");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A partial clone with the blobs of the last two commits, whose remote
+    /// does not answer for more: what was read by the deadline counts, but
+    /// for the commit nothing has followed yet, which may be cut, and the
+    /// scan says that it stopped. git's own `git fetch` outlives it here and keeps
+    /// its output open, whose end must not be waited for.
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_that_runs_out_of_time_keeps_what_it_read_and_says_so() {
+        let origin = repo("git-scan-origin");
+        for n in 1..=4 {
+            write(&origin, "a.txt", &format!("TODO {n}\n"));
+            git(&origin, &["add", "a.txt"]);
+            git(&origin, &["commit", "-qm", &format!("commit {n}")]);
+        }
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let dir = temp_dir("git-scan-partial");
+        let url = format!("file://{}", origin.display());
+        git(&dir, &["clone", "-q", "--no-checkout", "--filter=blob:none", &url, "."]);
+        git(&dir, &["show", "--format=", "HEAD", "HEAD~1"]);
+        let slow = script(
+            &origin,
+            "slow.sh",
+            "n=0; while [ ! -e \"$0.done\" ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n",
+        );
+        git(&dir, &["config", "remote.origin.uploadpack", &slow.to_string_lossy()]);
+        let started = Instant::now();
+        let mut seen = Vec::new();
+        let scan = scan_recent_commits(&dir, 10, started + Duration::from_secs(3), &mut |c| seen.push(c)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(20), "waited for the fetch: {:?}", started.elapsed());
+        assert_eq!(scan, CommitScan { read: 1, too_large: 0, out_of_time: true });
+        assert_eq!(seen[0].subject, "commit 4");
+        assert_eq!(seen[0].files[0].lines[0].text, "TODO 4");
+        write(&origin, "slow.sh.done", "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Numbers that look random and are the same in every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn one_of<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[self.below(items.len())]
+        }
+    }
+
+    /// Writes a history of `commits` commits into the repository `dir`, with
+    /// `git fast-import`: files added, edited, removed, moved, copied and
+    /// swapped for links, submodules, binaries, awkward names, a merge.
+    fn random_history(dir: &Path, seed: u64, commits: usize) {
+        const DIRS: &[&str] = &["", "src/", "src/ok/", "db/migrations/", "a b/", "\u{e9}/", "test/"];
+        const NAMES: &[&str] = &[
+            "a.test.ts", "b.test.ts", "c.ts", "x.lock", "0001.sql", "sp ace.test.ts",
+            // git for Windows refuses these.
+            "q\"uote.test.ts", "tab\tt.test.ts", "new\nline.test.ts", "back\\slash.test.ts", ":(glob)*.test.ts",
+        ];
+        let names = if cfg!(windows) { &NAMES[..6] } else { NAMES };
+        const LINES: &[&str] = &["it.skip(\"a\")", "const a = 1;", "// it.skip", "foo()", "}", "", "--- a/x", "+++ b/x"];
+        let mut n = Numbers(seed * 7919 + 1);
+        let body = |n: &mut Numbers, max: usize| -> Vec<u8> {
+            let mut text = if n.below(12) == 0 { "\0".to_owned() } else { String::new() };
+            for _ in 0..n.below(max) {
+                text += &format!("{} {}\n", n.one_of(LINES), n.below(9));
+            }
+            if n.below(6) == 0 {
+                text += "no end of line";
+            }
+            text.into_bytes()
+        };
+        let quoted = |path: &str| format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n"));
+        let mut files: std::collections::BTreeMap<String, (&str, Vec<u8>)> = std::collections::BTreeMap::new();
+        let mut stream: Vec<u8> = Vec::new();
+        for c in 1..=commits {
+            for _ in 0..n.below(7) {
+                let path = format!("{}{}", n.one_of(DIRS), n.one_of(names));
+                let there: Vec<String> = files.keys().cloned().collect();
+                let from = there.get(n.below(there.len().max(1))).cloned().unwrap_or_default();
+                match n.below(12) {
+                    // Moved, with an edit or without, or copied.
+                    k @ 0..=3 if !there.is_empty() => {
+                        let mut file = files[&from].clone();
+                        if file.0.starts_with("100") && k != 0 {
+                            file.1.extend(body(&mut n, 4));
+                        }
+                        if k != 3 {
+                            files.remove(&from);
+                        }
+                        files.insert(path, file);
+                    }
+                    4 | 5 if !there.is_empty() => drop(files.remove(&from)),
+                    6 if !there.is_empty() => files.get_mut(&from).unwrap().0 = "120000",
+                    7 => drop(files.insert(path, ("160000", format!("{:040x}", n.below(1000) + 1).into_bytes()))),
+                    8 => drop(files.insert(path, ("100755", body(&mut n, 9)))),
+                    _ => drop(files.insert(path, ("100644", body(&mut n, 40)))),
+                }
+            }
+            stream.extend(format!("commit refs/heads/main\nmark :{c}\ncommitter t <t@example.com> {c} +0000\ndata 9\nc {c:<6}\n").bytes());
+            if c > 1 {
+                stream.extend(format!("from :{}\n", c - 1).bytes());
+            }
+            if c % 20 == 0 {
+                stream.extend(format!("merge :{}\n", c - 7).bytes());
+            }
+            stream.extend(b"deleteall\n");
+            for (path, (mode, data)) in &files {
+                if *mode == "160000" {
+                    stream.extend(format!("M 160000 {} {}\n", String::from_utf8_lossy(data), quoted(path)).bytes());
+                } else {
+                    stream.extend(format!("M {mode} inline {}\ndata {}\n", quoted(path), data.len()).bytes());
+                    stream.extend(data);
+                    stream.push(b'\n');
+                }
+            }
+        }
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&stream).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// Whichever way it is read, the history says the same of every path, and
+    /// of the lines of the files that are read.
+    #[test]
+    fn changed_files_with_a_few_patches_say_what_whole_patches_say() {
+        type Reads = fn(&str) -> bool;
+        const SCOPES: &[(&str, Option<Reads>)] = &[
+            ("paths only", None),
+            ("tests", Some(|p| p.ends_with(".test.ts"))),
+            ("two directories", Some(|p| p.starts_with("db/") || p.starts_with("src/"))),
+            ("one file", Some(|p| p == "src/a.test.ts")),
+            ("links and submodules too", Some(|p| p.ends_with(".sql") || p.ends_with(".lock"))),
+        ];
+        const CONFIGS: &[&[(&str, &str)]] = &[
+            &[],
+            &[("log.follow", "true"), ("diff.noprefix", "true"), ("color.ui", "always")],
+            &[("diff.renames", "copies"), ("diff.renameLimit", "1"), ("diff.mnemonicPrefix", "true")],
+            &[("diff.renames", "false"), ("diff.algorithm", "histogram"), ("diff.submodule", "log"), ("log.showRoot", "true")],
+            &[("diff.submodule", "diff"), ("diff.interHunkContext", "3"), ("log.decorate", "full"), ("diff.ignoreSubmodules", "all")],
+            // Read in `src`, below: the names are then not those of the
+            // paths from the top, and no patch is found by them.
+            &[("diff.relative", "true")],
+        ];
+        let (mut read, mut lines) = (0usize, 0usize);
+        for (seed, config) in (1u64..).zip(CONFIGS) {
+            let dir = repo("git-scan-reading");
+            random_history(&dir, seed, 90);
+            for (key, value) in *config {
+                git(&dir, &["config", key, value]);
+            }
+            let root = if config.contains(&("diff.relative", "true")) { dir.join("src") } else { dir.clone() };
+            std::fs::create_dir_all(&root).unwrap();
+            for (name, reads) in SCOPES {
+                let reads_lines = reads.as_ref().map(|f| f as &dyn Fn(&str) -> bool);
+                let seen = |limit: usize, part_bytes: Option<u64>| {
+                    let mut seen: Vec<CommitDiff> = Vec::new();
+                    let mut each = |c| seen.push(c);
+                    let scan = match part_bytes {
+                        None => scan_recent_commits(&root, limit, far(), &mut each),
+                        Some(n) => scan_reading_in_parts(&root, limit, n, far(), reads_lines, &mut each),
+                    };
+                    for f in seen.iter_mut().flat_map(|c| &mut c.files) {
+                        // Neither is looked at in a file whose lines are not read.
+                        if f.status == FileStatus::Deleted || !reads.is_some_and(|reads| reads(&f.path)) {
+                            f.lines.clear();
+                            f.binary = false;
+                        }
+                    }
+                    (scan.unwrap(), seen)
+                };
+                for limit in [200, 40, 7] {
+                    let whole = seen(limit, None);
+                    assert_eq!(seen(limit, Some(MAX_BACKTEST_LOG_BYTES)), whole, "{seed}, {name}, {limit}");
+                    read += whole.0.read;
+                    lines += whole.1.iter().flat_map(|c| &c.files).map(|f| f.lines.len()).sum::<usize>();
+                }
+                // In parts of a few commits: those left out are counted.
+                let (whole, part) = (seen(200, None), seen(200, Some(2048)));
+                assert_eq!(part.0.read + part.0.too_large, whole.0.read, "{seed}, {name}, in parts");
+                assert!(reads.is_some() || part.0.too_large == 0, "{seed}: no patch is read, so none is too large");
+                assert!(part.0.read > 30 && part.1.iter().all(|c| whole.1.contains(c)), "{seed}, {name}, in parts");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert!(read > 3000 && lines > 5000, "the histories are thin: {read} commits, {lines} lines");
+    }
+
+    /// Names that are not UTF-8 can be the same text once they are read. Each
+    /// of the files still has its own lines, and none is left without.
+    #[cfg(unix)]
+    #[test]
+    fn two_names_that_read_the_same_keep_their_own_lines() {
+        let dir = repo("git-scan-same-names");
+        let mut stream: Vec<u8> = Vec::new();
+        for c in 1..=3 {
+            stream.extend(format!("commit refs/heads/main\ncommitter t <t@example.com> {c} +0000\ndata 0\n").bytes());
+            for n in 1..=6 {
+                stream.extend(format!("M 100644 inline docs/{n}.md\ndata 6\ndoc {c}\n\n").bytes());
+            }
+            for name in b"\xe8\xe9".iter().filter(|_| c > 1) {
+                stream.extend(b"M 100644 inline src/");
+                stream.push(*name);
+                stream.extend(format!(".ts\ndata 9\nTODO {c} {name:x}\n").bytes());
+            }
+        }
+        let mut child = Command::new("git").arg("-C").arg(&dir).args(["fast-import", "--quiet"]).stdin(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&stream).unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let mut lines = Vec::new();
+        let reads: &dyn Fn(&str) -> bool = &|p| p.starts_with("src/");
+        let mut each = |c: CommitDiff| lines.extend(c.files.into_iter().flat_map(|f| f.lines).map(|l| l.text));
+        scan_recent_commits_reading(&dir, 10, far(), Some(reads), &mut each).unwrap();
+        assert_eq!(lines, ["TODO 3 e8", "TODO 3 e9", "TODO 2 e8", "TODO 2 e9"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `git log -p` leaves a submodule out of the files of a patch with
+    /// `diff.submodule=log` in the user's configuration.
+    #[test]
+    fn a_submodule_that_moved_is_a_changed_file_whatever_the_configuration() {
+        let dir = repo("git-scan-submodule");
+        for n in 1..=2 {
+            git(&dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{n:040x},vendor/lib")]);
+            git(&dir, &["commit", "-qm", &format!("commit {n}")]);
+        }
+        for how in ["short", "log", "diff"] {
+            git(&dir, &["config", "diff.submodule", how]);
+            let mut seen = Vec::new();
+            scan_recent_commits(&dir, 10, far(), &mut |c| seen.extend(c.files)).unwrap();
+            scan_recent_commits_reading(&dir, 10, far(), None, &mut |c| seen.extend(c.files)).unwrap();
+            let seen: Vec<_> = seen.iter().map(|f| (f.path.as_str(), f.status)).collect();
+            assert_eq!(seen, [("vendor/lib", FileStatus::Modified); 2], "{how}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The list of the changed files is enough where no rule reads a line:
+    /// no blob is opened, so one that is missing is not missed.
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_is_read_only_for_its_lines() {
+        let dir = repo("git-scan-no-blobs");
+        for n in 1..=3 {
+            write(&dir, "gen/big.json", &format!("big {n}\n"));
+            write(&dir, "src/a.ts", &format!("a {n}\n"));
+            write(&dir, "src/b.ts", "b\n");
+            write(&dir, "docs/a.md", &format!("doc {n}\n"));
+            git(&dir, &["add", "-A"]);
+            git(&dir, &["commit", "-qm", &format!("commit {n}")]);
+        }
+        let blob = |path: &str| {
+            let id = run(&dir, &["rev-parse", &format!("HEAD:{path}")], far()).unwrap().text();
+            dir.join(".git/objects").join(&id[..2]).join(&id[2..])
+        };
+        let files = |reads: Option<&dyn Fn(&str) -> bool>| {
+            let mut seen = Vec::new();
+            scan_recent_commits_reading(&dir, 10, far(), reads, &mut |c| seen.push(c)).map(|scan| (scan, seen))
+        };
+        std::fs::remove_file(blob("gen/big.json")).unwrap();
+        let (scan, seen) = files(Some(&|p| p == "src/a.ts")).unwrap();
+        assert_eq!(scan, CommitScan { read: 2, too_large: 0, out_of_time: false });
+        assert_eq!(seen[0].files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["docs/a.md", "gen/big.json", "src/a.ts"]);
+        assert_eq!(seen[0].files.iter().map(|f| f.lines.len()).collect::<Vec<_>>(), [0, 0, 1]);
+        std::fs::remove_file(blob("src/a.ts")).unwrap();
+        assert_eq!(files(None).unwrap().0, scan);
+        assert!(files(Some(&|p| p == "src/a.ts")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn staged_and_recent_commits_diff() {
         let dir = repo("git-staged-recent");
@@ -2178,7 +3173,7 @@ index 587be6b..0000000
         assert!(recent_commits_diff(&dir, 10, far()).unwrap().is_empty());
         write(&dir, "init.ts", "export const x = 1;\n");
         git(&dir, &["add", "init.ts"]);
-        let initial_staged = staged_changes(&dir, far()).unwrap();
+        let initial_staged = staged_changes(&dir, &rules(&[("any", "", "x")]), far()).unwrap();
         assert_eq!(initial_staged.files.len(), 1);
         assert_eq!(initial_staged.files[0].path, "init.ts");
         assert_eq!(initial_staged.files[0].status, FileStatus::Added);
@@ -2201,7 +3196,7 @@ index 587be6b..0000000
         write(&dir, "unstaged.ts", "// not staged\n");
         git(&dir, &["add", "src/api.ts"]);
 
-        let staged = staged_changes(&dir, far()).unwrap();
+        let staged = staged_changes(&dir, &rules(&[("any", "", "x")]), far()).unwrap();
         assert_eq!(staged.files.len(), 1);
         assert_eq!(staged.files[0].path, "src/api.ts");
         assert_eq!(staged.files[0].lines.len(), 1);

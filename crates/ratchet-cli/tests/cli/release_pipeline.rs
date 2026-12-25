@@ -680,3 +680,36 @@ fn the_homebrew_formula_is_rendered_for_releases_only() {
     assert_ne!(out.code, 0, "{}", out.stdout);
     assert!(out.stdout.is_empty() && out.stderr.contains("v0.4.0-rc.1 is a prerelease"), "{}", out.stderr);
 }
+
+/// Branch protection and `scripts/release-preflight.sh` ask for the three
+/// `Test (<os>)` checks. They only sum up the jobs that do the work, so the
+/// job behind them has to name each of those, run when one failed, and
+/// accept `success` alone: GitHub counts a skipped required check as passed.
+#[test]
+fn the_required_checks_of_ci_pass_only_when_every_job_behind_them_did() {
+    let read = |path: &str| fs::read_to_string(workspace_root().join(path)).unwrap().replace("\r\n", "\n");
+    let yml = read(".github/workflows/ci.yml");
+    let gate = job(&yml, "test");
+    assert!(gate.contains("    name: Test (${{ matrix.os }})\n"), "{gate}");
+    assert!(gate.contains("        os: [ubuntu-latest, macos-latest, windows-latest]\n"), "{gate}");
+    assert!(gate.contains("    needs: [clippy, tests, binary]\n"), "{gate}");
+    assert!(gate.contains("    if: always()\n"), "{gate}");
+    assert!(gate.contains(r#"jq -e 'all(.[]; .result == "success")'"#), "{gate}");
+    let preflight = read("scripts/release-preflight.sh");
+    assert!(
+        preflight.contains(r#"jobs=("Test (ubuntu-latest)" "Test (macos-latest)" "Test (windows-latest)")"#),
+        "{preflight}"
+    );
+
+    for name in ["clippy", "tests", "binary"] {
+        assert!(!job(&yml, name).contains("continue-on-error"), "{name}");
+    }
+    // The two Windows shards are the workspace: what one names, the other
+    // leaves out.
+    let tests = job(&yml, "tests");
+    assert!(tests.contains(r#"shard: cli, args: "-p ratchet-cli -p ratchet-pre-commit" }"#), "{tests}");
+    assert!(
+        tests.contains(r#"shard: rest, args: "--workspace --exclude ratchet-cli --exclude ratchet-pre-commit" }"#),
+        "{tests}"
+    );
+}

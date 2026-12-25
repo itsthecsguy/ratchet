@@ -54,48 +54,34 @@ regex = { version = "1", default-features = false, features = ["std", "perf-back
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 clap_complete = { version = "4", default-features = false }
 anyhow = "1"
+memchr = "2"
 thiserror = "2"
 sha2 = "0.10"
 
-# Small and fast. `main_entry` installs a re-entrancy-guarded panic hook that
-# writes valid fail-open/fail-closed output and exits 0/2 before aborting.
+# Built for speed, not size: level 3 for every crate. Against "z" with "s" for
+# the core, `ratchet lint` on a large repository runs 40% fewer instructions and
+# a hook with a 16 MB session file 19% fewer; the binary is 2.8 MB larger.
+# `main_entry` installs a re-entrancy-guarded panic hook that writes valid
+# fail-open/fail-closed output and exits 0/2 before aborting.
 # `[profile.dev]` / `cargo test` stay on default `unwind` for `catch_unwind` tests.
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
 debug = false
 
-[profile.release.package.ratchet-rules-core]
-opt-level = "s"
-
-[profile.release.package.ratchet-shell]
-opt-level = "s"
-
-[profile.release.package.ratchet-hook]
-opt-level = "z"
-
-[profile.release.package.serde_json]
-opt-level = "s"
-
-[profile.release.package.memchr]
-opt-level = 3
-
-# The regex engine is the hot loop of a `pattern:` rule in the hook and of the
-# prose passes of `ratchet lint`. Measured with scripts/timing.py.
-[profile.release.package.regex]
-opt-level = 3
-
-[profile.release.package.regex-automata]
-opt-level = 3
-
-[profile.release.package.regex-syntax]
-opt-level = 3
-
-[profile.release.package.aho-corasick]
-opt-level = 3
-
 [profile.dev]
 debug = "line-tables-only"
+
+# `cargo build --profile quick`: a working binary a few seconds after an edit,
+# for trying a command, the end-to-end suite and the corpus while you work, and
+# for the long random series. It keeps the debug assertions and overflow
+# checks of `dev`. "s" builds faster than 1 or 2 here and runs as fast.
+# Timings, the last check before a pull request and CI use `--release`.
+[profile.quick]
+inherits = "dev"
+opt-level = "s"
+codegen-units = 16
+debug = false

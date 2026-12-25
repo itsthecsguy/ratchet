@@ -12,11 +12,18 @@ mod common;
 mod alias_and_guard;
 mod approve_and_ask;
 mod block_rules;
+#[cfg(unix)]
+mod check_script;
+#[cfg(unix)]
+mod history_out_of_time;
 mod launch_polish;
 mod lint;
 mod lint_gaps;
 #[cfg(unix)]
 mod model_test;
+#[cfg(unix)]
+mod partial_clones;
+mod patch_by_name;
 mod random_input;
 mod release_pipeline;
 #[cfg(unix)]

@@ -7,10 +7,10 @@ The loop and where it lives:
 
 | Step | Command | Code |
 |---|---|---|
-| write | (an editor) | block grammar: `ratchet-syntax/src/skill.rs`; types: `ratchet-core/src/skill.rs` |
-| lint | `ratchet lint` | `ratchet-cli/src/lint.rs` |
-| test | `ratchet test`, `ratchet test --models` | `commands.rs::run_fixtures`; `ratchet-modeltest` |
-| enforce | `ratchet promote`, hooks, `ratchet check --ci` | `ratchet-io/src/plan.rs` (`set_rule_level`), `ratchet-hook`, `commands.rs::check` |
+| write | (an editor) | block grammar: `crates/ratchet-syntax/src/skill.rs`; types: `crates/ratchet-core/src/skill.rs` |
+| lint | `ratchet lint` | `crates/ratchet-cli/src/lint/` |
+| test | `ratchet test`, `ratchet test --models` | `crates/ratchet-cli/src/commands/fixtures.rs` (`run_fixtures`); `ratchet-modeltest` |
+| enforce | `ratchet promote`, hooks, `ratchet check --ci` | `crates/ratchet-io/src/plan.rs` (`set_rule_level`), `ratchet-hook`, `crates/ratchet-cli/src/commands/check.rs` |
 
 ## Crates
 
@@ -22,11 +22,13 @@ The loop and where it lives:
 | `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), the checked-out branch read from git's files (`branch.rs`), watchdog | core, syntax |
 | `ratchet-hook` | Hook event handlers with the exit discipline | core, shell, syntax, io |
 | `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, io |
-| `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint.rs` is `ratchet lint` | all |
+| `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint/` is `ratchet lint` | all |
 
 Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTreeSet, sorted lists). Workspace dependencies are declared in the root `Cargo.toml`.
 
-## Shared types (`ratchet-core/src/types.rs`, re-exported at the crate root)
+A package is named after its folder, except one: the package in `crates/ratchet-core` is `ratchet-rules-core` (`cargo test -p ratchet-rules-core`). The code calls it `ratchet_core` all the same.
+
+## Shared types (`crates/ratchet-core/src/types/`, re-exported at the crate root)
 
 - Rules: `Level {Shadow<Warn<Ask<Enforce}`, `OpaquePolicy {Allow<Ask<Deny}`, `Kind {Action, Artifact, Freshness}`, `Provenance {source, quote, line}`, `Scope {paths, exclude}`, `Rule {id, kind, level, from, scope, message, fix, spec, tests, demote_reason, max_level, fail_closed, on_opaque, locked}`, `RuleSpec {Action(ActionSpec), Artifact(ArtifactCheck), Freshness(FreshnessSpec)}`, `ActionSpec {matcher: ActionMatch, suggest}`, `ActionMatch {program, subcommand, flags, pattern, write, read, tool, content_pattern, unless, on_branch}`, `ArtifactCheck {Line(LineCheck{pattern}), Diff(DiffCheck{modified_or_deleted, added, existed_at}), Command(CommandCheck{command, timeout_secs}), Unsupported{check_type}}`, `FreshnessSpec {changed, commands, accept_scoped, capture_exit, max_blocks, before}` with `block_limit`, `Fixtures {None, Action{matching,no_match}, Snippets{invalid,valid}, Diff(Vec<DiffFixture>), Trace(Vec<TraceFixture>)}`, `Expect`, `TraceStep {Edit, Run, Stop}`, `Plan {version, rules, source_hash, replaces_personal}` with `rule`, `rules_of`, `max_level`, `stamp`, `with_overrides`.
 - Shell: `SimpleCommand {program, program_raw, args, env, text, depth, piped, status_masked, operator_after}`, `Operator`, `ToolCall {Bash, Write, Other}` with `ToolCall::from_payload`.
@@ -38,7 +40,7 @@ Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTr
 
 ## Public signatures by file
 
-`ratchet-core/src/stop.rs`
+`crates/ratchet-core/src/stop.rs`
 ```rust
 pub struct StopContext<'a> { stop_hook_active, digest, rule_digests, blocked_keys, warned, last_assistant_message, max_blocks, chain_blocks }
 pub fn ends_with_question(last_assistant_message: Option<&str>) -> bool;
@@ -46,7 +48,7 @@ pub fn block_keys(enforce_findings: &[Finding], rule_digests: &BTreeMap<String, 
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision;
 ```
 
-`ratchet-core/src/action.rs`
+`crates/ratchet-core/src/action.rs`
 ```rust
 pub fn rule_matches_commands(rule: &Rule, commands: &[SimpleCommand]) -> bool;
 pub fn rule_matches_write(rule: &Rule, path: &str) -> bool;
@@ -56,14 +58,14 @@ pub fn decide_action(findings: &[Finding], already_warned: &BTreeSet<String>) ->
 pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec>;
 ```
 
-`ratchet-shell/src/lib.rs`
+`crates/ratchet-shell/src/lib.rs`
 ```rust
 pub fn parse(command_line: &str) -> Vec<SimpleCommand>;
 pub fn split_words(s: &str) -> Vec<String>;
 pub fn basename(program: &str) -> &str;
 ```
 
-`ratchet-core/src/artifact.rs`
+`crates/ratchet-core/src/artifact.rs`
 ```rust
 pub fn scope_matches(scope: &Scope, path: &str) -> bool;
 pub fn any_glob_matches(globs: &[String], path: &str) -> bool;
@@ -72,7 +74,7 @@ pub fn diff_rule_fails(rule: &Rule, fixture: &DiffFixture) -> bool;
 pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding>;
 ```
 
-`ratchet-core/src/freshness.rs`
+`crates/ratchet-core/src/freshness.rs`
 ```rust
 pub struct TestRun { family, command, scoped, masked, piped, may_not_run, capture }
 pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun>;
@@ -86,7 +88,7 @@ pub fn trace_fails(rule: &Rule, fixture: &TraceFixture, lex: &dyn Fn(&str) -> Ve
 pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec>;
 ```
 
-`ratchet-core/src/testoutput.rs`
+`crates/ratchet-core/src/testoutput.rs`
 ```rust
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub enum OutputVerdict { Pass, Fail, Unknown }
@@ -97,7 +99,7 @@ pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict;
 ```
 The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`, a `trap` that sets an action anywhere on the line; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
 
-`ratchet-core/src/render.rs`
+`crates/ratchet-core/src/render.rs`
 ```rust
 pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String;
 pub fn sanitize(s: &str) -> String;
@@ -149,8 +151,10 @@ pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str, deadline: Inst
 pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<String>;
 pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool>; // HEAD's reflog: commit, amend, reset only
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
-pub fn range_changes(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<ChangeSet>;
+pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet>; // lines only of the files `rules` reads
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;
+pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>>;
+pub fn show_listed(root: &Path, tree: &[TreeFile], path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>; // None: not in the commit; an error: there, and git cannot read it
 pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 // state.rs
 pub fn now_secs() -> u64;                                   // implemented
@@ -181,7 +185,7 @@ pub fn ensure_local_exclude(root: &Path) -> Result<bool>;
 pub struct Loaded { plan: Plan, warnings: Vec<Diagnostic>, origins, scenarios }   // origins: rule id -> sidecar | block { file, line }
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>>;                     // checks.yaml rules + block rules, strict; refreshes the cache
 pub fn load_sidecar(root: &Path) -> Result<Option<Loaded>>;                             // checks.yaml rules only (for lint)
-pub fn load_plan_at(root, rev, read_at_head, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
+pub fn load_plan_at(root, rev, tree, read_source, deadline) -> Result<Option<Loaded>>; // the plan of a commit, read from git (CI)
 pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan>; // hooks: from the cache; Missing | Invalid(why) | Ready { plan, skipped }
 pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>) -> Result<String>;                                                // promote / demote: edits checks.yaml or the block
 pub fn warm_cache(root: &Path, state_dir: &Path) -> Result<()>;
@@ -190,7 +194,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
 pub fn arm(deadline: Duration, on_expire: Box<dyn FnOnce() + Send + 'static>);
 ```
 
-`ratchet-hook/src/lib.rs`
+`crates/ratchet-hook/src/lib.rs`
 ```rust
 pub const MAX_STDIN_BYTES: usize;
 pub fn deadline_for(event: HookEventName) -> Duration;      // implemented: 200/100/500/1000 ms
@@ -204,7 +208,7 @@ pub fn post_tool_use_failure(ctx: &Ctx<'_>, input: &PostToolUseFailureInput) -> 
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 ```
 
-`ratchet-cli`: `main.rs` holds the clap `Command` enum (`setup`, `init`, `sync`, `audit`, `add`, `propose`, `try`, `promote`, `demote`, `wrong`, `status`, `show`, `log`, `doctor`, `git-hook`, `ci`, `off`, `on`, `uninstall`, `lint`, `test`, `check`, `completions`, `hook`); `commands.rs::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
+`ratchet-cli`: `lib.rs` holds the clap `Command` enum (`setup`, `init`, `sync`, `audit`, `add`, `propose`, `try`, `promote`, `demote`, `wrong`, `status`, `show`, `log`, `doctor`, `git-hook`, `ci`, `off`, `on`, `uninstall`, `lint`, `test`, `check`, `completions`, `hook`); `commands::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
 
 ## Data flow
 
@@ -213,7 +217,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 - PostToolUse / PostToolUseFailure (Bash): `ratchet_shell::parse` -> `git::session_changes` -> `freshness::evidence_with_output` (streams: `tool_response.stdout`, `stderr`; none on failure), or `freshness::evidence_with_unknown_exit` when an adapter set `ratchet_exit_status_unknown` on the translated response (Codex, a `PostToolUse` with neither an error nor an exit status) -> `state::append_session(Evidence)`.
 - Stop: `state::load_session` -> `git::session_changes` -> `artifact::evaluate_artifacts` + `freshness::evaluate_freshness` -> `stop::decide_stop` (digest = `freshness::scope_digest(changes, &[], &[])`) -> `HookOutput`, then `append_session(Stop)`.
 - Every hook: `plan::load_session_plan` reads `<state_dir>/plan.cache.json`, stats each recorded input, and rebuilds (discover, scan, compile leniently) only when one changed; then `overrides.json` is applied (`ratchet wrong`, `force_level`).
-- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git show`); `git::range_changes(merge_base, head)` -> `artifact::evaluate_artifacts` with the base plan; `weaken::weakenings(base, head)`.
+- CI: `plan::load_plan_at(merge_base)` and `plan::load_plan_at(head)` (checks.yaml plus the rule blocks of the scanned files at that commit, via `git ls-tree` / `git cat-file`); `git::range_changes(merge_base, head)` -> `CompiledArtifactSet::evaluate_changes` with the base plan (a patch of only the files a line rule reads, the rest from `git diff --raw`); `weaken::weakenings(base, head)`.
 - Lint: `skills` discovery (or the path arguments) -> `skill::parse_skill_file` / `compile_file` -> per-rule examples through `commands::example_hit` -> diagnostics sorted by file, line, column, code.
 - Model test: `load_plan` -> for each scenario x model x arm x run: `sandbox::prepare_at` (copy, baseline commit, `setup:`, `force_level`, hooks file) -> `driver::run_agent_guarded` -> `verdict::judge` (events, last Stop record, `evaluate_artifacts` over the sandbox diff) -> `report`.
 
@@ -285,13 +289,13 @@ Settings shape: `hooks.<Event>[] = { "matcher": "<tool>", "hooks": [ handler ] }
 
 ## Harnesses
 
-Claude Code is the native contract: the handlers in `ratchet-hook/src/lib.rs` read and answer its shapes. A second harness is an adapter around them, selected by `--harness <name>` on the hook command (`Options::harness`, default `Harness::Claude`).
+Claude Code is the native contract: the handlers in `crates/ratchet-hook/src/lib.rs` read and answer its shapes. A second harness is an adapter around them, selected by `--harness <name>` on the hook command (`Options::harness`, default `Harness::Claude`).
 
 Antigravity CLI (`agy`, probed live on 1.5.18):
 
-- `ratchet-hook/src/antigravity.rs`: `handle(event, stdin, options)` = `translate_input` (camelCase payload -> Claude-shaped JSON) -> `handle_claude` -> `translate_output`. Also `command_succeeded(artifact_dir, step)`, `step_result(artifact_dir, step) -> (exit code, output tail)` and `exit_code(output_txt)`.
-- `ratchet-io/src/antigravity.rs`: `HOOKS_FILE` (`.agents/hooks.json`), `HOOK_NAME` (`ratchet`), `SHELL_TOOL`, `FILE_TOOLS`, `hooks_entry(plan, binary, stamp)`, `apply_entry`, `find_stamp`, `find_binaries`, `sync_hooks`, `remove_hooks`, `installed_stamp`, `installed_binaries`, `detected`, `created_by_ratchet`. State markers: `agy-hooks-created`, `agy-hooks-dir-created`, `agy-hooks.orig`. `manifest.json` gains `antigravity` and `antigravity_exclude_line_added`.
-- `ratchet-cli`: `--harness claude|antigravity|all` on `init` and `sync` (`commands.rs::targets`).
+- `crates/ratchet-hook/src/antigravity.rs`: `handle(event, stdin, options)` = `translate_input` (camelCase payload -> Claude-shaped JSON) -> `handle_claude` -> `translate_output`. Also `command_succeeded(artifact_dir, step)`, `step_result(artifact_dir, step) -> (exit code, output tail)` and `exit_code(output_txt)`.
+- `crates/ratchet-io/src/antigravity.rs`: `HOOKS_FILE` (`.agents/hooks.json`), `HOOK_NAME` (`ratchet`), `SHELL_TOOL`, `FILE_TOOLS`, `hooks_entry(plan, binary, stamp)`, `apply_entry`, `find_stamp`, `find_binaries`, `sync_hooks`, `remove_hooks`, `installed_stamp`, `installed_binaries`, `detected`, `created_by_ratchet`. State markers: `agy-hooks-created`, `agy-hooks-dir-created`, `agy-hooks.orig`. `manifest.json` gains `antigravity` and `antigravity_exclude_line_added`.
+- `ratchet-cli`: `--harness claude|antigravity|all` on `init` and `sync` (`commands/harness.rs::targets`).
 
 Input mapping:
 
@@ -358,12 +362,12 @@ Contract: `docs/SKILL-FORMAT.md`. Rules may live in ```` ```rule ```` blocks of 
 
 | Crate / file | Responsibility |
 |---|---|
-| `ratchet-core/src/skill.rs` | Shared types: `SkillFile` (headings, sections, prose lines, blocks with positions), `Block`, `Entry`, `BlockRule`, `Scenario`, `RuleOrigin`, `Diagnostic`, `Code` |
-| `ratchet-syntax/src/skill.rs` | Block extraction, shorthand to `Rule`, scenarios, level edit inside a block |
-| `ratchet-io/src/{plan,skills}.rs` | File discovery (`skills::Ignore` reads `.ratchet/ignore`), the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
-| `ratchet-cli/src/lint/` | `ratchet lint`: E001 to E006, W101 to W113. `collect.rs` finds the files, `prose.rs` / `frontmatter.rs` / `contradictions.rs` / `rules.rs` / `skillcheck.rs` hold the checks, `facts.rs` answers questions about the repository (cached for the run), `baseline.rs` is `.ratchet/lint-baseline.json`, `fix.rs` is `--fix [--rules]`, `render.rs` prints text, JSON, SARIF and GitHub annotations |
+| `crates/ratchet-core/src/skill.rs` | Shared types: `SkillFile` (headings, sections, prose lines, blocks with positions), `Block`, `Entry`, `BlockRule`, `Scenario`, `RuleOrigin`, `Diagnostic`, `Code` |
+| `crates/ratchet-syntax/src/skill.rs` | Block extraction, shorthand to `Rule`, scenarios, level edit inside a block |
+| `crates/ratchet-io/src/{plan,skills}.rs` | File discovery (`skills::Ignore` reads `.ratchet/ignore`), the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
+| `crates/ratchet-cli/src/lint/` | `ratchet lint`: E001 to E006, W101 to W113. `collect.rs` finds the files, `prose.rs` / `frontmatter.rs` / `contradictions.rs` / `rules.rs` / `skillcheck.rs` hold the checks, `facts.rs` answers questions about the repository (cached for the run), `baseline.rs` is `.ratchet/lint-baseline.json`, `fix.rs` is `--fix [--rules]`, `render.rs` prints text, JSON, SARIF and GitHub annotations |
 | `ratchet-modeltest` | `ratchet test --models`: sandboxes, agent drivers, `.ratchet/models.yaml` registry, verdicts, report |
-| `ratchet-cli/tests/cli/model_test.rs` | Runner tests with the `cmd:` driver |
+| `crates/ratchet-cli/tests/cli/model_test.rs` | Runner tests with the `cmd:` driver |
 
 Mechanisms worth knowing:
 

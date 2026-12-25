@@ -233,6 +233,7 @@ name = "ratchet-io"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "memchr",
  "ratchet-rules-core",
  "ratchet-shell",
  "ratchet-syntax",

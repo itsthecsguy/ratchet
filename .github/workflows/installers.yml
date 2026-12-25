@@ -1,0 +1,111 @@
+name: Installers
+
+# scripts/install.sh and install.ps1 against the latest release. They test
+# what is published, not the change under review, so they run when a script
+# changes, after a release, and once a day.
+on:
+  push:
+    branches: [main]
+    paths: ["scripts/install.sh", "scripts/install.ps1", ".github/workflows/installers.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["scripts/install.sh", "scripts/install.ps1", ".github/workflows/installers.yml"]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  schedule:
+    - cron: "29 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Each installer, as its usage line runs it, against the latest release.
+  # The runner has `gh` and a token, so the attestation step has to verify.
+  installers:
+    name: Installers (${{ matrix.os }})
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: scripts/install.sh installs a verified release (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-bin"
+          out="$(sh scripts/install.sh)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q 'and the build provenance attestation'
+          "$RATCHET_INSTALL_DIR/ratchet" --version
+
+      - name: scripts/install.sh stops at an archive gh refuses (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir "$RUNNER_TEMP/fake"
+          printf '#!/bin/sh\ncase "$*" in *--help*) exit 0 ;; esac\necho "Error: refused by the fixture" >&2\nexit 1\n' > "$RUNNER_TEMP/fake/gh"
+          chmod +x "$RUNNER_TEMP/fake/gh"
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-refused"
+          if PATH="$RUNNER_TEMP/fake:$PATH" sh scripts/install.sh; then
+            echo "an archive that gh refused was installed" >&2
+            exit 1
+          fi
+          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
+
+      - name: scripts/install.sh installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-required"
+          if env -u GH_TOKEN RATCHET_REQUIRE_ATTESTATION=1 sh scripts/install.sh; then
+            echo "an archive gh did not verify was installed" >&2
+            exit 1
+          fi
+          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
+
+      - name: scripts/install.ps1 installs a verified release (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin"
+          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
+          & (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "the installed ratchet does not run" }
+
+      - name: scripts/install.ps1 installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-required"
+          $env:RATCHET_REQUIRE_ATTESTATION = "1"
+          Remove-Item Env:GH_TOKEN
+          $refused = $false
+          try { & .\scripts\install.ps1 *>&1 | Out-String | Write-Host } catch {
+            if ($_.Exception.Message -notmatch 'Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set') { throw }
+            $refused = $true
+            Write-Host $_
+            # The runner propagates the exit code of the expected failed gh call.
+            $global:LASTEXITCODE = 0
+          }
+          if (-not $refused) { throw "an archive gh did not verify was installed" }
+          if (Test-Path (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe")) { throw "ratchet.exe was installed" }
+
+      - name: scripts/install.ps1 runs under Windows PowerShell 5.1 too (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin-51"
+          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
+          Write-Host $out
+          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }

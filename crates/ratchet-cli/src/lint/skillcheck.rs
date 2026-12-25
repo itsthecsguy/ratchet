@@ -221,13 +221,16 @@ pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) 
     if rules.is_empty() {
         return Vec::new();
     }
+    // Made once for every file: a rule with a `pattern:` compiles it for the
+    // first command that needs it.
+    let matchers: Vec<_> = rules.iter().filter_map(|(rule, place)| Some((action::CommandRuleMatcher::new(rule)?, *rule, place))).collect();
     let denied_by = |command: &str| {
         let parsed = ratchet_shell::parse(command);
-        rules.iter().find(|(rule, _)| action::rule_matches_commands(rule, &parsed))
+        matchers.iter().find(|(matcher, ..)| matcher.matches(&parsed)).map(|(_, rule, place)| (*rule, *place))
     };
 
-    let mut out = Vec::new();
-    for file in files {
+    let found = super::par_map(files.to_vec(), |file| {
+        let mut out = Vec::new();
         let skill = &file.file;
         // One diagnostic for a file and a rule: a skill that says `npx`
         // on twenty lines has one disagreement with `pnpm-only`, not twenty.
@@ -281,8 +284,9 @@ pub(super) fn check_blocked_instructions(files: &[&LintFile], sidecar: &[Rule]) 
                     .with_rule(id),
             );
         }
-    }
-    out
+        out
+    });
+    found.into_iter().flatten().collect()
 }
 
 // ---------------------------------------------------------------------------

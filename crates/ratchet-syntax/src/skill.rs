@@ -1233,8 +1233,8 @@ pub fn compile_rule(file: &SkillFile, block: &Block) -> Result<BlockRule, Vec<Di
         locked,
     };
     // Whatever the checks above let through must still be a rule that
-    // checks.yaml would accept.
-    let problems = checks::rule_problems(&rule);
+    // checks.yaml would accept. The shape has compiled the patterns.
+    let problems = checks::rule_problems(&rule, true);
     if !problems.is_empty() {
         return Err(problems.into_iter().map(|m| e001(path, block_pos(block), m).with_rule(&id)).collect());
     }
