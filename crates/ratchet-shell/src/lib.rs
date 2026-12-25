@@ -470,7 +470,12 @@ enum Redir {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum St {
-    Paren,
+    /// `$( ... )`, `<( ... )`: commands, with here-documents of their own.
+    Subst,
+    /// `( ... )` among those commands.
+    Group,
+    /// `(( ... ))` and `$(( ... ))`, where `<<` shifts.
+    Arith,
     Brace,
     DQuote,
     Backtick,
@@ -479,31 +484,45 @@ enum St {
 /// Finds the closer matching an opener whose body starts at `start`.
 /// Returns the index of the closer (or `b.len()`) and whether it was found.
 /// Iterative: nesting lives in a heap stack.
-fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
-    let mut stack = vec![initial];
+///
+/// The body of a here-document in a `$( ... )` is text: a quote or a
+/// parenthesis in it opens nothing (`git commit -m "$(cat <<'EOF'`, then a
+/// message with an apostrophe). A `<<` whose closing line is not there is
+/// not taken for one, and what follows it is read as commands; `misses`
+/// counts those, since each costs a look through the rest of `b`, and past
+/// `MAX_HEREDOC_MISSES` no here-document is looked for.
+fn scan_balanced(b: &[u8], start: usize, initial: St, misses: &mut usize) -> (usize, bool) {
+    // Each opener, with where in the stack the `Subst` round it is (itself,
+    // for a `Subst`).
+    let mut stack = vec![(initial, 0usize)];
+    // The here-documents whose bodies start at the next line break of the
+    // `Subst` they are in (its place in the stack).
+    let mut due: Vec<(usize, ScannedHeredoc)> = Vec::new();
     let mut i = start;
     while i < b.len() {
         let c = b[i];
         let next = b.get(i + 1).copied();
-        let top = *stack.last().unwrap_or(&initial);
+        let (top, subst) = *stack.last().unwrap_or(&(initial, 0));
         if c == b'\\' {
             i += 2;
             continue;
         }
+        // What the `(` at `at` after a `$` opens.
+        let after_dollar = |at: usize| if b.get(at + 1) == Some(&b'(') { St::Arith } else { St::Subst };
         match top {
             St::DQuote => match c {
                 b'"' => {
                     stack.pop();
                 }
                 b'$' if next == Some(b'(') => {
-                    stack.push(St::Paren);
+                    stack.push((after_dollar(i + 1), stack.len()));
                     i += 1;
                 }
                 b'$' if next == Some(b'{') => {
-                    stack.push(St::Brace);
+                    stack.push((St::Brace, subst));
                     i += 1;
                 }
-                b'`' => stack.push(St::Backtick),
+                b'`' => stack.push((St::Backtick, subst)),
                 _ => {}
             },
             St::Backtick => {
@@ -514,22 +533,62 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
                     }
                 }
             }
-            St::Paren | St::Brace => match c {
-                b'\'' if top == St::Paren || !stack.contains(&St::DQuote) => {
+            St::Subst | St::Group | St::Arith | St::Brace => match c {
+                b'\'' if top != St::Brace || !stack.iter().any(|(kind, _)| *kind == St::DQuote) => {
                     i = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
                 }
-                b'"' => stack.push(St::DQuote),
-                b'`' => stack.push(St::Backtick),
+                b'"' => stack.push((St::DQuote, subst)),
+                b'`' => stack.push((St::Backtick, subst)),
                 b'$' if next == Some(b'{') => {
-                    stack.push(St::Brace);
+                    stack.push((St::Brace, subst));
                     i += 1;
                 }
-                b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => stack.push(St::Paren),
-                b')' if top == St::Paren => {
+                b'(' if top != St::Brace || (i > start && b[i - 1] == b'$') => {
+                    let prev = if i > start { b[i - 1] } else { b'(' };
+                    let kind = match prev {
+                        b'$' => after_dollar(i),
+                        _ if top == St::Arith => St::Arith,
+                        b'<' | b'>' => St::Subst,
+                        _ if next == Some(b'(') => St::Arith,
+                        _ => St::Group,
+                    };
+                    stack.push((kind, if kind == St::Subst { stack.len() } else { subst }));
+                }
+                b')' if top != St::Brace => {
                     stack.pop();
                     if stack.is_empty() {
                         return (i, true);
                     }
+                    if top == St::Subst {
+                        while due.last().is_some_and(|(of, _)| *of == subst) {
+                            due.pop();
+                        }
+                    }
+                }
+                b'<' if next == Some(b'<') && matches!(top, St::Subst | St::Group) => {
+                    if b.get(i + 2) == Some(&b'<') {
+                        i += 3;
+                        continue;
+                    }
+                    if *misses < MAX_HEREDOC_MISSES {
+                        if let Some((heredoc, end)) = ScannedHeredoc::after_operator(b, i + 2) {
+                            due.push((subst, heredoc));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+                b'\n' if matches!(top, St::Subst | St::Group) && due.last().is_some_and(|(of, _)| *of == subst) => {
+                    let first = due.iter().rposition(|(of, _)| *of != subst).map_or(0, |at| at + 1);
+                    i += 1;
+                    for (_, heredoc) in due.drain(first..) {
+                        let Some(end) = heredoc.end(b, i) else {
+                            *misses += 1;
+                            break;
+                        };
+                        i = end;
+                    }
+                    continue;
                 }
                 b'}' if top == St::Brace => {
                     stack.pop();
@@ -545,14 +604,84 @@ fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
     (b.len(), false)
 }
 
+/// How many `<<` with no closing line `scan_balanced` looks for in one
+/// script.
+const MAX_HEREDOC_MISSES: usize = 16;
+
+/// A here-document as `scan_balanced` steps over it. `Tokenizer` reads the
+/// script it is in afterwards, with the here-document.
+struct ScannedHeredoc {
+    delim: Vec<u8>,
+    strip_tabs: bool,
+}
+
+impl ScannedHeredoc {
+    /// The here-document whose `<<` ends at `at`, and where its delimiter
+    /// ends. None when no delimiter is there, or one with an expansion.
+    fn after_operator(b: &[u8], at: usize) -> Option<(ScannedHeredoc, usize)> {
+        let strip_tabs = b.get(at) == Some(&b'-');
+        let mut i = at + usize::from(strip_tabs);
+        while matches!(b.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        let from = i;
+        let mut delim = Vec::new();
+        while let Some(&c) = b.get(i) {
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')' => break,
+                b'\'' | b'"' => {
+                    let quoted = &b[i + 1..find_byte(b, i + 1, c)?];
+                    if c == b'"' && quoted.iter().any(|q| matches!(q, b'\\' | b'$' | b'`')) {
+                        return None;
+                    }
+                    delim.extend_from_slice(quoted);
+                    i += quoted.len() + 2;
+                }
+                b'\\' => {
+                    delim.push(*b.get(i + 1).filter(|n| **n != b'\n')?);
+                    i += 2;
+                }
+                b'$' | b'`' => return None,
+                _ => {
+                    delim.push(c);
+                    i += 1;
+                }
+            }
+        }
+        (i > from).then_some((ScannedHeredoc { delim, strip_tabs }, i))
+    }
+
+    /// Where the script goes on after the body that starts at `from`: past
+    /// the closing line, or, as in bash, after the delimiter that starts a
+    /// line with a `)` further on in it (`EOF)`). O(length of the body).
+    fn end(&self, b: &[u8], from: usize) -> Option<usize> {
+        let mut at = from;
+        while at < b.len() {
+            let end = find_byte(b, at, b'\n').unwrap_or(b.len());
+            let tabs = if self.strip_tabs { b[at..end].iter().take_while(|c| **c == b'\t').count() } else { 0 };
+            if let Some(rest) = b[at + tabs..end].strip_prefix(self.delim.as_slice()) {
+                if rest.iter().all(|c| *c == b'\r') {
+                    return Some((end + 1).min(b.len()));
+                }
+                if rest.contains(&b')') {
+                    return Some(end - rest.len());
+                }
+            }
+            at = end + 1;
+        }
+        None
+    }
+}
+
 /// Not yet known, in `ParenMemo`.
 const SCAN_UNKNOWN: u32 = u32::MAX;
 /// Never closed, in `ParenMemo`.
 const SCAN_OPEN: u32 = u32::MAX - 1;
 
 /// Where each opener of a script closes, as far as the `(( ... ))` test
-/// has read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Paren)`
-/// ends, and so for every other opener a scan meets (the `(` of `$(`, the
+/// has read: for the `(` at `k`, where `scan_balanced(b, k + 1, St::Arith)`
+/// ends (every parenthesis is an `St::Arith` here: a here-document in a
+/// `$( ... )` inside the arithmetic is not looked for), and so for every other opener a scan meets (the `(` of `$(`, the
 /// `{` of `${`, a `"`, a backquote). A scan reads the body of an opener the
 /// same way wherever it meets it, given only whether a double-quoted string
 /// is around it (which decides how a `'` in `${ }` is read), so each opener
@@ -587,7 +716,7 @@ impl ParenMemo {
         }
         let limit = Self::WORK_PER_BYTE.saturating_mul(b.len()).max(Self::MIN_WORK);
         // (kind, where it is recorded in `close`)
-        let mut stack: Vec<(St, usize)> = vec![(St::Paren, 2 * open)];
+        let mut stack: Vec<(St, usize)> = vec![(St::Arith, 2 * open)];
         let mut dquotes = 0usize;
         let start = open + 1;
         let mut i = start;
@@ -601,7 +730,7 @@ impl ParenMemo {
             }
             let c = b[i];
             let next = b.get(i + 1).copied();
-            let top = stack.last().map_or(St::Paren, |f| f.0);
+            let top = stack.last().map_or(St::Arith, |f| f.0);
             if c == b'\\' {
                 i += 2;
                 continue;
@@ -613,14 +742,14 @@ impl ParenMemo {
             match top {
                 St::DQuote => match c {
                     b'"' => closes = true,
-                    b'$' if next == Some(b'(') => opener = Some((St::Paren, i + 1)),
+                    b'$' if next == Some(b'(') => opener = Some((St::Arith, i + 1)),
                     b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
                     b'`' => opener = Some((St::Backtick, i)),
                     _ => {}
                 },
                 St::Backtick => closes = c == b'`',
-                St::Paren | St::Brace => match c {
-                    b'\'' if top == St::Paren || dquotes == 0 => {
+                St::Subst | St::Group | St::Arith | St::Brace => match c {
+                    b'\'' if top == St::Arith || dquotes == 0 => {
                         let end = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
                         self.work += end - i;
                         i = end;
@@ -628,8 +757,8 @@ impl ParenMemo {
                     b'"' => opener = Some((St::DQuote, i)),
                     b'`' => opener = Some((St::Backtick, i)),
                     b'$' if next == Some(b'{') => opener = Some((St::Brace, i + 1)),
-                    b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => opener = Some((St::Paren, i)),
-                    b')' => closes = top == St::Paren,
+                    b'(' if top == St::Arith || (i > start && b[i - 1] == b'$') => opener = Some((St::Arith, i)),
+                    b')' => closes = top == St::Arith,
                     b'}' => closes = top == St::Brace,
                     _ => {}
                 },
@@ -699,6 +828,7 @@ struct PendingHeredoc {
 fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> {
     let b = body.as_bytes();
     let mut subs = Vec::new();
+    let mut misses = 0;
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -706,17 +836,17 @@ fn body_substitutions(body: &str, opaque: &mut BTreeSet<Opaque>) -> Vec<String> 
             b'$' if matches!(b.get(i + 1), Some(b'(' | b'{')) => {
                 let arith = b.get(i + 1) == Some(&b'(') && b.get(i + 2) == Some(&b'(');
                 let (from, kind) = match (arith, b[i + 1]) {
-                    (true, _) => (i + 3, St::Paren),
-                    (false, b'(') => (i + 2, St::Paren),
+                    (true, _) => (i + 3, St::Arith),
+                    (false, b'(') => (i + 2, St::Subst),
                     _ => (i + 2, St::Brace),
                 };
-                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind);
+                let (end, ok) = scan_balanced(b, if arith { i + 2 } else { from }, kind, &mut misses);
                 if !ok {
                     opaque.insert(Opaque::Unterminated);
                 }
                 let inner = body.get(from..end.min(b.len())).unwrap_or("");
                 let inner = if arith { inner.strip_suffix(')').unwrap_or(inner) } else { inner };
-                if (kind == St::Paren && !arith) || inner.contains("$(") || inner.contains('`') {
+                if kind == St::Subst || inner.contains("$(") || inner.contains('`') {
                     subs.push(inner.to_owned());
                 }
                 i = end + 1;
@@ -909,6 +1039,8 @@ struct Tokenizer<'a> {
     arith_until: usize,
     /// For the `(( ... ))` test, made at the first `((`.
     parens: Option<ParenMemo>,
+    /// For `scan_balanced`.
+    heredoc_misses: usize,
     opaque: &'a mut BTreeSet<Opaque>,
 }
 
@@ -924,6 +1056,7 @@ fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<Heredoc>
         redir: None,
         arith_until: 0,
         parens: None,
+        heredoc_misses: 0,
         opaque,
     };
     t.run();
@@ -1120,7 +1253,7 @@ impl<'a> Tokenizer<'a> {
             Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
                 // Arithmetic expansion `$(( ... ))`: not a command substitution,
                 // so do not emit arithmetic operands as fake commands.
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Arith, &mut self.heredoc_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1133,7 +1266,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'(') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.heredoc_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1143,7 +1276,7 @@ impl<'a> Tokenizer<'a> {
                 self.i = (end + 1).min(self.b.len());
             }
             Some(b'{') => {
-                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace);
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace, &mut self.heredoc_misses);
                 if !ok {
                     self.opaque.insert(Opaque::Unterminated);
                 }
@@ -1211,7 +1344,7 @@ impl<'a> Tokenizer<'a> {
     /// `<( ... )` / `>( ... )` at `self.i`.
     fn process_substitution(&mut self) {
         let i = self.i;
-        let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+        let (end, ok) = scan_balanced(self.b, i + 2, St::Subst, &mut self.heredoc_misses);
         if !ok {
             self.opaque.insert(Opaque::Unterminated);
         }
@@ -1328,7 +1461,7 @@ impl<'a> Tokenizer<'a> {
                     let array = self.w.as_ref().is_some_and(|w| w.assign.is_some_and(|(_, v)| v == w.bytes.len()));
                     if array {
                         // `name=( ... )`: an array assignment, kept as one word.
-                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Paren);
+                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Subst, &mut self.heredoc_misses);
                         if !ok {
                             self.opaque.insert(Opaque::Unterminated);
                         }
@@ -6373,3 +6506,5 @@ mod tests_v040_targets;
 mod tests_r2_lexing;
 #[cfg(test)]
 mod tests_r2_targets;
+#[cfg(test)]
+mod tests_v071;

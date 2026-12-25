@@ -1,0 +1,70 @@
+//! 0.7.1: command lines whose reading let a command or a write past a rule.
+
+use crate::common::{is_deny, TestRepo};
+
+const AGENTS: &str = "# Rules
+
+## no-force-push
+
+```rule
+when: run
+level: enforce
+deny: git push --force *
+ok: git push
+bad: git push --force origin
+```
+
+## no-npm
+
+```rule
+when: run
+level: enforce
+deny: npm *
+ok: pnpm install
+bad: npm install
+```
+
+## no-env-writes
+
+```rule
+when: write
+level: enforce
+deny: .env
+ok: src/a.ts
+bad: .env
+```
+";
+
+/// The hook denies each of `denied` and is silent on each of `allowed`.
+fn hook_answers(tag: &str, denied: &[&str], allowed: &[&str]) {
+    let repo = TestRepo::new("v071-shell", tag);
+    repo.write("AGENTS.md", AGENTS);
+    repo.commit("init");
+    for line in denied {
+        let out = repo.pre_bash(line, "toolu_1");
+        assert!(is_deny(&out), "let through: {line}\n{}", out.combined());
+    }
+    for line in allowed {
+        let out = repo.pre_bash(line, "toolu_1");
+        assert!(out.code == 0 && !is_deny(&out), "denied: {line}\n{}", out.combined());
+    }
+}
+
+#[test]
+fn a_commit_message_in_a_here_document_hides_no_command_after_it() {
+    let with = |body: &str, after: &str| format!("git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\"{after}");
+    hook_answers(
+        "heredoc",
+        &[
+            &with("Don't stop", " && git push --force origin"),
+            &with("Fix :( in parser", "\ngit push --force origin"),
+            &with("say \"hi", " && echo x > .env"),
+        ],
+        &[
+            &with("Don't stop", ""),
+            &with("Don't stop", " && git push"),
+            // What the message says is not a command.
+            &with("Don't run\nnpm install", " && git push"),
+        ],
+    );
+}
