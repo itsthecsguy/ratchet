@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks a release tag before anything is built from it:
+# Checks a release tag before anything built from it is published:
 #
 #   1. the tag's commit is on `main`;
 #   2. CI ran on that commit, and every `Test (<os>)` job of it passed.
@@ -8,8 +8,11 @@
 #
 # The release workflow runs this for a pushed tag. It needs `git`, `gh`
 # (with GH_TOKEN set, or a login) and a clone that has `origin/main` and the
-# tag. A tag pushed before CI has finished on its commit fails here: wait
-# for CI, then run the release workflow again.
+# tag. A tag can be pushed before CI has finished on its commit: this waits
+# for it, RATCHET_PREFLIGHT_WAIT seconds at most (45 minutes), asking every
+# RATCHET_PREFLIGHT_POLL seconds (20). A failed check ends it at once. A
+# check that is red only because GitHub had no runner for a job is waited for,
+# as that job can be run again.
 set -euo pipefail
 
 tag="${1:?usage: scripts/release-preflight.sh <tag>}"
@@ -30,24 +33,51 @@ if ! git merge-base --is-ancestor "$sha" refs/remotes/origin/main; then
 fi
 echo "${tag} is ${sha}, a commit of main."
 
-# The newest run of each name on the commit, one name and conclusion a line.
-runs="$(gh api --paginate "repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100" \
-  --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion)"')"
+deadline=$((SECONDS + ${RATCHET_PREFLIGHT_WAIT:-2700}))
+poll="${RATCHET_PREFLIGHT_POLL:-20}"
 
-failed=0
-for job in "${jobs[@]}"; do
-  line="$(printf '%s\n' "$runs" | awk -F '\t' -v job="$job" '$1 == job { print $2 "\t" $3 }' | head -n 1)"
-  if [ -z "$line" ]; then
-    echo "ERROR: CI has no '${job}' run on ${sha}" >&2
-    failed=1
-  elif [ "$line" != "$(printf 'completed\tsuccess')" ]; then
-    echo "ERROR: '${job}' on ${sha} is $(printf '%s' "$line" | tr '\t' '/'), not completed/success" >&2
-    failed=1
-  else
-    echo "${job}: passed."
+while :; do
+  # The newest run of each name on the commit, one name and conclusion a line.
+  runs="$(gh api --paginate "repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100" \
+    --jq '.check_runs[] | "\(.name)\t\(.status)\t\(.conclusion)"')"
+
+  # `Test (<os>)` only sums up these jobs. "retry" when none of them failed
+  # and at least one is unfinished or was cancelled.
+  behind="$(printf '%s\n' "$runs" | awk -F '\t' '
+    $1 ~ /^(Clippy|Run tests|Release binary) \(/ {
+      if ($2 != "completed" || $3 == "cancelled") retry = 1
+      else if ($3 != "success") failed = 1
+    }
+    END { print (retry && !failed) ? "retry" : "final" }')"
+
+  waiting=0
+  failed=0
+  report=""
+  for job in "${jobs[@]}"; do
+    line="$(printf '%s\n' "$runs" | awk -F '\t' -v job="$job" '$1 == job && !n++ { print $2 "\t" $3 }')"
+    case "$line" in
+      "$(printf 'completed\tsuccess')") report+="${job}: passed."$'\n' ;;
+      "") report+="ERROR: CI has no '${job}' run on ${sha}"$'\n'; waiting=1 ;;
+      *)
+        report+="ERROR: '${job}' on ${sha} is $(printf '%s' "$line" | tr '\t' '/'), not completed/success"$'\n'
+        case "$line" in
+          "$(printf 'completed\tcancelled')") waiting=1 ;;
+          completed*) if [ "$behind" = retry ]; then waiting=1; else failed=1; fi ;;
+          *) waiting=1 ;;
+        esac
+        ;;
+    esac
+  done
+
+  if [ "$failed" -eq 0 ] && [ "$waiting" -eq 0 ]; then
+    printf '%s' "$report"
+    exit 0
   fi
+  if [ "$failed" -ne 0 ] || [ "$SECONDS" -ge "$deadline" ]; then
+    printf '%s' "$report" >&2
+    echo "Once CI has passed on ${sha}, run the release workflow again." >&2
+    exit 1
+  fi
+  echo "Waiting for CI on ${sha}."
+  sleep "$poll"
 done
-if [ "$failed" -ne 0 ]; then
-  echo "If CI is still running on ${sha}, wait for it and run the release workflow again." >&2
-  exit 1
-fi
