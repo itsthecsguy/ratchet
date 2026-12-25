@@ -202,10 +202,10 @@ const MAX_SEARCH_NAMES: usize = 400_000;
 
 /// Paths `Cached::exists_somewhere` searches for one by one before it
 /// lists the repository. Most runs have no such path or one. The list costs
-/// a little more than one walk, so a repository with exactly two pays for it
-/// (12 to 18 ms with 36,000 files), and it saves time from the third on. One
-/// of more than `MAX_SEARCH_NAMES` names pays once for a list that is given
-/// up. A higher number only moves the point where the list pays.
+/// a little more than one walk, so a repository with exactly two pays for
+/// it, and it saves time from the third on. One of more than
+/// `MAX_SEARCH_NAMES` names pays once for a list that is given up. A higher
+/// number only moves the point where the list pays.
 const WALKS_BEFORE_INDEX: usize = 1;
 
 /// Paths `Cached::neighbours_with` and `Cached::neighbour_has` look for in
