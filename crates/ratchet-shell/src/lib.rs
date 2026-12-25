@@ -4489,8 +4489,8 @@ fn extract_git_write_targets(args: &[String], out: &mut Vec<String>, trees: &mut
                     i += 1;
                 }
             } else if arg.len() > 1 && arg.starts_with('-') {
-                let cluster = &arg[1..];
-                if cluster.chars().last().is_some_and(|c| val_short.contains(c)) {
+                // The value is the rest of the word, or else the next one.
+                if arg.find(|c| val_short.contains(c)).is_some_and(|at| at + 1 == arg.len()) {
                     i += 1;
                 }
             } else {

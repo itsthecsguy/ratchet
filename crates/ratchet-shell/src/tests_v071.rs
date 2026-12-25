@@ -169,3 +169,19 @@ fn a_value_attached_to_a_copy_option_is_not_read_as_more_options() {
     // `-S.sl` makes no link.
     assert!(!lex("cp -S.sl a b && cat b").is_opaque());
 }
+
+#[test]
+fn a_value_attached_to_a_git_option_takes_no_path_with_it() {
+    for line in [
+        "git restore -sdocs .env",
+        "git restore -sorigin/releases .env",
+        "git restore -s docs .env",
+        "git restore -qs docs .env",
+        "git restore -sHEAD .env",
+        "git clean -fe.cache .env",
+        "git clean -fe .cache .env",
+    ] {
+        assert_eq!(writes(line), [".env"], "{line}");
+    }
+    assert_eq!(writes("git checkout -bBB main .env"), [".env"]);
+}
