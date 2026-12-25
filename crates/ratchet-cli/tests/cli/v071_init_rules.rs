@@ -51,8 +51,19 @@ fn no_rule_forbids_what_the_sentence_asks_for() {
         "Never edit anything but migrations.",
         "Never merge main into your branch: rebase and force-push.",
         "Never import the real client, `vi.mock` it.",
+        "Never delete a flaky test, skip it instead.",
         "Don't let the hooks block you: `--no-verify` is fine.",
         "Don't worry about force-pushing your own branch.",
+        // The verb that is forbidden acts on something else.
+        "Do not edit the compose file, edit `.env` instead.",
+        "Do not modify `config.ts`; settings belong in `.env`.",
+        "Never change the port in code, only in `.env`.",
+        "Never add a variable and forget to update `.env`.",
+        "Never modify docker-compose.yml, all overrides go in `.env`.",
+        "Do not edit package.json, all pins go in the lockfile.",
+        "Never change tables by hand, use migrations.",
+        "Never publish unless `cargo build --release` passes.",
+        "Never bump a dependency unless you update the lockfile.",
     ]
     .into_iter()
     .enumerate()
@@ -85,6 +96,10 @@ fn a_ban_next_to_another_instruction_still_makes_its_rule() {
         ("`--no-verify`: don't.", "no-verify"),
         ("Do not run destructive git commands, e.g. `git push --force`, `git reset --hard`.", "no-force-push"),
         ("Always run the linter before pushing and never force-push.", "no-force-push"),
+        ("Never commit, change, or delete `.env`.", "no-env-edits"),
+        ("Never modify `compose.yml`, `.env`, or the CI config.", "no-env-edits"),
+        ("Treat `.env` as read-only and never write to it.", "no-env-edits"),
+        ("Never edit \u{201c}.env\u{201d} \u{2014} or change\u{2026}.env.", "no-env-edits"),
     ]
     .into_iter()
     .enumerate()

@@ -17,7 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
-use super::polarity::{asks_for, asks_plainly, below, forbids, said_at, said_of, without_what_is_asked, Said};
+use super::polarity::{asks_for, asks_plainly, below, forbids, said_at, said_of, same_object, without_what_is_asked, Said};
 use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
@@ -598,7 +598,7 @@ fn neg_verb_then_target(
             .rfind(['.', ';', ':', '(', ')'])
             .map(|idx| idx + 1)
             .unwrap_or(0);
-        if !neg_re.is_match(&before.as_bytes()[clause_start..]) || said_at(text, vm.range()) == Said::AskedFor {
+        if !neg_re.is_match(&before.as_bytes()[clause_start..]) || matches!(said_at(text, vm.range()), Said::AskedFor | Said::Unclear) {
             continue;
         }
         let after = &text[vm.end()..];
@@ -608,7 +608,11 @@ fn neg_verb_then_target(
         let mut words = tail.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_').filter(|w| !w.is_empty()).peekable();
         while let Some(raw) = words.next() {
             if is_target(raw) {
-                return true;
+                let between = &tail[..raw.as_ptr() as usize - tail.as_ptr() as usize];
+                if same_object(between) {
+                    return true;
+                }
+                break;
             }
             count += 1;
             let purpose = raw.eq_ignore_ascii_case("to")
@@ -657,11 +661,11 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
     for verb in EDIT_VERB.find_iter(bytes) {
         let (start, end) = part(verb.start(), true);
         // Negation, verb, target.
-        let asked = said_at(clause, verb.range()) == Said::AskedFor;
+        let asked = matches!(said_at(clause, verb.range()), Said::AskedFor | Said::Unclear);
         if !asked && neg_re.is_match(&bytes[start..verb.start()]) {
             if let Some(t) = target.find(&bytes[verb.end()..end]) {
                 let between = &clause[verb.end()..verb.end() + t.start()];
-                if words(between) <= 6 && !object_ends(between) {
+                if words(between) <= 6 && !object_ends(between) && same_object(between) {
                     return true;
                 }
             }
@@ -2120,6 +2124,9 @@ impl<'a> Builder<'a> {
             static SKIP_VERB: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)\b(?:skip|disabl|comment\s+out|delet|remov)\w*\b")
             });
+            static SKIP_IT: LazyLock<BytesRegex> = LazyLock::new(|| {
+                compile_re(r"(?i)\bskip\s+(?:(?:the|a|any|those|these|slow|flaky|failing|broken)\s+)*(?:it|them|that|those|tests?|ones?)\b")
+            });
             static REMOVE_SKIP_GUARD: LazyLock<BytesRegex> = LazyLock::new(|| {
                 compile_re(r"(?i)\b(?:remove|disable|bypass)\b[^.;]*\bskip(?:/xfail)?\s+guard\b")
             });
@@ -2141,8 +2148,12 @@ impl<'a> Builder<'a> {
                     // 「テストをスキップしない」「失敗するテストを消さない」「`.only` を付けない」.
                     let ja_verb = ja_keyword_forbidden(t, &JA_TESTS, Some(&JA_SKIP_TESTS));
                     let negative = NEGATIVE.is_match(bytes) || ja_has_unconditional_prohibition(t);
-                    // "Never delete a flaky test, mark it `.skip`" asks for the marker.
-                    !asks_for(&banned, &SKIP_MARKER) && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
+                    // "Never delete a flaky test, mark it `.skip`" asks for the
+                    // marker, and "..., skip it" for one of them.
+                    let read = self.banned_in_its_list(i);
+                    !asks_for(&read, &SKIP_MARKER)
+                        && !asks_for(&read, &SKIP_IT)
+                        && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
                 })
                 .collect();
             let message = "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead.";
@@ -2459,6 +2470,52 @@ impl<'a> Builder<'a> {
             });
             has_real_dotenv || SECRET_FILE.is_match(bytes)
         };
+        // Is a secret file what a forbidden edit acts on? Not in "do not edit
+        // `compose.yml`, edit `.env`" or "never set the port in code, only in
+        // `.env`".
+        static ITSELF: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)^\s*(?:$|[.,;:!)]|(?:(?:(?:in)?to|in)\s+)?(?:it|them|this|these|those|that\s+file|the\s+files?|by|directly|manually|yourself|without|under|ever|or|and|in|on|for|unless|if|when|except)\b)")
+        });
+        static ANOTHER_SUBJECT: LazyLock<BytesRegex> =
+            LazyLock::new(|| compile_re(r"(?i)[,;.:]\s+(?:(?:the|your|all|any)\s+)?(?:`[^`]+`|[\w./-]*[A-Za-z][\w./-]*)\s+(?:must|should|may|can|cannot|can't|mustn't|is|are)\b"));
+        static NEVER: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:never|not|\w+n't|no|avoid\w*|forbid|ban|disallow)\b"));
+        let bans_edit_of = |text: &str| {
+            let bytes = text.as_bytes();
+            // The match may start with the byte before the dot, which can be the
+            // last one of a longer character.
+            let files: Vec<std::ops::Range<usize>> = DOT_ENV
+                .find_iter(bytes)
+                .map(|m| m.start() + usize::from(bytes[m.start()] != b'.')..m.end())
+                .chain(SECRET_FILE.find_iter(bytes).map(|m| m.range()))
+                .filter(|m| names_secret_file(&bytes[m.start..bytes.len().min(m.end + 1)]))
+                .collect();
+            let verbs: Vec<std::ops::Range<usize>> =
+                EDIT_VERB.find_iter(bytes).map(|m| m.range()).filter(|m| said_at(text, m.clone()) == Said::Forbidden).collect();
+            let ends = |s: &str| {
+                let mut words = s.split(|c: char| !c.is_ascii_alphanumeric());
+                words.any(|w| OBJECT_ENDS.iter().chain(&["that", "which", "whose"]).any(|e| w.eq_ignore_ascii_case(e)))
+            };
+            // "Never change the code when a change to `.env` is enough".
+            let condition = |verb: usize| {
+                let before = &text[..verb];
+                let not = NEVER.find_iter(before.as_bytes()).last().map_or(0, |m| m.end());
+                before[not..].split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ["when", "if", "because", "while"].iter().any(|e| w.eq_ignore_ascii_case(e)))
+            };
+            let clause_ends = |s: &str| s.contains(';') || s.contains(". ");
+            files.iter().any(|file| {
+                verbs.iter().any(|verb| {
+                    if verb.end <= file.start {
+                        let between = &text[verb.end..file.start];
+                        return !condition(verb.start) && !clause_ends(between) && !ends(between) && same_object(between);
+                    }
+                    if file.end > verb.start {
+                        return false;
+                    }
+                    let between = &text[file.end..verb.start];
+                    ITSELF.is_match(&bytes[verb.end..]) && !ANOTHER_SUBJECT.is_match(between.as_bytes())
+                })
+            })
+        };
         let mut commit_only: Vec<usize> = Vec::new();
         let hits: Vec<usize> = (0..self.sentences.len())
             .filter(|&i| {
@@ -2488,9 +2545,7 @@ impl<'a> Builder<'a> {
                 // "Never hardcode a key, write it to `.env`" and "never add one
                 // without updating `.env`" ask for the edit.
                 let banned = self.banned_text(i);
-                let neg_edit = (NEG_EDIT.is_match(banned.as_bytes())
-                    && names_secret_file(banned.as_bytes())
-                    && said_of(&banned, &EDIT_VERB).contains(&Said::Forbidden))
+                let neg_edit = (NEG_EDIT.is_match(banned.as_bytes()) && bans_edit_of(&banned))
                     || ja_dotenv(&JA_WRITE)
                     || ja_keyword_forbidden(t, &SECRET_FILE, Some(&JA_WRITE));
                 if !neg_edit {
@@ -2626,7 +2681,7 @@ impl<'a> Builder<'a> {
                 let bytes = t.as_bytes();
                 let banned = self.banned_text(i);
                 (is_rust_repo || CARGO_RE.is_match(bytes))
-                    && ((RELEASE_PROHIBITION.is_match(banned.as_bytes()) && !asks_for(&banned, &RELEASE)) || ja_keyword_forbidden(t, &JA_RELEASE, None))
+                    && ((RELEASE_PROHIBITION.is_match(banned.as_bytes()) && forbids(&banned, &RELEASE)) || ja_keyword_forbidden(t, &JA_RELEASE, None))
             })
             .collect();
         let Some(&chosen) = hits.first() else { return };

@@ -140,6 +140,22 @@ pub(super) fn below(introduced_by: Option<&str>, text: &str) -> Option<String> {
     introduces(lead.as_bytes()).is_some().then(|| format!("{lead}: {text}"))
 }
 
+/// Is a verb still about its object after `between`, or does another clause
+/// start there: "do not edit `a.yml`, all settings go in `.env`"?
+pub(super) fn same_object(between: &str) -> bool {
+    static CLAUSE: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(concat!(
+            r"(?i)(?:[,(:]|\s-\s|\x{2014}|\x{2013})[^,(:]*\b(?:go(?:es)?|belongs?|lives?|is|are|was|were|has|have|comes?|stays?|only|just|always|instead",
+            r"|must|should|can|may|put|keep|store|place|define|let|forget|see|use|run|add|set|make|create|write|edit|change|modify|update|skip|mark|commit|push)\b[^,(:]*$",
+            r"|^\W*(?:\w+\W+){0,12}?(?:from|(?:other|rather)\s+than|instead\s+of|besides|outside(?:\s+of)?)\W*$",
+            r"|\band\s+(?:forget|fail|neglect|omit)\b",
+        ))
+    });
+    // "Never commit, push or edit `.env`": more verbs of the same ban.
+    static LIST: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i),\s*(?:or|nor|and)\s+[^,(:]*$"));
+    !CLAUSE.is_match(between.as_bytes()) || LIST.is_match(between.as_bytes())
+}
+
 /// Verbs that start an instruction.
 const INSTRUCTIONS: &str = concat!(
     "use|run|commit|push|force[- ]?push|rebase|amend|squash|merge|pass|add|set|mark|put|store|make|create|write|edit",
