@@ -337,7 +337,9 @@ fn audit_starts_no_git_per_commit_with_literal_pathspecs_in_the_environment() {
         dir.commit(&format!("commit {i}"));
     }
     let audit = |literal: bool| {
-        let trace = dir.base.join(format!("trace-{literal}"));
+        // On Windows `base` starts with `\\?\`, and git opens no trace there.
+        let base = dir.base.to_str().unwrap();
+        let trace = PathBuf::from(base.strip_prefix(r"\\?\").unwrap_or(base)).join(format!("trace-{literal}"));
         let mut cmd = dir.command(&["audit", "--no-sessions", "--json"]);
         cmd.env("GIT_TRACE", &trace).env_remove("GIT_LITERAL_PATHSPECS");
         if literal {
