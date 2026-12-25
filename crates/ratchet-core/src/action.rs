@@ -330,7 +330,8 @@ fn rm_flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
 ///
 /// - a long flag matches itself, `--flag=value`, and an abbreviation of at
 ///   least five characters (`--no-verif` for `--no-verify`, as getopt
-///   accepts);
+///   accepts), unless that start is an option of its own
+///   (`COMPLETE_OPTIONS`);
 /// - a single-letter flag (`-n`) matches itself and inside a cluster of
 ///   short options (`-anm`), up to the first option that takes a value
 ///   (`-mnew` is `-m new`, not `-m -n -e -w`);
@@ -537,6 +538,29 @@ fn flag_in(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions) -> bool {
     flag_in_abbreviated(flag, cmd, opts, 5)
 }
 
+/// Long options that are complete although a longer one starts with them.
+/// An option written in full is that option and never a short form of the
+/// longer one: `git push --force` is not `--force-with-lease`. Only pairs
+/// where a program that has the longer one has the shorter one too, so that
+/// `pip install --force` still is `--force-reinstall`.
+const COMPLETE_OPTIONS: &[(&str, &[&str])] = &[
+    // cargo, kubectl
+    ("--all", &["--all-features", "--all-namespaces", "--all-targets"]),
+    // rsync
+    ("--delete", &["--delete-after", "--delete-before", "--delete-delay", "--delete-during", "--delete-excluded"]),
+    // git push
+    ("--force", &["--force-if-includes", "--force-with-lease"]),
+    // npm, pnpm
+    ("--save", &["--save-bundle", "--save-dev", "--save-exact", "--save-optional", "--save-peer", "--save-prod"]),
+    // npm
+    ("--workspace", &["--workspaces"]),
+];
+
+/// True when `name`, a start of the long option `flag`, stands for it.
+fn abbreviates(name: &str, flag: &str) -> bool {
+    flag.starts_with(name) && !COMPLETE_OPTIONS.iter().any(|(short, longer)| *short == name && longer.contains(&flag))
+}
+
 /// `flag_in`, where a long flag also matches a start of it at least
 /// `shortest` bytes long (`--no-verif` for `--no-verify` at 5).
 fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, shortest: usize) -> bool {
@@ -559,7 +583,7 @@ fn flag_in_abbreviated(flag: &str, cmd: &SimpleCommand, opts: &ValueOptions, sho
         if arg.starts_with("--") {
             if long {
                 let name = arg.split('=').next().unwrap_or(arg);
-                if name == flag || (name.len() >= shortest && flag.starts_with(name)) {
+                if name == flag || (name.len() >= shortest && abbreviates(name, flag)) {
                     return true;
                 }
             }
@@ -3344,6 +3368,36 @@ mod tests {
         // A multi-letter single-dash flag must be equal.
         assert!(flag_present("-exec", &args(&["-exec"])));
         assert!(!flag_present("-exec", &args(&["-execdir"])));
+    }
+
+    #[test]
+    fn an_option_written_in_full_is_no_abbreviation() {
+        let except_lease = ActionMatch { unless: strs(&["--force-with-lease"]), ..programs(&["git"]) };
+        let r = rule("no-force", Level::Enforce, except_lease);
+        for (args, caught) in [
+            (&["push", "--force", "origin", "main"][..], true),
+            (&["push", "--force-with-lease", "origin", "main"], false),
+            (&["push", "--force-with-lease=main:abc"], false),
+            // Short forms git takes.
+            (&["push", "--force-with", "origin", "main"], false),
+            (&["push", "--force-w"], false),
+        ] {
+            assert_eq!(rule_matches_commands(&r, &[cmd("git", args)]), caught, "{args:?}");
+        }
+        for (flag, word, present) in [
+            ("--force-with-lease", "--force", false),
+            ("--force-if-includes", "--force", false),
+            ("--save-dev", "--save", false),
+            ("--all-features", "--all", false),
+            ("--delete-excluded", "--delete", false),
+            ("--workspaces", "--workspace", false),
+            ("--save-dev", "--save-d", true),
+            // pip has no `--force`: it is the start of this one.
+            ("--force-reinstall", "--force", true),
+            ("--dry-run", "--dry", true),
+        ] {
+            assert_eq!(flag_present(flag, &cmd("tool", &["x", word])), present, "{word} for {flag}");
+        }
     }
 
     /// Review finding: attached and separate option values were read as
