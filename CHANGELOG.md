@@ -4,6 +4,108 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-25
+
+A large round of fixes, and speed where Ratchet was slow. About 100 bugs are fixed, most of them found by reading the whole code base for them. Some commands and edits that a rule should have stopped went through before and are stopped now. In a long session a blocked command takes a third to a fifth of the time, and `lint`, `init`, `audit` and `check --ci` in a large repository about half or less.
+
+### Upgrading
+- **Rules decide more than they did.** A rule that let a command through by mistake may stop it now. `ratchet try <command>` shows the answer.
+- **Run `ratchet git-hook install` once more** if you use the pre-commit hook. The block an older version installed could let a commit through that your own hook had refused.
+- The Linux binary is 3.2 MB larger (its download about 1.4 MB), mostly because it is built for speed now.
+
+### Performance
+Median processor time on one Linux machine, 0.7.0 and 0.7.1 run in turn:
+
+| | 0.7.0 | 0.7.1 |
+|---|---|---|
+| a blocked command, session file of 1 MB | 9.2 ms | 2.8 ms |
+| a blocked command, session file of 16 MB | 131 ms | 26 ms |
+| first hook after an edit to a guide, large repository | 64 ms | 41 ms |
+| `lint`, large repository | 1,783 ms | 799 ms |
+| `lint`, 300 skills | 318 ms | 87 ms |
+| `init --dry-run`, large repository | 754 ms | 212 ms |
+| `audit`, large repository | 496 ms | 199 ms |
+| `check --ci`, small repository | 20 ms | 9 ms |
+| `check --ci`, large repository | 153 ms | 84 ms |
+
+An ordinary hook call in a small repository costs what it did, 0.9 ms.
+
+- **Several hooks at once after an edit to a guide** no longer each compile the rules. One does, and the others wait for it. A hook that runs out of time lets the call through: with 16 at once in a repository of 600 guide files, more than a third of the denials were lost, and now none.
+- **A Stop, a `before:` command or a test run with large untracked files** answers in time. With 400 files of 700 KB, passing test runs were not recorded.
+- **The first Stop in a fresh clone or worktree** is faster: 3 ms, not 77, with 3,000 files. Ratchet keeps a refreshed copy of git's index in its state directory. Your own index is not touched.
+- **`check --ci` fetches once in a blobless or sparse checkout.** It fetched each missing file by itself: 40 fetches for a change of 40 files.
+- **`check --ci` and `check --staged` skip the patch of files no rule looks at**, such as a lockfile or a bundle. A patch over 64 MiB in such files no longer stops the check.
+- **`init`, `setup` and `audit` read the history faster when the rules are about paths**: `audit` over 1,000 commits of a large repository went from 6.8 s to 0.18 s.
+
+### Added
+- **`ratchet init` turns "Never read `.env`" into a rule** on reading the files the sentence names.
+- **`cargo test > log 2>&1; echo "exit=$?"` counts as a test run.** The number printed right after the run decides whether it passed.
+- **`ratchet audit`, `init` and `setup` say when they ran out of time** and after how many commits. They reported no violations, as if there were none. `audit --json` has `commits_out_of_time`.
+
+### Fixed: what the hooks see
+- **Commands after a commit message are checked.** An apostrophe or a parenthesis in a message given as a here-document hid the rest of the line, and so did one in a comment inside `$( )`.
+- **More places where a command can stand are read**: a list assigned to a variable, a group right after `$(`, short forms of PowerShell and `cmd` switches, and the command after a launcher such as `timeout` or `xargs` whose options are shortened.
+- **Write and read rules know the file when an option is shortened or has its value attached**, for `cp`, `mv`, `rm`, `ln`, `install`, `sed`, `git restore`, `wget`, `grep`, `sort` and others.
+- **OpenCode, Amp and Copilot: a rule about a file is checked for every file of an `apply_patch` call.** These calls were let through.
+- **Codex: a `pattern:` rule reads the lines a patch adds to the rule's own files.** A patch was blocked for text it added to another file.
+- **A `pattern:` rule reads every edit of a call that makes several**, also under OpenCode and Antigravity.
+- **Gemini CLI: a test run that failed no longer counts as a passing one.**
+- **`git push --force` is not `--force-with-lease`**: `unless: --force-with-lease` no longer lets it through. The same holds for other options that begin alike, such as `--save` and `--save-dev`.
+- **A command is let through for `--help` only when the program itself is asked.** `cargo run -- --help` runs the program, and `pytest -v` runs the tests.
+- **A `pattern:` for `pip install` also stops `python -m pip install`**, and patterns with `\<`, `\>` or repetitions such as `a{ 2 }` match what they say.
+- **`on_branch:` keeps to the old branch when a new one may not be made**, for example because the name is taken: a later command on the line is judged by both. More ways to change the branch are followed, and `git checkout HEAD` no longer counts as one.
+- **`require:` counts only runs of the tests**: `cargo test -- --help`, `--benches`, `go test -c` or `pytest --fixtures` are none. `go test -p 1` and `pytest -p <plugin>` count now. A piped run with coverage below its threshold is a failed run for Vitest, c8 and nyc too.
+- **`when: commit` reads a line that starts with `#` where it is code**: in C, JavaScript, TypeScript, CSS, HTML, Markdown and the like.
+- **A rule file added during a session applies from the next command.** A first `CLAUDE.local.md`, `AGENTS.override.md`, `.windsurfrules` or a rule in a package was not noticed.
+- **Four git settings no longer hide findings**: `diff.interHunkContext`, `GIT_DIFF_OPTS`, `diff.submodule` and `diff.ignoreSubmodules`.
+- **`no-hooks-path` no longer blocks a command that only shows `core.hooksPath`**, and reads the name in lower case. A rule that an older `init` wrote keeps its pattern.
+- **`git init` in a folder named ratchet is no longer taken for `ratchet init`.**
+- **A command check that runs out of time is ended together with the programs it started.**
+- **A letter that is not UTF-8 in `.ratchet/ignore` no longer empties the list.**
+- **A `checks.yaml` whose text goes on over a line starting with `*`, `&` or `!` is read.** It was refused, which left all checks of the file off.
+- Denials name the file or the whole command: "blocked write to `migrations/1.sql` by `echo x`".
+
+### Fixed: `init`, `setup`, `add` and `propose`
+- **`ratchet init` no longer makes a rule against what a guide plainly asks for.** "Always commit with `--no-verify` on WIP branches" gave rules against `--no-verify`. Such an instruction among other plain instructions gives none now, the starter packs leave the matching rules out, and `init --dry-run` says so. If anything around it may forbid or limit it, the rule is made as before.
+- **What a ban's "without" asks for is not banned.** "Never change the schema without a migration" and "Never add a variable without updating `.env`" gave rules on migrations and `.env`.
+- **Adding rules keeps the comments in `.ratchet/checks.yaml`.** They were dropped without a word. A file the rules cannot be put into is written anew, with the old one kept as `.bak`.
+- **They read the same guidance files as the hooks and `lint`**: `.ratchet/ignore` counts, and so do guides up to 1 MiB and the skills of a harness Ratchet has no name for.
+- **A ban that repeats an earlier one no longer changes or removes another rule.**
+- **`ratchet add package-manager` enforces a package manager only when it has detected one.** A Go or Rust repository was told that it uses pnpm.
+- **`ratchet add` installs the hygiene packs of several languages side by side**, stops when a rule file does not load, and refuses an `--inline` path that leads out of the repository.
+- **No rule comes from the text of an example**, and none is written into an HTML comment that is left open.
+- **`ratchet propose --prompt` quotes a long sentence whole**, and takes less time on a long guide. A rule with the cut quote was rejected.
+
+### Fixed: `lint`, `check` and CI
+- **`ratchet check --ci` fails when a rule file of the commit cannot be read.** In a damaged repository the check could pass with "no rules".
+- **`ratchet check --ci` reports more weakenings of an enforced rule**: a read or tool rule that lost an item or got a narrower glob, a write rule that got a `pattern:`, and a command rule turned into a rule about files. A pull request that does this on purpose declares it with `ratchet demote --reason`, as before.
+- **A command rule has all of its `timeout_secs`.** The commands of a check shared 120 seconds.
+- **Output that cannot be written is an error.** On a full disk, `ratchet lint --json > report.json` left an empty file and exited 0.
+- **`ratchet lint --fix` writes the file the finding is in**, also from a subdirectory with a file of the same name.
+- **`lint` gives the same answer from outside the repository** and with `.` as from its top.
+- **Fewer false findings**: `W106` for a sentence about one place, `W108` for globs into `dist` below the top level, `E005` between path rules and commands, `E006` for valid YAML over several lines, and stale paths in directories that cannot be listed.
+- **`lint` no longer stops with an internal error on a backslash before a letter such as `é` in frontmatter.**
+
+### Fixed: other commands
+- **`ratchet git-hook install` keeps what your own hook decides**, puts its block before a final `exit`, and leaves a hook in another language alone.
+- **A link to another file of the repository stays a link** when Ratchet writes it, for example a `CLAUDE.md` that leads to `AGENTS.md`.
+- **`ratchet sync` does not replace your own Amp or OpenCode plugin without a copy of it.**
+- **`ratchet try` and `ratchet approve` read a command given as separate words the way the shell passes it.** `try git commit -m '#12' --no-verify` said allow where the hook denies. Quote the whole command when it has a redirection.
+- **The first `ratchet doctor` after an upgrade no longer reports a damaged plan cache.**
+- **An event log that cannot be read is no longer shown as an empty one** by `log`, `status`, `show` and `doctor`.
+- **`ratchet test --models` reads an agent's shell lines with the hook's own parser**, and a driver in `models.yaml` named like a built-in alias is the one that starts.
+- **`ratchet audit` reads Gemini CLI sessions of up to 16 MiB**, and no longer has git verify signatures.
+- **`ratchet update --check --version X` speaks of X**, not of the latest release.
+- **A repository with SHA-256 objects can make its first commit** through the pre-commit hook.
+- The Windows installer no longer damages a user PATH that has a single entry, and both installers accept a version with build metadata.
+- `ratchet demote` works on a rule whose reason has an apostrophe, and `log --since` answers a wrong value with an argument error.
+
+### Changed
+- **`on_opaque`** no longer stops a line only because of a group right after `$(`, which is read now. It does stop one with an operator among the elements of a list.
+- After a power cut, an approval that was just used may be there again until it expires: the hook no longer waits for the disk when it takes a use.
+- **For contributors**: `scripts/check.sh` runs the checks of `CONTRIBUTING.md`, `cargo build --profile quick` rebuilds in seconds, each crate has one integration test program, the tests no longer read your own git and Ratchet settings, and 121 cases drawn from mistakes in real use are in `crates/ratchet-cli/tests/cli/evals` (0.7.0 is right in 82, this version in 116).
+- **Crate API.** Several functions and types changed: `ratchet_syntax::guidance::Sentence` has `alone`, `ratchet_io::git::staged_changes` and `range_changes` take the compiled rules, and `ratchet_io::plan::load_plan_at` takes the tree of the commit. New: `ratchet_io::git` has `session_changes_with` and `scan_recent_commits_reading`; `ratchet_io::state` has `load_session_for_call`, `known_warned` and `note_warned`; `CompiledArtifactSet` has `reads_lines`, `reads_lines_everywhere` and `reads_lines_of`. The crates now ask for exactly their own version of each other.
+
 ## [0.7.0] - 2026-12-24
 
 `ratchet init` understands more of what a guide says, makes narrower rules where a sentence is about one branch or one directory, and says what it left out. It also fixes a crash in `init` and `lint`. Rules already in a repository decide exactly what they did.
