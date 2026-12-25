@@ -99,3 +99,14 @@ opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"
+
+# `cargo build --profile quick`: a working binary a few seconds after an edit,
+# for trying a command, the end-to-end suite and the corpus while you work, and
+# for the long random series. It keeps the debug assertions and overflow
+# checks of `dev`. "s" builds faster than 1 or 2 here and runs as fast.
+# Timings, the last check before a pull request and CI use `--release`.
+[profile.quick]
+inherits = "dev"
+opt-level = "s"
+codegen-units = 16
+debug = false
