@@ -5,8 +5,8 @@ name: Random input
 # from a fixed seed on every change. This is the long one, from a new seed
 # each week: a failure prints the seed, and
 #   RATCHET_RANDOM_SEED=<seed> RATCHET_RANDOM_FILES=1500 \
-#     cargo test -p ratchet-cli --test random_input -- --ignored
-# repeats it.
+#     cargo test --profile quick -p ratchet-cli --test random_input -- --ignored
+# repeats it, with any number of processors.
 on:
   schedule:
     - cron: "43 5 * * 3"
@@ -31,4 +31,4 @@ jobs:
         env:
           RATCHET_RANDOM_FILES: "1500"
           RATCHET_RANDOM_SEED: ${{ github.run_id }}
-        run: cargo test -p ratchet-cli --locked --test random_input -- --ignored --nocapture
+        run: cargo test --profile quick -p ratchet-cli --locked --test random_input -- --ignored --nocapture

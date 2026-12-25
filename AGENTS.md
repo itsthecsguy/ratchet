@@ -35,5 +35,8 @@ bad: cargo publish -p ratchet-cli
 - Clippy runs with `-D warnings` on every target, and the tests run with `RUSTFLAGS="-D warnings"`.
 - Output is deterministic: use `BTreeMap` and `BTreeSet` where order reaches a file, a message or a stamp.
 - The hook path has a budget of 5 ms at the median and fails open on an internal error. A change there needs a reason and a measurement.
+- Before a pull request, run `bash scripts/check.sh`: one line per check and a real exit status. It does not count as the run the rule above asks for; run `cargo test --workspace` as a command of its own as well.
+- Rebuild a binary to try something with `cargo build --profile quick` (`target/quick/ratchet`). Timings and the last end-to-end run use `--release`.
+- The package in `crates/ratchet-core` is `ratchet-rules-core`; every other package has the name of its folder.
 - Every crate has `#![forbid(unsafe_code)]`.
 - A new rule kind, lint code, harness adapter or bug fix comes with a test. `bash scripts/e2e.sh target/release/ratchet` covers all nine harnesses.
