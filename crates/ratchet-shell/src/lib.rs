@@ -5045,7 +5045,7 @@ fn extract_command_write_targets(program: &str, args: &[String], out: &mut Vec<S
                         i += 1;
                         continue;
                     }
-                    let full = full_long_option("sed", arg);
+                    let full = full_long_option("sed", &[], arg);
                     let arg = full.as_ref();
                     if arg == "--in-place" || arg.starts_with("--in-place=") {
                         in_place = true;
@@ -5330,7 +5330,7 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("command", "", &[], 0, false),
     launcher("coproc", "", &[], 0, false),
     launcher("doas", "uC", &[], 0, false),
-    launcher("env", "auC", &["--argv0", "--unset", "--chdir"], 0, true),
+    launcher("env", "auC", &["--argv0", "--unset", "--chdir", "--env0-from"], 0, true),
     launcher("exec", "a", &[], 0, false),
     launcher("fakeroot", "lisb", &["--lib", "--faked"], 0, false),
     launcher("flock", "wE", &["--timeout", "--wait", "--conflict-exit-code", "--start", "--length"], 1, false),
@@ -5541,19 +5541,12 @@ const LAUNCHERS: &[Launcher] = &[
     launcher("watch", "nqs", &["--interval", "--equexit", "--shotsdir"], 0, false),
     launcher("wsl", "du", &["--distribution", "--user", "--cd", "--shell-type"], 0, false),
     launcher("x86_64", "", &[], 0, false),
+    // `--eof[=END]`, `--max-lines[=N]` and `--replace[=R]` take a value only
+    // after `=`.
     launcher(
         "xargs",
         "IEnPLsda",
-        &[
-            "--max-args",
-            "--max-procs",
-            "--max-lines",
-            "--max-chars",
-            "--delimiter",
-            "--arg-file",
-            "--eof",
-            "--process-slot-var",
-        ],
+        &["--max-args", "--max-procs", "--max-chars", "--delimiter", "--arg-file", "--process-slot-var"],
         0,
         false,
     ),
@@ -5574,10 +5567,9 @@ const OLD_LAUNCHERS: &[Launcher] = &[
     ),
 ];
 
-/// Every long option of the launchers that read them with getopt_long, and
-/// of `sed`, which writes files with one of them. getopt_long takes an
-/// option by any start that is unique among them (`env --ch dir` is `env
-/// --chdir dir`). Sorted.
+/// Every long option of the programs that are read with more than the options
+/// that take a value. getopt_long takes an option by any start that is
+/// unique among them (`env --ch dir` is `env --chdir dir`). Sorted.
 const GETOPT_LONG: &[(&str, &[&str])] = &[
     (
         "env",
@@ -5587,6 +5579,7 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
             "--chdir",
             "--debug",
             "--default-signal",
+            "--env0-from",
             "--help",
             "--ignore-environment",
             "--ignore-signal",
@@ -5657,26 +5650,53 @@ const GETOPT_LONG: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// `word` (`--ch`, `--ch=dir`) with the long option it names in full, when
-/// `program` reads its options with getopt_long and exactly one of them
-/// starts so. Anything else is returned as it is: an option in full, one
-/// that no option starts with, or a start several share (getopt_long
-/// refuses it, and nothing runs). O(options) for a long option of such a
-/// launcher; nothing for any other word.
-fn full_long_option<'w>(program: &str, word: &'w str) -> Cow<'w, str> {
-    let Some((_, options)) = GETOPT_LONG.iter().find(|(p, _)| *p == program) else { return Cow::Borrowed(word) };
+/// Options that take no value, or one only after `=`, and that an option
+/// with a value starts with (`--strip`, `--strip-program`): getopt_long takes
+/// an option in full before any longer one.
+const COMPLETE_FLAGS: &[(&str, &str)] = &[
+    ("install", "--strip"),
+    ("parallel", "--compress"),
+    ("parallel", "--group"),
+    ("parallel", "--semaphore"),
+    ("parallel", "--tag"),
+    ("parallel", "--transfer"),
+    ("strace", "--stack-trace"),
+    ("strace", "--summary"),
+];
+
+/// `word` (`--ch`, `--ch=dir`) with the long option it names in full.
+///
+/// For a program of `GETOPT_LONG` that is the one option that starts so. For
+/// any other it is the first of `valued`, its options that take a value,
+/// that starts so and is not a flag in full (`COMPLETE_FLAGS`): where a flag
+/// starts so too, getopt_long refuses the word and nothing runs.
+///
+/// Anything else is returned as it is: an option in full, one that no option
+/// starts with, or a start several of `GETOPT_LONG` share. O(options).
+fn full_long_option<'w>(program: &str, valued: &[&str], word: &'w str) -> Cow<'w, str> {
     let (name, value) = match word.split_once('=') {
         Some((name, _)) => (name, &word[name.len()..]),
         None => (word, ""),
     };
-    if name.len() < 3 || !name.starts_with("--") || options.contains(&name) {
+    if name.len() < 3 || !name.starts_with("--") {
         return Cow::Borrowed(word);
     }
-    let mut starting = options.iter().filter(|o| o.starts_with(name));
-    match (starting.next(), starting.next()) {
-        (Some(full), None) => Cow::Owned(format!("{full}{value}")),
-        _ => Cow::Borrowed(word),
+    let table = GETOPT_LONG.iter().find(|(p, _)| *p == program).map(|(_, options)| *options);
+    if table.unwrap_or(valued).contains(&name) || COMPLETE_FLAGS.contains(&(program, name)) {
+        return Cow::Borrowed(word);
     }
+    let mut starting = table.unwrap_or(valued).iter().filter(|o| o.starts_with(name));
+    match (starting.next(), starting.next()) {
+        (Some(_), Some(_)) if table.is_some() => Cow::Borrowed(word),
+        (Some(full), _) => Cow::Owned(format!("{full}{value}")),
+        (None, _) => Cow::Borrowed(word),
+    }
+}
+
+/// Whether `word`, in full or by a start of it, is one of the long options
+/// `options`.
+fn starts_long_option(options: &[&str], word: &str) -> bool {
+    word.len() > 2 && options.iter().any(|o| o.starts_with(word))
 }
 
 /// Launchers read since 0.4.0. A rule with `on_opaque: ask` or `deny`
@@ -5763,7 +5783,9 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
             // only among runuser's own options, before any `--`.
             let own = args.iter().position(|w| w.text == "--").map_or(args, |dashes| &args[..dashes]);
             let names_user = program == "runuser"
-                && own.iter().any(|w| w.text.starts_with("--user") || is_short_cluster_with(&w.text, 'u'));
+                && own.iter().any(|w| {
+                    starts_long_option(&["--user"], w.text.split('=').next().unwrap_or("")) || is_short_cluster_with(&w.text, 'u')
+                });
             if !names_user {
                 // `su [options] [-] [user [argument ...]]`: the arguments
                 // go to the user's shell, so `-c` counts wherever it stands.
@@ -5799,11 +5821,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
     // is kept as one that may not run: the one that does not take an
     // abbreviated long option for the option it starts (the first 0.4.0 build), and
     // the one with the table 0.3.0 had for this launcher.
-    let plain = GETOPT_LONG
-        .iter()
-        .any(|(p, _)| *p == program)
-        .then(|| launcher_reading(program, l, args, false).ok())
-        .flatten();
+    let plain = launcher_reading(program, l, args, false).ok();
     let old = OLD_LAUNCHERS.iter().find(|o| o.name == program).and_then(|o| launcher_reading(program, o, args, false).ok());
     let mut others: Vec<Range> = Vec::new();
     for o in plain.into_iter().chain(old) {
@@ -5829,8 +5847,8 @@ fn argv_assignment(text: &str) -> Option<(String, String)> {
 /// Where the command of launcher `l` starts among `args`, with the
 /// assignments and the directory its options give it; or, as `Err`, what
 /// the launcher does instead (`env -S '...'`, `command -v`, nothing).
-/// With `abbrev`, a long option of a launcher of `GETOPT_LONG` is read as
-/// the option it starts (`full_long_option`).
+/// With `abbrev`, a long option is read as the one it starts
+/// (`full_long_option`).
 fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) -> Result<Range, Unwrap> {
     // The option that starts the command in a directory.
     let chdir_short = match program {
@@ -5857,7 +5875,7 @@ fn launcher_reading(program: &str, l: &Launcher, args: &[Word], abbrev: bool) ->
                 continue;
             }
         }
-        let full = if abbrev && t.starts_with("--") { full_long_option(program, t) } else { Cow::Borrowed(t) };
+        let full = if abbrev && t.starts_with("--") { full_long_option(program, l.val_long, t) } else { Cow::Borrowed(t) };
         if let Some(long) = full.strip_prefix("--") {
             let t = full.as_ref();
             if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
@@ -5962,11 +5980,12 @@ fn watch_command(args: &[Word]) -> Unwrap {
             break;
         }
         if let Some(long) = t.strip_prefix("--") {
-            match long {
-                "exec" => exec = true,
-                // `--differences[=permanent]` takes a value only after `=`.
-                "interval" | "equexit" | "shotsdir" => i += 1,
-                _ => {}
+            // `--differences[=permanent]` takes a value only after `=`.
+            // `--e` could be `--equexit`, `--errexit` or `--exec`.
+            if long.len() > 1 && "exec".starts_with(long) {
+                exec = true;
+            } else if starts_long_option(&["--interval", "--equexit", "--shotsdir"], t) {
+                i += 1;
             }
             i += 1;
             continue;
@@ -6160,7 +6179,7 @@ fn script_command(args: &[Word]) -> Unwrap {
                 let t = args[i].text.as_str();
                 if t.len() > 1 && t.starts_with('-') {
                     let separate = if t.starts_with("--") {
-                        !t.contains('=') && (VAL_LONG.contains(&t) || t == "--command")
+                        starts_long_option(VAL_LONG, t) || starts_long_option(&["--command"], t)
                     } else {
                         let cluster = &t[1..];
                         let takes = cluster.chars().position(|c| c == 'c' || VAL_SHORT.contains(c));
@@ -6201,16 +6220,16 @@ fn command_option(args: &[Word], val_short: &str, val_long: &[&str], command_lon
         let t = args[i].text.as_str();
         if let Some(long) = t.strip_prefix("--") {
             if let Some((name, value)) = long.split_once('=') {
-                if command_long.iter().any(|c| c[2..] == *name) {
+                if starts_long_option(command_long, &t[..name.len() + 2]) {
                     return Some(value.to_owned());
                 }
                 i += 1;
                 continue;
             }
-            if command_long.contains(&t) {
+            if starts_long_option(command_long, t) {
                 return args.get(i + 1).map(|w| w.text.clone());
             }
-            i += if val_long.contains(&t) { 2 } else { 1 };
+            i += if starts_long_option(val_long, t) { 2 } else { 1 };
             continue;
         }
         if t.len() > 1 && t.starts_with('-') {
@@ -6315,32 +6334,40 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
         "--workdir",
     ];
     let is_source = |t: &str| t.starts_with(":::");
-    let mut i = 0;
-    while i < args.len() {
-        let t = args[i].text.as_str();
-        if t == "--" {
-            i += 1;
-            break;
-        }
-        if is_source(t) {
-            break;
-        }
-        if t.starts_with("--") {
-            if matches!(t, "--help" | "--version" | "--citation") {
-                return Unwrap::None;
+    // Where the command starts. With `abbrev`, a long option is read by its
+    // start too, as Getopt::Long takes it.
+    let command = |abbrev: bool| {
+        let mut i = 0;
+        while let Some(t) = args.get(i).map(|w| w.text.as_str()) {
+            if t == "--" {
+                return Some(i + 1);
             }
-            i += if VAL_LONG.contains(&t) || more_val_long.contains(&t) { 2 } else { 1 };
-            continue;
+            if is_source(t) {
+                break;
+            }
+            if t.starts_with("--") {
+                if matches!(t, "--help" | "--version" | "--citation") {
+                    return None;
+                }
+                let takes = [VAL_LONG, more_val_long].iter().any(|valued| {
+                    valued.contains(&t)
+                        || (abbrev && !COMPLETE_FLAGS.contains(&("parallel", t)) && starts_long_option(valued, t))
+                });
+                i += if takes { 2 } else { 1 };
+                continue;
+            }
+            if t.len() > 1 && t.starts_with('-') {
+                let cluster = &t[1..];
+                let takes = cluster.chars().position(|c| VAL_SHORT.contains(c));
+                let last = cluster.chars().count().saturating_sub(1);
+                i += if takes == Some(last) { 2 } else { 1 };
+                continue;
+            }
+            break;
         }
-        if t.len() > 1 && t.starts_with('-') {
-            let cluster = &t[1..];
-            let takes = cluster.chars().position(|c| VAL_SHORT.contains(c));
-            let last = cluster.chars().count().saturating_sub(1);
-            i += if takes == Some(last) { 2 } else { 1 };
-            continue;
-        }
-        break;
-    }
+        Some(i)
+    };
+    let Some(i) = command(true) else { return Unwrap::None };
     let end = args[i.min(args.len())..].iter().position(|w| is_source(&w.text)).map_or(args.len(), |p| i + p);
     if i >= end {
         // Arguments but no command (`parallel ::: 'npm i'`) run each
@@ -6357,7 +6384,12 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
         };
     }
     let script: Vec<&str> = args[i..end].iter().map(|w| w.text.as_str()).collect();
-    Unwrap::Script { script: script.join(" "), pipefail: false }
+    let script = script.join(" ");
+    if let Some(plain) = command(false).filter(|plain| *plain < i) {
+        // The reading before 0.7.1 is kept, as `unwrap_command` keeps one.
+        return Unwrap::Mixed { script, ranges: vec![Range { maybe: true, ..Range::new(plain, end, Vec::new()) }] };
+    }
+    Unwrap::Script { script, pipefail: false }
 }
 
 /// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags). From Git
@@ -6608,7 +6640,12 @@ fn shell_script(args: &[Word]) -> Unwrap {
 /// lines of one script. With no script and no file, the shell reads
 /// standard input.
 fn other_shell_script(shell: &OtherShell, args: &[Word]) -> Unwrap {
-    let named = |list: &[&str], name: &str| list.iter().any(|l| l.trim_start_matches('-') == name);
+    // fish and xonsh take a long option by its start.
+    let named = |list: &[&str], name: &str| {
+        list.iter().map(|l| l.trim_start_matches('-')).any(|l| {
+            l == name || (shell.style == OptionStyle::Getopt && !name.is_empty() && l.starts_with(name))
+        })
+    };
     let mut scripts: Vec<String> = Vec::new();
     // csh: `-c` was among the flags, and the script is the next argument.
     let mut next_is_script = false;

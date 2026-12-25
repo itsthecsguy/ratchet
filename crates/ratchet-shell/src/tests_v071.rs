@@ -392,3 +392,93 @@ fn a_group_right_after_the_parenthesis_of_a_substitution_is_no_arithmetic() {
         assert!(lex(line).opaque.contains(&Opaque::Unterminated), "{line:?}");
     }
 }
+
+/// The words of the commands that run for sure, past the first.
+fn started(line: &str) -> Vec<String> {
+    parse(line).into_iter().skip(1).filter(|c| !c.conditional).map(|c| c.text).collect()
+}
+
+#[test]
+fn a_launcher_takes_the_value_of_an_option_cut_short() {
+    // GNU coreutils 9.12, util-linux 2.42, systemd 262, strace.
+    for line in [
+        "timeout --kill 1 5 npm i",
+        "timeout --s KILL --k=1 5 npm i",
+        "timeout --foreground --sig KILL 5 npm i",
+        "nice --adj 5 npm i",
+        "stdbuf --out L --err 0 npm i",
+        "env --env0-f vars npm i",
+        "env --env0-from vars npm i",
+        "sudo --us root npm i",
+        "chroot --user a:b / npm i",
+        "ionice --class 3 npm i",
+        "ionice --classd 3 npm i",
+        "flock --time 5 lock npm i",
+        "flock --conf 5 lock npm i",
+        "unshare --setu 0 npm i",
+        "setpriv --reu 1 --clear-groups npm i",
+        "systemd-run --prop A=b --user npm i",
+        "run0 --un x --pty npm i",
+        "runuser --us root npm i",
+        "strace --summary --outp f npm i",
+        "strace --stack-trace --tr=file npm i",
+        "time --form %e npm i",
+    ] {
+        assert_eq!(started(line), ["npm i"], "{line}: {:?}", parse(line));
+    }
+    for line in ["nice --adj 5 timeout --kill 1 5 npm i", "xargs --max-a 1 timeout --k 1 5 npm i"] {
+        assert!(parse(line).iter().any(|c| c.text == "npm i"), "{line}: {:?}", parse(line));
+    }
+    // The options whose value is the command itself.
+    for line in [
+        "su --comm 'npm i' me",
+        "su --sh /bin/sh me --c='npm i'",
+        "runuser --comm='npm i' me",
+        "script --comm 'npm i' log",
+        "script --log-o x --comm 'npm i'",
+        "watch --int 5 npm i",
+        "watch --ex --int 5 npm i",
+        "parallel --retri 3 npm i",
+        "parallel --group --tag npm i",
+        "sem --semaphoren x npm i",
+    ] {
+        assert!(parse(line).iter().any(|c| c.text == "npm i"), "{line}: {:?}", parse(line));
+    }
+    assert!(runs_npm("fish --comm 'npm i'") && runs_npm("fish --init='npm i' --command ls"));
+    // What was read before is still read, as a command that may not run.
+    let line = "timeout --kill 1 5 npm i";
+    assert!(parse(line).iter().any(|c| c.text == "5 npm i" && c.conditional), "{:?}", parse(line));
+}
+
+#[test]
+fn xargs_takes_an_optional_value_only_after_an_equals_sign() {
+    for line in ["xargs --eof npm i", "xargs --max-lines npm i", "xargs --max-l npm i", "xargs --replace npm i", "xargs --eof=E --max-lines=2 npm i", "xargs --max-args 1 npm i", "xargs --delim , npm i"] {
+        let npm = parse(line).into_iter().find(|c| c.program == "npm");
+        assert_eq!(npm.map(|c| c.text), Some("npm i".to_owned()), "{line}: {:?}", parse(line));
+    }
+    // GNU xargs runs `3` here; the reading before is kept.
+    assert_eq!(programs("xargs --max-lines 3 npm i"), ["xargs", "3", "npm"]);
+}
+
+#[test]
+fn an_option_in_full_is_not_a_longer_one_that_starts_with_it() {
+    for (program, options) in GETOPT_LONG {
+        assert!(options.windows(2).all(|w| w[0] < w[1]), "{program}: not sorted");
+        for option in *options {
+            assert_eq!(full_long_option(program, &[], option), *option, "{program}");
+        }
+        for l in LAUNCHERS.iter().filter(|l| l.name == *program) {
+            assert!(l.val_long.iter().all(|v| options.contains(v)), "{program}");
+        }
+    }
+    for l in LAUNCHERS {
+        for option in l.val_long {
+            assert_eq!(full_long_option(l.name, l.val_long, option), *option, "{}", l.name);
+        }
+    }
+    for (program, flag) in COMPLETE_FLAGS {
+        assert_eq!(full_long_option(program, &["--strip-program", "--summary-columns"], flag), *flag, "{program}");
+    }
+    assert_eq!(started("strace --summary npm i"), ["npm i"]);
+    assert_eq!(started("strace --summary-c time npm i"), ["npm i"]);
+}
