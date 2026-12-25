@@ -121,7 +121,7 @@ fi
 # Releases from v0.2.1 on have attested archives.
 attested() {
     v="${VERSION#v}"
-    v="${v%%-*}"
+    v="${v%%[-+]*}"
     major="${v%%.*}"
     rest="${v#*.}"
     minor="${rest%%.*}"

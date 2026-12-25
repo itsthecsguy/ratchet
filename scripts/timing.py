@@ -215,7 +215,7 @@ def main():
                 out = done.stdout.decode(errors="replace")
                 if (want and want not in out) or (not want and out.strip()):
                     sys.exit(f"timing: `{name}` with {b} did not print what the case expects ({want!r}):\n{out[-400:]}")
-            for _ in range(runs):
+            for _ in range(max(1, runs)):  # a share of a small --runs is 0
                 for i, b in enumerate(binaries):
                     times[i].append(run_once(b, args, repo, envs[i], stdin))
             med = [statistics.median(t) for t in times]

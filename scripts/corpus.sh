@@ -191,7 +191,11 @@ case "$cmd" in
     ;;
   run) counts "$ratchet" | totals ;;
   update)
-    counts "$ratchet" > "$snapshot"
+    # The snapshot is replaced only by counts of the whole corpus.
+    actual="$(mktemp)"
+    trap 'restore_moved; rm -f "$actual"' EXIT
+    counts "$ratchet" > "$actual"
+    cp "$actual" "$snapshot"
     totals < "$snapshot"
     ;;
   check)

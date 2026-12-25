@@ -2,6 +2,12 @@
 //! guidance file, what counts as a weakening, and the scripts of `scripts/`.
 
 use crate::common::{is_deny, TestRepo};
+use std::fs;
+use std::path::PathBuf;
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
 
 fn pnpm_repo(tag: &str, guide: &str) -> TestRepo {
     let repo = TestRepo::new("v071", tag);
@@ -96,4 +102,97 @@ fn init_inline_writes_no_block_into_a_comment_left_open() {
     assert_eq!(repo.read("AGENTS.md"), guide);
     let denied = repo.pre_bash("npm install zod", "t1");
     assert!(is_deny(&denied), "{}", denied.combined());
+}
+
+// ---------------------------------------------------------------------------
+// scripts/
+
+/// `corpus.sh update` replaces the snapshot by counts of the whole corpus,
+/// or leaves it alone.
+#[cfg(unix)]
+#[test]
+fn corpus_update_keeps_the_snapshot_when_a_repository_is_missing() {
+    use crate::common::{git, isolate, Out, ScratchDir, BIN};
+    let scratch = ScratchDir::new("v071", "corpus");
+    let script = scratch.write("scripts/corpus.sh", &fs::read_to_string(workspace_root().join("scripts/corpus.sh")).unwrap());
+    scratch.write("tests/corpus/manifest.tsv", "# comment\no/one\tabc\no/two\tdef\n");
+    let snapshot = scratch.write("tests/corpus/snapshot.tsv", "o/one\tW103\t7\n");
+    let update = || {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script).args(["update", BIN]).env("RATCHET_CORPUS_DIR", scratch.path.join("corpus"));
+        Out::from_output(isolate(&mut cmd, &scratch.path).output().unwrap())
+    };
+    let clone = |name: &str| {
+        scratch.write(&format!("corpus/repos/{name}/AGENTS.md"), "# Guide\n\nSee `src/gone.rs`.\n");
+        scratch.write(&format!("corpus/repos/{name}/src/here.rs"), "");
+        let dir = scratch.path.join("corpus/repos").join(name);
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["add", "-A"]);
+    };
+
+    clone("o__one");
+    let out = update();
+    assert!(out.code == 1 && out.stderr.contains("missing o/two"), "{}", out.combined());
+    assert_eq!(fs::read_to_string(&snapshot).unwrap(), "o/one\tW103\t7\n");
+
+    clone("o__two");
+    let out = update();
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert_eq!(fs::read_to_string(&snapshot).unwrap(), "o/one\tW103\t1\no/two\tW103\t1\n");
+}
+
+/// `attested` of install.sh, for a tag with a prerelease, with build
+/// metadata and with both. install.ps1 cuts the same characters off.
+#[test]
+fn the_installers_read_the_version_before_a_prerelease_or_build_metadata() {
+    let ps1 = fs::read_to_string(workspace_root().join("scripts/install.ps1")).unwrap();
+    assert!(ps1.contains("$Version.TrimStart('v')) -replace '[-+].*$', '')) -ge ([version]\"0.2.1\")"));
+    #[cfg(unix)]
+    {
+        let sh = fs::read_to_string(workspace_root().join("scripts/install.sh")).unwrap();
+        let start = sh.find("attested() {").expect("the function");
+        let function = &sh[start..start + sh[start..].find("\n}\n").unwrap() + 3];
+        for (tag, want) in [
+            ("v0.2.1", true),
+            ("v0.7.0", true),
+            ("v0.7.0-rc.1", true),
+            ("v0.7.0+build.1", true),
+            ("v0.7.0+build-1", true),
+            ("v0.7.0-rc.1+build", true),
+            ("v0.2.0", false),
+            ("v0.2.0+build.9", false),
+            ("v0.1.9-rc.1", false),
+            ("main", false),
+        ] {
+            let status = std::process::Command::new("sh").args(["-c", &format!("{function}attested")]).env("VERSION", tag).status().unwrap();
+            assert_eq!(status.success(), want, "{tag}");
+        }
+    }
+}
+
+/// One entry of the user PATH comes out of a PowerShell pipeline as a
+/// string, to which `+` would join the install directory without a `;`.
+/// (No PowerShell runs here: ci.yml runs the script on Windows.)
+#[test]
+fn install_ps1_keeps_the_entries_of_the_user_path_a_list() {
+    let ps1 = fs::read_to_string(workspace_root().join("scripts/install.ps1")).unwrap();
+    let set: Vec<&str> = ps1.lines().map(str::trim).filter(|l| l.starts_with("$UserEntries = ")).collect();
+    assert_eq!(set.len(), 2, "{set:?}");
+    assert!(set.iter().all(|l| l.starts_with("$UserEntries = @(") && l.ends_with(')')), "{set:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn timing_takes_a_small_number_of_runs() {
+    use crate::common::{Out, BIN};
+    let script = workspace_root().join("scripts/timing.py");
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg(script).args([BIN, "--runs", "3", "--only", "lint example"]);
+    let out = match cmd.output() {
+        Ok(out) => Out::from_output(out),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return, // a machine without Python
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert!(out.stdout.lines().any(|l| l.starts_with("lint example ")), "{}", out.stdout);
 }
