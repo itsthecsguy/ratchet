@@ -31,7 +31,7 @@ pub use events::{
 };
 pub use io::{
     auto_sync_stamp_path, clear_auto_sync_stamp, now_millis, now_secs, remove_state,
-    set_auto_sync_stamp, write_atomic, write_atomic_nosync,
+    set_auto_sync_stamp, write_atomic, write_atomic_nosync, write_through_link,
 };
 pub use overrides::{
     active_waivers, add_waiver, clear_waivers, consume_waiver_batch, disabled, load_overrides,

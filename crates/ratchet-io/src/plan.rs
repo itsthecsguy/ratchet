@@ -1149,7 +1149,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
             }
             let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
             let updated = checks::set_level(&text, id, level, reason).map_err(|d| anyhow!("{d}"))?;
-            state::write_atomic(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+            state::write_through_link(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
             Ok(paths::CHECKS_FILE.to_owned())
         }
     }

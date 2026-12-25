@@ -47,7 +47,7 @@ pub(crate) fn baseline_cmd(prune: bool, reason: Option<&str>, json: bool) -> Res
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        state::write_atomic(&path, next.render().as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+        state::write_through_link(&path, next.render().as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
         true
     } else {
         false
