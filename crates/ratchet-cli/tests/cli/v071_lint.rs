@@ -1,7 +1,7 @@
 //! Fixes of 0.7.1 in `ratchet lint`: warnings that were not true, a crash,
 //! and `--fix` writing into the wrong file.
 
-use crate::common::TestRepo;
+use crate::common::{ScratchDir, TestRepo};
 
 fn messages(repo: &TestRepo, code: &str) -> Vec<String> {
     repo.found(code, &[]).into_iter().map(|(at, _)| at).collect()
@@ -107,4 +107,50 @@ fn a_named_directory_is_walked_as_deep_as_discovery_goes() {
         assert!(walked.contains(file), "{file}: {walked:?}");
     }
     assert_eq!(linted(&[".claude"]), &files[..2]);
+}
+
+#[test]
+fn fix_writes_the_file_it_reports_from_a_subdirectory() {
+    let repo = TestRepo::new("v071-lint", "fix");
+    let (root, web) = ("# Root\n\nNever use npm; use pnpm.\n", "# Web\n\nNever push to main.\n");
+    repo.write("pnpm-lock.yaml", "");
+    repo.write("AGENTS.md", root);
+    repo.write("packages/web/AGENTS.md", web);
+    let dir = repo.dir.join("packages/web");
+    let named = repo.dir.join("AGENTS.md");
+
+    let out = repo.run_in(&dir, &["lint", "--fix", "--rules", named.to_str().unwrap()]);
+    assert!(out.stdout.contains("AGENTS.md:3: inserted rule `pnpm-only`"), "{}", out.combined());
+    assert!(repo.read("AGENTS.md").contains("id: pnpm-only"), "{}", repo.read("AGENTS.md"));
+    assert_eq!(repo.read("packages/web/AGENTS.md"), web);
+
+    // Both files in one run, each with its own block.
+    repo.write("AGENTS.md", root);
+    repo.run_in(&dir, &["lint", "--fix", "--rules"]);
+    let (root, web) = (repo.read("AGENTS.md"), repo.read("packages/web/AGENTS.md"));
+    assert!(root.contains("id: pnpm-only") && !root.contains("id: no-push"), "{root}");
+    assert!(web.contains("id: no-push-to-main") && !web.contains("id: pnpm"), "{web}");
+
+    // And the fixes that need no `--rules`.
+    repo.write("docs/guide.md", "x\n");
+    repo.write("AGENTS.md", "Read `docs/Guide.md`.\n");
+    let out = repo.run_in(&dir, &["lint", "--fix"]);
+    assert!(out.stdout.contains("`docs/Guide.md` -> `docs/guide.md`"), "{}", out.combined());
+    assert_eq!(repo.read("AGENTS.md"), "Read `docs/guide.md`.\n");
+}
+
+/// Outside the repository, and outside any, a file is named as it was given.
+#[test]
+fn fix_finds_a_file_that_is_not_of_the_repository_around_it() {
+    let repo = TestRepo::new("v071-lint", "fix-outside");
+    repo.write("docs/guide.md", "x\n");
+    repo.write("AGENTS.md", "Read `docs/Guide.md`.\n");
+    repo.run_in(&repo.base, &["lint", "--fix", "repo/AGENTS.md"]);
+    assert_eq!(repo.read("AGENTS.md"), "Read `docs/guide.md`.\n");
+
+    let plain = ScratchDir::new("v071-lint", "fix-plain");
+    plain.write("AGENTS.md", "# A\n\nNever push to main.\n");
+    let out = repo.run_in(&plain.path, &["lint", "--fix", "--rules", "AGENTS.md"]);
+    let text = std::fs::read_to_string(plain.path.join("AGENTS.md")).unwrap();
+    assert!(text.contains("```rule"), "{text}\n{}", out.combined());
 }

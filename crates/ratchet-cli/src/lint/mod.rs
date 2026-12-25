@@ -2256,16 +2256,17 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` and see [guide](docs/GUIDE.md#intro) and 
             Some(dir.clone()),
             Some("CLAUDE.md".to_owned()),
         );
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
 
         // Dry run reports fixes without modifying disk.
-        let dry = apply_safe_fixes(&report, true).unwrap();
+        let dry = apply_safe_fixes(&fix_input, &report, true).unwrap();
         assert_eq!(dry.files_modified, 1, "{dry:?}");
         assert_eq!(dry.fixes_applied, 4, "{dry:?}");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         // Real run writes atomically and preserves the blockquote fence.
-        let real = apply_safe_fixes(&report, false).unwrap();
+        let real = apply_safe_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(real, dry);
         let after = std::fs::read_to_string(&claude_path).unwrap();
         assert!(after.contains("`.github/pull_request_template.md`"), "{after}");
