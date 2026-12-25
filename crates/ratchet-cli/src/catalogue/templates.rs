@@ -897,6 +897,24 @@ fn starts_with_ci(bytes: &[u8], prefix: &[u8]) -> bool {
     bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+/// A command that changes `core.hooksPath`, and not one that only shows it
+/// (`git config --get core.hooksPath`). A regex has no "unless", so what is
+/// not certainly a read counts as a change.
+const HOOKS_PATH_CHANGE: &str = concat!(
+    // The name in any case, as git reads it, and something after it: a
+    // value, `=`, or the blank that an empty value leaves.
+    r"(?is)core\.hooksPath\W",
+    // The name comes last, and the line unsets it, or its words before the
+    // name are not all options of `git config` that read: `$HOW`, `alias.x`.
+    r"|unset.*\Wcore\.hooksPath$",
+    r"|^git\s+[^-\s]*[^-\w\s].*core\.hooksPath$",
+    r"|^git\s+config\s(?:.*\s)?(?:[^-g\s]|g[^e]|ge[^t]|get\S|--?e|-\S*[^-\w=./\s]).*\Wcore\.hooksPath$",
+    // The value comes from standard input, or an alias unsets what it is given.
+    r"|^(?:xargs|parallel)\s(?:.*\s)?git\s.*core\.hooksPath",
+    r"|\balias\.\S+\W.*\bconfig\b.*unset",
+    r"|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath",
+);
+
 /// Zero-compile-cost equivalent of:
 /// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+){0,3}(?:tests?|test\s+suites?)\b`
 /// returning the byte offset of the matched verb.
@@ -1521,8 +1539,8 @@ impl<'a> Builder<'a> {
                     Some("Run git without overriding `core.hooksPath` and fix what the hooks report.".to_string()),
                     RuleSpec::Action(ActionSpec {
                         matcher: ActionMatch {
-                            program: strs(&["git"]),
-                            pattern: Some(r"core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath".to_string()),
+                            program: strs(&["git", "parallel", "xargs"]),
+                            pattern: Some(HOOKS_PATH_CHANGE.to_string()),
                             ..ActionMatch::default()
                         },
                         suggest: BTreeMap::new(),
@@ -1531,10 +1549,11 @@ impl<'a> Builder<'a> {
                         matching: strs(&[
                             "git -c core.hooksPath=/dev/null commit -m wip",
                             "git config core.hooksPath /dev/null",
+                            "git config --unset core.hooksPath",
                             "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m wip",
                             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip",
                         ]),
-                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config"]),
+                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config", "git config --get core.hooksPath"]),
                     },
                 );
                 self.push(

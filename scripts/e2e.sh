@@ -763,7 +763,7 @@ check "the example has no checks.yaml" test ! -e "$repo/.ratchet"
 echo "== lint"
 o="$(rt lint)"; c=$?
 expect_code "lint: the example is clean" 0 "$c" "$o"
-expect_contains "lint: summary line" "5 rules, 24 examples run, 0 unchecked claims, 0 stale references" "$o"
+expect_contains "lint: summary line" "5 rules, 26 examples run, 0 unchecked claims, 0 stale references" "$o"
 o="$(rt lint --strict)"; c=$?
 expect_code "lint --strict: every rule has examples and a scenario" 0 "$c" "$o"
 o="$(cd "$here/examples/orders-service" && "$bin" lint . 2>&1)"; c=$?

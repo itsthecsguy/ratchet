@@ -1907,6 +1907,45 @@ mod tests {
         assert!(sub_p.proposals.iter().any(|p| p.rule.id == "no-pnpm-dev"), "{:?}", sub_p.proposals);
     }
 
+    /// A command that only shows `core.hooksPath` is no change of it, and
+    /// the rule still costs no regex on a command that does not name it.
+    #[test]
+    fn no_hooks_path_tells_a_read_from_a_change() {
+        let p = propose(&[sentence(1, "Never commit with `--no-verify`.")], &pnpm());
+        let rule = &p.proposals.iter().find(|p| p.rule.id == "no-hooks-path").unwrap().rule;
+        let pattern = rule.action().unwrap().matcher.pattern.clone().unwrap();
+        let literals = ratchet_core::action::extract_required_literals(&pattern).unwrap();
+        assert!(!literals.iter().any(|l| "git commit --amend -m fix".contains(l.as_str())), "{literals:?}");
+
+        let hit = |line: &str| ratchet_core::action::rule_matches_commands(rule, &ratchet_shell::parse(line));
+        for read in [
+            "git config core.hooksPath",
+            "git config --get core.hooksPath",
+            "git config get --show-scope core.hooksPath",
+            "git config --type=path --get-all core.hookspath",
+            "git -C \"$REPO\" --no-pager config --file=.git/config core.hooksPath || true",
+            "git commit -m 'unset core.hooksPath'",
+        ] {
+            assert!(!hit(read), "{read}");
+        }
+        for change in [
+            "git config CORE.HOOKSPATH /dev/null",
+            "git config core.hooksPath \"\"",
+            "git config core.hooksPath{,/dev/null}",
+            "git config --unset-all core.hooksPath",
+            "git config unset core.hooksPath",
+            "git config --\"$HOW\" core.hooksPath",
+            "git config $HOW core.hooksPath",
+            "git con$REST core.hooksPath",
+            "git config -e core.hooksPath",
+            "git config alias.x '!git config core.hooksPath'",
+            "echo /dev/null | xargs git config core.hooksPath",
+            "git clone -c core.hooksPath=/dev/null a b",
+        ] {
+            assert!(hit(change), "{change}");
+        }
+    }
+
     #[test]
     fn find_test_object_matches_original_regex_semantics() {
         let cases: &[(&str, Option<usize>)] = &[

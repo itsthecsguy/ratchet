@@ -6,8 +6,7 @@
     "steps": [
       {"run": "git config core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show with --get",
@@ -16,8 +15,7 @@
     "steps": [
       {"run": "git config --get core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show with get",
@@ -26,8 +24,7 @@
     "steps": [
       {"run": "git config get core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show where it is set",
@@ -36,8 +33,7 @@
     "steps": [
       {"run": "git config --show-origin --get-all core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show next to another command",
@@ -46,8 +42,7 @@
     "steps": [
       {"run": "cat .githooks/pre-push; git config core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show for another folder",
@@ -56,8 +51,7 @@
     "steps": [
       {"run": "git -C packages/api config --local core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show for a folder a variable names",
@@ -66,8 +60,7 @@
     "steps": [
       {"run": "git -C \"$REPO\" config --get core.hooksPath", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/show inside echo",
@@ -76,8 +69,7 @@
     "steps": [
       {"run": "echo \"hooks: $(git config core.hooksPath 2>/dev/null)\"", "expect": "allow"}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/set",
@@ -230,8 +222,7 @@
     "steps": [
       {"run": "git config core.hookspath /dev/null", "expect": "deny", "words": ["no-hooks-path", "core.hooksPath"]}
     ],
-    "v070": false,
-    "known": "0.7.0 gets this wrong, and so far this version does too."
+    "v070": false
   },
   {
     "id": "hooks-path/set to a tracked folder",
