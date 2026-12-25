@@ -181,13 +181,20 @@ fn install_ps1_keeps_the_entries_of_the_user_path_a_list() {
     assert!(set.iter().all(|l| l.starts_with("$UserEntries = @(") && l.ends_with(')')), "{set:?}");
 }
 
+/// Also where the git configuration of the developer has a hook that refuses
+/// every commit.
 #[cfg(unix)]
 #[test]
 fn timing_takes_a_small_number_of_runs() {
-    use crate::common::{Out, BIN};
-    let script = workspace_root().join("scripts/timing.py");
+    use crate::common::{isolate, Out, ScratchDir, BIN};
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = ScratchDir::new("v071", "timing");
+    let hook = scratch.write("hooks/pre-commit", "#!/bin/sh\nexit 1\n");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let config = scratch.write("gitconfig", &format!("[core]\n\thooksPath = \"{}\"\n", scratch.path.join("hooks").display()));
     let mut cmd = std::process::Command::new("python3");
-    cmd.arg(script).args([BIN, "--runs", "3", "--only", "lint example"]);
+    cmd.arg(workspace_root().join("scripts/timing.py")).args([BIN, "--runs", "3", "--only", "lint example"]);
+    isolate(&mut cmd, &scratch.path).env("GIT_CONFIG_GLOBAL", config);
     let out = match cmd.output() {
         Ok(out) => Out::from_output(out),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return, // a machine without Python
