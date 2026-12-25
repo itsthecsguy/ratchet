@@ -93,11 +93,13 @@ pub struct SimpleCommand {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dir_unknown: bool,
     /// An `echo` whose `$?` is the exit status of the command listed before
-    /// it, and whose text reaches the output of the line as written:
-    /// nothing but `;` or a line break stands between the two
-    /// (`cargo test > log; echo "exit=$?"`), and the status is that
-    /// command's own (not turned round by `!`, not of a pipeline, a group
-    /// or a program that starts it and goes on).
+    /// it, and whose text is not sent elsewhere: nothing but `;` or a line
+    /// break stands between the two (`cargo test > log; echo "exit=$?"`),
+    /// and the status is that command's own (not turned round by `!`, not
+    /// of a pipeline, a group or a program that starts it and goes on). Not
+    /// set inside a group, a substitution or a script the line starts,
+    /// whose output may be redirected as a whole. An `exec > log` earlier
+    /// on the line is for the reader to look for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub echoes_status: bool,
 }

@@ -3329,6 +3329,9 @@ impl Frame {
         };
         let loop_vars = self.loop_vars();
         let carried = self.carried();
+        // What a group, a substitution or another script prints may go
+        // elsewhere (`{ ...; } > log`, `x=$(...)`, `sh -c '...' > log`).
+        let prints_here = self.source == Source::Line && self.ctxs.len() == 1;
         let ctx = self.top();
         // A fixed text the member before this one wrote into the pipe, and
         // the one this command writes for the next.
@@ -3348,7 +3351,8 @@ impl Frame {
         let reads_pipe = later_member || group_pipe.is_some();
         let conditional = ctx.conditional || ctx.after_or || in_compound;
         // Not where a function may be what `echo` names.
-        let echoes_status = ctx.status_is_last
+        let echoes_status = prints_here
+            && ctx.status_is_last
             && member == 1
             && !conditional
             && !matches!(next_op, Some(Operator::Pipe | Operator::Background))

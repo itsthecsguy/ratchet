@@ -85,8 +85,9 @@ fn capture_of(commands: &[SimpleCommand], index: usize) -> Capture {
 
 /// The text around the exit status of `commands[index]` in the `echo` right
 /// after it (`TestRun::printed`). `None` without a text before the number to
-/// know it by, when the shell would change the text, and when another
-/// command of the line has that text too, and so may print it.
+/// know it by, when the shell would change the text, when another command of
+/// the line has that text too, and so may print it, and when one before it
+/// may keep the text from the output (`may_silence`).
 fn status_label(commands: &[SimpleCommand], index: usize) -> Option<(String, String)> {
     let (run, echo) = (&commands[index], commands.get(index + 1)?);
     let one_after_the_other = echo.echoes_status && run.operator_after == Some(Operator::Seq) && run.depth == echo.depth;
@@ -98,7 +99,25 @@ fn status_label(commands: &[SimpleCommand], index: usize) -> Option<(String, Str
     let as_written = |s: &str| !s.contains(['$', '`', '\\']) && !s.contains(char::is_control);
     let elsewhere = commands.iter().enumerate().any(|(i, c)| i != index + 1 && c.text.contains(before));
     let known_by = before.contains(|c: char| c.is_alphanumeric());
-    (known_by && !elsewhere && as_written(before) && as_written(after)).then(|| (before.to_owned(), after.to_owned()))
+    let silenced = commands[..=index].iter().any(may_silence);
+    (known_by && !elsewhere && !silenced && as_written(before) && as_written(after)).then(|| (before.to_owned(), after.to_owned()))
+}
+
+/// After `command`, an `echo` later on the line may print nothing, or
+/// something else: `exec > log` sends the output elsewhere, `exit 0` ends the
+/// line as a success, and `alias echo=...` gives the name another meaning. A
+/// line that ends at `exit 1` is a failed call and proves nothing anyway.
+/// `time` and `coproc` may open a group or a loop, which the lexer reads as
+/// their words (`time { ...; } > log`).
+fn may_silence(command: &SimpleCommand) -> bool {
+    match command.program.as_str() {
+        "alias" | "exec" => true,
+        "coproc" | "time" => {
+            command.args.iter().any(|arg| matches!(arg.as_str(), "{" | "case" | "for" | "if" | "select" | "until" | "while"))
+        }
+        "exit" | "return" => !command.args.first().is_some_and(|code| code.parse::<u8>().is_ok_and(|code| code != 0)),
+        _ => false,
+    }
 }
 
 /// Package managers whose scripts may be run as `<pm> run <script>`.
@@ -1219,6 +1238,36 @@ mod tests {
             fail_closed: false,
             on_opaque: crate::types::OpaquePolicy::Allow,
             locked: false,
+        }
+    }
+
+    /// The label of a printed status counts only while nothing before the
+    /// `echo` can keep it from the output.
+    #[test]
+    fn a_printed_status_needs_an_echo_that_prints() {
+        let label = |before: &str| {
+            let mut commands = lex(&format!("{before} cargo test ; echo exit=$? ; cat old"));
+            for c in commands.iter_mut().filter(|c| c.program == "echo") {
+                c.echoes_status = true;
+            }
+            classify_test_run(&commands, &families(&["cargo test"])).unwrap().printed
+        };
+        let read = Some(("exit=".to_owned(), String::new()));
+        for before in ["", "time make ;", "mkdir -p a ;", "cd a || exit 1 ;", "test -d a || return 2 ;"] {
+            assert_eq!(label(before), read, "{before}");
+        }
+        for before in [
+            "exec ;",
+            "test -t 1 && exec ;",
+            "cat old ; exit 0 ;",
+            "exit ;",
+            "test -d a && return ;",
+            "alias echo=true ;",
+            "time -p { true ;",
+            "time if true ;",
+            "coproc { true &&",
+        ] {
+            assert_eq!(label(before), None, "{before}");
         }
     }
 

@@ -695,6 +695,106 @@
     "v070": true
   },
   {
+    "id": "printed-status/sent elsewhere with its group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "{ cargo test 2>&1; echo \"exit=$?\"; } > test.log; cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent elsewhere with its subshell",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "(cargo test 2>&1; echo \"exit=$?\") > test.log; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent elsewhere with its timed group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "time { cd .; cargo test 2>&1; echo \"exit=$?\"; } > test.log; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/sent nowhere with its subshell",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "(cargo test; echo \"exit=$?\") &> /dev/null; tail -n 1 old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/kept in a variable",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "x=$(cargo test; echo \"exit=$?\"); cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/in a script with a redirect",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "bash -c 'cargo test; echo \"exit=$?\"' > test.log; cat old.log", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after exec",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "exec 3>&1 > test.log; cargo test; echo \"exit=$?\"; cat old.log >&3", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after exec in a group",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "{ command exec 3>&1 > test.log; }; cargo test; echo \"exit=$?\"; cat old.log >&3", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after the end of the line",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cat old.log; exit 0; cargo test; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "block", "words": ["cargo test"]}
+    ],
+    "v070": true
+  },
+  {
+    "id": "printed-status/after a cd that worked",
+    "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
+    "steps": [
+      {"edit": "src/a.js"},
+      {"ran": "cd . || exit 1; cargo test > test.log 2>&1; echo \"exit=$?\"", "output": "exit=0\n"},
+      {"stop": true, "expect": "allow"}
+    ],
+    "v070": false
+  },
+  {
     "id": "printed-status/not printed",
     "guide": "# Guide\n\n## tests-pass\n\nRun the tests after the last change.\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\nok: edit src/a.js -> run cargo test -> stop\nbad: edit src/a.js -> stop\n```\n",
     "steps": [

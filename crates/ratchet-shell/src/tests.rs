@@ -1497,7 +1497,7 @@ fn an_echo_of_the_status_of_the_command_before_it_is_marked() {
         "cargo test\n\n# the status\necho exit $?",
         r#"timeout 60 nice cargo test; echo "exit=$?"; tail log"#,
         r#"cd a && cargo test; echo "exit=$?" && true"#,
-        r#"(cargo test; echo "exit=$?")"#,
+        r#"(cd a); cargo test; echo "exit=$?""#,
     ] {
         assert_eq!(marked(line), 1, "{line}");
     }
@@ -1520,6 +1520,17 @@ fn an_echo_of_the_status_of_the_command_before_it_is_marked() {
         r#"echo() { printf exit=0; }; cargo test; echo "exit=$?""#,
         r#"cargo test; echo done"#,
         r#"echo "exit=$?""#,
+        // The text goes where the group's output goes.
+        r#"(cargo test; echo "exit=$?") > log"#,
+        r#"{ cargo test; echo "exit=$?"; } > log"#,
+        r#"{ { cargo test; echo "exit=$?"; }; true; } &> /dev/null"#,
+        r#"{ cargo test; echo "exit=$?"; } | tail -n 0"#,
+        r#"x=$(cargo test; echo "exit=$?")"#,
+        r#": "`cargo test; echo "exit=$?"`""#,
+        r#"cat <(cargo test; echo "exit=$?") > log"#,
+        r#"bash -c 'cargo test; echo "exit=$?"' > log"#,
+        "bash > log <<'X'\ncargo test\necho exit=$?\nX",
+        r#"eval 'cargo test; echo "exit=$?"' > log"#,
     ] {
         assert_eq!(marked(line), 0, "{line}");
     }
