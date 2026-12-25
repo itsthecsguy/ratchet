@@ -208,8 +208,8 @@ const MAX_SEARCH_NAMES: usize = 400_000;
 /// up. A higher number only moves the point where the list pays.
 const WALKS_BEFORE_INDEX: usize = 1;
 
-/// Paths `Cached::neighbours_with` looks for in each entry of a directory
-/// before it lists those entries.
+/// Paths `Cached::neighbours_with` and `Cached::neighbour_has` look for in
+/// each entry of a directory before they list those entries.
 const LOOKS_BEFORE_LISTING: usize = 8;
 
 /// The entries of a repository by name (`RepoFacts::search_index`).
@@ -786,6 +786,8 @@ const PROBE_FILES: usize = 512;
 /// Paths in one `git check-ignore`, at most, and their length together.
 const MAX_IGNORE_ASKS: usize = 200;
 const MAX_IGNORE_ASK_BYTES: usize = 16 * 1024;
+/// How many of them run at the same time, at most.
+const IGNORE_CHILDREN: usize = 4;
 
 /// What to ask git about a path: every directory above it, written with
 /// the slash a directory pattern needs, and the path as it is written.
@@ -821,6 +823,24 @@ struct NeighbourIndex {
     unlisted: Vec<String>,
 }
 
+/// What `Cached::neighbour_has` knows of one directory name below the
+/// entries of a directory (`references` below each skill): how often it was
+/// asked, and once each of those directories has been listed, what is in
+/// them.
+#[derive(Default)]
+struct NeighbourFiles {
+    asked: usize,
+    listed: Option<Arc<NeighbourNames>>,
+}
+
+#[derive(Default)]
+struct NeighbourNames {
+    names: BTreeSet<String>,
+    /// The neighbours whose directory has more entries than `list_dir` gives,
+    /// or cannot be listed: it may have any name.
+    unlisted: Vec<String>,
+}
+
 /// Entries `DiskFacts::list_dir` gives for one directory, at most.
 const LIST_DIR_LIMIT: usize = 2000;
 
@@ -845,6 +865,7 @@ pub(super) struct Cached<'a> {
     ignored: Mutex<BTreeMap<(PathBuf, String), bool>>,
     somewhere: Mutex<BTreeMap<PathBuf, Somewhere>>,
     neighbours: Mutex<BTreeMap<(PathBuf, String), Neighbours>>,
+    neighbour_files: Mutex<BTreeMap<(PathBuf, String, String), NeighbourFiles>>,
     dirs: Mutex<DirCache>,
     code: Mutex<CodeCache>,
 }
@@ -865,6 +886,7 @@ impl<'a> Cached<'a> {
             ignored: Mutex::default(),
             somewhere: Mutex::default(),
             neighbours: Mutex::default(),
+            neighbour_files: Mutex::default(),
             dirs: Mutex::default(),
             code: Mutex::default(),
         }
@@ -962,6 +984,46 @@ impl<'a> Cached<'a> {
         }
     }
 
+    /// Does an entry of `parent` have `path` (plain names between slashes)?
+    /// Skills side by side all have a `references/`, so `neighbours_with`
+    /// rules none of them out. After a few questions about one directory name
+    /// it is listed once for each neighbour, and 300 skills that each name a
+    /// page that is gone cost 300 listings and not 90,000 looks.
+    pub(super) fn neighbour_has(&self, root: &Path, parent: &str, path: &str) -> bool {
+        let under = |name: &str, rel: &str| if parent.is_empty() { format!("{name}/{rel}") } else { format!("{parent}/{name}/{rel}") };
+        let has = |name: &String| self.inner.path_exists(root, &under(name, path));
+        let first = path.split('/').next().unwrap_or(path);
+        let Some((dir, leaf)) = path.rsplit_once('/') else {
+            return self.neighbours_with(root, parent, first).iter().any(has);
+        };
+        let listed = {
+            let mut memo = self.neighbour_files.lock().unwrap();
+            let known = memo.entry((root.to_path_buf(), parent.to_owned(), dir.to_owned())).or_default();
+            known.asked += 1;
+            (known.asked > LOOKS_BEFORE_LISTING).then(|| {
+                // Listed with the lock held: the other threads are about to
+                // ask for the same names.
+                let list = || {
+                    let mut found = NeighbourNames::default();
+                    for name in self.neighbours_with(root, parent, first) {
+                        let dir = under(&name, dir);
+                        let entries = self.inner.list_dir(root, &dir);
+                        if entries.len() >= LIST_DIR_LIMIT || (entries.is_empty() && self.inner.path_exists(root, &dir)) {
+                            found.unlisted.push(name);
+                        }
+                        found.names.extend(entries);
+                    }
+                    Arc::new(found)
+                };
+                known.listed.get_or_insert_with(list).clone()
+            })
+        };
+        match listed {
+            None => self.neighbours_with(root, parent, first).iter().any(has),
+            Some(found) => found.names.contains(leaf) || found.unlisted.iter().any(has),
+        }
+    }
+
     /// `RepoFacts::is_ignored`, remembered, and asked together with every
     /// directory above the path: a file that names a hundred paths under
     /// one ignored directory costs one `git check-ignore`, not a hundred.
@@ -1001,6 +1063,7 @@ impl<'a> Cached<'a> {
         };
         let unknown: Vec<String> = unknown.into_iter().collect();
         // Short enough for the command line of every platform.
+        let mut parts: Vec<&[String]> = Vec::new();
         let mut from = 0;
         while from < unknown.len() {
             let mut to = from;
@@ -1010,15 +1073,29 @@ impl<'a> Cached<'a> {
                 to += 1;
             }
             let to = to.max(from + 1);
+            parts.push(&unknown[from..to]);
+            from = to;
+        }
+        let ask = |part: &[String]| {
             // No answer is not remembered: `is_ignored` will ask again.
-            if let Some(answers) = self.inner.ignored_among(root, &unknown[from..to]) {
+            if let Some(answers) = self.inner.ignored_among(root, part) {
                 let mut memo = self.ignored.lock().unwrap();
-                for (ask, answer) in unknown[from..to].iter().zip(&answers) {
+                for (ask, answer) in part.iter().zip(&answers) {
                     memo.insert((root.to_path_buf(), ask.clone()), *answer);
                 }
             }
-            from = to;
-        }
+        };
+        // Each part is a child process that reads the index of the repository
+        // before it answers, so they run side by side.
+        let queue = Mutex::new(parts.iter());
+        std::thread::scope(|scope| {
+            for _ in 0..parts.len().min(IGNORE_CHILDREN) {
+                scope.spawn(|| loop {
+                    let Some(part) = queue.lock().unwrap().next() else { break };
+                    ask(part);
+                });
+            }
+        });
     }
 
     /// `RepoFacts::list_dir`, remembered.
@@ -1201,7 +1278,7 @@ impl<'a> Cached<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{names_path, Cached, DiskFacts, RepoFacts, PROBE_FILES};
+    use super::{names_path, Cached, DiskFacts, RepoFacts, LIST_DIR_LIMIT, LOOKS_BEFORE_LISTING, PROBE_FILES};
 
     fn tree(name: &str, files: &[&str]) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("ratchet-lint-facts-{name}-{}", std::process::id()));
@@ -1346,6 +1423,66 @@ mod tests {
         }
         assert_eq!(cached.neighbours_with(&root, "skills", "references"), ["a", "c"]);
         assert!(cached.neighbours_with(&root, "skills", "assets").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The names listed below the neighbours answer as a look at each of them
+    /// does, also for what is deeper, behind a symlink, or in a directory too
+    /// large or not allowed to be listed.
+    #[test]
+    fn what_a_neighbour_has_is_the_same_from_the_list() {
+        let large: Vec<String> = (0..LIST_DIR_LIMIT + 5).map(|n| format!("skills/large/references/p{n}.md")).collect();
+        let mut files = vec![
+            "skills/a/references/catalog.md",
+            "skills/a/references/deep/page.md",
+            "skills/b/scripts/run.sh",
+            "skills/c/references/other.md",
+            "skills/shut/references/inside.md",
+            "skills/notes.md",
+        ];
+        files.extend(large.iter().map(String::as_str));
+        let root = tree("neighbour-files", &files);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink("../a/references", root.join("skills/b/references")).unwrap();
+            std::os::unix::fs::symlink("nowhere", root.join("skills/c/references/dangling.md")).unwrap();
+            // It can be entered and not listed.
+            std::fs::set_permissions(root.join("skills/shut/references"), std::fs::Permissions::from_mode(0o311)).unwrap();
+        }
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        let last = format!("references/p{}.md", LIST_DIR_LIMIT + 4);
+        let paths = [
+            "references/catalog.md",
+            "references/other.md",
+            "references/dangling.md",
+            "references/inside.md",
+            "references/none.md",
+            "references/deep",
+            "references/deep/page.md",
+            "references/deep/none.md",
+            "references/gone/page.md",
+            "scripts/run.sh",
+            "scripts/none.sh",
+            "assets/x.png",
+            "references",
+            "notes.md",
+            "references/p0.md",
+            last.as_str(),
+        ];
+        for round in 0..LOOKS_BEFORE_LISTING + 2 {
+            for path in paths {
+                let each = facts.list_dir(&root, "skills").iter().any(|name| facts.path_exists(&root, &format!("skills/{name}/{path}")));
+                assert_eq!(cached.neighbour_has(&root, "skills", path), each, "{path} in round {round}");
+            }
+        }
+        assert!(cached.neighbour_files.lock().unwrap().values().all(|known| known.listed.is_some()), "each was listed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("skills/shut/references"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

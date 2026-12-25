@@ -566,12 +566,14 @@ struct PerFileResult {
     link_targets: Vec<LinkTarget>,
     /// The paths this file names that are not on disk.
     asks: Vec<String>,
+    /// The references to files among them, as they are written.
+    asked_tokens: BTreeSet<String>,
 }
 
 /// W103 and W105 of one file, after `lint` has asked git about the missing
 /// paths of every file of the repository in one question.
 fn lint_missing_paths(file: &LintFile, res: &mut PerFileResult, cached: &Cached<'_>) -> Vec<Diagnostic> {
-    let mut found = stale_references_asked(file, &res.prose_lines, cached);
+    let mut found = stale_references_asked(file, &res.prose_lines, &res.asked_tokens, cached);
     found.extend(broken_links_asked(file, std::mem::take(&mut res.link_targets), cached));
     found
 }
@@ -659,7 +661,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     // W103 and W105 need git's word on the paths that are missing. They
     // are collected here and asked about for the whole repository at once.
     let link_targets = link_targets(file, &prose_lines);
-    let mut asks = stale_reference_asks(file, &prose_lines, cached);
+    let prose::StaleAsks { paths: mut asks, tokens: asked_tokens } = stale_reference_asks(file, &prose_lines, cached);
     asks.extend(broken_link_asks(file, &link_targets, cached));
 
     let stances = if multi_file {
@@ -695,6 +697,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         prose_lines,
         link_targets,
         asks,
+        asked_tokens,
     }
 }
 
