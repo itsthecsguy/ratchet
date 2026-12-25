@@ -243,6 +243,10 @@ fn a_nested_value_may_go_on_below_its_line() {
         "notes:\n- \"first line\n  second line\"\n- x\n",
         "notes:\n  - |\n    say: \"oops\n",
         "notes:\n  - text: |\n      say: \"oops\n    other: x\n",
+        // A quote in the middle of a plain value is text.
+        "notes: text\n  - \"it\n  - - \"it\n",
+        "metadata:\n  text: some\n    - - \"it\n",
+        "notes:\n  - some\n    - - 'it\n",
     ] {
         assert_eq!(e006(valid), [], "{valid}");
     }

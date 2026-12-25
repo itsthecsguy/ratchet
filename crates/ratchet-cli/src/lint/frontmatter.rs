@@ -182,11 +182,12 @@ fn left_open(raw_line: &str, line_no: u32) -> Option<OpenValue> {
     let mut at = indent;
     // The last `-` of the line, and then the key after it.
     let mut parent = None;
+    let mut dashes = 0;
     while let Some(rest) = line[at..].strip_prefix("- ") {
+        dashes += 1;
         parent = Some(at);
         at = line.len() - rest.trim_start().len();
     }
-    let is_item = parent.is_some();
     let key = parse_yaml_top_key(&line[at..]);
     if let Some((_, after_colon, _)) = key {
         parent = Some(at);
@@ -198,8 +199,9 @@ fn left_open(raw_line: &str, line_no: u32) -> Option<OpenValue> {
         return Some(OpenValue { quote: None, pos, deeper_than: Some(parent?) });
     }
     let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-    // Nothing is said of a `- key: "value` left open, so it is not followed.
-    let open = is_item != key.is_some() && scan_quoted_scalar(value, quote).is_none();
+    // Nothing is said of a `- key: "value` or a `- - "value` left open, so
+    // they are not followed.
+    let open = dashes + usize::from(key.is_some()) == 1 && scan_quoted_scalar(value, quote).is_none();
     open.then_some(OpenValue { quote: Some(quote), pos, deeper_than: parent })
 }
 
@@ -453,6 +455,8 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
     let mut key_has_value: BTreeMap<String, bool> = BTreeMap::new();
     let mut current_key: Option<(String, u32)> = None;
     let mut current_key_inline_empty = false;
+    // The key has a value without quotes on its own line.
+    let mut current_key_plain = false;
     let mut open_value: Option<OpenValue> = None;
     let mut flow_depth = 0usize;
     let mut flow_open_line = 0u32;
@@ -565,7 +569,9 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
         }
 
         let is_item = trimmed == "-" || trimmed.starts_with("- ");
-        if current_key.is_some() && (indent > 0 || (is_item && current_key_inline_empty)) {
+        // Below `description: text` a dash is a part of the text.
+        let is_text = is_item && current_key_plain;
+        if current_key.is_some() && !is_text && (indent > 0 || (is_item && current_key_inline_empty)) {
             open_value = left_open(raw_line, line_no);
             if open_value.is_some() {
                 continue;
@@ -647,6 +653,7 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
             let val = strip_yaml_inline_comment(after_trimmed_start).trim();
 
             current_key = Some((key.clone(), line_no));
+            current_key_plain = !val.is_empty() && !is_block_scalar_header(val) && !val.starts_with(['"', '\'', '[', '{']);
             if val.is_empty() {
                 current_key_inline_empty = true;
                 key_has_value.entry(key).or_insert(false);
