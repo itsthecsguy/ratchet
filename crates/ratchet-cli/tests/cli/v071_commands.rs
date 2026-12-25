@@ -185,6 +185,60 @@ fn an_unreadable_event_log_is_told() {
     assert!(doctor.contains("the recorded events cannot be read") && !doctor.contains("events recorded"), "{doctor}");
 }
 
+/// What `try` and `approve` make of a command given as words is the command
+/// the shell would run.
+#[test]
+fn a_command_given_as_words_means_the_same_words() {
+    let repo = repo("words");
+    let rule = |id: &str, deny: &str, ok: &str, bad: &str| format!("## {id}\n\nNever.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: {deny}\nok: {ok}\nbad: {bad}\n```\n\n");
+    repo.write(
+        "AGENTS.md",
+        &format!(
+            "# Guide\n\n{}{}",
+            rule("no-verify", "git commit --no-verify *", "git commit", "git commit --no-verify"),
+            rule("no-npm", "npm *", "ls", "npm i")
+        ),
+    );
+    for denied in [
+        &["git", "commit", "-m", "#12", "--no-verify"][..],
+        &["git", "commit", "-m", "fix (all) & more", "--no-verify"],
+        &["git", "commit", "-m", "a(b)<c>&d", "--no-verify"],
+        &["git", "status", "&&", "git", "commit", "--no-verify"],
+        &["ls", "|", "npm", "i"],
+        &["(", "npm", "i", ")"],
+        &["ls", ">", "out", "2>&1", "||", "npm", "i"],
+        &["URL=http://h/?a=1&b=2", "npm", "i"],
+        &["A=x y", "npm", "i"],
+        &["git status && npm i"],
+    ] {
+        let out = repo.run(&[&["try"], denied].concat());
+        assert!(out.code == 1 && out.stdout.contains("deny"), "{denied:?}: {}", out.combined());
+    }
+    for allowed in [
+        &["grep", "-E", "a|npm", "f"][..],
+        &["grep", "-E", "a|npm i", "f"],
+        &["echo", "a&npm"],
+        &["echo", "&npm", "i"],
+        &["find", ".", "-exec", "ls", "{}", ";"],
+        &["echo", "x=(npm)"],
+    ] {
+        let out = repo.run(&[&["try"], allowed].concat());
+        assert!(out.code == 0 && out.stdout.starts_with("allow"), "{allowed:?}: {}", out.combined());
+    }
+    let out = repo.ok(&["approve", "git", "commit", "-m", "#12", "--no-verify"]);
+    assert!(!out.contains("no rule blocks"), "{out}");
+    let hook = repo.pre_bash("git commit -m '#12' --no-verify", "t1");
+    assert_eq!(hook.denied(), None);
+}
+
+#[test]
+fn every_try_answer_has_the_same_keys() {
+    let repo = repo("held");
+    repo.write(".ratchet/checks.yaml", &line_rules(&[("no-dbg", "dbg_x", "    level: warn\n")]));
+    let keys = |args: &[&str]| -> Vec<String> { repo.run(args).json().as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(keys(&["try", "--json", "ratchet", "off"]), keys(&["try", "--json", "ls"]));
+}
+
 /// Guidance the repository leaves out gives init, setup and propose nothing,
 /// and a skill of a harness without a name here is read, as lint does.
 #[test]

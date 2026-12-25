@@ -16,21 +16,36 @@ pub(crate) fn join_try_command(parts: &[String]) -> String {
     if parts.len() == 1 {
         return parts[0].clone();
     }
-    parts
-        .iter()
-        .map(|arg| {
-            if arg.is_empty()
-                || arg
-                    .chars()
-                    .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | ';'))
-            {
-                format!("'{}'", arg.replace('\'', "'\\''"))
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    parts.iter().map(|arg| shell_word(arg)).collect::<Vec<_>>().join(" ")
+}
+
+/// `arg` as the shell line has to spell it to mean `arg` again. A word that
+/// is nothing but an operator (`&&`, `|`, `2>&1`) stays one, so that
+/// `ratchet try a '&&' b` is two commands.
+fn shell_word(arg: &str) -> String {
+    let special = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | ';' | '#' | '|' | '&' | '<' | '>' | '(' | ')');
+    if (!arg.is_empty() && !arg.contains(special)) || is_operator(arg) {
+        return arg.to_owned();
+    }
+    // `NAME=value` before a command is an assignment only while its name is
+    // not quoted.
+    let value_at = arg.find('=').map_or(0, |at| at + 1);
+    let is_name = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let (name, value) = arg.split_at(if arg[..value_at].strip_suffix('=').is_some_and(is_name) { value_at } else { 0 });
+    format!("{name}'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Is `word` a control operator or a redirection without its file: `||`,
+/// `>>`, `2>`, `2>&1`?
+fn is_operator(word: &str) -> bool {
+    let after_fd = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    let without_target = after_fd.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+    let operator = if without_target.ends_with(">&") || without_target.ends_with("<&") { without_target } else { after_fd };
+    !operator.is_empty()
+        && operator.chars().all(|c| matches!(c, '|' | '&' | '<' | '>' | '(' | ')'))
+        && (after_fd.len() == word.len() || after_fd.starts_with(['<', '>']))
 }
 
 pub(crate) struct TryOptions<'a> {
@@ -186,6 +201,7 @@ fn print_human_only(cmd_str: &str, denied: &ratchet_hook::HumanOnlyDenial, json:
                 "line": null,
             }],
             "freshness": [],
+            "held": [],
         });
         crate::style::out_json(&doc)?;
     } else {
@@ -500,4 +516,35 @@ pub(crate) fn try_cmd(opts: TryOptions<'_>) -> Result<i32> {
     }
 
     Ok(if unwaived_enforce > 0 { 1 } else { 0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_is_spelled_so_that_the_shell_reads_it_back() {
+        for (word, spelled) in [
+            ("npm", "npm"),
+            ("*.rs", "*.rs"),
+            ("", "''"),
+            ("a b", "'a b'"),
+            ("it's", "'it'\\''s'"),
+            ("#12", "'#12'"),
+            ("#", "'#'"),
+            ("a|b", "'a|b'"),
+            ("1|2", "'1|2'"),
+            (">.env", "'>.env'"),
+            (";", "';'"),
+            ("A=x&y", "A='x&y'"),
+            ("--a=x&y", "'--a=x&y'"),
+            ("a b=c", "'a b=c'"),
+            ("=&", "'=&'"),
+        ] {
+            assert_eq!(shell_word(word), spelled);
+        }
+        for operator in ["&&", "||", "|", "|&", "&", ">", ">>", "2>", "2>&1", ">&2", "2>&-", "&>", "<", "<<<", "(", ")"] {
+            assert_eq!(shell_word(operator), operator);
+        }
+    }
 }
