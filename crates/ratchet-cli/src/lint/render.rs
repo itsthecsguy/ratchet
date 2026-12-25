@@ -1,6 +1,11 @@
 //! Text and JSON output renderers, exit status, and default diagnostic hints.
 
-use ratchet_core::skill::{Code, Diagnostic, Severity};
+use std::sync::OnceLock;
+
+use ratchet_core::skill::{
+    Code, Diagnostic, Severity, RULE_COMMIT_KEYS, RULE_COMMON_KEYS, RULE_FINISH_KEYS, RULE_READ_KEYS, RULE_RUN_KEYS, RULE_TOOL_KEYS,
+    RULE_WRITE_KEYS, SCENARIO_KEYS,
+};
 
 use crate::style;
 
@@ -381,11 +386,37 @@ pub fn exit_status(report: &LintReport, strict: bool) -> i32 {
     }
 }
 
+/// Every key the parser takes in a rule block and in a scenario, from the
+/// lists it reads them with.
+fn rule_keys_hint() -> &'static str {
+    static HINT: OnceLock<String> = OnceLock::new();
+    HINT.get_or_init(|| {
+        let mut keys: Vec<&str> = Vec::new();
+        for list in [
+            &RULE_COMMON_KEYS[..],
+            &RULE_RUN_KEYS,
+            &RULE_WRITE_KEYS,
+            &RULE_READ_KEYS,
+            &RULE_TOOL_KEYS,
+            &RULE_COMMIT_KEYS,
+            &RULE_FINISH_KEYS,
+        ] {
+            for key in list {
+                if !keys.contains(key) {
+                    keys.push(key);
+                }
+            }
+        }
+        let keys = keys.join(", ").replacen("when", "when (run|write|read|tool|commit|diff|finish)", 1);
+        format!("valid rule keys: {keys} (scenario: {})", SCENARIO_KEYS.join(", "))
+    })
+}
+
 /// The one-line fix shown under a diagnostic when the check has nothing
 /// more specific to say.
 pub fn default_hint(code: Code) -> &'static str {
     match code {
-        Code::E001 => "valid rule keys: when (run|write|read|tool|commit|finish), deny/require/pattern/command, in, except, level, say, fix, ok, bad (scenario: rule, task, timeout)",
+        Code::E001 => rule_keys_hint(),
         Code::E002 => "give one of the blocks its own `id:`",
         Code::E003 => "widen the rule or remove the example",
         Code::E004 => "narrow the rule or move the example to `bad:`",

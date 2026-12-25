@@ -64,7 +64,8 @@ fn as_skill_name(name: &str) -> String {
             out.push('-');
         }
     }
-    out.trim_end_matches('-').chars().take(MAX_SKILL_NAME).collect()
+    let cut: String = out.chars().take(MAX_SKILL_NAME).collect();
+    cut.trim_end_matches('-').to_owned()
 }
 
 /// W109 for a `SKILL.md`: a `name` that is not a skill name, or, in a

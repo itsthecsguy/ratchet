@@ -229,7 +229,7 @@ pub(crate) fn lint_cmd(
     let base = crate::lint::LintOptions { no_baseline: true, ..shown.clone() };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
-    let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
+    let safe_result = crate::lint::apply_safe_fixes(&input, &report, dry_run)?;
     let (mid_input, mid_report) = if !dry_run && safe_result.fixes_applied > 0 {
         let refreshed = crate::lint::collect(&base)?;
         let report = crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict);

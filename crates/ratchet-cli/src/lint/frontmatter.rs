@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use ratchet_core::glob::FastGlob;
 use ratchet_core::skill::{BlockRule, Code, Diagnostic, Pos, SkillFile, SKILL_FILE_NAME};
 
 use super::facts::{Cached, REPO_INDEX_SKIP_DIRS};
@@ -122,6 +123,19 @@ fn parse_yaml_top_key(line: &str) -> Option<(String, &str, usize)> {
     None
 }
 
+/// The key of a `key: value` line that is YAML with a plain (unquoted) key,
+/// whatever characters it has.
+fn plain_yaml_key(line: &str) -> Option<&str> {
+    let end = line.find(": ").or_else(|| line.strip_suffix(':').map(str::len))?;
+    let key = line[..end].trim_end();
+    let first = key.chars().next()?;
+    // The characters a plain scalar cannot start with, except that `-`,
+    // `?` and `:` can when no space follows.
+    let indicator = matches!(first, ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`')
+        || matches!(first, '-' | '?' | ':') && !key[1..].starts_with(|c: char| !c.is_whitespace());
+    (!indicator && !key.contains(" #")).then_some(key)
+}
+
 fn is_block_scalar_header(val: &str) -> bool {
     let mut chars = val.chars();
     let Some(first) = chars.next() else { return false };
@@ -147,9 +161,53 @@ fn is_block_scalar_header(val: &str) -> bool {
     true
 }
 
+/// A value that goes on below the line it starts on.
+struct OpenValue {
+    /// The quote that closes it; `None` for a block scalar.
+    quote: Option<char>,
+    pos: Pos,
+    /// It goes on for as long as the lines are indented deeper than this;
+    /// `None` for the value of a top-level key in quotes, which ends at its
+    /// quote only.
+    deeper_than: Option<usize>,
+}
+
+/// The value a nested line (`key: value`, `- value`, `- key: value`) starts
+/// and does not finish: a block scalar, or a string without its closing
+/// quote. A line that starts with the quote itself may be the middle of a
+/// plain value, where a quote is text.
+fn left_open(raw_line: &str, line_no: u32) -> Option<OpenValue> {
+    let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+    let line = raw_line.trim_end();
+    let mut at = indent;
+    // The last `-` of the line, and then the key after it.
+    let mut parent = None;
+    let mut dashes = 0;
+    while let Some(rest) = line[at..].strip_prefix("- ") {
+        dashes += 1;
+        parent = Some(at);
+        at = line.len() - rest.trim_start().len();
+    }
+    let key = parse_yaml_top_key(&line[at..]);
+    if let Some((_, after_colon, _)) = key {
+        parent = Some(at);
+        at = line.len() - after_colon.trim_start().len();
+    }
+    let value = strip_yaml_inline_comment(&line[at..]);
+    let pos = Pos::new(line_no, col_at(raw_line, at));
+    if is_block_scalar_header(value) {
+        return Some(OpenValue { quote: None, pos, deeper_than: Some(parent?) });
+    }
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    // Nothing is said of a `- key: "value` or a `- - "value` left open, so
+    // they are not followed.
+    let open = dashes + usize::from(key.is_some()) == 1 && scan_quoted_scalar(value, quote).is_none();
+    open.then_some(OpenValue { quote: Some(quote), pos, deeper_than: parent })
+}
+
 /// Inspects a quoted scalar starting with `quote` (`"` or `'`).
-/// Returns `Ok(Some((unquoted, trailing)))` when closed on the same line,
-/// `Ok(None)` when unclosed on this line (potential multi-line quoted scalar).
+/// Returns `Some((unquoted, trailing))` when closed on the same line,
+/// `None` when unclosed on this line (potential multi-line quoted scalar).
 fn scan_quoted_scalar(val: &str, quote: char) -> Option<(String, &str)> {
     let bytes = val.as_bytes();
     let q = quote as u8;
@@ -165,8 +223,13 @@ fn scan_quoted_scalar(val: &str, quote: char) -> Option<(String, &str)> {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
                     _ => {
+                        // Not one YAML has; the character may be longer
+                        // than a byte.
+                        let ch = val[i + 1..].chars().next()?;
                         out.push('\\');
-                        out.push(next as char);
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                        continue;
                     }
                 }
                 i += 2;
@@ -185,6 +248,21 @@ fn scan_quoted_scalar(val: &str, quote: char) -> Option<(String, &str)> {
         let ch = val[i..].chars().next()?;
         out.push(ch);
         i += ch.len_utf8();
+    }
+    None
+}
+
+/// The first character after a backslash in a double-quoted `val` that no
+/// YAML escape starts with. An ASCII one is let through: `"\d+"` and
+/// `"app/\[id\]"` are common, and tell what was meant.
+fn unknown_escape(val: &str) -> Option<char> {
+    let mut chars = val.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(escaped) = chars.next().filter(|c| !c.is_ascii()) {
+                return Some(escaped);
+            }
+        }
     }
     None
 }
@@ -265,9 +343,9 @@ fn split_glob_items(raw: &str) -> Vec<String> {
     while i < bytes.len() {
         let b = bytes[i];
         if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                cur.push(bytes[i + 1] as char);
-                i += 2;
+            if let Some(ch) = inner[i..].strip_prefix('\\').and_then(|rest| rest.chars().next()) {
+                cur.push(ch);
+                i += 1 + ch.len_utf8();
                 continue;
             }
             if b == b'"' {
@@ -377,8 +455,9 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
     let mut key_has_value: BTreeMap<String, bool> = BTreeMap::new();
     let mut current_key: Option<(String, u32)> = None;
     let mut current_key_inline_empty = false;
-    let mut in_block_scalar = false;
-    let mut in_quoted_multiline: Option<(char, u32)> = None;
+    // The key has a value without quotes on its own line.
+    let mut current_key_plain = false;
+    let mut open_value: Option<OpenValue> = None;
     let mut flow_depth = 0usize;
     let mut flow_open_line = 0u32;
     let mut flow_open_col = 1u32;
@@ -403,24 +482,30 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
         let indent = raw_line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = raw_line[indent..].trim_end();
 
-        if in_block_scalar {
+        if let Some(open) = open_value.as_ref() {
             if trimmed.is_empty() {
                 continue;
             }
-            if indent > 0 {
+            if open.deeper_than.is_some_and(|least| indent <= least) {
+                if open.quote.is_some() {
+                    errors.push(Diagnostic::new(Code::E006, path, open.pos, "malformed YAML frontmatter: unclosed quoted string"));
+                    has_parse_error = true;
+                }
+                open_value = None;
+            }
+        }
+
+        if let Some(open) = open_value.as_ref() {
+            let Some(q) = open.quote else {
                 if let Some((ref k, _)) = current_key {
                     key_has_value.insert(k.clone(), true);
                 }
                 continue;
-            }
-            in_block_scalar = false;
-        }
-
-        if let Some((q, _open_line)) = in_quoted_multiline {
+            };
             // Look for matching closing quote on this continuation line.
             let fake = format!("{q}{trimmed}");
             if let Some((_, trailing)) = scan_quoted_scalar(&fake, q) {
-                in_quoted_multiline = None;
+                open_value = None;
                 let rest = strip_yaml_inline_comment(trailing).trim();
                 if !rest.is_empty() {
                     errors.push(Diagnostic::new(
@@ -483,26 +568,24 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
             continue;
         }
 
+        let is_item = trimmed == "-" || trimmed.starts_with("- ");
+        // Below `description: text` a dash is a part of the text.
+        let is_text = is_item && current_key_plain;
+        if current_key.is_some() && !is_text && (indent > 0 || (is_item && current_key_inline_empty)) {
+            open_value = left_open(raw_line, line_no);
+            if open_value.is_some() {
+                continue;
+            }
+        }
+
         if indent == 0 {
             // YAML allows indent-0 block sequence items immediately under an empty-value key.
-            if trimmed == "-" || trimmed.starts_with("- ") {
+            if is_item {
                 if let Some((ref k, _)) = current_key {
                     if current_key_inline_empty {
                         let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
                         let item = strip_yaml_inline_comment(item_raw).trim();
                         if !item.is_empty() {
-                            if let Some(q) = item.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                                if scan_quoted_scalar(item, q).is_none() {
-                                    errors.push(Diagnostic::new(
-                                        Code::E006,
-                                        path,
-                                        Pos::new(line_no, 1),
-                                        "malformed YAML frontmatter: unclosed quoted string",
-                                    ));
-                                    has_parse_error = true;
-                                    continue;
-                                }
-                            }
                             key_has_value.insert(k.clone(), true);
                             if is_glob_frontmatter_key(k) {
                                 let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
@@ -530,12 +613,23 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
             }
 
             let Some((key, after_colon, val_off)) = parse_yaml_top_key(trimmed) else {
-                errors.push(Diagnostic::new(
-                    Code::E006,
-                    path,
-                    Pos::new(line_no, 1),
-                    format!("malformed YAML frontmatter line: `{}`", clip(trimmed, 80)),
-                ));
+                errors.push(match plain_yaml_key(trimmed) {
+                    // YAML, and still no key of a guidance file: mostly a
+                    // slip (`allowed tools` for `allowed-tools`).
+                    Some(key) => Diagnostic::new(
+                        Code::E006,
+                        path,
+                        Pos::new(line_no, 1),
+                        format!("unsupported frontmatter key: `{}`", clip(key, 80)),
+                    )
+                    .with_hint("a frontmatter key is made of letters, digits, `_`, `-`, `.` and `/`, such as `allowed-tools`"),
+                    None => Diagnostic::new(
+                        Code::E006,
+                        path,
+                        Pos::new(line_no, 1),
+                        format!("malformed YAML frontmatter line: `{}`", clip(trimmed, 80)),
+                    ),
+                });
                 has_parse_error = true;
                 continue;
             };
@@ -559,12 +653,13 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
             let val = strip_yaml_inline_comment(after_trimmed_start).trim();
 
             current_key = Some((key.clone(), line_no));
+            current_key_plain = !val.is_empty() && !is_block_scalar_header(val) && !val.starts_with(['"', '\'', '[', '{']);
             if val.is_empty() {
                 current_key_inline_empty = true;
                 key_has_value.entry(key).or_insert(false);
             } else if is_block_scalar_header(val) {
                 current_key_inline_empty = false;
-                in_block_scalar = true;
+                open_value = Some(OpenValue { quote: None, pos: Pos::new(line_no, val_col), deeper_than: Some(0) });
                 key_has_value.entry(key).or_insert(false);
             } else {
                 current_key_inline_empty = false;
@@ -579,6 +674,17 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                                     Pos::new(line_no, val_col),
                                     "malformed YAML frontmatter: unexpected content after closing quote",
                                 ));
+                                has_parse_error = true;
+                            } else if let Some(ch) = Some(q).filter(|q| *q == '"').and_then(|_| unknown_escape(val)) {
+                                errors.push(
+                                    Diagnostic::new(
+                                        Code::E006,
+                                        path,
+                                        Pos::new(line_no, val_col),
+                                        format!("malformed YAML frontmatter: `\\{ch}` is not an escape in a double-quoted string"),
+                                    )
+                                    .with_hint(format!("write `{ch}` without the backslash, or `\\\\` for a backslash")),
+                                );
                                 has_parse_error = true;
                             } else {
                                 if !inner.trim().is_empty() {
@@ -599,7 +705,7 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                             }
                         }
                         None => {
-                            in_quoted_multiline = Some((q, line_no));
+                            open_value = Some(OpenValue { quote: Some(q), pos: Pos::new(line_no, 1), deeper_than: None });
                             key_has_value.entry(key).or_insert(false);
                         }
                     }
@@ -686,22 +792,10 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                 has_parse_error = true;
                 continue;
             };
-            if trimmed == "-" || trimmed.starts_with("- ") {
+            if is_item {
                 let item_raw = trimmed.strip_prefix('-').unwrap_or("").trim_start();
                 let item = strip_yaml_inline_comment(item_raw).trim();
                 if !item.is_empty() {
-                    if let Some(q) = item.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                        if scan_quoted_scalar(item, q).is_none() {
-                            errors.push(Diagnostic::new(
-                                Code::E006,
-                                path,
-                                Pos::new(line_no, indent as u32 + 1),
-                                "malformed YAML frontmatter: unclosed quoted string",
-                            ));
-                            has_parse_error = true;
-                            continue;
-                        }
-                    }
                     key_has_value.insert(k.clone(), true);
                     if is_glob_frontmatter_key(k) {
                         let item_col = col_at(raw_line, raw_line.len() - item_raw.len());
@@ -717,34 +811,13 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
                 }
             } else {
                 // Nested key-value or folded continuation line.
-                if let Some((_, after_colon, val_off)) = parse_yaml_top_key(trimmed) {
-                    let sub_val = strip_yaml_inline_comment(after_colon.trim_start()).trim();
-                    if let Some(q) = sub_val.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                        if scan_quoted_scalar(sub_val, q).is_none() {
-                            let col = col_at(raw_line, indent + val_off);
-                            errors.push(Diagnostic::new(
-                                Code::E006,
-                                path,
-                                Pos::new(line_no, col),
-                                "malformed YAML frontmatter: unclosed quoted string",
-                            ));
-                            has_parse_error = true;
-                            continue;
-                        }
-                    }
-                }
                 key_has_value.insert(k.clone(), true);
             }
         }
     }
 
-    if let Some((_, open_line)) = in_quoted_multiline {
-        errors.push(Diagnostic::new(
-            Code::E006,
-            path,
-            Pos::new(open_line, 1),
-            "malformed YAML frontmatter: unclosed quoted string",
-        ));
+    if let Some(open) = open_value.filter(|open| open.quote.is_some()) {
+        errors.push(Diagnostic::new(Code::E006, path, open.pos, "malformed YAML frontmatter: unclosed quoted string"));
         has_parse_error = true;
     }
     if flow_depth > 0 {
@@ -786,13 +859,15 @@ pub(super) fn parse_frontmatter(path: &str, text: &str) -> FrontmatterData {
     FrontmatterData { errors, globs }
 }
 
-/// Expands up to `MAX_GLOB_EXPANSIONS` top-level `{a,b}` brace alternatives.
+/// Most patterns `expand_glob_braces` makes of one.
 const MAX_GLOB_EXPANSIONS: usize = 32;
 
-fn expand_glob_braces(pattern: &str) -> Vec<String> {
+/// The patterns the `{a,b}` alternatives of `pattern` stand for; `None` when
+/// there are more than `MAX_GLOB_EXPANSIONS`.
+fn expand_glob_braces(pattern: &str) -> Option<Vec<String>> {
     let mut results = vec![pattern.to_owned()];
     let mut idx = 0;
-    while idx < results.len() && results.len() < MAX_GLOB_EXPANSIONS {
+    while idx < results.len() {
         let cur = results[idx].clone();
         let Some((open, close)) = find_brace_group(&cur) else {
             idx += 1;
@@ -823,12 +898,12 @@ fn expand_glob_braces(pattern: &str) -> Vec<String> {
         results.remove(idx);
         for alt in alts {
             if results.len() >= MAX_GLOB_EXPANSIONS {
-                break;
+                return None;
             }
             results.push(format!("{prefix}{alt}{suffix}"));
         }
     }
-    results
+    Some(results)
 }
 
 fn find_brace_group(s: &str) -> Option<(usize, usize)> {
@@ -1025,6 +1100,10 @@ fn stars_match(pat: &[u8], seg: &[u8]) -> bool {
 
 /// Precompiled glob variants (brace-expanded) for fast matching against many files.
 pub(super) struct CompiledGlob {
+    /// The rule engine's own matcher, for what the variants cannot say: a
+    /// backslash escape, a POSIX class, or too many alternatives. The
+    /// variants are empty then.
+    engine: Vec<FastGlob>,
     variants: Vec<Vec<Segment>>,
     /// Literal path when the normalized pattern has no glob metacharacters.
     literal: Option<String>,
@@ -1036,10 +1115,25 @@ impl CompiledGlob {
         if pat.ends_with('/') {
             pat.push_str("**");
         }
-        let is_literal = !pat.contains(['*', '?', '[', '{']);
+        let is_literal = !pat.contains(GLOB_CHARS);
         let literal = is_literal.then(|| pat.clone());
-        let mut expanded = expand_glob_braces(&pat);
-        if bare_matches_anywhere && !pat.contains('/') {
+        let bare = bare_matches_anywhere && !pat.contains('/');
+        let expanded = if pat.contains('\\') || pat.contains("[:") { None } else { expand_glob_braces(&pat) };
+        let mut expanded = match expanded {
+            Some(expanded) => expanded,
+            None => {
+                let mut engine: Vec<FastGlob> = FastGlob::new(&pat).into_iter().collect();
+                if bare {
+                    engine.extend(FastGlob::new(&format!("**/{pat}")));
+                }
+                if !engine.is_empty() {
+                    return CompiledGlob { engine, variants: Vec::new(), literal };
+                }
+                // Not a glob for the engine either: its text.
+                vec![pat.clone()]
+            }
+        };
+        if bare {
             let extra: Vec<String> = expanded.iter().map(|e| format!("**/{e}")).collect();
             expanded.extend(extra);
         }
@@ -1047,11 +1141,14 @@ impl CompiledGlob {
             .into_iter()
             .map(|e| e.split('/').filter(|s| !s.is_empty()).map(Segment::new).collect())
             .collect();
-        CompiledGlob { variants, literal }
+        CompiledGlob { engine: Vec::new(), variants, literal }
     }
 
     pub(super) fn matches(&self, path: &str) -> bool {
         let path = path.strip_prefix("./").unwrap_or(path);
+        if !self.engine.is_empty() {
+            return self.engine.iter().any(|g| g.is_match(path));
+        }
         let segs = || path.split('/').filter(|s| !s.is_empty());
         let (first, last) = (segs().next(), segs().next_back());
         // The first segment of the glob matches the first one of the path,
@@ -1070,6 +1167,9 @@ impl CompiledGlob {
     }
 }
 
+/// Characters that make a glob, or a segment of one, more than its text.
+const GLOB_CHARS: [char; 5] = ['*', '?', '[', '{', '\\'];
+
 /// Extracts a concrete static directory prefix before the first wildcard, if any
 /// (e.g. `src/legacy/**` -> `Some("src/legacy")`, `**/*.ts` -> `None`).
 fn explicit_dir_prefix(raw: &str) -> Option<String> {
@@ -1079,7 +1179,7 @@ fn explicit_dir_prefix(raw: &str) -> Option<String> {
         if seg.is_empty() {
             continue;
         }
-        if seg.contains(['*', '?', '[', '{']) {
+        if seg.contains(GLOB_CHARS) {
             break;
         }
         parts.push(seg);
@@ -1098,9 +1198,20 @@ fn explicit_dir_prefix(raw: &str) -> Option<String> {
     }
 }
 
-fn targets_skipped_dir(raw: &str) -> bool {
+/// Is it files of a directory the index skips, at any depth, that the glob
+/// is after? The index cannot say whether there are any. When the directory
+/// that would hold the skipped one is missing too (`exists`), there are none.
+fn targets_skipped_dir(raw: &str, exists: &dyn Fn(&str) -> bool) -> bool {
     let pat = raw.trim().trim_start_matches("./").trim_start_matches('/');
-    pat.split('/').next().is_some_and(|first| REPO_INDEX_SKIP_DIRS.contains(&first))
+    let variants = expand_glob_braces(pat).unwrap_or_else(|| vec![pat.to_owned()]);
+    variants.iter().any(|glob| {
+        let segs: Vec<&str> = glob.split('/').collect();
+        // The last segment names files, unless it is all there is.
+        let dirs = &segs[..segs.len().max(2) - 1];
+        let Some(at) = dirs.iter().position(|seg| REPO_INDEX_SKIP_DIRS.contains(seg)) else { return false };
+        let above = &dirs[..at];
+        above.is_empty() || above.iter().any(|seg| seg.contains(GLOB_CHARS)) || exists(&above.join("/"))
+    })
 }
 
 fn format_glob_list(patterns: &[&str]) -> String {
@@ -1217,7 +1328,7 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
     // 1. Frontmatter `globs:`, `paths:`, `applyTo:`.
     for (key, list) in fm_groups {
         let patterns: Vec<&str> = list.iter().map(|g| g.pattern.trim()).collect();
-        if patterns.iter().any(|p| targets_skipped_dir(p)) {
+        if patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
             continue;
         }
         let compiled: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, true)).collect();
@@ -1263,7 +1374,7 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
             .map(String::as_str)
             .filter(|p| !p.trim().is_empty() && !p.trim().starts_with('!'))
             .collect();
-        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p)) {
+        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
             continue;
         }
         let includes: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, false)).collect();
@@ -1345,7 +1456,7 @@ mod tests {
             if glob.ends_with('/') {
                 glob.push_str("**");
             }
-            let mut variants = expand_glob_braces(&glob);
+            let mut variants = expand_glob_braces(&glob).unwrap();
             if bare && !glob.contains('/') {
                 variants.extend(variants.clone().iter().map(|v| format!("**/{v}")));
             }
