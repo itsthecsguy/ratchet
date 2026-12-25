@@ -3708,10 +3708,14 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let escaped = regex::escape(base);
+                // `$` is no word character: before `$queryRaw` and after
+                // `user$` the edge of the name is where `\b` does not hold.
+                let edge = |dollar: bool| if dollar { r"\B" } else { r"\b" };
+                let from = edge(base.starts_with('$'));
                 let pattern = if has_call {
-                    format!(r"\b{escaped}\(")
+                    format!(r"{from}{escaped}\(")
                 } else {
-                    format!(r"\b{escaped}\b")
+                    format!("{from}{escaped}{}", edge(base.ends_with('$')))
                 };
                 let slug: String = base
                     .chars()

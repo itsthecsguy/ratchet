@@ -124,3 +124,15 @@ fn a_ban_without_a_limit_lifts_the_cap_in_either_order() {
         assert_eq!(made("down", &[plain, limited]), [(id.to_owned(), false)]);
     }
 }
+
+#[test]
+fn a_name_that_starts_with_a_dollar_sign_is_found() {
+    let repo = node("dollar", &["Never use `$queryRawUnsafe()`.", "Never use `userData$`."]);
+    assert_eq!(proposed(&repo), [("no-queryrawunsafe".into(), false), ("no-userdata".into(), false)]);
+    repo.ok(&["init", "--yes", "--no-hooks"]);
+    repo.write("src/db.ts", "const a = await prisma.$queryRawUnsafe(sql);\nconst b = a$queryRawUnsafe(sql);\nuserData$.next(1);\nuserData$x.next(1);\n");
+    repo.git(&["add", "-A"]);
+    let out = repo.run(&["check", "--staged"]).stdout;
+    assert!(out.contains("src/db.ts:1") && out.contains("src/db.ts:3"), "{out}");
+    assert!(!out.contains("src/db.ts:2") && !out.contains("src/db.ts:4"), "{out}");
+}
