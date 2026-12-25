@@ -132,6 +132,30 @@ fn init_says_new_only_of_a_file_that_is() {
     }
 }
 
+/// A quote in the prompt is a sentence of the file, whole and once: a rule
+/// that quotes it is accepted.
+#[test]
+fn the_prompt_quotes_a_long_sentence_whole() {
+    let repo = repo("prompt");
+    let long = "Never merge a pull request that has not been carefully reviewed by the person who owns the module it changes, \
+                whatever the size of the change and however urgent the release is.";
+    let wrapped = "Never call the billing service from a request handler of the public site, since a slow answer there\n\
+                   holds the whole page back and every one of our customers has to wait for it.";
+    repo.write("CLAUDE.md", &format!("# Guide\n\n{long}\n\n{wrapped}\n\n- Never wait...\n"));
+    let prompt = repo.ok(&["propose", "--prompt"]);
+    let quotes: Vec<&str> = prompt
+        .lines()
+        .filter(|l| l.starts_with("- CLAUDE.md:"))
+        .map(|l| l.split_once(": \"").unwrap().1.strip_suffix('"').unwrap())
+        .collect();
+    let file = repo.read("CLAUDE.md").replace('\n', " ");
+    for (n, quote) in quotes.iter().enumerate() {
+        assert!(file.contains(quote), "not in the file: {quote}");
+        assert!(!quotes[..n].contains(quote), "twice: {prompt}");
+    }
+    assert!(quotes.contains(&long) && quotes.contains(&"Never wait..."), "{prompt}");
+}
+
 /// A log that is there and cannot be read is not an empty one.
 #[test]
 fn an_unreadable_event_log_is_told() {
