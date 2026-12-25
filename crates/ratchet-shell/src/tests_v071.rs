@@ -97,3 +97,41 @@ fn a_quoted_double_bracket_is_a_program_and_its_redirect_a_write() {
     assert!(writes("[[ a > .env && b < c ]]").is_empty());
     assert_eq!(writes("[[ a > b ]] > .env"), [".env"]);
 }
+
+fn runs_npm(line: &str) -> bool {
+    programs(line).iter().any(|p| p == "npm")
+}
+
+#[test]
+fn powershell_takes_a_switch_by_its_start() {
+    for line in [
+        "powershell -Exec Bypass -Command \"npm i\"",
+        "powershell -NoProfile -Exec Bypass -c \"npm i\"",
+        "pwsh -ex bypass -c \"npm i\"",
+        "pwsh -Win Hidden -Command \"npm i\"",
+        "pwsh -wo sub -c \"npm i\"",
+        "pwsh -o Text -inp Text -config x -settings a.json -co \"npm i\"",
+        "pwsh /ex bypass /c \"npm i\"",
+        "powershell -v 5.1 -ep Bypass -c \"npm i\"",
+    ] {
+        assert!(runs_npm(line), "{line}: {:?}", parse(line));
+        assert!(!lex(line).is_opaque(), "{line}");
+    }
+    // `-File`, also by its start, names a script, and what follows are its
+    // arguments; a switch with no value takes no word.
+    for line in ["pwsh -File x.ps1 npm i", "powershell -fi x.ps1 npm i", "powershell -f npm i", "pwsh -NonI -NoL -f x.ps1 -c npm"] {
+        assert!(!runs_npm(line), "{line}: {:?}", parse(line));
+    }
+    assert!(runs_npm("pwsh -NoP -NonI -Interactive -c 'npm i'"));
+}
+
+#[test]
+fn windows_powershell_runs_the_words_after_its_switches() {
+    for line in ["powershell npm i", "powershell \"npm i\"", "powershell.exe -NoProfile -ex Bypass npm i", "powershell npm run build:x"] {
+        assert!(runs_npm(line), "{line}: {:?}", parse(line));
+    }
+    assert_eq!(programs("powershell ./build.ps1 npm"), ["powershell", "build.ps1"]);
+    // A file to PowerShell 6 and later.
+    assert_eq!(programs("pwsh npm i"), ["pwsh"]);
+    assert_eq!(programs("powershell -NoProfile"), ["powershell"]);
+}

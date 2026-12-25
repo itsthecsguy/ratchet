@@ -5538,7 +5538,7 @@ fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
         return cmd_script(args);
     }
     if program.eq_ignore_ascii_case("powershell") || program.eq_ignore_ascii_case("pwsh") {
-        return powershell_script(args);
+        return powershell_script(args, program.eq_ignore_ascii_case("powershell"));
     }
     if program.eq_ignore_ascii_case("invoke-expression") {
         return invoke_expression_script(args);
@@ -6212,35 +6212,39 @@ fn is_ps_command_flag(flag: &str) -> bool {
     let Some(rest) = ps_switch(flag) else {
         return false;
     };
-    rest.eq_ignore_ascii_case("c")
-        || rest.eq_ignore_ascii_case("cmd")
-        || (rest.len() >= 3 && "command".starts_with(&rest.to_ascii_lowercase()))
+    rest.eq_ignore_ascii_case("cmd") || starts_ps_switch(rest, "command", "c")
 }
+
+/// PowerShell takes a switch by any start of its name that is no shorter
+/// than `least` (`-Exec` is `-ExecutionPolicy`).
+fn starts_ps_switch(word: &str, name: &str, least: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    word.starts_with(least) && name.starts_with(&word)
+}
+
+/// The switches that take the next word as their value, each with its
+/// shortest start (PowerShell's `CommandLineParameterParser`). `-e` starts
+/// `-EncodedCommand` and `-i` starts `-Interactive`.
+const PS_VALUE_SWITCHES: &[(&str, &str)] = &[
+    ("executionpolicy", "ex"),
+    ("windowstyle", "w"),
+    ("workingdirectory", "wo"),
+    ("inputformat", "inp"),
+    ("outputformat", "o"),
+    ("configurationname", "config"),
+    ("configurationfile", "configurationf"),
+    ("custompipename", "cus"),
+    ("settingsfile", "settings"),
+    ("version", "v"),
+    ("psconsolefile", "psc"),
+];
 
 fn is_ps_value_flag(flag: &str) -> bool {
     let Some(rest) = ps_switch(flag) else {
         return false;
     };
-    let lower = rest.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "executionpolicy"
-            | "ep"
-            | "windowstyle"
-            | "w"
-            | "workingdirectory"
-            | "wd"
-            | "inputformat"
-            | "if"
-            | "outputformat"
-            | "of"
-            | "configurationname"
-            | "custompipename"
-            | "settingsfile"
-            | "version"
-            | "v"
-            | "psconsolefile"
-    )
+    ["ep", "wd", "if", "of"].iter().any(|short| rest.eq_ignore_ascii_case(short))
+        || PS_VALUE_SWITCHES.iter().any(|(name, least)| starts_ps_switch(rest, name, least))
 }
 
 /// `-EncodedCommand` (`-e`, `-ec`, `-enc`, ...) and `-EncodedArguments`
@@ -6257,13 +6261,18 @@ fn is_ps_encoded_flag(flag: &str) -> bool {
 
 /// `powershell -Command <script>` / `pwsh -c <script>` (case-insensitive).
 /// An encoded script (`-EncodedCommand`) is not decoded: the line is
-/// opaque.
-fn powershell_script(args: &[Word]) -> Unwrap {
+/// opaque. Words after no switch are a command to Windows' `powershell`
+/// (`windows`) and a script file to `pwsh`.
+fn powershell_script(args: &[Word], windows: bool) -> Unwrap {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
         if t == "--" {
             break;
+        }
+        if windows && ps_switch(t).is_none() {
+            let script: Vec<&str> = args[i..].iter().map(|w| w.text.as_str()).collect();
+            return Unwrap::Script { script: script.join(" "), pipefail: false };
         }
         if is_ps_encoded_flag(t.split_once(':').map_or(t, |(flag, _)| flag)) {
             return Unwrap::Opaque(Opaque::Syntax);
@@ -6296,8 +6305,7 @@ fn powershell_script(args: &[Word]) -> Unwrap {
             };
         }
         if let Some(switch) = ps_switch(t) {
-            let lower = switch.to_ascii_lowercase();
-            if matches!(lower.as_str(), "file" | "f") {
+            if starts_ps_switch(switch, "file", "f") {
                 return Unwrap::None;
             }
             i += if is_ps_value_flag(t) { 2 } else { 1 };
