@@ -2,16 +2,12 @@
 //! second of the checkout again for every diff: Stop, a `before:` command and
 //! a recorded test run share one refreshed copy of the index, however many of
 //! them run at once.
-#![cfg(unix)]
-
-mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::TestRepo;
+use crate::common::{write_executable, TestRepo};
 use serde_json::{json, Value};
 
 const AGENTS: &str = "\
@@ -72,8 +68,7 @@ fn fresh(tag: &str) -> Fresh {
         log = log.display(),
         real = real.display(),
     );
-    fs::write(bin.join("git"), shim).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&bin.join("git"), &shim);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
 
     let start = json!({ "session_id": "s1", "cwd": repo.path(), "hook_event_name": "SessionStart", "source": "startup" });

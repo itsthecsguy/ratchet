@@ -5,7 +5,7 @@
 //! `ratchet hook` and `ratchet init`, and prints a score:
 //!
 //! ```text
-//! cargo test -p ratchet-cli --test evals -- --nocapture
+//! cargo test -p ratchet-cli --test cli evals -- --nocapture
 //! RATCHET_EVAL_BIN=/path/to/an/older/ratchet cargo test ... (the same)
 //! ```
 //!
@@ -13,13 +13,11 @@
 //! fail, so that whoever fixes it takes the mark off. `v070` is what 0.7.0
 //! did, and is what `RATCHET_EVAL_BIN` is held to: give it a 0.7.0 binary.
 
-mod common;
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use common::{Out, TestRepo, BIN};
+use crate::common::{Out, TestRepo, BIN};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

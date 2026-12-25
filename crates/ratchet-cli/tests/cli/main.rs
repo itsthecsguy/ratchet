@@ -14,6 +14,9 @@ mod approve_and_ask;
 mod block_rules;
 #[cfg(unix)]
 mod check_script;
+mod evals;
+#[cfg(unix)]
+mod fresh_worktree;
 #[cfg(unix)]
 mod history_out_of_time;
 mod launch_polish;
