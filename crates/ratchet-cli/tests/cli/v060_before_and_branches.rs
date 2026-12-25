@@ -196,6 +196,43 @@ fn a_branch_rule_follows_the_line_and_the_directory() {
     assert_eq!(denied(&repo, "git commit -m x"), None);
 }
 
+/// A branch that is there already cannot be made again, so a line that goes on
+/// all the same commits where it was. A new one is made and gone to.
+#[test]
+fn a_branch_that_may_not_be_made_leaves_the_line_where_it_was() {
+    let repo = repo("branch-taken", AGENTS);
+    repo.git(&["branch", "topic"]);
+    repo.git(&["branch", "team/a"]);
+    start(&repo);
+    let main = Some("no-commit-on-main".to_owned());
+    for line in [
+        "git checkout -b fix/a; git commit -m x",
+        "git checkout -b fix/a\ngit add .\ngit commit -m x",
+        "git checkout -b fix/a 2>&1 | tail -1; git commit -m x",
+        "git checkout -b topic && git commit -m x",
+        "git checkout -b topic 2>/dev/null || git checkout topic\ngit commit -m x",
+        "git branch -D topic 2>/dev/null; git checkout -b topic; git commit -m x",
+        "git switch topic; git commit -m x",
+        "NAME=x; git checkout -b \"$NAME\"; git commit -m x",
+        "git checkout -b \"fix-$(date +%s)\"\ngit commit -m x",
+        "git branch -m fix/a && git commit -m x",
+    ] {
+        assert_eq!(denied(&repo, line), None, "{line}");
+    }
+    for line in [
+        "git checkout -b topic; git commit -m x",
+        "git checkout -b topic\ngit commit -m x",
+        "git switch -c topic || true; git commit -m x",
+        "git checkout -b team; git commit -m x",
+        "git checkout -fbtopic; git commit -m x",
+        "git branch -m topic; git commit -m x",
+        "git branch -m topic || true; git commit -m x",
+        "git switch @ --; git commit -m x",
+    ] {
+        assert_eq!(denied(&repo, line), main, "{line}");
+    }
+}
+
 /// The first commit of a repository has to go somewhere.
 #[test]
 fn the_first_commit_is_not_held_to_a_branch_rule() {

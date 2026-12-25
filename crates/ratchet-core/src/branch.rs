@@ -1,8 +1,10 @@
 //! `on_branch:`: which branch a git command of a line acts on. Pure: the
 //! caller says what is checked out, and which names are branches.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::action::subcommand;
-use crate::types::{Finding, Plan, Rule, SimpleCommand};
+use crate::types::{Finding, Operator, Plan, Rule, SimpleCommand};
 
 /// What the caller knows about the repositories a line may touch. `dir` is
 /// where a git command runs, relative to where the line starts (`""` is
@@ -15,12 +17,23 @@ pub trait Branches {
     /// True when `name` is a branch there, local or of a remote: what tells
     /// `git checkout topic` from `git checkout file`.
     fn exists(&self, dir: &str, name: &str) -> bool;
+    /// True when a local branch there is in the way of a new one called
+    /// `name`: `git checkout -b name` fails and stays where it was.
+    fn taken(&self, dir: &str, name: &str) -> bool {
+        self.exists(dir, name)
+    }
 }
 
 /// What one command does to the branch.
 enum Move {
     Stays,
     To(String),
+    /// Makes the branch and goes to it: not when there is one already.
+    Created(String),
+    /// `git branch name`, which stays.
+    Named(String),
+    /// `git branch -d name...`.
+    Deleted(Vec<String>),
     /// `git branch -m [from] to`: another name for the branch `from`, or for
     /// the one checked out.
     Renamed { from: Option<String>, to: String },
@@ -82,9 +95,9 @@ fn operands<'a>(cmd: &'a SimpleCommand, sub: &str) -> &'a [String] {
     &cmd.args[at..]
 }
 
-/// What `git branch <words>` does to the branch checked out: a rename may
-/// give it another name.
-fn rename(words: &[String]) -> Move {
+/// What `git branch <words>` does to the branch checked out, to which a rename
+/// may give another name, and to the names in use.
+fn branch_command(words: &[String]) -> Move {
     let (options, names): (Vec<&str>, Vec<&str>) =
         words.iter().map(String::as_str).filter(|w| *w != "--").partition(|w| w.starts_with('-'));
     // Only with the letters that may stand beside it: `--sort -committerdate`
@@ -92,8 +105,12 @@ fn rename(words: &[String]) -> Move {
     let renames = |o: &&str| {
         *o == "--move" || (o.contains(['m', 'M']) && o[1..].chars().all(|c| matches!(c, 'f' | 'm' | 'M' | 'q')))
     };
+    let deletes = |o: &&str| *o == "--delete" || (o.contains(['d', 'D']) && o[1..].chars().all(|c| matches!(c, 'd' | 'D' | 'f' | 'q')));
+    if options.iter().any(deletes) {
+        return Move::Deleted(names.into_iter().map(str::to_owned).collect());
+    }
     if !options.iter().any(renames) {
-        return Move::Stays;
+        return names.first().filter(|_| options.is_empty()).map_or(Move::Stays, |name| Move::Named((*name).to_owned()));
     }
     match names.as_slice() {
         [to] => Move::Renamed { from: None, to: (*to).to_owned() },
@@ -114,19 +131,21 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     let Some(sub @ ("switch" | "checkout" | "branch")) = subcommand(cmd) else { return Move::Stays };
     let words = operands(cmd, sub);
     if sub == "branch" {
-        return rename(words);
+        return branch_command(words);
     }
     let (create, create_letters): (&[&str], [char; 2]) =
         if sub == "switch" { (&["--create", "--force-create", "--orphan"], ['c', 'C']) } else { (&["--orphan"], ['b', 'B']) };
+    // The forced forms take a branch that is there.
+    let made = |name: String, forced: bool| if forced { Move::To(name) } else { Move::Created(name) };
     let mut names: Vec<&str> = Vec::new();
     let mut tracks = false;
     let mut i = 0;
     while let Some(word) = words.get(i).map(String::as_str) {
         if create.contains(&word) {
-            return words.get(i + 1).map_or(Move::Away, |name| Move::To(name.clone()));
+            return words.get(i + 1).map_or(Move::Away, |name| made(name.clone(), word == "--force-create"));
         }
         if let Some(name) = create.iter().find_map(|o| word.strip_prefix(o)?.strip_prefix('=')) {
-            return Move::To(name.to_owned());
+            return made(name.to_owned(), word.starts_with("--force-create"));
         }
         match word {
             "--detach" | "-" => return Move::Away,
@@ -144,7 +163,7 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
                     if create_letters.contains(&letter) {
                         let attached = &word[at + 1..];
                         let name = if attached.is_empty() { words.get(i + 1).map(String::as_str) } else { Some(attached) };
-                        return name.map_or(Move::Away, |name| Move::To(name.to_owned()));
+                        return name.map_or(Move::Away, |name| made(name.to_owned(), letter.is_ascii_uppercase()));
                     }
                     match letter {
                         'd' => return Move::Away,
@@ -164,7 +183,9 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     }
     match names.as_slice() {
         // `git switch -t origin/topic` makes and enters `topic`.
-        [name] if tracks => Move::To(name.split_once('/').map_or(*name, |(_, branch)| branch).to_owned()),
+        [name] if tracks => Move::Created(name.split_once('/').map_or(*name, |(_, branch)| branch).to_owned()),
+        // Another way to write `HEAD`, which is no branch: `git switch` fails.
+        ["@" | "HEAD"] => Move::Stays,
         [name] if sub == "switch" || branches.exists(dir, name) => Move::To((*name).to_owned()),
         // `git checkout HEAD~2`, a tag or a commit: detached. A file stays.
         // Neither is told apart from the other here, and a commit made on a
@@ -173,35 +194,74 @@ fn movement(cmd: &SimpleCommand, dir: &str, branches: &dyn Branches) -> Move {
     }
 }
 
+/// Is `name` one that git refuses to give a branch? Not said of a name with a
+/// variable or a substitution in it.
+fn refused(name: &str) -> bool {
+    !name.contains(['$', '`'])
+        && (matches!(name, "" | "@" | "HEAD")
+            || name.starts_with(['-', '/'])
+            || name.ends_with(['/', '.'])
+            || ["..", "@{", "//", "/."].iter().any(|bad| name.contains(bad))
+            || name.contains(|c: char| c.is_ascii_control() || " ~^:?*[\\".contains(c))
+            || name.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock")))
+}
+
+/// The branches that may be checked out at `dir` once `commands` have run;
+/// `None` in it for no branch. A switch to a branch is taken to succeed. One
+/// that makes the branch is not when the name is in use, and a rename may
+/// always fail: only what `&&` joins to it is sure of the new name.
+fn branches_after(commands: &[SimpleCommand], dir: &str, branches: &dyn Branches) -> BTreeSet<Option<String>> {
+    let mut now = BTreeSet::from([branches.current(dir)]);
+    // Where the shell still is if a command of the running `&&` list failed.
+    let mut if_failed: BTreeSet<Option<String>> = BTreeSet::new();
+    // The names that the line itself has put to use, or out of it.
+    let mut in_use: BTreeMap<String, bool> = BTreeMap::new();
+    for earlier in commands {
+        // A switch in another directory is one of another checkout.
+        if places(earlier).is_some_and(|there| there.iter().any(|d| d == dir)) {
+            match movement(earlier, dir, branches) {
+                Move::Stays => {}
+                Move::To(name) => now = BTreeSet::from([Some(name)]),
+                Move::Away => now = BTreeSet::from([None]),
+                Move::Created(name) => {
+                    if refused(&name) || in_use.get(&name).copied().unwrap_or_else(|| branches.taken(dir, &name)) {
+                        if_failed.append(&mut now);
+                    }
+                    in_use.insert(name.clone(), true);
+                    now = BTreeSet::from([Some(name)]);
+                }
+                Move::Renamed { from, to } => {
+                    if_failed.extend(now.iter().cloned());
+                    let (renamed, mut others): (BTreeSet<_>, BTreeSet<_>) =
+                        now.into_iter().partition(|at| at.is_some() && (from.is_none() || *at == from));
+                    in_use.extend(renamed.iter().flatten().chain(&from).map(|old| (old.clone(), false)));
+                    in_use.insert(to.clone(), true);
+                    if !renamed.is_empty() {
+                        others.insert(Some(to));
+                    }
+                    now = others;
+                }
+                Move::Named(name) => {
+                    in_use.insert(name, true);
+                }
+                Move::Deleted(names) => in_use.extend(names.into_iter().map(|name| (name, false))),
+            }
+        }
+        if earlier.operator_after != Some(Operator::And) {
+            now.append(&mut if_failed);
+        }
+    }
+    now
+}
+
 /// True when `commands[index]` may act on a branch that one of `globs`
 /// names: what is checked out where it runs, after the switches the line
-/// makes first. A switch is taken to succeed.
+/// makes first.
 pub fn on_branch(globs: &[String], commands: &[SimpleCommand], index: usize, branches: &dyn Branches) -> bool {
     let Some(dirs) = places(&commands[index]) else { return false };
     dirs.iter().any(|dir| {
-        let mut now: Option<Option<String>> = None;
-        for earlier in &commands[..index] {
-            // A switch in another directory is one of another checkout.
-            if !places(earlier).is_some_and(|there| there.contains(dir)) {
-                continue;
-            }
-            match movement(earlier, dir, branches) {
-                Move::Stays => {}
-                Move::To(name) => now = Some(Some(name)),
-                Move::Renamed { from, to } => {
-                    let at = now.clone().unwrap_or_else(|| branches.current(dir));
-                    if at.is_some_and(|at| from.is_none_or(|from| from == at)) {
-                        now = Some(Some(to));
-                    }
-                }
-                Move::Away => now = Some(None),
-            }
-        }
-        let branch = match now {
-            Some(moved) => moved,
-            None => branches.current(dir),
-        };
-        branch.is_some_and(|name| globs.iter().any(|g| names_branch(g, &name)))
+        let at = branches_after(&commands[..index], dir, branches);
+        at.iter().flatten().any(|name| globs.iter().any(|g| names_branch(g, name)))
     })
 }
 
@@ -275,6 +335,22 @@ mod tests {
         }
     }
 
+    /// A line of commands joined by `;`, ` && ` and ` || `.
+    fn line_of(line: &str) -> Vec<SimpleCommand> {
+        let mut out = Vec::new();
+        for list in line.split(';') {
+            for any in list.split(" || ") {
+                let mut all: Vec<SimpleCommand> = any.split(" && ").map(cmd).collect();
+                let last = all.len() - 1;
+                all[..last].iter_mut().for_each(|c| c.operator_after = Some(Operator::And));
+                all[last].operator_after = Some(Operator::Or);
+                out.append(&mut all);
+            }
+            out.last_mut().unwrap().operator_after = Some(Operator::Seq);
+        }
+        out
+    }
+
     #[test]
     fn the_branch_is_the_one_the_line_is_on_by_then() {
         // (checked out, line, the last command acts on `main`)
@@ -312,9 +388,9 @@ mod tests {
             ("topic", "git checkout -tdirect origin/main;git commit -m x", true),
             // The branch gets another name.
             ("topic", "git branch -M main;git commit -m x", true),
-            ("main", "git branch -m new;git commit -m x", false),
-            ("main", "git branch -qf --move new;git commit -m x", false),
-            ("main", "git branch -m main new;git commit -m x", false),
+            ("main", "git branch -m new && git commit -m x", false),
+            ("main", "git branch -qf --move new && git commit -m x", false),
+            ("main", "git branch -m main new && git commit -m x", false),
             ("main", "git branch -m topic new;git commit -m x", true),
             ("topic", "git branch -m fix/a main;git commit -m x", false),
             ("topic", "git switch -c new;git branch -M main;git commit -m x", true),
@@ -322,6 +398,12 @@ mod tests {
             ("main", "git branch new;git commit -m x", true),
             ("main", "git branch --merged topic;git commit -m x", true),
             ("main", "git branch -D topic;git commit -m x", true),
+            // It may keep its name.
+            ("main", "git branch -m new;git commit -m x", true),
+            ("main", "git branch -m topic || true;git commit -m x", true),
+            ("main", "git branch -M main new;git push", true),
+            ("main", "git branch -M new && git push;git commit -m x", true),
+            ("main", "git branch -m new;git switch topic;git commit -m x", false),
             // No branch to rename: detached, or no commit yet.
             ("", "git branch -M main;git commit -m x", false),
             // Files, not branches.
@@ -341,9 +423,46 @@ mod tests {
             ("main", "git -C wt switch main;git commit -m x", true),
             ("topic", "git -C wt switch main;git -C wt commit -m x", true),
             ("main", "git --git-dir=/o/.git commit -m x", false),
+            // The branch is there already, so the line may go on where it was.
+            ("main", "git checkout -b topic;git commit -m x", true),
+            ("main", "git checkout -fbtopic;git commit -m x", true),
+            ("main", "git switch -qc topic;git add .;git commit -m x", true),
+            ("main", "git switch --create=topic;git commit -m x", true),
+            ("main", "git checkout --orphan topic;git commit -m x", true),
+            ("main", "git switch -t origin/topic;git commit -m x", true),
+            ("main", "git checkout -b topic || true;git commit -m x", true),
+            ("main", "git checkout -b topic && git add .;git commit -m x", true),
+            ("topic", "git checkout -b main;git commit -m x", true),
+            ("topic", "git checkout -b fix/a;git commit -m x", false),
+            // What `&&` joins to it does not run then.
+            ("main", "git checkout -b topic && git commit -m x", false),
+            ("main", "git checkout -b topic && git add . && git commit -m x", false),
+            // Made anew, or gone to.
+            ("main", "git checkout -B topic;git commit -m x", false),
+            ("main", "git switch --force-create topic;git commit -m x", false),
+            ("main", "git checkout -b topic || git checkout topic;git commit -m x", false),
+            ("main", "git switch topic || git switch -c topic;git commit -m x", false),
+            ("main", "git branch -D topic;git checkout -b topic;git commit -m x", false),
+            ("main", "git branch --delete -f fix/a topic;git checkout -b topic;git commit -m x", false),
+            ("main", "git branch -m topic old;git checkout -b topic;git commit -m x", false),
+            ("main", "git branch new;git checkout -b new;git commit -m x", true),
+            ("main", "git branch new;git switch new;git commit -m x", false),
+            // No branch can have such a name; what a variable holds is not known.
+            ("main", "git checkout -b @;git commit -m x", true),
+            ("main", "git switch -c a..b;git commit -m x", true),
+            ("main", "git checkout -b HEAD;git commit -m x", true),
+            ("main", "git checkout -b $NAME;git commit -m x", false),
+            ("main", "git checkout -b fix-$(date +%s);git commit -m x", false),
+            // `@` is where the shell is, and no branch.
+            ("main", "git switch @;git commit -m x", true),
+            ("main", "git switch @ --;git commit -m x", true),
+            ("main", "git switch @ && git commit -m x", true),
+            ("main", "git switch HEAD;git commit -m x", true),
+            ("main", "git checkout @ --;git commit -m x", true),
+            ("main", "git switch @;git switch -c new;git commit -m x", false),
         ];
         for (at, line, want) in cases {
-            let commands: Vec<SimpleCommand> = line.split(';').map(cmd).collect();
+            let commands = line_of(line);
             let got = on_branch(&["main".to_owned()], &commands, commands.len() - 1, &Repo(at));
             assert_eq!(got, want, "on {at}: {line}");
         }

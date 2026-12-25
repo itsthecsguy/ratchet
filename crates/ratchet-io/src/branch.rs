@@ -102,6 +102,35 @@ impl Branches for Checkouts<'_> {
             })
         })
     }
+
+    fn taken(&self, dir: &str, name: &str) -> bool {
+        if !plain_ref_name(name) {
+            return false;
+        }
+        let Some(top) = self.top(dir) else { return false };
+        let Some(git_dir) = git::git_dir(&top) else { return false };
+        // A branch `a` leaves no room for `a/b`, nor the other way round.
+        let below = |whole: &str, part: &str| whole.strip_prefix(part).is_some_and(|rest| rest.starts_with('/'));
+        let in_the_way = |branch: &str| branch == name || below(branch, name) || below(name, branch);
+        if std::fs::read_to_string(git_dir.join("HEAD")).is_ok_and(|h| h.trim().ends_with(REFTABLE_HEAD)) {
+            let list = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
+            return git::run(&top, &list, self.deadline).is_ok_and(|out| out.ok() && out.text().lines().any(in_the_way));
+        }
+        let common = git::common_dir(&git_dir);
+        let heads = common.join("refs/heads");
+        if holds_a_file(&heads.join(name)) || name.match_indices('/').any(|(at, _)| heads.join(&name[..at]).is_file()) {
+            return true;
+        }
+        std::fs::read_to_string(common.join("packed-refs")).is_ok_and(|packed| {
+            packed.lines().filter_map(|line| line.split_once(' ')?.1.strip_prefix("refs/heads/")).any(in_the_way)
+        })
+    }
+}
+
+/// Is `path` a file, or a directory with one somewhere below it? Git leaves
+/// empty directories behind.
+fn holds_a_file(path: &Path) -> bool {
+    path.is_file() || std::fs::read_dir(path).is_ok_and(|entries| entries.flatten().any(|e| holds_a_file(&e.path())))
 }
 
 #[cfg(test)]
@@ -174,6 +203,42 @@ mod tests {
         check();
         git(&dir, &["pack-refs", "--all"]);
         check();
+    }
+
+    /// Against git itself: `taken` says when `git branch name` fails.
+    #[test]
+    fn knows_when_a_branch_cannot_be_made() {
+        for format in ["files", "reftable"] {
+            let dir = repo(&format!("branch-taken-{format}"));
+            if format == "reftable" {
+                std::fs::remove_dir_all(dir.join(".git")).unwrap();
+                let made = std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                // Git before 2.45.
+                if !made.status.success() {
+                    continue;
+                }
+            }
+            commit(&dir);
+            git(&dir, &["branch", "topic/a"]);
+            git(&dir, &["branch", "gone/b"]);
+            git(&dir, &["branch", "-D", "gone/b"]);
+            git(&dir, &["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+            for packed in [false, true] {
+                for name in ["main", "topic/a", "topic", "topic/a/b", "main/x", "topic/b", "topic/ab", "gone", "gone/b", "theirs", "new"] {
+                    let made = std::process::Command::new("git").args(["branch", name]).current_dir(&dir).output().unwrap();
+                    if made.status.success() {
+                        git(&dir, &["branch", "-D", name]);
+                    }
+                    let taken = Checkouts::new(&dir, soon()).taken("", name);
+                    assert_eq!(taken, !made.status.success(), "{format}, packed {packed}: {name}");
+                }
+                git(&dir, &["pack-refs", "--all"]);
+            }
+        }
     }
 
     #[test]
