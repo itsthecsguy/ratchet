@@ -1061,7 +1061,7 @@ fn prepare_session_run(
         session_id: &str,
     ) -> &'a mut BTreeSet<String> {
         cache.get_or_insert_with(|| {
-            state::load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default()
+            state::load_session_for_call(state_dir, session_id).map(|s| s.warned).unwrap_or_default()
         })
     }
     let mut warned_cache: Option<BTreeSet<String>> = None;

@@ -73,7 +73,7 @@ fn ensure_record(
 /// compact). Prints nothing, except a pending once-per-session user line.
 pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
-    if state::load_session(ctx.state_dir, session_id)?.record.is_some() {
+    if state::load_session_for_call(ctx.state_dir, session_id)?.record.is_some() {
         return Ok(user_output(ctx, session_id, Vec::new()));
     }
     arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::SessionStart, ctx.harness, ctx.started());
@@ -226,7 +226,7 @@ pub(crate) fn record_evidence(
     let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
     let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
 
-    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let mut session = state::load_session_for_call(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
     let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &|_| false, ctx.deadline)?;
     let captured = candidate

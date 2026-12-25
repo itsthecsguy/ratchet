@@ -39,7 +39,7 @@ pub use overrides::{
 };
 pub use session::{
     append_session, clear_pending_deny_if_empty, has_pending_deny, list_sessions, load_session,
-    load_session_since, mark_session_notice_shown, note_session_notice_once,
+    load_session_for_call, load_session_since, mark_session_notice_shown, note_session_notice_once,
     note_session_notice_with_warned, prune_sessions, record_self_correction_if_pending,
     record_session_deny, session_exists, SessionNoticeKind,
 };
@@ -136,6 +136,98 @@ mod tests {
         let long = TestEvidence { command: "x".repeat(10_000), ..Default::default() };
         append_session(&dir, "long", &SessionEntry::Evidence(long)).unwrap();
         assert_eq!(load_session(&dir, "long").unwrap().evidence[0].command.len(), 512);
+    }
+
+    /// A line read by its tag is what serde makes of it, whatever the kind and
+    /// also when it is damaged; and what a tool call loads is the session
+    /// without its test runs and Stops.
+    #[test]
+    fn session_lines_read_by_their_tag_are_the_same_entries() {
+        let dir = temp_dir("state-tags");
+        let record = SessionRecord { session_id: "s".into(), base: "abc".into(), started_at: 5, started_at_ms: 5001, late: true };
+        let evidence = TestEvidence {
+            ts: 6,
+            command: "pnpm test \"a\\b\"\n\u{e9}".into(),
+            family: "pnpm test".into(),
+            success: true,
+            piped: true,
+            digests: [("r".to_owned(), "d".to_owned())].into(),
+            ..Default::default()
+        };
+        let stop = StopRecord {
+            ts: 7,
+            digest: "d".into(),
+            rule_ids: vec!["r".into()],
+            blocked: true,
+            block_key: Some("k".into()),
+            block_keys: vec!["k2".into()],
+            continued: true,
+        };
+        let text = |s: &str| s.to_owned();
+        let entries = [
+            SessionEntry::Base(record),
+            SessionEntry::Evidence(evidence),
+            SessionEntry::Stop(stop),
+            SessionEntry::Warned { key: text("a \"quoted\" key") },
+            SessionEntry::Rebase { base: text("def"), ts: 8 },
+            SessionEntry::Deny { rule_id: text("r"), subject: text("npm i"), tool_kind: text("bash"), ts: 9 },
+            SessionEntry::Deny { rule_id: text("r2"), subject: text(".env"), tool_kind: text("write"), ts: 9 },
+            SessionEntry::SelfCorrected { tool_kind: text("bash"), ts: 10 },
+            SessionEntry::Approved { rule_id: text("r2"), subject: text(".env"), tool_kind: text("write"), ts: 11 },
+        ];
+        // Every kind there is: a new one belongs in the list above.
+        for entry in &entries {
+            match entry {
+                SessionEntry::Base(_) | SessionEntry::Evidence(_) | SessionEntry::Stop(_) | SessionEntry::Warned { .. } => {}
+                SessionEntry::Rebase { .. } | SessionEntry::Deny { .. } => {}
+                SessionEntry::SelfCorrected { .. } | SessionEntry::Approved { .. } => {}
+            }
+            append_session(&dir, "s", entry).unwrap();
+        }
+        let path = session_file(&dir, "s", "jsonl");
+        let whole = fs::read_to_string(&path).unwrap();
+        // Lines without the optional fields, with the tag elsewhere, with an
+        // unknown field or tag, of the wrong type, twice in one, and torn.
+        let mut lines: Vec<String> = whole.lines().map(str::to_owned).collect();
+        lines.extend(
+            [
+                r#"{"type":"deny","rule_id":"r","subject":"x"}"#,
+                r#"{"type":"self_corrected"}"#,
+                r#"{"key":"later","type":"warned"}"#,
+                r#"{"type":"warned","key":"k","more":[1,{"a":2}]}"#,
+                r#"{"type":"warned"}"#,
+                r#"{"type":"warned","key":3}"#,
+                r#"{"type":"deny","rule_id":"r"}"#,
+                r#"{"type":"deny","rule_id":"r","subject":"x","ts":-1}"#,
+                r#"{"type":"evidence","ts":1}"#,
+                r#"{"type":"nope","key":"k"}"#,
+                r#"{"type":""}"#,
+                r#"{"type":"warned"#,
+                r#"{ "type" : "warned", "key" : "spaced" }"#,
+            ]
+            .map(str::to_owned),
+        );
+        for line in whole.lines() {
+            lines.push(format!("{line}{line}"));
+            lines.push(line[..line.len() - 3].to_owned());
+        }
+        for line in &lines {
+            let plain: Vec<SessionEntry> = serde_json::from_str(line).into_iter().collect();
+            fs::write(&path, format!("{line}\n")).unwrap();
+            let want = SessionState::from_entries(plain.clone());
+            assert_eq!(load_session(&dir, "s").unwrap(), want, "{line}");
+            let call = SessionState::from_entries(
+                plain.into_iter().filter(|e| !matches!(e, SessionEntry::Evidence(_) | SessionEntry::Stop(_))),
+            );
+            assert_eq!(load_session_for_call(&dir, "s").unwrap(), call, "{line}");
+        }
+
+        fs::write(&path, &whole).unwrap();
+        let all = load_session(&dir, "s").unwrap();
+        assert_eq!(all, SessionState::from_entries(entries));
+        assert!(!all.evidence.is_empty() && !all.stops.is_empty() && !all.blocked_keys.is_empty());
+        let want = SessionState { evidence: Vec::new(), stops: Vec::new(), blocked_keys: Default::default(), ..all };
+        assert_eq!(load_session_for_call(&dir, "s").unwrap(), want);
     }
 
     #[test]

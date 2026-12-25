@@ -453,7 +453,7 @@ fn cut_line(bytes: &[u8]) -> String {
 }
 
 /// The lines of `text` without their newlines, as `split` gives them.
-fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut start = 0;
     memchr::memchr_iter(b'\n', text).chain(std::iter::once(text.len())).map(move |end| {
         let line = &text[start..end];

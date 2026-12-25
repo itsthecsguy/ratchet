@@ -11,6 +11,8 @@ use anyhow::{bail, Context, Result};
 use ratchet_core::types::MAX_APPEND_BYTES;
 use serde::de::DeserializeOwned;
 
+use crate::git::text_lines;
+
 pub(super) const SESSIONS_DIR: &str = "sessions";
 /// Log files larger than this are not read (they are append-only and tiny
 /// in practice; this only bounds memory on a damaged file).
@@ -88,21 +90,21 @@ pub(super) fn cut(s: &str, max: usize) -> &str {
 
 /// Parses every complete, valid line; a torn or foreign line is skipped.
 pub(super) fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    let bytes = match fs::metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    Ok(text_lines(&read_log(path)?).filter_map(|l| serde_json::from_slice(l).ok()).collect())
+}
+
+/// The bytes of a log file: none when it does not exist, an error when it is
+/// larger than `MAX_LOG_BYTES`.
+pub(super) fn read_log(path: &Path) -> Result<Vec<u8>> {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
         Ok(m) if m.len() > MAX_LOG_BYTES => bail!("{} is too large to read", path.display()),
         Ok(_) => match fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            read => Ok(read?),
         },
-    };
-    Ok(bytes
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_slice(l).ok())
-        .collect())
+    }
 }
 
 fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {

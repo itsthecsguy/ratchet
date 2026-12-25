@@ -577,7 +577,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
         }
         if approved {
             let mut session_for_clear = if !ctx.quiet && state::has_pending_deny(ctx.state_dir, session_id) {
-                state::load_session(ctx.state_dir, session_id).ok()
+                state::load_session_for_call(ctx.state_dir, session_id).ok()
             } else {
                 None
             };
@@ -629,7 +629,7 @@ fn evaluate_pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput, flagged: &mut b
     let needs_session =
         has_warn || has_enforce || (!ctx.quiet && approval_lines.is_empty() && state::has_pending_deny(ctx.state_dir, session_id));
     let mut session = if needs_session && state::session_exists(ctx.state_dir, session_id) {
-        state::load_session(ctx.state_dir, session_id).unwrap_or_default()
+        state::load_session_for_call(ctx.state_dir, session_id).unwrap_or_default()
     } else {
         SessionState::default()
     };
