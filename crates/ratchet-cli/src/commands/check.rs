@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use ratchet_core::artifact::CompiledArtifactSet;
 use ratchet_core::types::{ArtifactCheck, ChangeSet, Finding, Kind, Level, Plan, Rule};
 use ratchet_core::{artifact, render};
 use ratchet_io::{git, paths, plan as plan_io};
@@ -519,7 +520,8 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
     };
 
-    let changes = git::range_changes(&root, &mb, head, deadline)?;
+    let rules = CompiledArtifactSet::new(&plan);
+    let changes = git::range_changes(&root, &mb, head, &rules, deadline)?;
     if !json {
         outln!(
             "{} {}..{} (base {}) · {} from the {} · {} changed",
@@ -536,7 +538,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
     }
 
-    let mut findings = artifact::evaluate_artifacts(&plan, &changes);
+    let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(&root, &plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     if !json {
@@ -709,8 +711,9 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
         }
         return Ok(EXIT_CLEAN);
     };
-    let changes = git::staged_changes(root, deadline)?;
-    let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    let rules = CompiledArtifactSet::new(&loaded.plan);
+    let changes = git::staged_changes(root, &rules, deadline)?;
+    let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();

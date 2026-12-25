@@ -280,6 +280,19 @@ impl CompiledArtifactSet {
         self.rules.is_empty()
     }
 
+    /// True when some line rule reads the added lines of `path`. The lines
+    /// of any other file make no difference to `evaluate_files`.
+    pub fn reads_lines_of(&self, path: &str) -> bool {
+        self.rules.iter().any(|entry| matches!(entry.check, CompiledCheck::Line { .. }) && entry.scope.matches(path))
+    }
+
+    /// True when some line rule has no scope, and so reads every file.
+    pub fn reads_every_file(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|entry| matches!(entry.check, CompiledCheck::Line { .. }) && entry.scope.include.is_none() && entry.scope.exclude.is_empty())
+    }
+
     /// Evaluates all precompiled artifact rules against `files`.
     /// Produces the same sorted findings as [`evaluate_artifacts`].
     pub fn evaluate_files(&self, files: &[FileChange]) -> Vec<Finding> {
@@ -611,5 +624,19 @@ mod tests {
         assert_eq!(compiled.evaluate_files(&changes.files), found);
         assert_eq!(compiled.evaluate_changes(&changes), found);
         assert!(CompiledArtifactSet::new(&plan(vec![])).is_empty());
+
+        let every = CompiledArtifactSet::new(&plan(vec![line_rule("every", Level::Warn, &[], "x")]));
+        assert!(every.reads_every_file() && every.reads_lines_of("any/file.lock"));
+        // A scope of only `exclude`, a rule on names, and a pattern that does not compile.
+        let not_docs = rule("not-docs", Level::Warn, &[], &["docs/**"], ArtifactCheck::Line(LineCheck { pattern: "x".into() }));
+        let names = rule("names", Level::Warn, &[], &[], ArtifactCheck::Diff(DiffCheck { modified_or_deleted: true, added: true, existed_at: None }));
+        let scoped = CompiledArtifactSet::new(&plan(vec![
+            not_docs,
+            names,
+            line_rule("src", Level::Warn, &["docs/src/**"], "x"),
+            line_rule("broken", Level::Warn, &[], "("),
+        ]));
+        assert!(!scoped.reads_every_file());
+        assert!(scoped.reads_lines_of("a.lock") && scoped.reads_lines_of("docs/src/a.ts") && !scoped.reads_lines_of("docs/a.md"));
     }
 }
