@@ -135,3 +135,12 @@ fn windows_powershell_runs_the_words_after_its_switches() {
     assert_eq!(programs("pwsh npm i"), ["pwsh"]);
     assert_eq!(programs("powershell -NoProfile"), ["powershell"]);
 }
+
+#[test]
+fn cmd_takes_its_switch_with_two_slashes() {
+    for line in ["cmd //c npm i", "cmd.exe //C \"npm i\"", "cmd //d //s //c npm i", "cmd //k npm i", "cmd /c npm i"] {
+        assert!(runs_npm(line), "{line}: {:?}", parse(line));
+    }
+    assert_eq!(programs("cmd //x npm i"), ["cmd"]);
+    assert_eq!(programs("cmd ///c npm i"), ["cmd"]);
+}

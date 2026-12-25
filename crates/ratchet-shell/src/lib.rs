@@ -6176,12 +6176,15 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
     Unwrap::Script { script: script.join(" "), pipefail: false }
 }
 
-/// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags).
+/// `cmd /c <script>` / `cmd /k <script>` (case-insensitive flags). From Git
+/// Bash the switch is written `//c`, which keeps it from being turned into a
+/// path.
 fn cmd_script(args: &[Word]) -> Unwrap {
     let mut i = 0;
     while i < args.len() {
         let t = args[i].text.as_str();
-        if t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("/k") {
+        let switch = if t.starts_with("//") { &t[1..] } else { t };
+        if switch.eq_ignore_ascii_case("/c") || switch.eq_ignore_ascii_case("/k") {
             let rest: Vec<&str> = args[i + 1..].iter().map(|w| w.text.as_str()).collect();
             return if rest.is_empty() {
                 Unwrap::None

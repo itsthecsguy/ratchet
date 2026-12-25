@@ -77,7 +77,8 @@ fn a_windows_shell_started_the_short_way_hides_no_command() {
             "powershell -Exec Bypass -Command \"npm i\"",
             "pwsh -NoP -ex bypass -c 'npm i'",
             "powershell -NoProfile npm i",
+            "cmd //c npm i",
         ],
-        &["powershell -Exec Bypass -Command \"pnpm i\"", "pwsh -Exec Bypass -File npm.ps1", "powershell ./build.ps1 npm"],
+        &["powershell -Exec Bypass -Command \"pnpm i\"", "pwsh -Exec Bypass -File npm.ps1", "powershell ./build.ps1 npm", "cmd //c pnpm i"],
     );
 }
