@@ -1,5 +1,6 @@
 //! Where things live.
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -733,6 +734,16 @@ pub fn refuse_link_out(root: &Path, rel: &str) -> anyhow::Result<()> {
     }
 }
 
+/// `path` as git takes it in a variable or a URL. `canonicalize` gives a path
+/// that starts with `\\?\` on Windows, which git does not open there.
+pub(crate) fn for_git(path: &Path) -> Cow<'_, Path> {
+    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) else { return Cow::Borrowed(path) };
+    match rest.strip_prefix(r"UNC\") {
+        Some(share) => Cow::Owned(PathBuf::from(format!(r"\\{share}"))),
+        None => Cow::Borrowed(Path::new(rest)),
+    }
+}
+
 /// Canonicalizes `root` once (falling back to lexical normalization) so callers
 /// that check many paths against the same repo root avoid calling
 /// `std::fs::canonicalize(root)` on every path.
@@ -797,6 +808,19 @@ pub fn settle_run_dirs(root: &Path, cwd: &Path, commands: &mut [ratchet_core::ty
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn git_gets_no_path_with_the_prefix_of_a_resolved_one() {
+        for (path, given) in [
+            (r"\\?\C:\Users\a b\state", r"C:\Users\a b\state"),
+            (r"\\?\UNC\server\share\state", r"\\server\share\state"),
+            (r"\\server\share\state", r"\\server\share\state"),
+            (r"C:\Users", r"C:\Users"),
+            ("/home/a/state", "/home/a/state"),
+        ] {
+            assert_eq!(for_git(Path::new(path)).to_str(), Some(given));
+        }
+    }
+
     #[test]
     fn a_run_behind_cd_settles_only_at_the_root_or_where_the_line_starts() {
         let root = std::env::temp_dir().join(format!("ratchet-settle-{}", std::process::id()));

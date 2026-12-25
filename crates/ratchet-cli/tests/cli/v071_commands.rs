@@ -351,3 +351,36 @@ fn update_check_of_a_named_version_speaks_of_that_version() {
         assert_eq!((&json["update_available"], &json["up_to_date"]), (&newer.into(), &installed.into()), "{json}");
     }
 }
+
+/// The first `doctor` after an upgrade finds the plan of the version before.
+#[test]
+fn doctor_tells_the_plan_of_another_version_from_a_damaged_one() {
+    let repo = repo("doctor-upgrade");
+    repo.write("AGENTS.md", &format!("# Guide\n\n## no-npm\n\nNot here.\n\n```rule\n{BLOCK}```\n"));
+    repo.commit("init");
+    repo.ok(&["sync", "--harness", "claude"]);
+    let path = repo.state_subdir().join("plan.cache.json");
+    let written = fs::read_to_string(&path).unwrap();
+    let cache: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let other = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut cache = cache.clone();
+        change(&mut cache);
+        cache.to_string()
+    };
+    for (by, text) in [
+        ("another build", other(&|c| c["binary"] = "0.7.0+1.2".into())),
+        ("another format", other(&|c| (c["v"], c["result"]) = (1.into(), "old".into()))),
+    ] {
+        fs::write(&path, text).unwrap();
+        let out = repo.run(&["doctor"]);
+        assert!(out.code == 0 && out.stdout.contains("plan cache rebuilt"), "{by}: {}", out.combined());
+        assert!(repo.ok(&["doctor"]).contains("plan cache is fresh"), "{by}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), written, "{by}");
+    }
+    for (what, text) in [("cut short", &written[..written.len() / 2]), ("not a cache", "{}"), ("empty", "")] {
+        fs::write(&path, text).unwrap();
+        let out = repo.run(&["doctor"]);
+        assert!(out.code == 1 && out.stdout.contains("missing or corrupt"), "{what}: {}", out.combined());
+        assert!(repo.ok(&["doctor"]).contains("plan cache is fresh"), "{what}");
+    }
+}

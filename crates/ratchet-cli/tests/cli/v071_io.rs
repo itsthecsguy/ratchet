@@ -1,6 +1,8 @@
 //! Fixes of 0.7.1 in what Ratchet reads from and writes to a repository,
 //! each driven through the binary.
 
+#[cfg(unix)]
+use crate::common::{feed, isolate, BIN};
 use crate::common::{Out, TestRepo};
 
 /// A guidance file with one enforced `when: run` rule that denies `program`.
@@ -64,6 +66,38 @@ fn a_rule_file_added_during_a_session_applies_to_the_next_command() {
         assert_eq!(dir.pre_bash("yarn add x", "t2").denied(), None);
         dir.write(place, &denies("yarn"));
         assert!(dir.pre_bash("yarn add x", "t3").denied().is_some(), "{place}");
+    }
+}
+
+/// A lock that could not be written is not left for the next call to wait for.
+/// A limit on the size of a file stands for a full disk. With 0 a file can be
+/// made and nothing can be written into it; with 1 (512 or 1024 bytes) there
+/// is room for the lock and not for the plan.
+#[cfg(unix)]
+#[test]
+fn on_a_full_disk_no_plan_lock_is_left_behind() {
+    let dir = TestRepo::new("v071", "full-disk");
+    dir.write("AGENTS.md", &denies("npm"));
+    dir.ok(&["sync", "--harness", "claude"]);
+    let state = dir.state_subdir();
+    let there = |name: &str| state.join(name).exists();
+    dir.write("AGENTS.md", &format!("{}\n{}", denies("yarn"), "One more line of prose.\n".repeat(200)));
+    for n in 0..20 {
+        dir.write(&format!(".claude/skills/s{n}/SKILL.md"), "# Prose\n");
+    }
+    let payload = serde_json::json!({
+        "session_id": "s1", "cwd": dir.path(), "hook_event_name": "PreToolUse",
+        "tool_name": "Bash", "tool_use_id": "t1", "tool_input": { "command": "yarn add x" },
+    });
+    // `plan.failed` tells the calls that wait that no plan comes.
+    for (limit, says_so) in [("0", false), ("1", true), ("unlimited", false)] {
+        let mut sh = std::process::Command::new("sh");
+        let script = format!("trap '' XFSZ; ulimit -f {limit}; exec \"$0\" hook PreToolUse");
+        sh.args(["-c", &script, BIN]).current_dir(dir.path());
+        let out = feed(isolate(&mut sh, &dir.base), &payload.to_string());
+        assert!(out.denied().is_some(), "{limit}: {}", out.combined());
+        assert!(!there("plan.lock"), "{limit}");
+        assert_eq!(there("plan.failed"), says_so, "{limit}");
     }
 }
 
