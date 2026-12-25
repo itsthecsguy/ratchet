@@ -1,6 +1,7 @@
 //! Read-only detection for `ratchet init`: guidance files and the toolchain.
 //! No network, nothing outside the repo, deterministic (sorted) results.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -102,9 +103,27 @@ pub fn classify_guidance(path: &str) -> Option<GuidanceKind> {
 
 /// The guidance files of the repository at `root`, sorted by path: those the
 /// hooks and `ratchet lint` read, so without what `.ratchet/ignore` lists.
+///
+/// A file two of the places lead to (`.claude -> docs/claude`) is one file,
+/// under the path that has no link in it: a rule that names the other one as
+/// its source cannot be compared with it at a commit, where git has a link
+/// and no file.
 pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
     let files = ratchet_io::skills::discover(root).map(|found| found.files).unwrap_or_default();
-    files.into_iter().filter_map(|path| Some(GuidanceFile { kind: classify_guidance(&path)?, path })).collect()
+    let top = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (own, linked): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .map(|path| (fs::canonicalize(root.join(&path)).unwrap_or_else(|_| top.join(&path)), path))
+        .partition(|(real, path)| *real == top.join(path));
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<GuidanceFile> = own
+        .into_iter()
+        .chain(linked)
+        .filter(|(real, _)| seen.insert(real.clone()))
+        .filter_map(|(_, path)| Some(GuidanceFile { kind: classify_guidance(&path)?, path }))
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// `AGENTS.md, CLAUDE.md, 3 skills, 1 cursor rule` for the summary line.
@@ -797,6 +816,33 @@ mod tests {
         assert_eq!(found, [".foo/skills/a/SKILL.md", "AGENTS.md", "sample2/AGENTS.md"]);
         assert_eq!(found, ratchet_io::skills::discover(&root).unwrap().files);
         assert_eq!(describe_guidance(&find_guidance(&root)), "2 AGENTS.md files, 1 skill");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A file reached in two ways is named once, by the path git has it at.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_link_is_one_file() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("linked");
+        write(&root, "docs/claude/CLAUDE.md", "x");
+        write(&root, "docs/claude/rules/a.md", "x");
+        write(&root, ".zed/skills/s/SKILL.md", "x");
+        symlink("docs/claude", root.join(".claude")).unwrap();
+        // Sorts before the directory it leads to.
+        symlink(".zed", root.join(".agents")).unwrap();
+        let all = ratchet_io::skills::discover(&root).unwrap().files;
+        let twice = [".agents/skills/s/SKILL.md", ".claude/CLAUDE.md"];
+        assert!(twice.iter().all(|path| all.iter().any(|file| file == path)), "{all:?}");
+        // Without a path of its own, it has the one the hooks read it at.
+        let found: Vec<String> = find_guidance(&root).into_iter().map(|f| f.path).collect();
+        assert_eq!(found, [".claude/rules/a.md", ".zed/skills/s/SKILL.md", "docs/claude/CLAUDE.md"]);
+        // The same when the repository itself is named through a link.
+        let named = root.with_extension("link");
+        let _ = fs::remove_file(&named);
+        symlink(&root, &named).unwrap();
+        assert_eq!(find_guidance(&named), find_guidance(&root));
+        let _ = fs::remove_file(named);
         let _ = fs::remove_dir_all(root);
     }
 

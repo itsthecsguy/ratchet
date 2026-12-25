@@ -257,6 +257,24 @@ fn init_reads_the_guidance_the_hooks_read() {
     assert!(checks.contains("pack:proposed") && !checks.contains("sample"), "{checks}");
 }
 
+/// The source `init` writes down is a file git has, so that `check --ci` can
+/// compare the quote with it.
+#[cfg(unix)]
+#[test]
+fn init_names_a_file_behind_a_link_by_its_own_path() {
+    let repo = repo("linked");
+    repo.write("docs/claude/CLAUDE.md", "# Guide\n\nNever run `terraform apply`.\n\nNever be rude.\n");
+    std::os::unix::fs::symlink("docs/claude", repo.dir.join(".claude")).unwrap();
+    repo.commit("guide");
+    repo.ok(&["init", "--yes", "--no-hooks"]);
+    let checks = repo.read(".ratchet/checks.yaml");
+    assert!(checks.contains("source: docs/claude/CLAUDE.md") && !checks.contains(".claude/CLAUDE.md"), "{checks}");
+    assert_eq!(checks.matches("Never be rude.").count(), 1, "{checks}");
+    repo.commit("rules");
+    let ci = repo.run(&["check", "--ci", "--base", "HEAD~1"]);
+    assert!(ci.code == 0 && !ci.combined().contains("was not found"), "{}", ci.combined());
+}
+
 /// A report that did not get out whole is no success; a reader that has
 /// closed the pipe has all it wanted.
 #[cfg(target_os = "linux")]
