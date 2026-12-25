@@ -735,10 +735,12 @@ fn a_release_is_published_only_after_the_preflight_and_the_builds() {
 #[cfg(unix)]
 #[test]
 fn the_release_preflight_waits_for_ci_and_stops_at_a_failure() {
+    use crate::common::git;
     let green = "Test (ubuntu-latest)\tcompleted\tsuccess\nTest (macos-latest)\tcompleted\tsuccess\nTest (windows-latest)\tcompleted\tsuccess\n";
     let gate_red = green.replace("\tsuccess", "\tfailure");
     let run = |name: &str, polls: &[&str], wait: &str, on_main: bool| {
-        let dir = scratch(name);
+        let scratch = scratch(name);
+        let dir = &scratch.path;
         let repo = dir.join("repo");
         fs::create_dir_all(&repo).unwrap();
         git(&repo, &["init", "-q", "."]);
@@ -764,7 +766,7 @@ fn the_release_preflight_waits_for_ci_and_stops_at_a_failure() {
                 .arg("v1.2.3")
                 .current_dir(&repo)
                 .env("PATH", path)
-                .env("FAKE", &dir)
+                .env("FAKE", dir)
                 .env("GITHUB_REPOSITORY", "itsthecsguy/ratchet")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -772,7 +774,6 @@ fn the_release_preflight_waits_for_ci_and_stops_at_a_failure() {
                 .env("RATCHET_PREFLIGHT_WAIT", wait),
         );
         let asked = fs::read_to_string(dir.join("n")).map_or(0, |n| n.trim().parse::<u32>().unwrap());
-        let _ = fs::remove_dir_all(&dir);
         (out, asked)
     };
 
