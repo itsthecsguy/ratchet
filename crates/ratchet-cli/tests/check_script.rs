@@ -18,7 +18,9 @@ fn executable(dir: &ScratchDir, rel: &str, text: &str) {
 }
 
 /// A checkout with the script, an end-to-end suite of one line, and a `cargo`
-/// that notes each call in `calls` and fails where `$FAKE_FAIL` is in it.
+/// that notes each call in `calls` and fails where `$FAKE_FAIL` is in it. As
+/// with a `[build] target-dir` in a Cargo configuration, it builds in
+/// `configured` unless `CARGO_TARGET_DIR` says otherwise.
 fn checkout(tag: &str) -> ScratchDir {
     let dir = ScratchDir::new("check-script", tag);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check.sh");
@@ -36,7 +38,8 @@ case "$1" in
 esac
 case "$line" in *"${FAKE_FAIL:-no such call}"*) echo "error: made to fail"; exit 101 ;; esac
 case "$1" in
-  build) mkdir -p target/release; printf '#!/bin/sh\necho "ratchet $*" >> calls\n' > target/release/ratchet; chmod +x target/release/ratchet ;;
+  build) out="${CARGO_TARGET_DIR:-configured}/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
+    mkdir -p "$out"; printf '#!/bin/sh\necho "ratchet $*" >> calls\n' > "$out/ratchet"; chmod +x "$out/ratchet" ;;
 esac
 "#,
     );
@@ -45,6 +48,10 @@ esac
 }
 
 fn check(dir: &ScratchDir, args: &[&str], fail: &str) -> (Out, String) {
+    check_with(dir, args, &[("FAKE_FAIL", fail)])
+}
+
+fn check_with(dir: &ScratchDir, args: &[&str], env: &[(&str, &str)]) -> (Out, String) {
     let _ = fs::remove_file(dir.path.join("calls"));
     let path = std::env::var("PATH").unwrap();
     let out = Command::new("bash")
@@ -52,11 +59,12 @@ fn check(dir: &ScratchDir, args: &[&str], fail: &str) -> (Out, String) {
         .args(args)
         .current_dir(&dir.path)
         .env("PATH", format!("{}:{path}", dir.path.join("bin").display()))
-        .env("FAKE_FAIL", fail)
         // As inside a workflow: the first run of the tests has none of these.
         .env("CI", "true")
         .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
         .env_remove("RUSTFLAGS")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     (Out::from_output(out), fs::read_to_string(dir.path.join("calls")).unwrap_or_default())
@@ -105,6 +113,33 @@ fn a_binary_from_before_is_not_checked_when_the_build_fails() {
     assert_eq!(out.code, 1, "{}", out.combined());
     assert!(out.stdout.contains("e2e          not run"), "{}", out.stdout);
     assert!(!calls.contains("ratchet e2e") && !calls.contains("ratchet lint"), "{calls}");
+}
+
+#[test]
+fn the_binary_checked_is_the_one_just_built() {
+    let dir = checkout("stale");
+    let stale = "#!/bin/sh\necho \"stale $*\" >> calls\n";
+
+    // A Cargo configuration names another target folder.
+    executable(&dir, "target/release/ratchet", stale);
+    let (out, calls) = check(&dir, &[], "no such call");
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert!(calls.contains("ratchet lint") && !calls.contains("stale"), "{calls}");
+    assert!(!dir.path.join("configured").exists());
+
+    // The caller's own target folder, relative to the checkout.
+    executable(&dir, "target/release/ratchet", stale);
+    let (out, calls) = check_with(&dir, &[], &[("CARGO_TARGET_DIR", "own")]);
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert!(calls.contains("ratchet lint") && !calls.contains("stale"), "{calls}");
+    assert!(dir.path.join("own/check/test.log").exists());
+
+    // Cargo builds for a named target, in a folder below that one.
+    executable(&dir, "target/release/ratchet", stale);
+    let (out, calls) = check_with(&dir, &[], &[("CARGO_BUILD_TARGET", "some-triple")]);
+    assert_eq!(out.code, 1, "{}", out.combined());
+    assert!(out.stdout.contains("error: the build made no "), "{}", out.stdout);
+    assert!(!calls.contains("ratchet lint") && !calls.contains("stale"), "{calls}");
 }
 
 #[test]

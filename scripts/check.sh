@@ -22,8 +22,11 @@ case "$#:${1:-}" in
   *) echo "usage: scripts/check.sh [--long]" >&2; exit 2 ;;
 esac
 
+# Exported, so that Cargo builds where this script looks for the binary, also
+# when a Cargo configuration names another target folder.
 target="${CARGO_TARGET_DIR:-target}"
-case "$target" in /*) ;; *) target="$PWD/$target" ;; esac
+case "$target" in /* | [A-Za-z]:*) ;; *) target="$PWD/$target" ;; esac
+export CARGO_TARGET_DIR="$target"
 logs="$target/check"
 rm -rf "$logs"
 mkdir -p "$logs" || exit 2
@@ -65,6 +68,16 @@ workspace_tests() {
     env "$@" cargo test --workspace --locked --no-fail-fast
 }
 
+# An older binary proves nothing, so it goes before the build. Where Cargo is
+# set to build for a named target, the new one is in another folder.
+release_binary() {
+  rm -f "$ratchet"
+  cargo build --release --locked || return
+  [ -x "$ratchet" ] && return
+  echo "error: the build made no $ratchet; is build.target set in a Cargo configuration, or CARGO_BUILD_TARGET?"
+  return 1
+}
+
 long_series() {
   RATCHET_RANDOM_FILES="${RATCHET_RANDOM_FILES:-1500}" \
     cargo test --profile quick -p ratchet-cli --locked --test random_input -- --ignored --nocapture
@@ -74,8 +87,7 @@ echo "ratchet $(git rev-parse --short HEAD), $(git status --porcelain | wc -l | 
 step clippy cargo clippy --workspace --all-targets --locked -- -D warnings
 step test workspace_tests -u CI -u GITHUB_ACTIONS -u GITHUB_BASE_REF
 step test-github workspace_tests CI=true GITHUB_ACTIONS=true GITHUB_BASE_REF=main
-# An older binary may still be there when the build fails; it proves nothing.
-if step release cargo build --release --locked; then
+if step release release_binary; then
   step e2e bash scripts/e2e.sh "$ratchet"
   step lint-agents "$ratchet" lint AGENTS.md
 else
