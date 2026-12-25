@@ -12,9 +12,9 @@
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -123,6 +123,27 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
 
 /// Runs one read-only git child with piped `input` on stdin, killing it at `deadline`.
 fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant) -> Result<Output> {
+    let (code, stdout) = run_reading(root, args, input, deadline, |out| {
+        let mut buf = Vec::new();
+        out.take(MAX_CHILD_OUTPUT + 1).read_to_end(&mut buf).context("read failed")?;
+        if buf.len() as u64 > MAX_CHILD_OUTPUT {
+            bail!("output too large");
+        }
+        Ok(buf)
+    })?;
+    Ok(Output { code, stdout })
+}
+
+/// `run_with_stdin` for a caller that takes the output as it comes: `read`
+/// gets the child's stdout, on a thread of its own. Returns the exit code
+/// and what `read` made of the output.
+fn run_reading<T: Send + 'static>(
+    root: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+    deadline: Instant,
+    read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
+) -> Result<(Option<i32>, T)> {
     let now = Instant::now();
     if now >= deadline {
         bail!("git {}: no time left", args.first().copied().unwrap_or(""));
@@ -149,21 +170,14 @@ fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant)
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("git {name}: no stdout"))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout.take(MAX_CHILD_OUTPUT + 1).read_to_end(&mut buf);
-        let _ = tx.send(res.map(|_| buf));
+        let _ = tx.send(read(stdout));
     });
-    let stdout = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
-        Ok(Ok(buf)) if buf.len() as u64 <= MAX_CHILD_OUTPUT => buf,
-        Ok(Ok(_)) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("git {name}: output too large");
-        }
+    let got = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+        Ok(Ok(got)) => got,
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e).with_context(|| format!("git {name}: read failed"));
+            return Err(e).with_context(|| format!("git {name}"));
         }
         Err(_) => {
             let _ = child.kill();
@@ -173,7 +187,7 @@ fn run_with_stdin(root: &Path, args: &[&str], input: Vec<u8>, deadline: Instant)
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(Output { code: status.code(), stdout }),
+            Ok(Some(status)) => return Ok((status.code(), got)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(200)),
             Ok(None) => {
                 let _ = child.kill();
@@ -1198,158 +1212,129 @@ pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Resul
     }
 }
 
-/// How many files one `git cat-file --batch` is asked for.
-const SHOW_BATCH: usize = 256;
-
-/// `show_file` for many paths of one commit, in one `git cat-file --batch`
-/// per `SHOW_BATCH` paths and not one child per path: on a repository with
-/// 300 guidance files that is the difference between 600 children and 4 for
-/// `ratchet check --ci`. A path that does not exist at `rev`, or is not a
-/// file there, has no entry. An unknown `rev` is an error, as in `show_file`.
-pub fn show_files(
-    root: &Path,
-    rev: &str,
-    paths: &[String],
-    deadline: Instant,
-) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
-    check_rev(rev)?;
-    let mut found = std::collections::BTreeMap::new();
-    let mut missing = false;
-    // A request is one line, so a path with a newline is asked for alone.
-    let (batched, single): (Vec<&String>, Vec<&String>) = paths.iter().partition(|p| !p.contains(['\n', '\r']));
-    for chunk in batched.chunks(SHOW_BATCH) {
-        let mut input = Vec::new();
-        for path in chunk {
-            input.extend_from_slice(format!("{rev}:{path}\n").as_bytes());
-        }
-        let parsed = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
-            .ok()
-            .filter(Output::ok)
-            .and_then(|out| parse_cat_file_batch(&out.stdout, chunk.len()));
-        match parsed {
-            Some(blobs) => {
-                for (path, blob) in chunk.iter().zip(blobs) {
-                    match blob {
-                        Some(bytes) => {
-                            found.insert((*path).clone(), bytes);
-                        }
-                        None => missing = true,
-                    }
-                }
-            }
-            // Output this code does not know, or more of it than one child
-            // may print: ask for each file of the chunk on its own.
-            None => {
-                for path in chunk {
-                    match show_file(root, rev, path, deadline)? {
-                        Some(bytes) => {
-                            found.insert((*path).clone(), bytes);
-                        }
-                        None => missing = true,
-                    }
-                }
-            }
-        }
-    }
-    for path in single {
-        if let Some(bytes) = show_file(root, rev, path, deadline)? {
-            found.insert(path.clone(), bytes);
-        }
-    }
-    // "No such path" and "no such revision" look the same in a batch.
-    if missing || paths.is_empty() {
-        let commit = format!("{rev}^{{commit}}");
-        if !run(root, &["rev-parse", "--verify", "-q", &commit], deadline)?.ok() {
-            bail!("git: unknown revision {rev}");
-        }
-    }
-    Ok(found)
+/// What `git cat-file --batch` said of one object.
+#[derive(Debug, PartialEq, Eq)]
+enum Blob {
+    Contents(Vec<u8>),
+    /// Larger than the caller reads.
+    TooLarge,
+    Missing,
 }
 
-/// How many bytes of contents one `git cat-file --batch` of `show_blobs` is
-/// asked for: well under `MAX_CHILD_OUTPUT`, with room for the header lines.
-const SHOW_BLOB_BYTES: u64 = 16 * 1024 * 1024;
-/// How many blobs, whatever their size.
-const SHOW_BLOB_COUNT: usize = 8192;
-
-/// The contents of `files` (from `list_tree` of `rev`), by path. Each is
-/// asked for by its object id, which the listing already gave: for
-/// `<rev>:<path>` git walks the tree from the root for every request, and
-/// in a directory of thousands of skills that time grows with the square of
-/// their number. A group git does not answer for in full is read with
-/// `show_files`, which says what is wrong.
+/// The contents of `files` (from `list_tree` of `rev`), by path, in one
+/// `git cat-file --batch`. A file over `max` bytes has no entry, and is
+/// passed over without being held in memory. Each is asked for by its
+/// object id, which the listing already gave: for `<rev>:<path>` git walks
+/// the tree from the root for every request, and in a directory of
+/// thousands of skills that time grows with the square of their number. A
+/// file git does not answer for is asked for again by its path, and is an
+/// error when that fails too: it is in the tree.
 pub fn show_blobs(
     root: &Path,
     rev: &str,
     files: &[TreeFile],
+    max: u64,
     deadline: Instant,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
     let mut found = std::collections::BTreeMap::new();
-    let mut rest = files;
-    while !rest.is_empty() {
-        let mut bytes = 0u64;
-        let fits = rest
-            .iter()
-            .take(SHOW_BLOB_COUNT)
-            .take_while(|f| {
-                bytes = bytes.saturating_add(f.size);
-                bytes <= SHOW_BLOB_BYTES
-            })
-            .count();
-        let (group, after) = rest.split_at(fits.max(1));
-        rest = after;
-        let input: Vec<u8> = group.iter().flat_map(|f| [f.oid.as_bytes(), b"\n"].concat()).collect();
-        let blobs = run_with_stdin(root, &["cat-file", "--batch"], input, deadline)
-            .ok()
-            .filter(Output::ok)
-            .and_then(|out| parse_cat_file_batch(&out.stdout, group.len()))
-            .and_then(|blobs| blobs.into_iter().collect::<Option<Vec<Vec<u8>>>>());
-        match blobs {
-            Some(blobs) => found.extend(group.iter().map(|f| f.path.clone()).zip(blobs)),
-            None => {
-                let paths: Vec<String> = group.iter().map(|f| f.path.clone()).collect();
-                found.extend(show_files(root, rev, &paths, deadline)?);
+    if files.is_empty() {
+        return Ok(found);
+    }
+    let oids: Vec<String> = files.iter().map(|f| f.oid.clone()).collect();
+    let input: Vec<u8> = oids.iter().flat_map(|oid| [oid.as_bytes(), b"\n"].concat()).collect();
+    let (_, blobs) = run_reading(root, &["cat-file", "--batch", "--buffer"], input, deadline, move |out| {
+        Ok(read_cat_file_batch(out, &oids, max))
+    })?;
+    let mut blobs = blobs.into_iter();
+    for file in files {
+        match blobs.next() {
+            Some(Blob::Contents(bytes)) => {
+                found.insert(file.path.clone(), bytes);
             }
+            Some(Blob::TooLarge) => {}
+            Some(Blob::Missing) | None => match show_file(root, rev, &file.path, deadline)? {
+                Some(bytes) if bytes.len() as u64 <= max => {
+                    found.insert(file.path.clone(), bytes);
+                }
+                Some(_) => {}
+                None => bail!("git cat-file: {} at {rev} could not be read", file.path),
+            },
         }
     }
     Ok(found)
 }
 
-/// The answers of `git cat-file --batch` to `want` requests, in order:
-/// `<object> SP <type> SP <size> LF <contents> LF` for an object, and one
-/// line that does not have that form (`<request> SP missing`) for a request
-/// git has no object for. `Some(bytes)` for a blob and `None` for anything
-/// else. `None` for the whole when the output is not `want` such answers.
-fn parse_cat_file_batch(out: &[u8], want: usize) -> Option<Vec<Option<Vec<u8>>>> {
-    let mut answers = Vec::with_capacity(want);
-    let mut rest = out;
-    while answers.len() < want {
-        let end = rest.iter().position(|b| *b == b'\n')?;
-        let (line, after) = (&rest[..end], &rest[end + 1..]);
-        let header = std::str::from_utf8(line).ok().and_then(|line| {
-            let mut fields = line.split(' ');
-            let (id, kind, size) = (fields.next()?, fields.next()?, fields.next()?);
-            (fields.next().is_none() && is_hex_id(id) && matches!(kind, "blob" | "tree" | "commit" | "tag"))
-                .then_some((kind, size.parse::<usize>().ok()?))
-        });
-        match header {
-            Some((kind, size)) => {
-                if after.len() <= size || after[size] != b'\n' {
-                    return None;
-                }
-                answers.push((kind == "blob").then(|| after[..size].to_vec()));
-                rest = &after[size + 1..];
-            }
-            // `<rev>:<path> missing`, or `<object> missing`: two words, so
-            // neither is a header.
-            None if line.ends_with(b" missing") => {
-                answers.push(None);
-                rest = after;
-            }
-            None => return None,
+/// The answers of `git cat-file --batch` to a request for each of `oids`,
+/// in order: `<oid> SP blob SP <size> LF <contents> LF`, or `<oid> SP
+/// missing LF`. Ends early at an answer of any other form.
+fn read_cat_file_batch(out: impl Read, oids: &[String], max: u64) -> Vec<Blob> {
+    let mut out = BufReader::new(out);
+    oids.iter().map_while(|oid| read_cat_file_answer(&mut out, oid, max)).collect()
+}
+
+fn read_cat_file_answer(out: &mut impl BufRead, oid: &str, max: u64) -> Option<Blob> {
+    // An id, a type and a number fit in this.
+    const MAX_HEADER: u64 = 256;
+    let mut line = Vec::new();
+    out.take(MAX_HEADER).read_until(b'\n', &mut line).ok()?;
+    let answer = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?.strip_prefix(oid)?;
+    if answer == " missing" {
+        return Some(Blob::Missing);
+    }
+    let size: u64 = answer.strip_prefix(" blob ")?.parse().ok()?;
+    let with_newline = size.checked_add(1)?;
+    if size > max {
+        let passed = std::io::copy(&mut out.take(with_newline), &mut std::io::sink()).ok()?;
+        return (passed == with_newline).then_some(Blob::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(with_newline).ok()?);
+    out.take(with_newline).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == with_newline && bytes.pop() == Some(b'\n')).then_some(Blob::Contents(bytes))
+}
+
+/// How many bytes of paths one git child is given as arguments: a command
+/// line on Windows holds 32,767 characters.
+const MAX_PATHSPEC_BYTES: usize = 24 * 1024;
+
+/// True for a clone made with `--filter`: git fetches what it does not have
+/// when a command asks for it.
+fn is_partial_clone(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    let Ok(config) = std::fs::read_to_string(common_dir(&gd).join("config")) else { return false };
+    let config = config.to_ascii_lowercase();
+    config.contains("promisor") || config.contains("partialclone")
+}
+
+/// Has git fetch the files at `paths` (files or directories) of `rev` that a
+/// partial clone does not have, in one request for up to
+/// `MAX_PATHSPEC_BYTES` of paths. `git cat-file` fetches each missing blob
+/// by itself, so 300 guides outside a sparse checkout were 300 fetches;
+/// `git diff` asks for all it is about to read at once. In a full clone this
+/// does nothing. A failure is not reported here: reading the files says
+/// what is wrong.
+pub fn fetch_missing(root: &Path, rev: &str, paths: &[&str], deadline: Instant) {
+    if check_rev(rev).is_err() || !is_partial_clone(root) {
+        return;
+    }
+    let specs: Vec<String> = paths.iter().map(|path| format!(":(literal){path}")).collect();
+    let mut rest = specs.as_slice();
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let fits = rest
+            .iter()
+            .take_while(|spec| {
+                bytes += spec.len() + 1;
+                bytes <= MAX_PATHSPEC_BYTES
+            })
+            .count();
+        let (group, after) = rest.split_at(fits.max(1));
+        rest = after;
+        let mut args = vec!["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", EMPTY_TREE, rev, "--"];
+        args.extend(group.iter().map(String::as_str));
+        if !run(root, &args, deadline).is_ok_and(|out| out.ok()) {
+            return;
         }
     }
-    rest.is_empty().then_some(answers)
 }
 
 /// One blob of a commit's tree (`list_tree`).
@@ -1359,18 +1344,18 @@ pub struct TreeFile {
     pub path: String,
     /// The object id of the blob.
     pub oid: String,
-    /// Blob size in bytes (for a symlink, the length of its target).
-    pub size: u64,
     /// Mode 120000: the blob is a link target, not file content.
     pub symlink: bool,
 }
 
 /// The blobs of commit `rev` under `paths` (files or directories,
-/// repo-relative), recursively: `git ls-tree -r -l -z <rev> -- <paths>`.
-/// Paths that do not exist at `rev` give nothing. Sorted by path.
+/// repo-relative), recursively: `git ls-tree -r -z <rev> -- <paths>`.
+/// Paths that do not exist at `rev` give nothing. Sorted by path. Sizes are
+/// not asked for (`-l`): git reads every blob's header for them, and in a
+/// partial clone it fetches each missing one, by itself, to learn its size.
 pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>> {
     check_rev(rev)?;
-    let mut args = vec!["ls-tree", "-r", "-l", "-z", rev, "--"];
+    let mut args = vec!["ls-tree", "-r", "-z", rev, "--"];
     args.extend_from_slice(paths);
     let out = run(root, &args, deadline)?;
     if !out.ok() {
@@ -1378,17 +1363,16 @@ pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> R
     }
     let mut files = Vec::new();
     for record in out.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        // `<mode> SP <type> SP <object> SP+ <size> TAB <path>`
+        // `<mode> SP <type> SP <object> TAB <path>`
         let Some(tab) = record.iter().position(|b| *b == b'\t') else { continue };
         let (Ok(meta), Ok(path)) = (std::str::from_utf8(&record[..tab]), std::str::from_utf8(&record[tab + 1..])) else {
             continue;
         };
         let mut fields = meta.split_ascii_whitespace();
-        let (Some(mode), Some("blob"), Some(oid), Some(size)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+        let (Some(mode), Some("blob"), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
-        let Ok(size) = size.parse::<u64>() else { continue };
-        files.push(TreeFile { path: path.to_owned(), oid: oid.to_owned(), size, symlink: mode == "120000" });
+        files.push(TreeFile { path: path.to_owned(), oid: oid.to_owned(), symlink: mode == "120000" });
     }
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
@@ -1955,7 +1939,7 @@ index 587be6b..0000000
     }
 
     #[test]
-    fn show_files_agrees_with_show_file_on_awkward_blobs() {
+    fn show_blobs_agrees_with_show_file_on_awkward_blobs() {
         let dir = repo("git-batch");
         // Contents that look like an answer of `cat-file --batch`, an empty
         // file, bytes that are not text, and names a line protocol dislikes.
@@ -1967,63 +1951,70 @@ index 587be6b..0000000
         write(&dir, "ends missing", "named like an answer\n");
         write(&dir, "sub/deep/file.md", "deep\n");
         std::fs::write(dir.join("bytes.bin"), [0u8, 10, 255, 10, 10, 0]).unwrap();
-        let mut paths: Vec<String> =
-            ["looks-like-a-header.md", "empty.md", "no-final-newline.md", "with space.md", "ends missing", "sub/deep/file.md", "bytes.bin"]
-                .iter()
-                .map(|p| (*p).to_owned())
-                .collect();
-        // More files than one child is asked for.
-        for i in 0..(SHOW_BATCH + 20) {
-            let name = format!("many/f{i}.md");
-            write(&dir, &name, &format!("file {i}\n"));
-            paths.push(name);
+        for i in 0..300 {
+            write(&dir, &format!("many/f{i}.md"), &format!("file {i}\n"));
         }
         #[cfg(unix)]
-        {
-            write(&dir, "line\nbreak.md", "newline in the name\n");
-            paths.push("line\nbreak.md".to_owned());
-        }
+        write(&dir, "line\nbreak.md", "newline in the name\n");
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "c1"]);
         let c1 = head(&dir, far()).unwrap().unwrap();
-        // A directory, a path that is not there, and one under a file.
-        paths.extend(["sub".to_owned(), "sub/deep".to_owned(), "absent.md".to_owned(), "empty.md/child".to_owned()]);
-
-        let all = show_files(&dir, &c1, &paths, far()).unwrap();
-        for path in &paths {
-            assert_eq!(all.get(path), show_file(&dir, &c1, path, far()).unwrap().as_ref(), "{path:?}");
-        }
-        assert_eq!(all.get("empty.md").map(Vec::len), Some(0));
-        assert_eq!(all.get("bytes.bin").map(Vec::as_slice), Some(&[0u8, 10, 255, 10, 10, 0][..]));
-        assert!(!all.contains_key("sub") && !all.contains_key("absent.md"));
-        assert_eq!(all.len(), paths.len() - 4);
-
-        // By object id: the same bytes for every blob of the tree.
         let tree = list_tree(&dir, &c1, &[], far()).unwrap();
-        assert_eq!(tree.len(), all.len());
-        assert_eq!(show_blobs(&dir, &c1, &tree, far()).unwrap(), all);
-        assert!(show_blobs(&dir, &c1, &[], far()).unwrap().is_empty());
-        // An id git does not have: that group is read by path instead.
+        assert_eq!(tree.len(), if cfg!(unix) { 308 } else { 307 });
+
+        let all = show_blobs(&dir, &c1, &tree, MAX_CHILD_OUTPUT, far()).unwrap();
+        assert_eq!(all.len(), tree.len());
+        for file in &tree {
+            assert_eq!(all.get(&file.path), show_file(&dir, &c1, &file.path, far()).unwrap().as_ref(), "{:?}", file.path);
+        }
+        assert_eq!(all["empty.md"], b"");
+        assert_eq!(all["bytes.bin"], [0u8, 10, 255, 10, 10, 0]);
+        assert!(show_blobs(&dir, &c1, &[], 10, far()).unwrap().is_empty());
+
+        // A limit leaves out what is over it and nothing that comes after.
+        let small = show_blobs(&dir, &c1, &tree, 5, far()).unwrap();
+        let want: std::collections::BTreeMap<_, _> = all.clone().into_iter().filter(|(_, bytes)| bytes.len() <= 5).collect();
+        assert_eq!(small.keys().collect::<Vec<_>>(), ["empty.md", "sub/deep/file.md"]);
+        assert_eq!(small, want);
+
+        // An id git does not have: that file is read by its path instead,
+        // under the same limit.
         let mut wrong = tree;
         wrong[0].oid = "0".repeat(40);
-        assert_eq!(show_blobs(&dir, &c1, &wrong, far()).unwrap(), all);
-        assert!(show_blobs(&dir, "no-such-rev", &wrong, far()).is_err());
+        assert_eq!(show_blobs(&dir, &c1, &wrong, MAX_CHILD_OUTPUT, far()).unwrap(), all);
+        assert_eq!(show_blobs(&dir, &c1, &wrong, 5, far()).unwrap(), want);
+        assert!(show_blobs(&dir, "no-such-rev", &wrong, 10, far()).is_err());
+        // Not there by its path either: never "a file without rules".
+        wrong[0].path = "absent.md".into();
+        assert!(show_blobs(&dir, &c1, &wrong, 10, far()).is_err());
     }
 
     #[test]
-    fn cat_file_batch_answers_are_read_or_refused_whole() {
-        let id = "a".repeat(40);
-        let two = format!("{id} blob 3\nabc\nHEAD:nope missing\n");
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 2), Some(vec![Some(b"abc".to_vec()), None]));
-        let tree = format!("{id} tree 2\nxy\n");
-        assert_eq!(parse_cat_file_batch(tree.as_bytes(), 1), Some(vec![None]));
-        // Fewer answers than requests, more, a size past the end, a line of another form.
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 3), None);
-        assert_eq!(parse_cat_file_batch(two.as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(format!("{id} blob 30\nabc\n").as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(format!("{id} blob 3\nabcd\n").as_bytes(), 1), None);
-        assert_eq!(parse_cat_file_batch(b"HEAD:x ambiguous\n", 1), None);
-        assert_eq!(parse_cat_file_batch(b"", 0), Some(vec![]));
+    fn cat_file_batch_answers_are_read_up_to_one_of_another_form() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let oids = [a.clone(), b.clone()];
+        let read = |out: &str, max| read_cat_file_batch(out.as_bytes(), &oids, max);
+        let abc = || Blob::Contents(b"abc".to_vec());
+        assert_eq!(read(&format!("{a} blob 3\nabc\n{b} missing\n"), 3), [abc(), Blob::Missing]);
+        assert_eq!(read(&format!("{a} blob 4\nabcd\n{b} blob 3\nabc\n"), 3), [Blob::TooLarge, abc()]);
+        // Cut short, a size past the end or too small, another type, another
+        // object, another kind of line.
+        assert_eq!(read(&format!("{a} blob 3\nabc\n"), 3), [abc()]);
+        for out in [
+            format!("{a} blob 30\nabc\n"),
+            format!("{a} blob 30000\nabc\n"),
+            format!("{a} blob 3\nabcd\n"),
+            format!("{a} blob 3\nabc"),
+            format!("{a} blob {}\nabc\n", u64::MAX),
+            format!("{a} blob -1\nabc\n"),
+            format!("{a} tree 3\nabc\n"),
+            format!("{b} blob 3\nabc\n"),
+            format!("{a} ambiguous\n"),
+            format!("{a} missing"),
+            String::new(),
+        ] {
+            assert_eq!(read(&out, 100), [], "{out:?}");
+        }
     }
 
     #[test]
@@ -2055,18 +2046,6 @@ index 587be6b..0000000
         assert_eq!(show_file(&dir, &c1, "b.txt", far()).unwrap(), None);
         assert!(show_file(&dir, "no-such-rev", "a.txt", far()).is_err());
         assert!(show_file(&dir, "--output=x", "a.txt", far()).is_err());
-
-        // The same answers from one child for many paths.
-        let want = |paths: &[&str]| paths.iter().map(|p| (*p).to_owned()).collect::<Vec<String>>();
-        let at_c2 = show_files(&dir, &c2, &want(&["a.txt", "nope.txt", "b.txt"]), far()).unwrap();
-        assert_eq!(at_c2.get("a.txt").map(Vec::as_slice), Some(&b"1\n2\n"[..]));
-        assert_eq!(at_c2.get("b.txt").map(Vec::as_slice), Some(&b"b\n"[..]));
-        assert_eq!(at_c2.len(), 2, "a path the commit does not have has no entry");
-        assert!(show_files(&dir, &c1, &want(&["b.txt"]), far()).unwrap().is_empty());
-        assert!(show_files(&dir, &c1, &[], far()).unwrap().is_empty());
-        assert!(show_files(&dir, "no-such-rev", &want(&["a.txt"]), far()).is_err());
-        assert!(show_files(&dir, "no-such-rev", &[], far()).is_err());
-        assert!(show_files(&dir, "--output=x", &want(&["a.txt"]), far()).is_err());
 
         // Packed refs and a detached HEAD are still read without a child.
         git(&dir, &["pack-refs", "--all"]);

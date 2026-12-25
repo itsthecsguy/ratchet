@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratchet_core::skill::{
     BlockRule, Diagnostic, Scenario, SkillFile, MAX_SKILL_BYTES, MAX_SKILL_DEPTH, SKILL_FILE_NAME,
 };
@@ -1041,15 +1041,22 @@ pub fn is_guidance_path(path: &str) -> bool {
     classify_guidance(path).is_some()
 }
 
-/// Lists the guidance files as of commit `rev` (`git ls-tree`, filtered
-/// with `classify_guidance`). Used by `ratchet check --ci`.
+/// Lists the guidance files as of commit `rev`: the names of `guidance_at`.
 pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<String>> {
-    Ok(discover_blobs_at(root, rev, deadline)?.into_iter().map(|f| f.path).collect())
+    Ok(guidance_at(root, rev, deadline)?.into_keys().collect())
 }
 
-/// `discover_at` with the object of each file, for `git::show_blobs`.
-pub fn discover_blobs_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<git::TreeFile>> {
-    let files = git::list_tree(root, rev, &[], deadline)?;
+/// The guidance files as of commit `rev` and their contents, by path
+/// (`git ls-tree`, filtered with `classify_guidance`, then `git cat-file`).
+/// A file over `MAX_SKILL_BYTES` has no entry, as in the working tree. Used
+/// by `ratchet check --ci`.
+pub fn guidance_at(root: &Path, rev: &str, deadline: Instant) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = git::list_tree(root, rev, &[], deadline)?;
+    files.retain(|f| !f.symlink && classify_guidance(&f.path).is_some());
+    // With `.ratchet`, whose files are read one at a time.
+    let mut wanted: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    wanted.push(".ratchet");
+    git::fetch_missing(root, rev, &wanted, deadline);
     // The ignore file of that commit, not of the working tree: a commit
     // that lists a directory there removes its rules, and the comparison
     // of two commits has to see that.
@@ -1057,10 +1064,11 @@ pub fn discover_blobs_at(root: &Path, rev: &str, deadline: Instant) -> Result<Ve
         Some(bytes) => Ignore::parse(&String::from_utf8_lossy(&bytes)),
         None => Ignore::default(),
     };
-    Ok(files
-        .into_iter()
-        .filter(|f| !f.symlink && f.size <= MAX_SKILL_BYTES && classify_guidance(&f.path).is_some() && !ignore.excludes(&f.path))
-        .collect())
+    files.retain(|f| !ignore.excludes(&f.path));
+    // One `git cat-file --batch` for the files, not a child for each. A
+    // file that could not be read is not "a file without rules", so a
+    // failure here is the failure of the whole.
+    git::show_blobs(root, rev, &files, MAX_SKILL_BYTES, deadline).with_context(|| format!("reading the guidance files of {rev}"))
 }
 
 /// The block rules and scenarios of a set of guidance files.
@@ -1364,6 +1372,27 @@ mod tests {
         write(&root, "AGENTS.md", RULE);
         assert_eq!(discover_at(&root, "HEAD", deadline()).unwrap(), at_head);
         assert!(discover_at(&root, "no-such-rev", deadline()).is_err());
+    }
+
+    #[test]
+    fn a_large_guide_at_a_revision_is_passed_over_and_the_rest_is_read() {
+        let root = temp_dir("skills-rev-large");
+        run_git(&root, &["init", "-q"]);
+        let limit = MAX_SKILL_BYTES as usize;
+        // More than a child may print. It is listed first, so the others
+        // are read only when it has been passed over.
+        write(&root, "AGENTS.md", &"x\n".repeat(35 * 1024 * 1024));
+        write(&root, "CLAUDE.md", &"x".repeat(limit + 1));
+        write(&root, "GEMINI.md", &"x".repeat(limit));
+        write(&root, "skills/keep/SKILL.md", RULE);
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "one"]);
+        let at_head = guidance_at(&root, "HEAD", deadline()).unwrap();
+        assert_eq!(at_head.keys().collect::<Vec<_>>(), ["GEMINI.md", "skills/keep/SKILL.md"]);
+        assert_eq!(at_head["GEMINI.md"].len(), limit);
+        assert_eq!(at_head["skills/keep/SKILL.md"], RULE.as_bytes());
+        assert_eq!(discover(&root).unwrap().files, ["GEMINI.md", "skills/keep/SKILL.md"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

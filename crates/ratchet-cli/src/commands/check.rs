@@ -437,9 +437,11 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     let read_at_head = |path: &str| -> Option<String> {
         git::show_file(&root, head, path, deadline).ok().flatten().and_then(|b| String::from_utf8(b).ok())
     };
-    let baseline_items = baseline_weakenings(read_at_base(BASELINE_FILE).as_deref(), read_at_head(BASELINE_FILE).as_deref());
     let base_loaded = plan_io::load_plan_at(&root, &mb, &read_at_base, deadline).context("the rules at the base commit")?;
     let head_loaded = plan_io::load_plan_at(&root, head, &read_at_head, deadline);
+    // After the plans: loading one fetches what a partial clone lacks of
+    // `.ratchet`, and this would fetch each file by itself.
+    let baseline_items = baseline_weakenings(read_at_base(BASELINE_FILE).as_deref(), read_at_head(BASELINE_FILE).as_deref());
 
     // A branch cut before the base had rules has none at its merge-base.
     // The rules it is held to are then the ones the base has now: taking

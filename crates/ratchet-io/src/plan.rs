@@ -953,7 +953,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
 /// that commit plus the rule blocks of the guidance files at that commit
-/// (`skills::discover_at`, read with `git cat-file`). `Ok(None)` when the
+/// (`skills::guidance_at`, read with `git cat-file`). `Ok(None)` when the
 /// commit has neither. Strict like `load_plan`. `read_source` fills quote
 /// lines of checks.yaml rules.
 ///
@@ -968,15 +968,10 @@ pub fn load_plan_at(
     read_source: &dyn Fn(&str) -> Option<String>,
     deadline: Instant,
 ) -> Result<Option<Loaded>> {
+    let guidance = skills::guidance_at(root, rev, deadline)?;
     let checks_bytes = git::show_file(root, rev, paths::CHECKS_FILE, deadline)?;
-    let listed = skills::discover_blobs_at(root, rev, deadline)?;
-    // One `git cat-file --batch` for the files, not a child for each. A
-    // file that could not be read is not "a file without rules", so a
-    // failure here is the failure of the whole.
-    let blobs = RefCell::new(
-        git::show_blobs(root, rev, &listed, deadline).with_context(|| format!("reading the guidance files of {rev}"))?,
-    );
-    let files: Vec<String> = listed.into_iter().map(|f| f.path).collect();
+    let files: Vec<String> = guidance.keys().cloned().collect();
+    let blobs = RefCell::new(guidance);
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let set = skills::load_skill_set(&files, &|rel| {
         let bytes = blobs.borrow_mut().remove(rel)?;
