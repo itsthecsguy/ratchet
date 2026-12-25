@@ -2238,19 +2238,37 @@ bad: yarn add ms
             paths,
             [
                 ".",
+                ".agent/AGENTS.md",
                 ".agent/rules",
                 ".agent/skills",
+                ".agents/AGENTS.md",
                 ".agents/rules",
                 ".agents/skills",
+                ".amp/rules",
+                ".amp/skills",
+                ".claude/CLAUDE.md",
                 ".claude/rules",
                 ".claude/skills",
+                ".clinerules",
+                ".codex/skills",
                 ".cursor/rules",
+                ".cursor/skills",
                 ".cursorrules",
+                ".gemini/GEMINI.md",
+                ".gemini/skills",
                 ".github/copilot-instructions.md",
                 ".github/instructions",
+                ".github/skills",
+                ".opencode/skills",
                 ".ratchet/checks.yaml",
                 ".ratchet/ignore",
+                ".windsurf/rules",
+                ".windsurf/skills",
+                ".windsurfrules",
+                "AGENT.md",
                 "AGENTS.md",
+                "AGENTS.override.md",
+                "CLAUDE.local.md",
                 "CLAUDE.md",
                 "GEMINI.md",
                 "skills",
@@ -2961,6 +2979,78 @@ bad: yarn add ms
     /// up only some of the time (first seen on Windows, where a directory
     /// listing can report a subdirectory's times later than the subdirectory
     /// itself does).
+    /// Every place a hook reads rules from is watched from the start, whether
+    /// or not its harness directory is there already.
+    #[test]
+    fn a_first_guidance_file_anywhere_is_seen_by_the_next_hook() {
+        const PLACES: [&str; 32] = [
+            "AGENTS.md",
+            "AGENT.md",
+            "AGENTS.override.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".agent/AGENTS.md",
+            ".agents/AGENTS.md",
+            ".claude/CLAUDE.md",
+            ".cursorrules",
+            ".gemini/GEMINI.md",
+            ".github/copilot-instructions.md",
+            ".windsurfrules",
+            ".clinerules",
+            ".agent/rules/x.md",
+            ".amp/rules/x.md",
+            ".claude/rules/x.md",
+            ".cursor/rules/x.mdc",
+            ".github/instructions/x.instructions.md",
+            ".windsurf/rules/x.md",
+            ".clinerules/x.md",
+            ".amp/skills/x/SKILL.md",
+            ".codex/skills/x/SKILL.md",
+            ".cursor/skills/x/SKILL.md",
+            ".github/skills/x/SKILL.md",
+            ".opencode/skills/x/SKILL.md",
+            ".other/skills/x/SKILL.md",
+            "skills/x/SKILL.md",
+            "pkg/AGENTS.md",
+            "pkg/.claude/CLAUDE.md",
+            "pkg/.claude/rules/x.md",
+            "pkg/.agents/skills/x/SKILL.md",
+            "pkg/.gemini/GEMINI.md",
+        ];
+        let yarn = "# no-yarn\n```rule\nid: no-yarn\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n";
+        let root = temp_dir("plan-first-guidance");
+        let state_dir = temp_dir("plan-first-guidance-state");
+        write(&root, "CLAUDE.md", PNPM);
+        write(&root, "pkg/index.ts", "export {};\n");
+        for harness_dir_exists in [false, true] {
+            for place in PLACES {
+                let top = place.split_once("/x").map_or(place, |(dir, _)| dir);
+                if let Some((dir, _)) = top.rsplit_once('/').filter(|_| harness_dir_exists) {
+                    std::fs::create_dir_all(root.join(dir)).unwrap();
+                }
+                assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+                assert!(read_cache(&root, &state_dir).is_some(), "{place}");
+                past_the_timestamp_granularity();
+                write(&root, place, yarn);
+                assert!(read_cache(&root, &state_dir).is_none(), "{place} is new (its directory was there: {harness_dir_exists})");
+                assert!(ids(&ready(&root, &state_dir).0).contains(&"no-yarn"), "{place}");
+                let made = if harness_dir_exists { top } else { place.split_once('/').filter(|(d, _)| *d != "pkg").map_or(top, |(d, _)| d) };
+                let made = root.join(made);
+                if made.is_dir() { std::fs::remove_dir_all(made).unwrap() } else { std::fs::remove_file(made).unwrap() }
+            }
+        }
+
+        // A root with too many entries for a listing looks for each by name.
+        for n in 0..=skills::MAX_LISTED_ENTRIES {
+            write(&root, &format!("n{n}.txt"), "");
+        }
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+        write(&root, "CLAUDE.local.md", yarn);
+        assert!(read_cache(&root, &state_dir).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn nested_agent_skill_and_rule_additions_invalidate_warm_cache() {
         for round in 0..25 {

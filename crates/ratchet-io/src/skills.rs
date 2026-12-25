@@ -194,8 +194,8 @@ pub struct Discovery {
     pub files: Vec<String>,
     /// Every watched guidance directory that was listed, repo-relative, sorted.
     pub dirs: Vec<String>,
-    /// Watched top-level files/directories that do not exist (their appearing
-    /// must invalidate the plan cache).
+    /// Watched files and directories that do not exist (their appearing must
+    /// invalidate the plan cache).
     pub absent: Vec<String>,
     /// Files left out, with the reason (too large).
     pub skipped: Vec<(String, String)>,
@@ -367,34 +367,16 @@ fn record_stamp(stamps: &mut Option<&mut BTreeMap<String, InputStamp>>, rel: &st
     }
 }
 
-/// Core top-level locations always recorded in `Discovery::absent` when missing
-/// so hook cache validation stays fast (minimal `stat` calls on every hook).
-const CORE_ABSENT_WATCHED: [&str; 14] = [
-    ".agent/rules",
-    ".agent/skills",
-    ".agents/rules",
-    ".agents/skills",
-    ".claude/rules",
-    ".claude/skills",
-    ".cursor/rules",
-    ".cursorrules",
-    ".github/copilot-instructions.md",
-    ".github/instructions",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
-    "skills",
-];
-
+/// Records a place discovery looked in and found nothing. Every one of them:
+/// a hook spends a `stat` on each (about 30 in all, under a microsecond each
+/// on a local disk), and a rule in the first file of a place left out would
+/// not hold until something else had the plan compiled.
 fn record_absent(
     root: &Path,
     rel: &str,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
-    if !CORE_ABSENT_WATCHED.contains(&rel) {
-        return;
-    }
     out.absent.push(rel.to_owned());
     if let Some(map) = stamps.as_deref_mut() {
         map.insert(rel.to_owned(), plan::stamp(root, rel));
@@ -518,8 +500,8 @@ fn record_direct_file(
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
-    if let Ok(meta) = inside_metadata(root, rel) {
-        if meta.is_file() {
+    match inside_metadata(root, rel) {
+        Ok(meta) if meta.is_file() => {
             record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
             if meta.len() > MAX_SKILL_BYTES {
                 out.skipped.push((rel.to_owned(), too_large(meta.len())));
@@ -527,6 +509,7 @@ fn record_direct_file(
                 out.files.push(rel.to_owned());
             }
         }
+        _ => record_absent(root, rel, out, stamps),
     }
 }
 
@@ -636,6 +619,23 @@ fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String], pa
     }
 }
 
+/// Lists the `rules` or `skills` directory `rel` of a harness directory the
+/// nested walk came upon. A missing one is watched: the directory it would
+/// be in is there, and is no `Listing` of its own.
+fn scan_guidance_dir(root: &Path, rel: &str, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
+    match inside_metadata(root, rel) {
+        Ok(meta) if meta.is_dir() => {
+            record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
+            if rel.ends_with("/skills") {
+                walk_skills(root, rel, 0, out, stamps);
+            } else {
+                walk_rules_dir(root, rel, &[".md"], 0, true, out, stamps);
+            }
+        }
+        _ => record_absent(root, rel, out, stamps),
+    }
+}
+
 /// Scans a single directory during the nested walk, recording any matching
 /// nested guidance files and `.claude/`/`.agents/`/`.agent/`/`.gemini/` rules or files,
 /// and returning child subdirectory names to descend into (sorted).
@@ -726,46 +726,16 @@ fn scan_nested_dir(
     }
 
     for skill_rel in extra_dot_skill_dirs {
-        if let Ok(meta) = inside_metadata(root, &skill_rel) {
-            if meta.is_dir() {
-                record_stamp(stamps, &skill_rel, plan::stamp_from_meta(&meta));
-                walk_skills(root, &skill_rel, 0, out, stamps);
-            }
-        }
+        scan_guidance_dir(root, &skill_rel, out, stamps);
     }
-
     if nested_claude {
         record_direct_file(root, &format!("{rel}/.claude/CLAUDE.md"), out, stamps);
-        let rules_rel = format!("{rel}/.claude/rules");
-        if let Ok(meta) = inside_metadata(root, &rules_rel) {
-            if meta.is_dir() {
-                record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
-                walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
-            }
-        }
-        let skills_rel = format!("{rel}/.claude/skills");
-        if let Ok(meta) = inside_metadata(root, &skills_rel) {
-            if meta.is_dir() {
-                record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
-                walk_skills(root, &skills_rel, 0, out, stamps);
-            }
-        }
+        scan_guidance_dir(root, &format!("{rel}/.claude/rules"), out, stamps);
+        scan_guidance_dir(root, &format!("{rel}/.claude/skills"), out, stamps);
     }
     for agents in nested_agents {
-        let rules_rel = format!("{rel}/{agents}/rules");
-        if let Ok(meta) = inside_metadata(root, &rules_rel) {
-            if meta.is_dir() {
-                record_stamp(stamps, &rules_rel, plan::stamp_from_meta(&meta));
-                walk_rules_dir(root, &rules_rel, &[".md"], 0, true, out, stamps);
-            }
-        }
-        let skills_rel = format!("{rel}/{agents}/skills");
-        if let Ok(meta) = inside_metadata(root, &skills_rel) {
-            if meta.is_dir() {
-                record_stamp(stamps, &skills_rel, plan::stamp_from_meta(&meta));
-                walk_skills(root, &skills_rel, 0, out, stamps);
-            }
-        }
+        scan_guidance_dir(root, &format!("{rel}/{agents}/rules"), out, stamps);
+        scan_guidance_dir(root, &format!("{rel}/{agents}/skills"), out, stamps);
     }
     if nested_gemini {
         record_direct_file(root, &format!("{rel}/.gemini/GEMINI.md"), out, stamps);
@@ -934,6 +904,7 @@ fn walk_nested_within(
         ran_out |= worker_ran_out;
         out.files.extend(local_out.files);
         out.dirs.extend(local_out.dirs);
+        out.absent.extend(local_out.absent);
         out.skipped.extend(local_out.skipped);
         out.packages.extend(local_out.packages);
         if let (Some(dst), Some(src)) = (stamps.as_deref_mut(), local_stamps) {
@@ -963,17 +934,7 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     record_stamp(&mut stamps, IGNORE_FILE, plan::stamp(root, IGNORE_FILE));
     let ignore = Ignore::load(root);
     for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
-        match inside_metadata(root, name) {
-            Ok(meta) if meta.is_file() => {
-                record_stamp(&mut stamps, name, plan::stamp_from_meta(&meta));
-                if meta.len() > MAX_SKILL_BYTES {
-                    out.skipped.push((name.to_owned(), too_large(meta.len())));
-                } else {
-                    out.files.push(name.to_owned());
-                }
-            }
-            _ => record_absent(root, name, &mut out, &mut stamps),
-        }
+        record_direct_file(root, name, &mut out, &mut stamps);
     }
     for dir in ALL_SKILL_DIRS {
         match inside_metadata(root, dir) {
@@ -1325,6 +1286,8 @@ mod tests {
         );
         assert_eq!(classify_guidance("node_modules/pkg/CLAUDE.md"), None);
         assert_eq!(classify_guidance("other/skills/x/SKILL.md"), None);
+    }
+
     #[test]
     fn the_ignore_list_is_read_past_bytes_that_are_not_text() {
         let root = temp_dir("skills-ignore-bytes");
@@ -1337,14 +1300,13 @@ mod tests {
         }
     }
 
-    }
-
     #[test]
     fn an_empty_repo_has_nothing() {
         let root = temp_dir("skills-empty");
         let found = discover(&root).unwrap();
         assert!(found.files.is_empty() && found.dirs.is_empty());
-        assert_eq!(found.absent, CORE_ABSENT_WATCHED);
+        // Everything looked for at the root, each once.
+        assert_eq!(found.absent.len(), NESTED_GUIDANCE_FILES.len() + EXTRA_ROOT_FILES.len() + ALL_SKILL_DIRS.len() + RULES_DIRS.len());
         assert_eq!(load_working_tree(&root).unwrap(), SkillSet::default());
     }
 
