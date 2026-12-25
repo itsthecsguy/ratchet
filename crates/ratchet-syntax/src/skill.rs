@@ -2093,7 +2093,8 @@ fn normalize_block_lines(block: &str, ending: &str) -> String {
 /// and matching `\n`/`\r\n` line endings — never inside a code fence, list
 /// item, or blockquote. Edits are applied bottom-up so earlier line numbers
 /// never shift, and the result is re-parsed and compiled to guarantee zero
-/// E001/E002 errors before returning.
+/// E001/E002 errors, and that each inserted rule is one of the file, before
+/// returning.
 pub fn insert_rule_blocks(text: &str, insertions: &[(u32, String)]) -> Result<String, checks::Diagnostic> {
     if insertions.is_empty() {
         return Ok(text.to_owned());
@@ -2207,6 +2208,14 @@ pub fn insert_rule_blocks(text: &str, insertions: &[(u32, String)]) -> Result<St
         return Err(checks::Diagnostic::error(
             err.rule_id.as_deref(),
             format!("inserted rule block did not compile (line {}): {}", err.line, err.message),
+        ));
+    }
+    // A comment that nothing closes runs to the end of the file, and a block
+    // written into it is no rule.
+    if compiled.rules.len() < compile_file(&parsed).rules.len() + insertions.len() {
+        return Err(checks::Diagnostic::error(
+            None,
+            "a rule block written here would not be read; is an HTML comment (`<!--`) of the file left open?",
         ));
     }
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
@@ -2467,7 +2476,18 @@ mod tests {
 
         // Rejects inserting into a section ending with an unclosed fence.
         let unclosed = "## Broken\n```bash\necho hi\n";
-        assert!(insert_rule_blocks(unclosed, &[(1, b2)]).is_err());
+        assert!(insert_rule_blocks(unclosed, &[(1, b2.clone())]).is_err());
+
+        // And into an HTML comment that nothing closes, where the block is
+        // no rule. A closed one, and one in an earlier section, are no matter.
+        let open = "# Guide\n\n- Always use pnpm.\n\n<!--\nnotes to self\n";
+        let refused = insert_rule_blocks(open, &[(3, b2.clone())]).unwrap_err();
+        assert!(refused.message.contains("HTML comment"), "{refused}");
+        let with_rule = format!("## One\n\n{b2}\n## Two\nUse pnpm.\n<!-- open\n");
+        let b1 = "```rule\nid: pnpm-only\nwhen: run\nlevel: shadow\ndeny: npm *\n```\n".to_owned();
+        assert!(insert_rule_blocks(&with_rule, &[(10, b1.clone())]).is_err());
+        assert!(insert_rule_blocks(&with_rule, &[(1, b1)]).is_ok());
+        assert!(insert_rule_blocks(&format!("{open}-->\n"), &[(3, b2)]).is_ok());
     }
 }
 

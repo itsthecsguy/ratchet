@@ -50,3 +50,16 @@ fn a_rule_with_an_apostrophe_in_its_quoted_reason_can_be_demoted() {
     let after = repo.read(".ratchet/checks.yaml");
     assert!(after.contains("    level: shadow\n    reason: \"why\"\n    match:"), "{after}");
 }
+
+/// A guide that ends inside an HTML comment takes no rule block: the rule
+/// goes where it is read, and holds.
+#[test]
+fn init_inline_writes_no_block_into_a_comment_left_open() {
+    let guide = "# Guide\n\n- Always use pnpm, never npm.\n\n<!--\nnotes to self\n";
+    let repo = pnpm_repo("open-comment", guide);
+    let out = repo.ok(&["init", "--inline", "--yes", "--no-hooks"]);
+    assert!(out.contains("could not insert inline rule blocks into AGENTS.md") && out.contains("HTML comment"), "{out}");
+    assert_eq!(repo.read("AGENTS.md"), guide);
+    let denied = repo.pre_bash("npm install zod", "t1");
+    assert!(is_deny(&denied), "{}", denied.combined());
+}
