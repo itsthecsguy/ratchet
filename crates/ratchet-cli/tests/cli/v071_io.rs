@@ -135,4 +135,13 @@ fn git_hook_install_leaves_a_hook_in_another_language_alone() {
     assert!(out.stderr.contains("is not a shell script") && out.stderr.contains("ratchet check --staged"), "{}", out.stderr);
     assert_eq!(dir.read(".git/hooks/pre-commit"), hook);
     assert!(dir.ok(&["git-hook", "status"]).contains("not installed"));
+
+    // One step of several: the others are done, and setup does not claim it.
+    dir.write("AGENTS.md", &denies("npm"));
+    let out = dir.run(&["setup", "--yes", "--git-hook", "--ci", "--harness", "claude"]);
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert!(out.stderr.contains("is not a shell script"), "{}", out.stderr);
+    assert!(out.stdout.contains("CI workflow ready") && !out.stdout.contains("pre-commit hook installed"), "{}", out.stdout);
+    assert!(dir.path().join(".github/workflows/ratchet.yml").is_file());
+    assert_eq!(dir.read(".git/hooks/pre-commit"), hook);
 }

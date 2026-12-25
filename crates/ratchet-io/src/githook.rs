@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::{git, state};
 
@@ -48,6 +48,9 @@ pub enum InstallOutcome {
     AlreadyInstalled { path: PathBuf },
     /// An external hook manager was detected and `force` was `false`; nothing was written.
     SkippedExternalManager { manager: String, snippet: String },
+    /// The hook that is there is not a shell script; nothing was written, with
+    /// `force` or without. `message` says what to do by hand.
+    SkippedOtherLanguage { message: String },
 }
 
 /// First line of the block where the hook would have ended with the status of
@@ -248,8 +251,8 @@ fn ensure_executable(path: &Path) -> Result<()> {
 ///
 /// - If an external hook manager is detected and `force` is `false`, returns
 ///   `InstallOutcome::SkippedExternalManager` without modifying any files.
-/// - An existing hook in another language than shell is an error, with or
-///   without `force`, and stays as it is.
+/// - An existing hook in another language than shell stays as it is, with or
+///   without `force`: `InstallOutcome::SkippedOtherLanguage`.
 /// - Otherwise creates or updates `<hooks_dir>/pre-commit` atomically with `0755`
 ///   executable permissions. Idempotent when already installed. Where the
 ///   hook is a link to a script of the repository, the script is updated.
@@ -277,10 +280,11 @@ pub fn install_pre_commit(root: &Path, force: bool) -> Result<InstallOutcome> {
         } else {
             ""
         };
-        bail!(
-            "{} is not a shell script (`{interpreter}`), and Ratchet's block is shell: nothing written.{undo} Run `ratchet check --staged` from the hook and let a status other than 0 fail the commit.",
+        let message = format!(
+            "{} is not a shell script (`{interpreter}`), and Ratchet's block is shell: the hook is left as it is.{undo} Run `ratchet check --staged` from the hook and let a status other than 0 fail the commit.",
             hook_path.display()
         );
+        return Ok(InstallOutcome::SkippedOtherLanguage { message });
     }
 
     let (created, new_text) = match existing {
@@ -534,17 +538,21 @@ mod tests {
             let original = format!("{shebang}\n");
             write(&root, ".git/hooks/pre-commit", &original);
             let installed = install_pre_commit(&root, false);
-            assert_eq!(installed.is_ok(), shell, "{shebang}: {installed:?}");
+            let skipped = |outcome| match outcome {
+                InstallOutcome::SkippedOtherLanguage { message } => Some(message),
+                _ => None,
+            };
+            let message = skipped(installed.unwrap());
+            assert_eq!(message.is_none(), shell, "{shebang}: {message:?}");
             let hook = root.join(".git/hooks/pre-commit");
-            if !shell {
-                let error = installed.unwrap_err().to_string();
-                assert!(error.contains("is not a shell script") && error.contains("ratchet check --staged"), "{error}");
-                assert!(!error.contains("git-hook uninstall"), "{error}");
-                assert!(install_pre_commit(&root, true).is_err(), "--force does not make it one");
+            if let Some(message) = message {
+                assert!(message.contains("is not a shell script") && message.contains("ratchet check --staged"), "{message}");
+                assert!(!message.contains("git-hook uninstall"), "{message}");
+                assert!(skipped(install_pre_commit(&root, true).unwrap()).is_some(), "--force does not make it one");
                 assert_eq!(std::fs::read_to_string(&hook).unwrap(), original);
                 // One an older version wrote into is named, and comes back whole.
                 write(&root, ".git/hooks/pre-commit", &format!("{original}{}", managed_block(false)));
-                assert!(install_pre_commit(&root, false).unwrap_err().to_string().contains("git-hook uninstall"));
+                assert!(skipped(install_pre_commit(&root, false).unwrap()).unwrap().contains("git-hook uninstall"));
             }
             assert!(uninstall_pre_commit(&root, false).unwrap());
             assert_eq!(std::fs::read_to_string(&hook).unwrap(), original);

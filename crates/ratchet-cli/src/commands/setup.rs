@@ -277,9 +277,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     sync_now(&root, &loaded.plan, &det.targets(), None, false)?;
 
     // 6. Optional git pre-commit hook and CI workflow.
-    if opts.git_hook {
-        git_hook_install(&root, false)?;
-    }
+    let git_hook_done = opts.git_hook && git_hook_install(&root, false)? == 0;
     if opts.ci {
         ci_init_in(&root, false, false, true)?;
     }
@@ -304,7 +302,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
 
     let mut extras = Vec::new();
-    if opts.git_hook {
+    if git_hook_done {
         extras.push("git pre-commit hook installed");
     }
     if opts.ci {
