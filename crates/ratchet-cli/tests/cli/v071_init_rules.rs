@@ -150,6 +150,40 @@ fn a_ban_over_a_list_is_on_every_item() {
 }
 
 #[test]
+fn a_force_push_allowed_on_some_branches_stays_banned_on_the_rest() {
+    let repo = |tag: &str, sentence: &str| {
+        let repo = node(tag, &[sentence]);
+        repo.ok(&["init", "--yes", "--no-hooks"]);
+        move |command: &str| repo.run(&["try", command]).stdout.contains("deny")
+    };
+    for (n, sentence) in [
+        "Force-push only your own branches; never force-push main.",
+        "Only force-push your own branch; never force-push `main`.",
+        "You may force-push your own branch, but never `main`.",
+        "You can force push feature branches but never force push main.",
+        "You can force push feature branches but never main or master.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let denies = repo(&format!("some-{n}"), sentence);
+        assert!(denies("git push --force origin main") && !denies("git push --force origin my-feature"), "{sentence}");
+        assert_eq!(denies("git push --force origin master"), sentence.contains("master"), "{sentence}");
+    }
+    for (n, sentence) in [
+        "If you must force push, use `--force-with-lease`, never `--force`.",
+        "When you have to force-push, use `--force-with-lease`; never use plain `--force`.",
+        "Always use `--force-with-lease` to force-push, never `--force`.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let denies = repo(&format!("lease-{n}"), sentence);
+        assert!(denies("git push --force origin my-feature") && !denies("git push --force-with-lease origin my-feature"), "{sentence}");
+    }
+}
+
+#[test]
 fn a_repeated_ban_leaves_the_other_rules_as_they_are() {
     // The third sentence says nothing new; the cap was put on the rule before it.
     let made = proposed(&node("repeat", &["Never run `make deploy`.", "Never run `terraform destroy`.", "Never run `make deploy` in staging."]));

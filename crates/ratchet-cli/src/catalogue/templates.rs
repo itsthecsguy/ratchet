@@ -1699,10 +1699,27 @@ impl<'a> Builder<'a> {
         static FORCE_KW: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(r"(?i:\bforce[- ]?push|\bpush\w*\b.*(--force|\bforce\b)|--force\b|git\s+push\b[^\n`]*\s-f\b)|強制(?:的に)?\s*(?:プッシュ|push)|フォース\s*プッシュ")
         });
-        // "Force-push your own branch, never to main".
-        static NEVER_TO: LazyLock<BytesRegex> = LazyLock::new(|| {
-            compile_re(&format!(r"(?i)\b(?:never|not|don't)\s+(?:force[- ]?)?(?:push\s+)?(?:directly\s+)?(?:to|on|onto)\s+(?:the\s+)?{BRANCH}"))
+        // "Force-push your own branch, never to main": the ban is on main only.
+        static NEVER_ON: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(&format!(
+                r"(?i)\b(?:never|not|don't)\s+(?:(?:force[- ]?push(?:ing)?|(?:force[- ]?)?push(?:ing)?\s+(?:directly\s+)?(?:to|on|onto)|(?:directly\s+)?(?:to|on|onto))\s+)?(?:the\s+)?(?P<list>{BRANCH}(?:\s*(?:,|/|\bor\b|\band\b)+\s*(?:(?:to|on|onto)\s+)?(?:the\s+)?{BRANCH})*)(?:\W|$)"
+            ))
         });
+        static ONE_BRANCH: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(&format!("(?i){BRANCH}")));
+        // The branches that a sentence keeps from the force pushes it allows
+        // elsewhere.
+        let kept_from = |text: &str| -> Option<Vec<String>> {
+            let list = NEVER_ON.captures(text.as_bytes())?.name("list")?;
+            let names: BTreeSet<String> = ONE_BRANCH
+                .find_iter(list.as_bytes())
+                .map(|m| String::from_utf8_lossy(m.as_bytes()).trim_matches('`').to_ascii_lowercase())
+                .collect();
+            Some(names.into_iter().collect())
+        };
+        // "To force-push use `--force-with-lease`, never `--force`": all of
+        // what the rule blocks is banned.
+        static FORCE_FLAG: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)--force\b|\s-f\b"));
+        let mut limited: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         // Strip `--force-with-lease` before matching so instructions recommending
         // `--force-with-lease` (without prohibiting `--force`) don't false-positive.
         let hits: Vec<usize> = (0..self.sentences.len())
@@ -1717,10 +1734,16 @@ impl<'a> Builder<'a> {
                     ja_keyword_forbidden(&cleaned_str, &FORCE_KW, None)
                 } else {
                     let cleaned = String::from_utf8_lossy(&cleaned);
-                    if NEVER_TO.is_match(cleaned.as_bytes()) && FORCE_PUSH.is_match(cleaned.as_bytes()) {
-                        return self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW).is_some() || forbids(&cleaned, &FORCE_PUSH);
+                    let read = below(self.sentences[i].introduced_by.as_deref(), &cleaned).map_or(cleaned, Cow::Owned);
+                    let said = said_of(&read, &FORCE_PUSH);
+                    if !said.contains(&Said::AskedFor) {
+                        return said.contains(&Said::Forbidden);
                     }
-                    forbids(&below(self.sentences[i].introduced_by.as_deref(), &cleaned).map_or(cleaned, Cow::Owned), &FORCE_PUSH)
+                    if let Some(branches) = kept_from(&read) {
+                        limited.insert(i, branches);
+                        return true;
+                    }
+                    FORCE_LEASE_RE.is_match(t.as_bytes()) && said_of(&read, &FORCE_FLAG).contains(&Said::Forbidden)
                 }
             })
             .collect();
@@ -1729,16 +1752,25 @@ impl<'a> Builder<'a> {
         // names that one branch. A sentence that names no branch, lists
         // several or widens the ban keeps the rule on every branch: one
         // sentence about main does not lift a ban stated elsewhere.
-        let scopes: Vec<Option<String>> = hits.iter().map(|&i| self.force_push_branch(i, &FORCE_LEASE_RE, &FORCE_KW)).collect();
+        let scopes: Vec<Option<Vec<String>>> = hits
+            .iter()
+            .map(|i| limited.remove(i).or_else(|| self.force_push_branch(*i, &FORCE_LEASE_RE, &FORCE_KW).map(|b| vec![b])))
+            .collect();
         let named = match scopes.first() {
-            Some(Some(branch)) if scopes.iter().all(|s| s.as_deref() == Some(branch.as_str())) => Some((hits[0], branch.clone())),
+            Some(Some(branches)) if scopes.iter().all(|s| s.as_ref() == Some(branches)) => Some((hits[0], branches.clone())),
             _ => None,
         };
-        if let Some((chosen, branch)) = named {
+        if let Some((chosen, branches)) = named {
+            let any = match branches.as_slice() {
+                [one] => one.clone(),
+                many => format!("(?:{})", many.join("|")),
+            };
+            let named = branches.join(" and ");
+            let branch = &branches[0];
             self.cover(&hits);
             // A force flag, the branch as a refspec target, and `+<branch>`.
             let force = r"(?:--force\S*|-[A-Za-z]*f[A-Za-z]*)";
-            let target = format!(r"(?:\S*:)?(?:refs/heads/)?{branch}");
+            let target = format!(r"(?:\S*:)?(?:refs/heads/)?{any}");
             let flag = r"-\S+";
             let operand = r"[^-+\s]\S*";
             let pattern = [
@@ -1758,9 +1790,9 @@ impl<'a> Builder<'a> {
                 Kind::Action,
                 chosen,
                 Scope::default(),
-                format!("Force-pushing to {branch} rewrites history other people may have pulled."),
+                format!("Force-pushing to {named} rewrites history other people may have pulled."),
                 Some(format!(
-                    "Push to {branch} without force. To force-push another branch, name it: `git push --force-with-lease origin <branch>`."
+                    "Push to {named} without force. To force-push another branch, name it: `git push --force-with-lease origin <branch>`."
                 )),
                 RuleSpec::Action(ActionSpec {
                     matcher: ActionMatch {
@@ -2084,7 +2116,7 @@ impl<'a> Builder<'a> {
                     let ja_verb = ja_keyword_forbidden(t, &JA_TESTS, Some(&JA_SKIP_TESTS));
                     let negative = NEGATIVE.is_match(bytes) || ja_has_unconditional_prohibition(t);
                     // "Never delete a flaky test, mark it `.skip`" asks for the marker.
-                    !asks_for(&self.banned_in_its_list(i), &SKIP_MARKER) && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
+                    !asks_for(&banned, &SKIP_MARKER) && (verb_match || ja_verb || (negative && SKIP_MARKER.is_match(banned.as_bytes())))
                 })
                 .collect();
             let message = "{{file}}:{{line}} skips or focuses a test. Fix the test or the code instead.";
