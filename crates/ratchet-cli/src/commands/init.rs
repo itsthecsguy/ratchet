@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::Result;
 use ratchet_core::types::{Level, Rule};
@@ -18,8 +17,8 @@ use crate::commands::fixtures::{run_fixtures, FixtureOutcome};
 use crate::commands::harness::{resolve_targets, sync_now, DetectedHarnesses};
 use crate::commands::shared::{
     apply_starting_level, detect_toolchain_fast, find_root, format_level_counts, level_guidance_line, load,
-    next_starting_level, parse_level, plural, prose_comments, short_source, add_starter_packs,
-    write_inline_proposals, write_or_merge_checks_yaml,
+    next_starting_level, onboarding_backtest, parse_level, plural, prose_comments, short_source, add_starter_packs,
+    stopped_early_note, write_inline_proposals, write_or_merge_checks_yaml,
 };
 use crate::detect;
 use crate::style::{self, out, outln};
@@ -290,6 +289,9 @@ pub(crate) fn render_screen(
                 plural(bt.sessions_scanned, "session", "sessions"),
             ));
         }
+        if let Some(note) = stopped_early_note(bt) {
+            out.push_str(&format!(" {note}\n"));
+        }
         if bt.shallow_repo {
             out.push_str(
                 " Note: shallow git clone detected; commit history could not be scanned (run `git fetch --unshallow` for commit backtest).\n",
@@ -473,16 +475,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
         None
     } else {
         let proposed_rules: Vec<Rule> = kept.iter().map(|p| p.rule.clone()).collect();
-        Some(backtest::run_backtest(
-            &root,
-            &proposed_rules,
-            &backtest::BacktestOptions {
-                max_commits: backtest::DEFAULT_MAX_COMMITS,
-                scan_sessions: true,
-                transcript_dirs: None,
-                timeout: Duration::from_secs(5),
-            },
-        ))
+        Some(onboarding_backtest(&root, &proposed_rules))
     };
 
     let mut selected = vec![true; kept.len()];

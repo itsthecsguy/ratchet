@@ -17,7 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
-use super::{any_ascii_ci, compile_re, strs, LeftAsProse, Proposal, Proposals};
+use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
 const ARTIFACT_EXCLUDES: &[&str] = &[
@@ -403,7 +403,8 @@ fn ja_has_unconditional_prohibition(text: &str) -> bool {
 /// Does `keyword` stand in `text` with a Japanese prohibition after it in
 /// the same clause, not governed by a preceding conditional or non-instruction?
 fn ja_keyword_forbidden(text: &str, keyword: &BytesRegex, verbs: Option<&[String]>) -> bool {
-    if ja::is_non_instruction(text) {
+    // The prohibition is in kana or kanji.
+    if text.is_ascii() || ja::is_non_instruction(text) {
         return false;
     }
     // A match can span a contrastive comma (「`git push` してもよいが、
@@ -671,7 +672,7 @@ fn commands_after_the_tests<'t>(texts: impl Iterator<Item = &'t str>) -> Vec<Str
     static PR: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)\b(?:PRs?|pull\s+requests?)\b"));
     let mut out: Vec<String> = Vec::new();
     for text in texts {
-        let plain = text.replace(['*', '_'], "");
+        let plain = without_marks(text);
         for found in BEFORE.captures_iter(plain.as_bytes()) {
             let what = String::from_utf8_lossy(&found["what"]).to_ascii_lowercase();
             // "before pushing to main" still is a push.
@@ -832,6 +833,16 @@ fn asked_before(text: &str) -> Option<AskedBefore> {
     Some(if limited { AskedBefore::Sometimes } else { AskedBefore::Always { commit, push, opens, on } })
 }
 
+/// `text` without `*` and `_`. Most sentences have neither, and looking for
+/// them is much cheaper than `replace`.
+fn without_marks(text: &str) -> String {
+    if text.bytes().any(|b| matches!(b, b'*' | b'_')) {
+        text.replace(['*', '_'], "")
+    } else {
+        text.to_owned()
+    }
+}
+
 /// `text` without `**` and `_` around words. Inside code spans, where they
 /// are part of a path, each becomes `\0` (see `named_paths`).
 fn without_emphasis(text: &str) -> String {
@@ -981,6 +992,8 @@ pub(super) struct Builder<'a> {
     /// The sentences as the templates read them, with typographic
     /// apostrophes outside code spans made ASCII (「Don’t」 is `Don't`).
     sentences: Cow<'a, [Sentence]>,
+    /// What each of `sentences` can hold, for `any_eligible_contains`.
+    pairs: Vec<Pairs>,
     /// The sentences as written: `from.quote` and the prose list quote these.
     written: &'a [Sentence],
     tc: &'a Toolchain,
@@ -1010,7 +1023,7 @@ impl<'a> Builder<'a> {
                     not_claims.insert(i);
                     reasons.insert(i, reason.to_string());
                 }
-                let ascii = s.text.contains(APOSTROPHES).then(|| ascii_apostrophes(&s.text));
+                let ascii = (!s.text.is_ascii() && s.text.contains(APOSTROPHES)).then(|| ascii_apostrophes(&s.text));
                 let text = ascii.as_deref().unwrap_or(&s.text);
                 let read = match blank_quoted_examples(text) {
                     Some(blanked) => {
@@ -1035,6 +1048,7 @@ impl<'a> Builder<'a> {
             Cow::Borrowed(sentences)
         };
         Self {
+            pairs: read.iter().map(|s| Pairs::of(&s.text)).collect(),
             sentences: read,
             written: sentences,
             tc,
@@ -1072,7 +1086,10 @@ impl<'a> Builder<'a> {
     }
 
     fn any_eligible_contains(&self, needles: &[&[u8]]) -> bool {
-        (0..self.sentences.len()).any(|i| self.eligible(i) && any_ascii_ci(&self.sentences[i].text, needles))
+        (0..self.sentences.len()).any(|i| {
+            self.eligible(i)
+                && needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+        })
     }
 
     fn cover(&mut self, indices: &[usize]) {
@@ -2951,7 +2968,8 @@ impl<'a> Builder<'a> {
             // `.env`) has been here. In a nested file a path may be relative
             // to its directory or to the root.
             let nested = self.sentences[i].source.contains('/') && !self.sentences[i].source.starts_with('.');
-            if !self.eligible(i) || self.covered.contains(&i) || nested {
+            // Every form has the path in backticks.
+            if !self.eligible(i) || self.covered.contains(&i) || nested || !self.sentences[i].text.contains('`') {
                 continue;
             }
             let text = without_emphasis(&self.sentences[i].text);
@@ -2999,10 +3017,14 @@ impl<'a> Builder<'a> {
             }
             // The sentence with the ban: this one, or the one after it.
             let mut ban = i;
+            let next = self.sentences.get(i + 1);
+            if !self.sentences[i].text.contains('`') && !next.is_some_and(|next| next.text.contains('`')) {
+                continue;
+            }
             let mut written = self.sentences[i].text.clone();
             if !self.eligible(i) {
                 let here = &self.sentences[i];
-                let Some(there) = self.sentences.get(i + 1) else { continue };
+                let Some(there) = next else { continue };
                 if (&here.source, here.line) != (&there.source, there.line)
                     || !any_ascii_ci(&here.text, &[b"generated"])
                     || !self.eligible(i + 1)
@@ -3095,7 +3117,7 @@ impl<'a> Builder<'a> {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
-            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let text = without_marks(&self.sentences[i].text);
             let Some(found) = BAN.captures(text.trim().as_bytes()) else {
                 // "Ask before pushing to production".
                 if let Some(AskedBefore::Always { commit, push, opens, on }) = asked_before(text.trim()) {
@@ -3234,7 +3256,7 @@ impl<'a> Builder<'a> {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
-            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let text = without_marks(&self.sentences[i].text);
             let Some(found) = SAID.find(text.trim().as_bytes()) else { continue };
             let tail = &text.trim()[found.end()..];
             static LIMIT: LazyLock<BytesRegex> =
@@ -3302,7 +3324,7 @@ impl<'a> Builder<'a> {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
             }
-            let text = self.sentences[i].text.replace(['*', '_'], "");
+            let text = without_marks(&self.sentences[i].text);
             let mut asks = false;
             let (commit, push, opens) = match BAN.captures(text.trim().as_bytes()) {
                 Some(found) => {
@@ -3462,6 +3484,9 @@ impl<'a> Builder<'a> {
                 ja::prohibited_verbs(&text, &JA_USE_SYMBOL, false)
             };
             let caps = TEMPLATE.captures(text.as_bytes()).or_else(|| {
+                if forbidden.is_empty() {
+                    return None;
+                }
                 JA_SYM.captures_iter(text.as_bytes()).find(|c| {
                     let m = c.get(0).unwrap();
                     !ja::conditional_governs(&text, m.start())

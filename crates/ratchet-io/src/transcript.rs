@@ -11,8 +11,10 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 use std::time::UNIX_EPOCH;
 
+use memchr::memmem::Finder;
 use serde_json::Value;
 
 use crate::paths;
@@ -749,43 +751,43 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-#[inline]
-fn matches_at(line: &[u8], anchor_idx: usize, anchor_offset: usize, needle: &[u8]) -> bool {
-    let Some(start) = anchor_idx.checked_sub(anchor_offset) else { return false };
-    let end = start + needle.len();
-    end <= line.len() && &line[start..end] == needle
-}
+/// The words of which one is a whole JSON string, a key or a value, in every
+/// record `extract_from_value` takes an action from. A new record format adds
+/// its own here.
+const TOOL_CALL_WORDS: [&[u8]; 11] = [
+    b"tool_use",
+    b"tool_call",
+    b"tool_calls",
+    b"toolCalls",
+    b"step_update",
+    b"function_call",
+    b"custom_tool_call",
+    b"local_shell_call",
+    b"command_execution",
+    b"file_change",
+    b"tool.execution_start",
+];
 
-/// Single-pass anchor-byte prefilter used to reject lines without tool calls
-/// before running `serde_json::from_slice`. Every supported tool-call token
-/// (including inside JSON-string-escaped wrapper `{"line": "..."}` payloads,
-/// since all tokens are plain ASCII `[A-Za-z._]`) contains either `b'_'` or
-/// `b'C'`, so one scan over `line` checks all 12 tokens without matching noisy
-/// `"line"` fields in code/diff/result payloads.
+/// Each of `TOOL_CALL_WORDS` has one of these in it: fewer searches than one
+/// for every word.
+const TOOL_CALL_PARTS: [&str; 6] = ["tool_use", "_call", "toolCalls", "step_update", "execution", "file_change"];
+
+/// Rejects lines without tool calls before running `serde_json::from_slice`.
+/// The word has to be a whole string: the result of a call, most of what a
+/// transcript holds, names its call in `tool_use_id`, and a patch or a
+/// listing in it can hold any of these words. Inside a wrapper
+/// `{"line": "<json string>"}` the closing quote is `\"`.
 fn may_contain_tool_call(line: &[u8]) -> bool {
-    // Note: `b"tool_call"` also matches `"tool_calls"` and `"custom_tool_call"`.
-    for (i, &b) in line.iter().enumerate() {
-        if b == b'_' {
-            if matches_at(line, i, 4, b"tool_use")
-                || matches_at(line, i, 4, b"tool_call")
-                || matches_at(line, i, 4, b"step_update")
-                || matches_at(line, i, 8, b"function_call")
-                || matches_at(line, i, 5, b"local_shell_call")
-                || matches_at(line, i, 7, b"command_execution")
-                || matches_at(line, i, 4, b"exec_command")
-                || matches_at(line, i, 4, b"file_change")
-                || matches_at(line, i, 5, b"apply_patch")
-                || matches_at(line, i, 14, b"tool.execution_start")
-            {
-                return true;
-            }
-        } else if b == b'C'
-            && (matches_at(line, i, 8, b"functionCall") || matches_at(line, i, 4, b"toolCalls"))
-        {
-            return true;
-        }
-    }
-    false
+    static FINDERS: LazyLock<[Finder<'static>; 6]> = LazyLock::new(|| TOOL_CALL_PARTS.map(Finder::new));
+    // No word is longer, and a line of base64 has no quote for a long way.
+    const REACH: usize = 24;
+    let is_word = |at: usize| {
+        let from = at.saturating_sub(REACH);
+        let start = from + 1 + line[from..at].iter().rposition(|b| *b == b'"')?;
+        let end = at + line[at..].iter().take(REACH).position(|b| matches!(b, b'"' | b'\\'))?;
+        TOOL_CALL_WORDS.contains(&&line[start..end]).then_some(())
+    };
+    FINDERS.iter().any(|part| part.find_iter(line).any(|at| is_word(at).is_some()))
 }
 
 /// Parses one JSONL transcript line and appends any extracted actions.
@@ -1538,27 +1540,21 @@ mod tests {
 
     #[test]
     fn may_contain_tool_call_matches_all_tokens_and_rejects_plain_line_fields() {
-        for token in [
-            "tool_use",
-            "tool_call",
-            "tool_calls",
-            "custom_tool_call",
-            "step_update",
-            "function_call",
-            "local_shell_call",
-            "command_execution",
-            "exec_command",
-            "file_change",
-            "apply_patch",
-            "tool.execution_start",
-            "functionCall",
-            "toolCalls",
-        ] {
+        for token in TOOL_CALL_WORDS {
+            let token = std::str::from_utf8(token).unwrap();
             let line = format!("{{\"type\":\"{token}\"}}");
             assert!(may_contain_tool_call(line.as_bytes()), "expected match for {token}");
             // Also matches inside a JSON-escaped benchmark wrapper `{"t":1,"line":"..."}`.
             let wrapped = format!("{{\"t\":1,\"line\":\"{{\\\"type\\\":\\\"{token}\\\"}}\"}}");
             assert!(may_contain_tool_call(wrapped.as_bytes()), "expected wrapper match for {token}");
+        }
+        // The result of a call names the call, and what it holds may name one.
+        for line in [
+            r#"{"type":"user","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"ok"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"grep tool_use, tool_calls"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"apply_patch exec_command"}}"#,
+        ] {
+            assert!(!may_contain_tool_call(line.as_bytes()), "{line}");
         }
         // Plain code/diff/result payloads mentioning `"line"` without any tool-call token must NOT trigger DOM parse.
         assert!(!may_contain_tool_call(br#"{"line":42,"content":"let x = 1;","file":"src/main.rs"}"#));
