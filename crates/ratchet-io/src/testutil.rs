@@ -117,3 +117,19 @@ pub fn write(dir: &Path, rel: &str, content: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, content).unwrap();
 }
+
+/// Writes the shell script `dir/name` and returns its path. A child writes
+/// it: a file this process has open for writing cannot be run while another
+/// test's child, just forked, still has the handle too.
+#[cfg(unix)]
+pub fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    write(dir, &format!("{name}.txt"), &format!("#!/bin/sh\n{body}"));
+    let status = std::process::Command::new("sh")
+        .args(["-c", "cat < \"$0.txt\" > \"$0\" && chmod +x \"$0\" && rm \"$0.txt\""])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "writing {name} failed");
+    path
+}

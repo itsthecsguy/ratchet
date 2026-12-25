@@ -314,9 +314,6 @@ jobs:
 
               if [ "$rc" -eq 0 ]; then
                 echo "Published ${crate}."
-                if [ "$i" -lt $((${#crates[@]} - 1)) ]; then
-                  sleep 15
-                fi
                 break
               fi
 

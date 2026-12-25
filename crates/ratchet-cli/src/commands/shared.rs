@@ -3,11 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
 use ratchet_core::types::{EventKind, Level, Plan, Rule};
-use ratchet_io::{paths, plan as plan_io, skills, state};
+use ratchet_io::{backtest, paths, plan as plan_io, skills, state};
 use ratchet_syntax::{checks, skill};
 
 use crate::catalogue::{self, LeftAsProse, Proposal};
@@ -19,6 +20,27 @@ use crate::style::{self, outln};
 pub(crate) const SESSION_MAX_AGE_DAYS: u64 = 14;
 /// Left-as-prose comments written into `checks.yaml`.
 pub(crate) const MAX_PROSE_COMMENTS: usize = 30;
+
+/// How long `ratchet init` and `ratchet setup` read git history for.
+const ONBOARDING_GIT_SECS: u64 = 5;
+
+/// What `ratchet init` and `ratchet setup` look at to say what the rules
+/// would have caught.
+pub(crate) fn onboarding_backtest(root: &Path, rules: &[Rule]) -> backtest::BacktestReport {
+    let opts = backtest::BacktestOptions { timeout: Duration::from_secs(ONBOARDING_GIT_SECS), ..Default::default() };
+    backtest::run_backtest(root, rules, &opts)
+}
+
+/// Said where `onboarding_backtest` did not get to the end: without it the
+/// counts read as if there were no more history.
+pub(crate) fn stopped_early_note(report: &backtest::BacktestReport) -> Option<String> {
+    report.commits_out_of_time.then(|| {
+        format!(
+            "Note: stopped after {}: reading the history took longer than {ONBOARDING_GIT_SECS} seconds. `ratchet audit` reads for longer.",
+            plural(report.commits_scanned, "commit", "commits"),
+        )
+    })
+}
 
 pub(crate) fn find_root() -> Result<PathBuf> {
     let cwd = std::env::current_dir().context("cannot read the current directory")?;

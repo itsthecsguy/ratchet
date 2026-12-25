@@ -566,12 +566,14 @@ struct PerFileResult {
     link_targets: Vec<LinkTarget>,
     /// The paths this file names that are not on disk.
     asks: Vec<String>,
+    /// The references to files among them, as they are written.
+    asked_tokens: BTreeSet<String>,
 }
 
 /// W103 and W105 of one file, after `lint` has asked git about the missing
 /// paths of every file of the repository in one question.
 fn lint_missing_paths(file: &LintFile, res: &mut PerFileResult, cached: &Cached<'_>) -> Vec<Diagnostic> {
-    let mut found = stale_references_asked(file, &res.prose_lines, cached);
+    let mut found = stale_references_asked(file, &res.prose_lines, &res.asked_tokens, cached);
     found.extend(broken_links_asked(file, std::mem::take(&mut res.link_targets), cached));
     found
 }
@@ -659,7 +661,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     // W103 and W105 need git's word on the paths that are missing. They
     // are collected here and asked about for the whole repository at once.
     let link_targets = link_targets(file, &prose_lines);
-    let mut asks = stale_reference_asks(file, &prose_lines, cached);
+    let prose::StaleAsks { paths: mut asks, tokens: asked_tokens } = stale_reference_asks(file, &prose_lines, cached);
     asks.extend(broken_link_asks(file, &link_targets, cached));
 
     let stances = if multi_file {
@@ -695,6 +697,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         prose_lines,
         link_targets,
         asks,
+        asked_tokens,
     }
 }
 
@@ -2925,6 +2928,49 @@ after: src/**
         assert!(is_skill_md_path(r".claude\skills\deploy\SKILL.md"));
         assert!(is_skill_md_path(r"packages\app\.agent\skills\lint\SKILL.md"));
         assert!(!is_skill_md_path(r".claude\skills\deploy\README.md"));
+    }
+
+    /// `nearest` looks only at the cells of the edit distance table near the
+    /// diagonal and stops at the limit. The whole table for every candidate
+    /// names the same one.
+    #[test]
+    fn nearest_is_the_name_the_whole_table_gives() {
+        fn distance(a: &[char], b: &[char]) -> usize {
+            let mut row: Vec<usize> = (0..=b.len()).collect();
+            for (i, x) in a.iter().enumerate() {
+                let mut previous = std::mem::replace(&mut row[0], i + 1);
+                for (j, y) in b.iter().enumerate() {
+                    let changed = previous + usize::from(x != y);
+                    previous = row[j + 1];
+                    row[j + 1] = changed.min(previous + 1).min(row[j] + 1);
+                }
+            }
+            row[b.len()]
+        }
+        let lower = |s: &str| s.to_lowercase().chars().collect::<Vec<char>>();
+        let mut seed = 7u64;
+        let mut roll = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut word = |letters: &[char]| (0..roll(12)).map(|_| letters[roll(letters.len())]).collect::<String>();
+        let (mut some, mut none) = (0, 0);
+        for round in 0..4_000 {
+            // Every eighth round has names whose lower case is another length
+            // or turns into ASCII (the Kelvin sign).
+            let letters: &[char] = if round % 8 == 0 { &['a', 'B', '\u{130}', '\u{212a}', 'k'] } else { &['a', 'b', 'A', '.', 'c'] };
+            let name = word(letters);
+            let candidates: Vec<String> = (0..6).map(|_| word(letters)).collect();
+            let limit = ((name.chars().count() + 1) / 3).clamp(1, 3);
+            let want = candidates.iter().map(|c| (distance(&lower(&name), &lower(c)), c)).filter(|(d, _)| *d <= limit).min().map(|(_, c)| c);
+            if want.is_some() {
+                some += 1;
+            } else {
+                none += 1;
+            }
+            assert_eq!(prose::nearest(&name, candidates.iter()), want, "{name:?} in {candidates:?}");
+        }
+        assert!(some > 400 && none > 400, "{some} {none}");
     }
 
     #[test]

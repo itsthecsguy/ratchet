@@ -11,10 +11,14 @@
 //!
 //! `cargo test` runs a short series from a fixed seed. The long one is
 //!
-//!     RATCHET_RANDOM_FILES=400 cargo test -p ratchet-cli --test random_input -- --ignored
+//!     RATCHET_RANDOM_FILES=1500 cargo test --profile quick -p ratchet-cli --test random_input -- --ignored
 //!
 //! and takes its seed from `RATCHET_RANDOM_SEED` (a number) when that is
-//! set. A failure prints the seed and keeps the file that caused it.
+//! set. The rounds are split over one shard for each processor, or over
+//! `RATCHET_RANDOM_SHARDS` of them. What a round tries depends on the seed and
+//! the number of the round alone, so a seed gives the same input with any
+//! number of shards. A failure prints the seed and keeps the file that caused
+//! it.
 
 mod common;
 
@@ -24,6 +28,14 @@ use common::TestRepo;
 struct Rng(u64);
 
 impl Rng {
+    /// The input of one round. The last step of splitmix64 sets rounds and
+    /// seeds that are neighbours far apart; the state must not be 0.
+    fn for_round(seed: u64, round: usize) -> Self {
+        let mut z = seed.wrapping_add((round as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Self((z ^ (z >> 31)).max(1))
+    }
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
@@ -165,8 +177,46 @@ fn internal_error(out: &common::Out) -> bool {
     out.stderr.contains("internal error") || out.stderr.contains("panicked") || out.code == 101 || out.code < 0
 }
 
+/// A panic in the hook, which allows the call and says nothing: only the event
+/// log has it. The log is removed, so it holds the last call alone.
+fn hook_panic(repo: &TestRepo) -> Option<String> {
+    let logs = std::fs::read_dir(&repo.state).unwrap().map(|dir| dir.unwrap().path().join("events.jsonl"));
+    let events: String = logs
+        .filter_map(|log| {
+            let events = std::fs::read_to_string(&log).ok()?;
+            let _ = std::fs::remove_file(log);
+            Some(events)
+        })
+        .collect();
+    events.lines().find(|event| event.contains("\"detail\":\"panic")).map(str::to_owned)
+}
+
+/// Command lines tried in each round, next to the one file.
+const COMMANDS: usize = 6;
+
+fn shards() -> usize {
+    let asked = std::env::var("RATCHET_RANDOM_SHARDS").ok().and_then(|n| n.parse().ok());
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())).max(1)
+}
+
+/// All rounds of a seed, in shards that run side by side. Every shard has a
+/// repository of its own and stops at its first failure.
 fn series(files: usize, seed: u64) {
-    let mut rng = Rng(seed | 1);
+    let shards = shards();
+    let results: Vec<Result<(usize, usize), String>> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..shards).map(|first| scope.spawn(move || shard(first, shards, files, seed))).collect();
+        running.into_iter().map(|shard| shard.join().unwrap()).collect()
+    });
+    let failures: Vec<&str> = results.iter().filter_map(|r| r.as_ref().err()).map(String::as_str).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    let ran = results.iter().flatten().fold((0, 0), |sum, r| (sum.0 + r.0, sum.1 + r.1));
+    eprintln!("random_input: {} files and {} command lines in {shards} shards", ran.0, ran.1);
+    assert_eq!(ran, (files, files * COMMANDS), "a round was left out");
+}
+
+/// Every `step`th round from `first` on: the files and command lines tried, or
+/// what ended with an internal error.
+fn shard(first: usize, step: usize, files: usize, seed: u64) -> Result<(usize, usize), String> {
     let repo = TestRepo::new("random", "input");
     repo.write("src/index.ts", "export const x = 1;\n");
     repo.write("docs/guide.md", "# Guide\n");
@@ -176,17 +226,19 @@ fn series(files: usize, seed: u64) {
     repo.write("migrations/001_init.sql", "create table t (id int);\n");
     repo.write("AGENTS.md", "# Rules\n\n## no-npm\n\nUse pnpm.\n\n```rule\nwhen: run\nlevel: enforce\ndeny: npm *\non_opaque: deny\nok: pnpm install\nbad: npm install\n```\n\n## no-migration-edits\n\nNever edit migrations.\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\non_opaque: ask\nok: src/index.ts\nbad: migrations/001_init.sql\n```\n\n## no-env-reads\n\nNever read env files.\n\n```rule\nwhen: read\nlevel: enforce\ndeny: \"**/.env*\"\nok: src/index.ts\nbad: .env\n```\n");
     repo.commit("base");
-    let fail = |what: &str, round: usize, text: &str, out: &common::Out| -> ! {
+    let failure = |what: &str, round: usize, text: &str, out: &common::Out| {
         let kept = std::env::temp_dir().join(format!("ratchet-random-input-{seed}-{round}.txt"));
         let _ = std::fs::write(&kept, text);
-        panic!(
+        format!(
             "`ratchet {what}` ended with an internal error (seed {seed}, round {round}, input kept at {}):\nexit {}\n{}",
             kept.display(),
             out.code,
             out.stderr
-        );
+        )
     };
-    for round in 0..files {
+    let mut ran = (0, 0);
+    for round in (first..files).step_by(step) {
+        let mut rng = Rng::for_round(seed, round);
         let text = guidance(&mut rng);
         let name = ["CLAUDE.md", ".claude/skills/s/SKILL.md", "docs/AGENTS.md", ".cursor/rules/r.mdc"][round % 4];
         repo.write(name, &text);
@@ -201,23 +253,28 @@ fn series(files: usize, seed: u64) {
         ] {
             let out = repo.run(args);
             if internal_error(&out) {
-                fail(&args.join(" "), round, &text, &out);
+                return Err(failure(&args.join(" "), round, &text, &out));
             }
         }
         // The hook, on a pipe as a harness calls it, and `try`.
-        for _ in 0..6 {
+        for _ in 0..COMMANDS {
             let line = command(&mut rng);
-            let out = repo.pre_bash(&line, "toolu_random");
-            if internal_error(&out) || out.code != 0 {
-                fail("hook PreToolUse", round, &line, &out);
+            let mut out = repo.pre_bash(&line, "toolu_random");
+            let panic = hook_panic(&repo);
+            if internal_error(&out) || out.code != 0 || panic.is_some() {
+                out.stderr.push_str(&panic.unwrap_or_default());
+                return Err(failure("hook PreToolUse", round, &line, &out));
             }
             let out = repo.run(&["try", "--", &line]);
             if internal_error(&out) {
-                fail("try", round, &line, &out);
+                return Err(failure("try", round, &line, &out));
             }
+            ran.1 += 1;
         }
+        ran.0 += 1;
         let _ = std::fs::remove_file(repo.path().join(name));
     }
+    Ok(ran)
 }
 
 #[test]

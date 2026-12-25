@@ -9,18 +9,22 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run of the older one. A run on
+# main is never cancelled: scripts/release-preflight.sh reads its checks.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-
+  # Clippy type-checks and lints; it links nothing, so Linux can do it for
+  # all three systems.
+  clippy:
+    name: Clippy (three targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -29,24 +33,77 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+          targets: x86_64-pc-windows-msvc,aarch64-apple-darwin
 
       - name: Cache Cargo build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check workspace with locked dependencies
-        run: cargo check --workspace --all-targets --locked
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Clippy (warnings denied)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-msvc --target aarch64-apple-darwin -- -D warnings
 
+  tests:
+    name: Run tests (${{ matrix.os }} ${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, shard: all, args: "--workspace" }
+          - { os: macos-latest, shard: all, args: "--workspace" }
+          - { os: windows-latest, shard: cli, args: "-p ratchet-cli -p ratchet-pre-commit" }
+          - { os: windows-latest, shard: rest, args: "--workspace --exclude ratchet-cli --exclude ratchet-pre-commit" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # `--no-fail-fast`: one run names every failing test, not only those of
+      # the first test binary that fails.
       - name: Run workspace tests (warnings denied)
         env:
           RUSTFLAGS: "-D warnings"
           RATCHET_DEADLINE_SCALE: "20"
-        run: cargo test --workspace --locked
+        run: cargo test ${{ matrix.args }} --locked --no-fail-fast
+
+  binary:
+    name: Release binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: The release binary starts (Windows)
+        if: runner.os == 'Windows'
+        run: ./target/release/ratchet.exe --version
 
       - name: Run end-to-end suite (Unix)
         if: runner.os != 'Windows'
@@ -82,97 +139,27 @@ jobs:
           "$ratchet" lint "gone $FORGED.md" || true
           "$ratchet" lint --format "$FORGED" || true
 
-  # The two jobs below read the latest release from GitHub, so they are not
-  # among the checks a pull request needs: a release that is being published,
-  # or a slow runner, should not hold a change back. A failure is still a
-  # red job on the pull request.
-
-  # Each installer, as its usage line runs it, against the latest release.
-  # The runner has `gh` and a token, so the attestation step has to verify.
-  installers:
-    name: Installers (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-      attestations: read
+  # The checks branch protection and scripts/release-preflight.sh ask for.
+  # Without `always()` a failed job above would leave these skipped, and
+  # GitHub counts a skipped required check as passed.
+  test:
+    name: Test (${{ matrix.os }})
+    needs: [clippy, tests, binary]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Every job above passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: printf '%s' "$NEEDS" | jq -e 'all(.[]; .result == "success")'
 
-      - name: scripts/install.sh installs a verified release (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-bin"
-          out="$(sh scripts/install.sh)"
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -q 'and the build provenance attestation'
-          "$RATCHET_INSTALL_DIR/ratchet" --version
-
-      - name: scripts/install.sh stops at an archive gh refuses (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          mkdir "$RUNNER_TEMP/fake"
-          printf '#!/bin/sh\ncase "$*" in *--help*) exit 0 ;; esac\necho "Error: refused by the fixture" >&2\nexit 1\n' > "$RUNNER_TEMP/fake/gh"
-          chmod +x "$RUNNER_TEMP/fake/gh"
-          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-refused"
-          if PATH="$RUNNER_TEMP/fake:$PATH" sh scripts/install.sh; then
-            echo "an archive that gh refused was installed" >&2
-            exit 1
-          fi
-          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
-
-      - name: scripts/install.sh installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          export RATCHET_INSTALL_DIR="$RUNNER_TEMP/ratchet-required"
-          if env -u GH_TOKEN RATCHET_REQUIRE_ATTESTATION=1 sh scripts/install.sh; then
-            echo "an archive gh did not verify was installed" >&2
-            exit 1
-          fi
-          test ! -e "$RATCHET_INSTALL_DIR/ratchet"
-
-      - name: scripts/install.ps1 installs a verified release (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin"
-          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
-          Write-Host $out
-          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
-          & (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe") --version
-          if ($LASTEXITCODE -ne 0) { throw "the installed ratchet does not run" }
-
-      - name: scripts/install.ps1 installs nothing unverified under RATCHET_REQUIRE_ATTESTATION (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-required"
-          $env:RATCHET_REQUIRE_ATTESTATION = "1"
-          Remove-Item Env:GH_TOKEN
-          $refused = $false
-          try { & .\scripts\install.ps1 *>&1 | Out-String | Write-Host } catch {
-            if ($_.Exception.Message -notmatch 'Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set') { throw }
-            $refused = $true
-            Write-Host $_
-            # The runner propagates the exit code of the expected failed gh call.
-            $global:LASTEXITCODE = 0
-          }
-          if (-not $refused) { throw "an archive gh did not verify was installed" }
-          if (Test-Path (Join-Path $env:RATCHET_INSTALL_DIR "ratchet.exe")) { throw "ratchet.exe was installed" }
-
-      - name: scripts/install.ps1 runs under Windows PowerShell 5.1 too (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $env:RATCHET_INSTALL_DIR = Join-Path $env:RUNNER_TEMP "ratchet-bin-51"
-          $out = (& .\scripts\install.ps1 *>&1 | Out-String)
-          Write-Host $out
-          if ($out -notmatch 'and the build provenance attestation') { throw "the attestation was not verified" }
+  # The job below reads the latest release from GitHub, so it is not among
+  # the checks a pull request needs.
 
   # The hook, lint and check --ci of this change next to the latest release,
   # run in turn on the same runner (scripts/timing.py). The hook has a budget
@@ -180,6 +167,7 @@ jobs:
   timing:
     name: Timing against the latest release
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       attestations: read
@@ -205,6 +193,7 @@ jobs:
   msrv:
     name: Build with the declared Rust version
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

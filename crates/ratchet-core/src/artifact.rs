@@ -280,17 +280,30 @@ impl CompiledArtifactSet {
         self.rules.is_empty()
     }
 
-    /// True when some line rule reads the added lines of `path`. The lines
-    /// of any other file make no difference to `evaluate_files`.
-    pub fn reads_lines_of(&self, path: &str) -> bool {
-        self.rules.iter().any(|entry| matches!(entry.check, CompiledCheck::Line { .. }) && entry.scope.matches(path))
+    fn line_scopes(&self) -> impl Iterator<Item = &ScopeMatcher> {
+        self.rules.iter().filter(|r| matches!(r.check, CompiledCheck::Line { .. })).map(|r| &r.scope)
     }
 
-    /// True when some line rule has no scope, and so reads every file.
+    /// True when a rule reads the added lines of files, not only which files
+    /// changed and how.
+    pub fn reads_lines(&self) -> bool {
+        self.line_scopes().next().is_some()
+    }
+
+    /// True when a line rule without `scope.paths` reads every changed file.
+    pub fn reads_lines_everywhere(&self) -> bool {
+        self.line_scopes().any(|scope| scope.include.is_none())
+    }
+
+    /// True when a line rule reads the added lines of the file at `path`.
+    /// `FileChange::lines` of any other file is not looked at.
+    pub fn reads_lines_of(&self, path: &str) -> bool {
+        self.line_scopes().any(|scope| scope.matches(path))
+    }
+
+    /// True when some line rule has no scope at all, and so reads every file.
     pub fn reads_every_file(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|entry| matches!(entry.check, CompiledCheck::Line { .. }) && entry.scope.include.is_none() && entry.scope.exclude.is_empty())
+        self.line_scopes().any(|scope| scope.include.is_none() && scope.exclude.is_empty())
     }
 
     /// Evaluates all precompiled artifact rules against `files`.
@@ -638,5 +651,20 @@ mod tests {
         ]));
         assert!(!scoped.reads_every_file());
         assert!(scoped.reads_lines_of("a.lock") && scoped.reads_lines_of("docs/src/a.ts") && !scoped.reads_lines_of("docs/a.md"));
+    }
+
+    #[test]
+    fn a_set_says_whose_lines_it_reads() {
+        let diff = rule("d", Level::Warn, &["db/**"], &[], ArtifactCheck::Diff(DiffCheck { added: true, ..DiffCheck::default() }));
+        let mut scoped = line_rule("l", Level::Warn, &["src/**/*.ts"], "x");
+        scoped.scope.exclude = vec!["src/gen/**".into()];
+        let set = |rules: Vec<Rule>| CompiledArtifactSet::new(&plan(rules));
+        let only_paths = set(vec![diff.clone()]);
+        assert!(!only_paths.reads_lines() && !only_paths.reads_lines_everywhere() && !only_paths.reads_lines_of("db/a.sql"));
+        let some = set(vec![diff.clone(), scoped.clone()]);
+        assert!(some.reads_lines() && !some.reads_lines_everywhere());
+        assert!(some.reads_lines_of("src/a.ts") && !some.reads_lines_of("src/gen/a.ts") && !some.reads_lines_of("db/a.sql"));
+        let all = set(vec![scoped, line_rule("every", Level::Warn, &[], "x")]);
+        assert!(all.reads_lines_everywhere() && all.reads_lines_of("db/a.sql"));
     }
 }

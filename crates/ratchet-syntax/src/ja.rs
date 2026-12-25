@@ -88,7 +88,7 @@ fn is_japanese_char(c: char) -> bool {
 
 /// Does the text contain Japanese (kana or CJK ideographs)?
 pub fn is_japanese(text: &str) -> bool {
-    text.chars().any(is_japanese_char)
+    !text.is_ascii() && text.chars().any(is_japanese_char)
 }
 
 /// Is `sentence` written in Japanese? Japanese puts the verb last, so the
