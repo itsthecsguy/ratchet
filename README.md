@@ -10,7 +10,7 @@
   <a href="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml"><img src="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/github/v/release/itsthecsguy/ratchet?label=version&color=2f81f7" alt="Version" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/binary-~4%20MB%20Rust-10b981.svg" alt="~4 MB Rust binary" />
+  <img src="https://img.shields.io/badge/binary-~8%20MB%20Rust-10b981.svg" alt="~8 MB Rust binary" />
 </p>
 
 # Ratchet
@@ -20,7 +20,7 @@
 - **Typecheck skills (`ratchet lint`)** — catches bad frontmatter (`E006`), a skill name its directory does not carry (`W109`), dead globs (`W108`), unchecked claims (`W102`), stale paths/scripts/symbols/env vars (`W103`), broken links (`W105`), cross-file or lockfile contradictions (`E005`, `W106`), an instruction one of your own rules denies (`W110`), a rule that never runs (`W111`), a skill permission for a command a rule denies (`W112`), and two versions of one skill (`W113`) in ~22 ms on a 35k-file repo.
 - **Adopt it on a repo that already has warnings** — `ratchet baseline` records today's warnings so `ratchet lint --strict` fails only on a new one, `.ratchet/ignore` leaves example and vendored directories out, and `--format github` or `--format sarif` puts the findings on the lines of a pull request.
 - **Enforce deterministically (`~1.8 ms`)** — blocks forbidden shell commands, shell/tool file writes (including pre-write `pattern:` content scans), reads of protected files through the read tool and the usual shell readers (`when: read`), MCP/tool calls (`when: tool`), diff/command checks (`check: { command: ... }`), and skipped test runs *before* they happen; a commit can wait for the tests (`before: git commit`), and a rule can hold on `main` only (`on_branch: main`), with opt-in `on_opaque` and `fail_closed` hardening.
-- **Zero lock-in, zero API keys** — single ~4 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
+- **Zero lock-in, zero API keys** — single ~8 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
 
 ````markdown
 ## pnpm-only
@@ -50,7 +50,7 @@ bad:  npm install
   Agent tries: Bash("npm test")
                   │
                   ▼  harness pauses BEFORE execution and pipes JSON to `ratchet`
-  ratchet (4 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
+  ratchet (8 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
     • lexes the shell command deterministically (including `sh -c`, `cmd /c`, `pwsh -Command`, pipes, redirects, `git -C`, env prefixes, launchers such as `sudo`, `timeout`, `xargs`, `strace`, `flock`)
     • matches against your rules -> returns `deny` + `fix: pnpm test`
                   │
@@ -221,7 +221,7 @@ A baseline entry is a file, a code and a message, with no line number, so editin
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace   # 796 unit & integration tests
-cargo build --release                            # target/release/ratchet (~4 MB)
+cargo build --release                            # target/release/ratchet (~8 MB)
 bash scripts/e2e.sh target/release/ratchet       # 597 end-to-end checks across all 9 harnesses
 ```
 
