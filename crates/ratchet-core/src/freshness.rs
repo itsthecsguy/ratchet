@@ -252,8 +252,8 @@ fn classify_flag(program: &str, name: &str) -> FlagClass {
         }
         // cargo: `-F` is `--features`.
         "-F" if program == "cargo" => FlagClass::NeutralValue,
-        // go: how many packages at once; pytest: a plugin to load.
-        "-p" if matches!(program, "go" | "pytest") => FlagClass::NeutralValue,
+        // go: how many packages at once.
+        "-p" if program == "go" => FlagClass::NeutralValue,
         // libtest: `cargo test -- --ignored` runs only the ignored tests.
         "--ignored" if program == "cargo" => FlagClass::ScopeBare,
         _ if SCOPE_VALUE_FLAGS.contains(&name) => FlagClass::ScopeValue,
@@ -341,7 +341,7 @@ fn runs_no_tests(command: &SimpleCommand) -> bool {
         || (command.program == "go"
             && any(&["test"])
             && names.clone().map(go_flag).take_while(|name| *name != "-args").any(|name| matches!(name, "-c" | "-list" | "-n")))
-        || (is_pytest(command) && any(&["--fixtures", "--fixtures-per-test", "--markers", "--setup-only", "--setup-plan"]))
+        || (pytest_args(command).is_some() && any(&["--fixtures", "--fixtures-per-test", "--markers", "--setup-only", "--setup-plan"]))
 }
 
 /// A flag of `go` with one dash: it takes `--run` for `-run`.
@@ -349,10 +349,17 @@ fn go_flag(name: &str) -> &str {
     if name.starts_with("--") { &name[1..] } else { name }
 }
 
-/// `pytest`, also as `python -m pytest` or `uv run pytest`.
-fn is_pytest(command: &SimpleCommand) -> bool {
+/// Where in `args` the words for `pytest` begin, when the command runs it: as
+/// `pytest`, `python -m pytest` or `uv run pytest`. The value of another option
+/// is not it (`cargo test -p pytest`, `uv run --with pytest`).
+fn pytest_args(command: &SimpleCommand) -> Option<usize> {
     let named = |word: &str| matches!(program_of(word), "py.test" | "pytest");
-    named(&command.program) || command.args.iter().any(|arg| named(arg))
+    if named(&command.program) {
+        return Some(0);
+    }
+    let value = |before: &str| before != "-m" && (SCOPE_VALUE_FLAGS.contains(&before) || NEUTRAL_VALUE_FLAGS.contains(&before));
+    let at = (0..command.args.len()).find(|&i| named(&command.args[i]) && !(i > 0 && value(&command.args[i - 1])))?;
+    Some(at + 1)
 }
 
 /// True for a word that carries a short option and its value at once, where
@@ -361,7 +368,7 @@ fn attached_scope(command: &SimpleCommand, word: &str) -> bool {
     // (options without a value that may stand before it, options that narrow)
     let (bare, narrowing) = if command.program == "cargo" {
         ("qrv", "p")
-    } else if is_pytest(command) {
+    } else if pytest_args(command).is_some() {
         ("lqsvx", "km")
     } else {
         return false;
@@ -470,7 +477,12 @@ fn consume_flag(command: &SimpleCommand, i: usize, scoped: &mut bool) -> usize {
         *scoped |= !args.iter().any(|a| matches!(a.as_str(), "--all-targets" | "--tests"));
         return 1;
     }
-    let class = classify_flag(program, if program == "go" { go_flag(name) } else { name });
+    let class = if name == "-p" && pytest_args(command).is_some_and(|from| i >= from) {
+        // A plugin to load.
+        FlagClass::NeutralValue
+    } else {
+        classify_flag(program, if program == "go" { go_flag(name) } else { name })
+    };
     if matches!(class, FlagClass::ScopeValue | FlagClass::ScopeBare) {
         *scoped = true;
     }
@@ -1417,6 +1429,10 @@ mod tests {
             ("pytest -xkclock", "pytest"),
             ("pytest -mslow", "pytest"),
             ("python -m pytest -kclock", "python -m pytest"),
+            // `-p` of something else than pytest.
+            ("cargo test -p pytest", "cargo test"),
+            ("cargo test --features pytest -p foo", "cargo test"),
+            ("pdm run -p other pytest", "pdm run pytest"),
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
             assert!(run.scoped, "{line}");
@@ -1435,6 +1451,8 @@ mod tests {
             ("go test --count=1 --tags integration ./...", "go test"),
             ("go test ./... -args -c conf -n 3", "go test"),
             ("pytest -p no:cacheprovider", "pytest"),
+            ("python -m pytest -p no:cacheprovider", "python -m pytest"),
+            ("uv run pytest -p xdist -n 4", "uv run pytest"),
             ("pytest -pno:cacheprovider -vsx -n4 -rfEk", "pytest"),
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
