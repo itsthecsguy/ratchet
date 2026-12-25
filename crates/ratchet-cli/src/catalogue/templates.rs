@@ -1625,7 +1625,7 @@ impl<'a> Builder<'a> {
                     let banned = !said.contains(&Said::AskedFor) && (said.contains(&Said::Forbidden) || said.contains(&Said::OnRequest));
                     t.split([';', '；']).any(|clause| {
                         let cb = clause.as_bytes();
-                        if NON_GIT_HOOK_CTX.is_match(cb) && !GIT_HOOK_EXPLICIT.is_match(cb) {
+                        if !GIT_HOOK_EXPLICIT.is_match(cb) && NON_GIT_HOOK_CTX.is_match(cb) {
                             return false;
                         }
                         if ja::is_japanese(clause) {
@@ -2605,6 +2605,9 @@ impl<'a> Builder<'a> {
     /// a ban that opens its sentence, with nothing that limits it, and only
     /// of files that hold secrets by their name.
     pub(super) fn secret_reads(&mut self) {
+        if !self.any_eligible_contains(&[b".env"]) {
+            return;
+        }
         static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
             compile_re(concat!(
                 r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:read|open|view|cat|print)",
