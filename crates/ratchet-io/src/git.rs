@@ -2227,6 +2227,8 @@ index 587be6b..0000000
         let dir = repo("git-in-scope");
         let rules = rules(&[("no-todo", "paths: ['src/**'], exclude: ['**/*.gen.ts']", "TODO")]);
         assert!(!rules.reads_every_file());
+        // Read by its name, not as a pattern. Windows allows no `*` or `?` in one.
+        let odd = if cfg!(windows) { "src/odd [a].ts" } else { "src/odd [a]*?.ts" };
         write(&dir, "src/a.ts", "a\n");
         write(&dir, "src/mode.ts", "TODO\n");
         write(&dir, "src/old.ts", "TODO\nb\n");
@@ -2238,7 +2240,7 @@ index 587be6b..0000000
         write(&dir, "src/a.ts", "a\nTODO a\n");
         write(&dir, "src/old.ts", "TODO\nB\n");
         write(&dir, "src/new.gen.ts", "TODO\n");
-        write(&dir, "src/odd [a]*?.ts", "TODO odd\n");
+        write(&dir, odd, "TODO odd\n");
         write(&dir, "migrations/1.sql", "TODO 2\n");
         write(&dir, "app.lock", "TODO\n");
         write(&dir, "empty.txt", "");
@@ -2256,7 +2258,7 @@ index 587be6b..0000000
                 ("src/a.ts", 1),
                 ("src/mode.ts", 0),
                 ("src/new.gen.ts", 0),
-                ("src/odd [a]*?.ts", 1),
+                (odd, 1),
                 ("src/old.ts", 1),
             ]
         );
