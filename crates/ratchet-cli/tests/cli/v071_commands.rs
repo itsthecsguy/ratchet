@@ -33,6 +33,17 @@ fn audit_reads_every_rule_block_the_parser_reads() {
         let audit = repo.run(&["audit", "--no-sessions", "--json"]).json();
         assert_eq!((&audit["configured"], &audit["rules_checked"]), (&true.into(), &1.into()), "{fence}: {audit}");
     }
+    // Too long to look for sentences in, and read for its rules all the same.
+    let long = repo("audit-long");
+    long.write("AGENTS.md", &format!("# Guide\n\n{}\n## no-npm\n\nNot here.\n\n```rule\n{BLOCK}```\n", "Some text.\n".repeat(60_000)));
+    long.commit("init");
+    let audit = long.run(&["audit", "--no-sessions", "--json"]).json();
+    assert_eq!(&audit["configured"], &true, "{audit}");
+    // A block that cannot be used is an error, not a repository without rules.
+    let broken = repo("audit-broken");
+    broken.write("AGENTS.md", "# Guide\n\n```rule\nnonsense: 1\n```\n");
+    broken.commit("init");
+    assert_ne!(broken.run(&["audit", "--no-sessions"]).code, 0);
     let bare = repo("audit-none");
     bare.write("AGENTS.md", "# Guide\n\nKeep it short.\n");
     bare.commit("init");
