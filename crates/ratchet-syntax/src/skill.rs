@@ -44,18 +44,18 @@ fn split_lines(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-struct FenceOpen<'a> {
+pub(crate) struct FenceOpen<'a> {
     /// Spaces before the fence (0 to 3).
     indent: usize,
-    ch: char,
-    len: usize,
+    pub(crate) ch: char,
+    pub(crate) len: usize,
     info: &'a str,
 }
 
 /// An opening code fence: at most three spaces, then at least three
 /// backticks or tildes. A backtick fence whose info string holds a backtick
 /// is inline code, not a fence (CommonMark).
-fn fence_open(line: &str) -> Option<FenceOpen<'_>> {
+pub(crate) fn fence_open(line: &str) -> Option<FenceOpen<'_>> {
     let trimmed = line.trim_start_matches(' ');
     let indent = line.len() - trimmed.len();
     if indent > 3 {
@@ -74,7 +74,7 @@ fn fence_open(line: &str) -> Option<FenceOpen<'_>> {
 }
 
 /// A closing fence for one opened with `len` times `ch`.
-fn fence_close(line: &str, ch: char, len: usize) -> bool {
+pub(crate) fn fence_close(line: &str, ch: char, len: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return false;

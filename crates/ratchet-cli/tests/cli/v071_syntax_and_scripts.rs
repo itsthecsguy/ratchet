@@ -12,6 +12,16 @@ fn pnpm_repo(tag: &str, guide: &str) -> TestRepo {
     repo
 }
 
+/// The text of an example that holds fences of its own gives no rule.
+#[test]
+fn init_makes_no_rule_from_an_example_with_a_fence_in_it() {
+    let example = "```text\nNever run `yarn publish`.\nAlways use pnpm, never npm.\n```\n";
+    let repo = pnpm_repo("nested-fence", &format!("# Guide\n\n````markdown\n{example}````\n\nNever run `terraform apply`.\n"));
+    let out = repo.ok(&["init", "--dry-run"]);
+    assert!(!out.contains("yarn publish") && !out.contains("pnpm-only"), "{out}");
+    assert!(out.contains("no-terraform-apply"), "{out}");
+}
+
 /// A checks file that YAML accepts is in force: neither a text that goes on
 /// over a line starting with `*` nor a list item `- |` is an alias.
 #[test]
