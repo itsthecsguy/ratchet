@@ -533,7 +533,8 @@ pub(crate) fn take_tool_input_field(payload: &mut Value, keys: &[&str]) -> Value
     for &key in keys {
         if let Some(val) = map.shift_remove(key) {
             return match val {
-                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
+                // Text that is no JSON is the input itself (a patch).
+                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
                 other => other,
             };
         }
@@ -642,9 +643,30 @@ pub(crate) fn normalize_tool(
     (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
 }
 
+/// Tools whose input is a patch in the `apply_patch` format, where an adapter
+/// lists them as write tools.
+const PATCH_TOOLS: [&str; 2] = ["apply_patch", "patch"];
 /// Where the input of a patch tool may hold the patch: Codex's `command`,
 /// OpenCode's and Amp's `patchText`.
 const PATCH_TEXT_KEYS: [&str; 4] = ["command", "patch", "input", "patchText"];
+
+/// Translates a `PreToolUse` call: one event, or one per file for a patch.
+pub(crate) fn pre_tool_translation(
+    meta: EventMeta,
+    tool_name: &str,
+    tool_input: Value,
+    map: &ToolMap<'_>,
+) -> Option<Translation> {
+    if PATCH_TOOLS.contains(&tool_name) && map.extra_write_tools.contains(&tool_name) {
+        let own_path = extract_write_path(&tool_input, map.write_path_keys);
+        let writes = patch_writes(&tool_input, map.write_path_keys);
+        // Only the path the input names itself: no patch, a write as any other.
+        if writes.iter().any(|(path, added)| added.is_some() || own_path.as_ref() != Some(path)) {
+            return Some(patch_batch(&meta, writes));
+        }
+    }
+    Some(Translation::single(meta.pre_tool(normalize_tool(tool_name, tool_input, map)?)))
+}
 
 /// One write event for each file of `patch_writes`.
 pub(crate) fn patch_batch(meta: &EventMeta, writes: Vec<(String, Option<String>)>) -> Translation {

@@ -24,8 +24,8 @@ use serde_json::{json, Value};
 
 use crate::translate::{
     allow_json, empty_json, extract_exit_code, extract_system_message, first_non_empty_str,
-    json_output, non_empty_error, non_empty_str, normalize_event_name, normalize_tool,
-    parse_claude_pre_tool_output, run_adapter_entry, take_post_response, take_tool_input_field,
+    json_output, non_empty_error, non_empty_str, normalize_event_name,
+    parse_claude_pre_tool_output, pre_tool_translation, run_adapter_entry, take_post_response, take_tool_input_field,
     translate_input_bytes, EventMeta, HookTranslator, NormalizedTool, PreToolDecision, ToolMap,
     Translation,
 };
@@ -111,7 +111,7 @@ impl HookTranslator for AmpTranslator {
             HookEventName::PreToolUse => {
                 let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;
                 let tool_input = take_tool_input_field(payload, &["input", "tool_input", "toolInput"]);
-                meta.pre_tool(normalize_tool(&tool_name, tool_input, &TOOL_MAP)?)
+                return pre_tool_translation(meta, &tool_name, tool_input, &TOOL_MAP);
             }
             HookEventName::PostToolUse | HookEventName::PostToolUseFailure => {
                 let tool_name = first_non_empty_str(payload, &["tool", "tool_name", "toolName"])?;

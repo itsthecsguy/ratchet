@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 
 use crate::common::TestRepo;
 
+const LOCKFILE: &str = "# lockfile\n\n```rule\nwhen: write\nlevel: enforce\ndeny: pnpm-lock.yaml\nok: src/a.ts\nbad: pnpm-lock.yaml\n```\n";
 const NO_DROP: &str =
     "# no-drop\n\n```rule\nwhen: write\nlevel: enforce\ndeny: db/**\npattern: DROP TABLE\nok: SELECT 1;\nbad: DROP TABLE t;\n```\n";
 
@@ -20,6 +21,31 @@ fn blocked(repo: &TestRepo, harness: &str, event: &str, payload: Value) -> bool 
     let out = repo.hook(event, &["--harness", harness], &payload);
     assert_eq!(out.code, 0, "{out:?}");
     out.stdout.contains(r#""deny""#) || out.stdout.contains("reject-and-continue")
+}
+
+/// The paths of a patch are in its text, not in a key of the input.
+#[test]
+fn a_patch_tool_is_asked_about_every_file_of_the_patch() {
+    let repo = repo("patch-tools", LOCKFILE);
+    let patch = |file: &str| format!("*** Begin Patch\n*** Update File: src/a.ts\n@@\n+1\n*** Update File: {file}\n@@\n-x\n+y\n*** End Patch");
+    for (file, denied) in [("pnpm-lock.yaml", true), ("src/b.ts", false)] {
+        let input = json!({ "patchText": patch(file) });
+        let opencode = |tool: &str| json!({ "sessionID": "s", "cwd": repo.dir, "tool": tool, "args": input });
+        assert_eq!(blocked(&repo, "opencode", "tool.execute.before", opencode("patch")), denied, "{file}");
+        assert_eq!(blocked(&repo, "opencode", "tool.execute.before", opencode("apply_patch")), denied, "{file}");
+        let amp = json!({ "thread": { "id": "s" }, "cwd": repo.dir, "tool": "apply_patch", "input": input });
+        assert_eq!(blocked(&repo, "amp", "tool.call", amp), denied, "{file}");
+        // Copilot may send the arguments as text, which need not be JSON.
+        for args in [input.clone(), json!(input.to_string()), json!(patch(file))] {
+            let copilot = json!({ "sessionId": "s", "cwd": repo.dir, "toolName": "apply_patch", "toolArgs": args });
+            assert_eq!(blocked(&repo, "copilot", "preToolUse", copilot), denied, "{file}: {args}");
+        }
+    }
+    // A path of its own is still read, with a patch next to it or without.
+    for args in [json!({ "filePath": "pnpm-lock.yaml" }), json!({ "filePath": "pnpm-lock.yaml", "patchText": patch("src/b.ts") })] {
+        let payload = json!({ "sessionID": "s", "cwd": repo.dir, "tool": "patch", "args": args });
+        assert!(blocked(&repo, "opencode", "tool.execute.before", payload), "{args}");
+    }
 }
 
 /// A rule about the text of `db/**` is asked about the lines added there.
