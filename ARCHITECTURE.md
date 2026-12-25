@@ -21,7 +21,7 @@ The loop and where it lives:
 | `ratchet-syntax` | Pure parsers: strict `checks.yaml` to `Plan`, YAML writer, level edits, no-weaken diff, guidance sentence splitting; the skill scanner, block grammar, shorthand to `Rule`, scenarios and in-block level edits (`skill.rs`) | core |
 | `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), the checked-out branch read from git's files (`branch.rs`), watchdog | core, syntax |
 | `ratchet-hook` | Hook event handlers with the exit discipline | core, shell, syntax, io |
-| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, io |
+| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, shell, io |
 | `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint/` is `ratchet lint` | all |
 
 Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTreeSet, sorted lists). Workspace dependencies are declared in the root `Cargo.toml`.

@@ -61,4 +61,6 @@ mod v071_init_rules;
 mod v071_shell;
 mod v071_core;
 mod v071_hook;
+#[cfg(unix)]
+mod v071_modeltest;
 mod v3_ux;
