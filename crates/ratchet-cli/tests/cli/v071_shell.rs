@@ -82,3 +82,21 @@ fn a_windows_shell_started_the_short_way_hides_no_command() {
         &["powershell -Exec Bypass -Command \"pnpm i\"", "pwsh -Exec Bypass -File npm.ps1", "powershell ./build.ps1 npm", "cmd //c pnpm i"],
     );
 }
+
+#[test]
+fn an_option_written_the_short_way_does_not_lose_the_file_a_command_writes() {
+    hook_answers(
+        "write-options",
+        &[
+            "install -oroot -m600 tmpl .env",
+            "install -odaemon tmpl .env",
+            "cp -S.bat tmpl .env",
+            "git restore -sdocs .env",
+            "wget --output-doc=.env https://x/y",
+            "sed --in-pl s/a/b/ .env",
+            "sed -i --expr=s/a/b/ .env",
+            "\"[[\" > .env",
+        ],
+        &["install -oroot .env out", "cp -S.bat .env out", "git restore -s.env docs", "sed --expr=s/a/b/ .env", "[[ a > .env ]]"],
+    );
+}
