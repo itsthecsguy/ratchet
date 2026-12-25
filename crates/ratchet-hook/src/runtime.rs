@@ -410,6 +410,10 @@ pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
 /// the deadline already spent, the process is gone within five of them:
 /// 500 ms for `PreToolUse`, under the 1 s the harness gives it.
 const WATCHDOG_LOAD_FACTOR: u32 = 4;
+/// How long the watchdog, with that plan loaded, still leaves the answer to
+/// the main thread. Calls that wait for one plan (`plan.lock`) all get it at
+/// the same moment, and the main thread then has the real answer shortly.
+const WATCHDOG_GRACE: Duration = Duration::from_millis(20);
 
 /// `repo_strictness(None)` for the watchdog, which runs once the deadline
 /// has passed: the answer has to come within `limit`, or nothing is asked.
@@ -426,6 +430,13 @@ fn strictness_within(limit: Duration) -> Strictness {
         return Strictness::default();
     }
     rx.recv_timeout(limit).unwrap_or_default()
+}
+
+/// What `load` gives, `WATCHDOG_GRACE` after it is there.
+fn then_grace(load: impl FnOnce() -> Strictness) -> Strictness {
+    let strict = load();
+    std::thread::sleep(WATCHDOG_GRACE);
+    strict
 }
 
 /// Whether the repository at `hint_cwd` (or `current_dir`) has an active
@@ -481,7 +492,7 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
                 opaque_deny: WATCHDOG_OPAQUE_DENY.load(Ordering::SeqCst),
             };
             if strict == Strictness::default() {
-                strict = strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR);
+                strict = then_grace(|| strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR));
             }
             let answer = strict.unevaluated(ev, h, "internal deadline exceeded");
             // The main thread may have answered while the plan loaded: then
@@ -1564,4 +1575,24 @@ pub(crate) fn user_output(ctx: &Ctx<'_>, session_id: &str, mut lines: Vec<String
         lines.push(render::render_label(count));
     }
     HookOutput::system_message(&lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The main thread may have got the same plan at the same moment
+    /// (`plan.lock`): the watchdog does not answer before it can.
+    #[test]
+    fn the_watchdog_leaves_the_main_thread_time_once_it_has_the_plan() {
+        let strict = Strictness { fail_closed: true, opaque_deny: false };
+        let mut loaded = None;
+        let answer = then_grace(|| {
+            loaded = Some(Instant::now());
+            strict
+        });
+        assert_eq!(answer, strict);
+        assert!(loaded.unwrap().elapsed() >= WATCHDOG_GRACE);
+        assert!(WATCHDOG_GRACE >= Duration::from_millis(20));
+    }
 }

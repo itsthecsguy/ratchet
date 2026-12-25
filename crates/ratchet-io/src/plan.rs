@@ -13,11 +13,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::{self as skill_types, BlockKind, Code, Origins, Pos, RuleOrigin, Scenario};
@@ -821,6 +821,9 @@ pub struct LoadedSessionPlan {
 pub struct UnwrittenCache {
     state_dir: PathBuf,
     cache: PlanCache,
+    /// Let go of once the cache is written (a field is dropped after its
+    /// owner), so those who wait for it find the plan.
+    _lock: Option<BuildLock>,
 }
 
 impl UnwrittenCache {
@@ -834,6 +837,113 @@ impl Drop for UnwrittenCache {
     fn drop(&mut self) {
         // Best effort: a cache that cannot be written is rebuilt.
         let _ = write_cache(&self.state_dir, &self.cache);
+    }
+}
+
+/// File name of the lock inside the state directory that the one call which
+/// compiles a changed plan holds, while others wait for that plan.
+const BUILD_LOCK_FILE: &str = "plan.lock";
+/// How long a call waits for another one's plan before it compiles its own,
+/// and the age at which the lock counts as left behind.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    wait: Duration,
+    stale: Duration,
+}
+
+/// Where it cannot be told whether the holder still works on the plan: the
+/// wait and a compile then have to fit into the 100 ms of a `PreToolUse`.
+const PATIENCE: Patience = Patience { wait: Duration::from_millis(60), stale: Duration::from_millis(100) };
+/// While the holder is seen to run. On a busy machine one compile can take
+/// longer than the deadline, and a second one beside it makes both slower.
+/// The watchdog waits for the same plan, for up to 500 ms in all.
+const PATIENCE_RUNNING: Patience = Patience { wait: Duration::from_millis(350), stale: Duration::from_millis(400) };
+
+/// Holds `BUILD_LOCK_FILE`, which has the process id in it.
+#[derive(Debug)]
+struct BuildLock(PathBuf);
+
+impl BuildLock {
+    fn is_own(path: &Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|pid| pid == std::process::id().to_string())
+    }
+
+    /// Whether the process that holds the lock at `path` runs: it was not
+    /// ended, and is not stopped. `None` when that cannot be told: only
+    /// Linux says so in a file, and a new lock has no id in it for a moment.
+    fn holder_runs(path: &Path) -> Option<bool> {
+        let pid: u32 = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // `<pid> (<name>) <state> ...`, where the name can hold anything.
+            Ok(stat) => Some(!matches!(stat.rsplit_once(") ")?.1.chars().next()?, 'T' | 't' | 'Z' | 'X')),
+            Err(_) => Path::new("/proc/self/stat").exists().then_some(false),
+        }
+    }
+
+    /// Whether the lock at `path`, written at `modified`, still says that a
+    /// plan is on its way, and how long to wait for it.
+    fn holds(path: &Path, modified: SystemTime, unknown: Patience) -> Option<Duration> {
+        let patience = match Self::holder_runs(path) {
+            Some(true) => PATIENCE_RUNNING,
+            Some(false) => return None,
+            None => unknown,
+        };
+        // A time in the future, after the clock was set back, never gets old.
+        let age = SystemTime::now().duration_since(modified).ok()?;
+        (age < patience.stale).then_some(patience.wait)
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // A lock held for too long may have gone to another call.
+        if Self::is_own(&self.0) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// The plan another call compiled while this one waited, or the lock with
+/// which this one compiles it. `Err(None)`: compile it without one, because
+/// the lock cannot be had, was not given up in time, or is held by this
+/// process (whose watchdog asks for the plan too).
+///
+/// The lock only saves work. A plan is read through `read_cache`, which
+/// compares every input, and two calls that both compile write the same.
+fn plan_or_lock(root: &Path, state_dir: &Path, unknown: Patience) -> std::result::Result<PlanCache, Option<BuildLock>> {
+    let path = state_dir.join(BUILD_LOCK_FILE);
+    let started = Instant::now();
+    let mut waited = false;
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let _ = write!(file, "{}", std::process::id());
+                let lock = BuildLock(path);
+                return match waited.then(|| read_cache(root, state_dir)).flatten() {
+                    Some(cache) => Ok(cache),
+                    None => Err(Some(lock)),
+                };
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && !BuildLock::is_own(&path) => {}
+            Err(_) => return Err(None),
+        }
+        waited = true;
+        while let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+            match BuildLock::holds(&path, modified, unknown) {
+                Some(wait) if started.elapsed() >= wait => return Err(None),
+                Some(_) => std::thread::sleep(Duration::from_millis(1)),
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(None),
+                    _ => break,
+                },
+            }
+        }
+        if let Some(cache) = read_cache(root, state_dir) {
+            return Ok(cache);
+        }
+        if started.elapsed() >= PATIENCE_RUNNING.wait.max(unknown.wait) {
+            return Err(None);
+        }
     }
 }
 
@@ -851,14 +961,21 @@ pub fn load_effective_session(
         Some(cache) => cache,
         None => {
             on_miss();
-            let cache = build_cache(root)?;
             // A hook that has nothing to say creates no state: the cache
             // is written only into a state directory that exists (`ratchet
             // sync` makes it, see `warm_cache`).
-            if state_dir.is_dir() {
-                unwritten = Some(UnwrittenCache { state_dir: state_dir.to_owned(), cache: cache.clone() });
+            let kept = state_dir.is_dir();
+            let other = if kept { plan_or_lock(root, state_dir, PATIENCE) } else { Err(None) };
+            match other {
+                Ok(cache) => cache,
+                Err(lock) => {
+                    let cache = build_cache(root)?;
+                    if kept {
+                        unwritten = Some(UnwrittenCache { state_dir: state_dir.to_owned(), cache: cache.clone(), _lock: lock });
+                    }
+                    cache
+                }
             }
-            cache
         }
     };
     let cached_stamp = cached.cached_hook_stamp().map(str::to_owned);
@@ -2262,6 +2379,111 @@ bad: yarn add ms
         assert!(written.hooks_checked.contains("claude"));
         assert!(load_effective_session(&root, &state_dir, None, || {}).unwrap().unwritten.is_none(), "served from the cache");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    const PATIENT: Patience = Patience { wait: Duration::from_secs(600), stale: Duration::from_secs(600) };
+
+    /// Many calls that start after an edit compile the plan once: one holds
+    /// the lock, the others get what it wrote.
+    #[test]
+    fn a_call_waits_for_the_plan_another_one_compiles() {
+        let root = temp_dir("plan-lock-wait");
+        let state_dir = temp_dir("plan-lock-wait-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        // What a call that finds the lock taken gets, with `other` done by
+        // the owner of the lock before it gives it up.
+        let wait_while = |other: &dyn Fn()| {
+            std::fs::write(&lock, "another process").unwrap();
+            let (started, starts) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let (root, state_dir) = (&root, &state_dir);
+                let waiting = scope.spawn(move || {
+                    started.send(()).unwrap();
+                    plan_or_lock(root, state_dir, PATIENT)
+                });
+                starts.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                other();
+                std::fs::remove_file(&lock).unwrap();
+                waiting.join().unwrap()
+            })
+        };
+        let got = wait_while(&|| write_cache(&state_dir, &build_cache(&root).unwrap()).unwrap());
+        assert_eq!(got.expect("not compiled again"), build_cache(&root).unwrap());
+        assert!(!lock.exists());
+
+        // The plan changed again in the meantime: what the other call wrote
+        // is not used, and this one compiles, with the lock.
+        let got = wait_while(&|| write(&root, "CLAUDE.md", &PNPM.replace("npm *, yarn *", "npm *")));
+        let held = got.expect_err("an old plan is not served").expect("the lock is free");
+        // This process has it, so its watchdog does not wait for it.
+        assert!(plan_or_lock(&root, &state_dir, PATIENT).expect_err("compiles for itself").is_none());
+        drop(held);
+        assert!(!lock.exists());
+    }
+
+    /// A lock without a living owner costs a short wait at most, and the
+    /// rules of the working tree are what the call gets.
+    #[test]
+    fn a_left_over_plan_lock_does_not_hold_a_call_up() {
+        let root = temp_dir("plan-lock-left");
+        let state_dir = temp_dir("plan-lock-left-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        let leave = |owner: &str, mtime: SystemTime| {
+            std::fs::write(&lock, owner).unwrap();
+            std::fs::File::options().write(true).open(&lock).unwrap().set_modified(mtime).unwrap();
+        };
+        let (now, hour) = (SystemTime::now(), Duration::from_secs(3600));
+        let mut left = vec![("old", "?", now - hour), ("from the future", "?", now + hour)];
+        if cfg!(target_os = "linux") {
+            // No Linux pid reaches u32::MAX.
+            left.push(("of a call that was killed", "4294967295", now));
+        }
+        for (what, owner, mtime) in left {
+            leave(owner, mtime);
+            let took = plan_or_lock(&root, &state_dir, PATIENT).expect_err("no plan yet");
+            assert!(took.is_some(), "a lock that is {what} is taken over");
+            drop(took);
+            assert!(!lock.exists(), "{what}");
+            leave(owner, mtime);
+            assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"], "{what}");
+            assert!(!lock.exists(), "{what}");
+            std::fs::remove_file(cache_path(&state_dir)).unwrap();
+        }
+        // One that looks held: the call compiles for itself after the wait,
+        // writes the plan, and leaves the lock to its owner.
+        leave("?", SystemTime::now());
+        let short = Patience { wait: Duration::from_millis(5), ..PATIENT };
+        assert!(plan_or_lock(&root, &state_dir, short).expect_err("no plan yet").is_none());
+        assert!(lock.exists());
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+    }
+
+    /// The owner of a lock is looked up by the process id in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_process_does_not_hold_the_plan_lock() {
+        let lock = temp_dir("plan-lock-owner").join(BUILD_LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), None, "no id in it yet");
+        let mut child = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        std::fs::write(&lock, child.id().to_string()).unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), Some(true));
+        assert_eq!(BuildLock::holds(&lock, SystemTime::now(), PATIENCE), Some(PATIENCE_RUNNING.wait));
+        assert_eq!(BuildLock::holds(&lock, SystemTime::now() - Duration::from_secs(1), PATIENCE), None);
+        std::process::Command::new("kill").args(["-STOP", &child.id().to_string()]).status().unwrap();
+        // The signal is on its way when `kill` returns.
+        let until = Instant::now() + Duration::from_secs(30);
+        while BuildLock::holder_runs(&lock) == Some(true) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(BuildLock::holder_runs(&lock), Some(false));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), Some(false));
     }
 
     #[test]
