@@ -1546,6 +1546,21 @@ pub fn read_cache(root: &Path, state_dir: &Path) -> Option<PlanCache> {
     read_cache_with(root, state_dir, list.as_deref(), home.as_deref())
 }
 
+/// Whether there is a cache that another version or build of Ratchet wrote.
+/// It is replaced, not damaged. The rest of it is not looked at: another
+/// version may have another format.
+pub fn cache_of_another_binary(state_dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Writer {
+        v: u32,
+        binary: String,
+    }
+    std::fs::read(cache_path(state_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Writer>(&bytes).ok())
+        .is_some_and(|by| by.v != PLAN_CACHE_VERSION || by.binary != binary_id())
+}
+
 /// Where this machine's opt-in list is looked for and the home directory
 /// its `~/` entries resolve against; `None` in unit tests, as
 /// `machine_user_guidance`.

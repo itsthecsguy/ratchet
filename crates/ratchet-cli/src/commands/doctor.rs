@@ -205,6 +205,7 @@ fn check_plan_and_harnesses(
     fix: bool,
     cache_existed_before: bool,
     cache_fresh_before: bool,
+    cache_of_another: bool,
 ) {
     let expected = settings::hook_stamp(plan);
     let det = detect_harnesses(root);
@@ -311,15 +312,16 @@ fn check_plan_and_harnesses(
     }
 
     // Plan cache health.
-    let cache_ok = if fix {
-        plan_io::read_cache(root, state_dir).is_some()
-    } else {
-        cache_fresh_before || !hooks_installed
-    };
+    let fresh_now = || plan_io::read_cache(root, state_dir).is_some();
+    // After an upgrade `load_plan` has replaced the cache of the version before.
+    let rebuilt = cache_of_another && fresh_now();
+    let cache_ok = rebuilt || if fix { fresh_now() } else { cache_fresh_before || !hooks_installed };
     if hooks_installed || cache_existed_before {
         report.record(
             if cache_ok { "ok" } else { "error" },
-            if cache_ok {
+            if rebuilt {
+                "plan cache rebuilt: another version or build of Ratchet wrote the last one".to_string()
+            } else if cache_ok {
                 "plan cache is fresh".to_string()
             } else {
                 "plan.cache.json was missing or corrupt; run `ratchet doctor --fix`".to_string()
@@ -398,6 +400,7 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
     let cache_path = plan_io::cache_path(&state_dir);
     let cache_existed_before = cache_path.exists();
     let cache_fresh_before = plan_io::read_cache(&root, &state_dir).is_some();
+    let cache_of_another = plan_io::cache_of_another_binary(&state_dir);
 
     let mut overrides = state::load_overrides(&state_dir);
     let loaded_plan = plan_io::load_plan(&root);
@@ -454,6 +457,7 @@ pub(crate) fn doctor(fix: bool, json: bool) -> Result<i32> {
             fix,
             cache_existed_before,
             cache_fresh_before,
+            cache_of_another,
         );
     }
 
