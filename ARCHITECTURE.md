@@ -234,12 +234,16 @@ events.jsonl                 one Event per line: {"ts","kind","session_id","surf
                              kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
+plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6
+git-index-<mtime>-<size>     copy of the git index that git has refreshed; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree
+git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read it stays, and counts for a minute
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
                                {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
+sessions/<session-id>.warned keys known to be among the "warned" lines, so that a notice already shown costs no read of the session file
 sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)
 sessions/<session-id>.open   one line per fail-open not yet labelled
 manifest.json                what init/sync wrote, for uninstall

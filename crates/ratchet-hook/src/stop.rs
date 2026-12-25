@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
+    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
     PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
     StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
@@ -73,7 +73,7 @@ fn ensure_record(
 /// compact). Prints nothing, except a pending once-per-session user line.
 pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
-    if state::load_session(ctx.state_dir, session_id)?.record.is_some() {
+    if state::load_session_for_call(ctx.state_dir, session_id)?.record.is_some() {
         return Ok(user_output(ctx, session_id, Vec::new()));
     }
     arm_watchdog_if_needed(ctx.arm_watchdog(), HookEventName::SessionStart, ctx.harness, ctx.started());
@@ -226,9 +226,9 @@ pub(crate) fn record_evidence(
     let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
     let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
 
-    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let mut session = state::load_session_for_call(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
-    let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
+    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), ctx.deadline)?;
     let captured = candidate
         .filter(|(_, digest)| {
             ctx.plan
@@ -382,7 +382,7 @@ pub(crate) fn gated_findings(
         let mut session = state::load_session(ctx.state_dir, session_id)?;
         let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
         let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
-            let changes = git::session_changes(ctx.root, base, Some(record.started_ms()), deadline)?;
+            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), deadline)?;
             Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
         };
         // The runs so far were recorded against this base, so a run after a
@@ -452,7 +452,15 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
-    let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
+    // The changed lines are read by the rules with a line pattern only.
+    let line_scopes: Vec<artifact::ScopeMatcher> = ctx
+        .plan
+        .rules_of(Kind::Artifact)
+        .filter(|r| matches!(r.artifact(), Some(ArtifactCheck::Line(_))))
+        .map(|r| artifact::ScopeMatcher::from_scope(&r.scope))
+        .collect();
+    let want_lines = |path: &str| line_scopes.iter().any(|scope| scope.matches(path));
+    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_lines, Some(ctx.state_dir), ctx.deadline)?;
     // Freshness rules need only paths and change hashes, so they are
     // decided over any number of files. Artifact rules read lines and run
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the

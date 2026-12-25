@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use ratchet_core::types::{normalize_deny_subject, Overrides, Waiver};
 
-use super::io::{now_secs, write_atomic};
+use super::io::{now_secs, write_atomic, write_atomic_nosync};
 
 pub(super) const OVERRIDES_FILE: &str = "overrides.json";
 const DISABLED_FILE: &str = "disabled";
@@ -77,11 +77,16 @@ pub fn load_overrides(state_dir: &Path) -> Overrides {
         .unwrap_or_default()
 }
 
-/// Internal unlocked writer called only while holding `overrides.lock`.
-fn save_overrides_unlocked(state_dir: &Path, overrides: &Overrides) -> Result<()> {
+/// `overrides.json` as it is written.
+fn overrides_bytes(overrides: &Overrides) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(overrides)?;
     bytes.push(b'\n');
-    write_atomic(&state_dir.join(OVERRIDES_FILE), &bytes)?;
+    Ok(bytes)
+}
+
+/// Internal unlocked writer called only while holding `overrides.lock`.
+fn save_overrides_unlocked(state_dir: &Path, overrides: &Overrides) -> Result<()> {
+    write_atomic(&state_dir.join(OVERRIDES_FILE), &overrides_bytes(overrides)?)?;
     let marker = state_dir.join(DISABLED_FILE);
     if overrides.disabled {
         fs::write(&marker, b"")?;
@@ -173,6 +178,62 @@ fn waiver_matches_subject(w: &Waiver, rule_id: &str, subject: &str, tool_kind: &
     false
 }
 
+/// What the approvals in `overrides` say about a call: `None` when a finding
+/// of `needed` is not covered; `Some(false)` when all of them were approved for
+/// this very `tid` before; `Some(true)` when they are covered by waivers whose
+/// uses are now taken in `overrides`, to be written.
+fn charge_waivers(overrides: &mut Overrides, needed: &[(&str, &str, &str)], tid: Option<&str>, now: u64) -> Option<bool> {
+    overrides.waivers.retain(|w| w.is_active(now));
+
+    // Fast check: if every finding was already approved for this exact `tool_use_id`
+    // (e.g. a sibling filtered Write handler for the same tool call), allow without
+    // consuming another use.
+    if let Some(id) = tid {
+        let all_already_approved = needed.iter().all(|&(_, subject, _)| {
+            let key = format!("{id}:{}", normalize_deny_subject(subject));
+            overrides.recent_waiver_calls.iter().any(|k| k == &key)
+        });
+        if all_already_approved {
+            return Some(false);
+        }
+    }
+
+    let mut sim_remaining: Vec<u32> = overrides.waivers.iter().map(|w| w.remaining).collect();
+    // Track `(waiver_idx, norm_subject)` already charged in this single tool call
+    // so 2 rules matching the same subject only consume 1 use of a wildcard waiver.
+    let mut charged: Vec<(usize, String)> = Vec::new();
+    for &(rule_id, subject, tool_kind) in needed {
+        let norm = normalize_deny_subject(subject);
+        // Already covered by a waiver we are consuming for this exact subject in this call?
+        let already_charged = charged.iter().any(|(idx, s)| {
+            *s == norm && waiver_matches_subject(&overrides.waivers[*idx], rule_id, subject, tool_kind, now)
+        });
+        if already_charged {
+            continue;
+        }
+        let idx = overrides.waivers.iter().enumerate().position(|(idx, w)| {
+            sim_remaining[idx] > 0 && waiver_matches_subject(w, rule_id, subject, tool_kind, now)
+        })?;
+        sim_remaining[idx] -= 1;
+        charged.push((idx, norm));
+    }
+
+    for (idx, norm) in &charged {
+        overrides.waivers[*idx].remaining = overrides.waivers[*idx].remaining.saturating_sub(1);
+        if let Some(id) = tid {
+            let key = format!("{id}:{norm}");
+            if !overrides.recent_waiver_calls.iter().any(|k| k == &key) {
+                overrides.recent_waiver_calls.push(key);
+            }
+        }
+    }
+    while overrides.recent_waiver_calls.len() > MAX_RECENT_WAIVER_CALLS {
+        overrides.recent_waiver_calls.remove(0);
+    }
+    overrides.waivers.retain(|w| w.is_active(now));
+    Some(true)
+}
+
 /// Atomically (under an exclusive OS file lock) checks and consumes waivers for
 /// every `(rule_id, subject, tool_kind)` finding in `needed`.
 ///
@@ -184,6 +245,10 @@ fn waiver_matches_subject(w: &Waiver, rule_id: &str, subject: &str, tool_kind: &
 ///   with a different (or absent) `tool_use_id` is strictly denied once `remaining`
 ///   hits 0.
 /// - If any required finding is uncovered, returns `false` and consumes nothing.
+///
+/// Runs inside the deadline of a hook, so it takes the lock only to take a use,
+/// and does not wait for the disk while it holds it: after a power cut a used
+/// approval may be back until it expires.
 pub fn consume_waiver_batch(
     state_dir: &Path,
     needed: &[(&str, &str, &str)],
@@ -194,65 +259,21 @@ pub fn consume_waiver_batch(
         return false;
     }
     let tid = tool_use_id.filter(|s| !s.is_empty());
+    // The file is only ever replaced whole, so it can be read without the
+    // lock. A use that is there now can be gone under the lock, where it is
+    // looked at again; one that is not there now was not given.
+    match charge_waivers(&mut load_overrides(state_dir), needed, tid, now) {
+        None => return false,
+        Some(false) => return true,
+        Some(true) => {}
+    }
     with_overrides_lock(state_dir, || {
         let mut overrides = load_overrides(state_dir);
-        overrides.waivers.retain(|w| w.is_active(now));
-
-        // Fast check: if every finding was already approved for this exact `tool_use_id`
-        // (e.g. a sibling filtered Write handler for the same tool call), allow without
-        // consuming another use.
-        if let Some(id) = tid {
-            let all_already_approved = needed.iter().all(|&(_, subject, _)| {
-                let key = format!("{id}:{}", normalize_deny_subject(subject));
-                overrides.recent_waiver_calls.iter().any(|k| k == &key)
-            });
-            if all_already_approved {
-                return Ok(true);
-            }
+        let covered = charge_waivers(&mut overrides, needed, tid, now);
+        if covered == Some(true) {
+            write_atomic_nosync(&state_dir.join(OVERRIDES_FILE), &overrides_bytes(&overrides)?)?;
         }
-
-        if overrides.waivers.is_empty() {
-            return Ok(false);
-        }
-
-        let mut sim_remaining: Vec<u32> = overrides.waivers.iter().map(|w| w.remaining).collect();
-        // Track `(waiver_idx, norm_subject)` already charged in this single tool call
-        // so 2 rules matching the same subject only consume 1 use of a wildcard waiver.
-        let mut charged: Vec<(usize, String)> = Vec::new();
-        for &(rule_id, subject, tool_kind) in needed {
-            let norm = normalize_deny_subject(subject);
-            // Already covered by a waiver we are consuming for this exact subject in this call?
-            let already_charged = charged.iter().any(|(idx, s)| {
-                *s == norm && waiver_matches_subject(&overrides.waivers[*idx], rule_id, subject, tool_kind, now)
-            });
-            if already_charged {
-                continue;
-            }
-            let pos = overrides.waivers.iter().enumerate().position(|(idx, w)| {
-                sim_remaining[idx] > 0 && waiver_matches_subject(w, rule_id, subject, tool_kind, now)
-            });
-            let Some(idx) = pos else {
-                return Ok(false);
-            };
-            sim_remaining[idx] -= 1;
-            charged.push((idx, norm));
-        }
-
-        for (idx, norm) in &charged {
-            overrides.waivers[*idx].remaining = overrides.waivers[*idx].remaining.saturating_sub(1);
-            if let Some(id) = tid {
-                let key = format!("{id}:{norm}");
-                if !overrides.recent_waiver_calls.iter().any(|k| k == &key) {
-                    overrides.recent_waiver_calls.push(key);
-                }
-            }
-        }
-        while overrides.recent_waiver_calls.len() > MAX_RECENT_WAIVER_CALLS {
-            overrides.recent_waiver_calls.remove(0);
-        }
-        overrides.waivers.retain(|w| w.is_active(now));
-        save_overrides_unlocked(state_dir, &overrides)?;
-        Ok(true)
+        Ok(covered.is_some())
     })
     .unwrap_or(false)
 }
