@@ -76,21 +76,40 @@ const HEDGE_WORDS: &[&str] = &[
     "consider", "recommended", "normally", "try", "might", "optionally",
 ];
 
-/// Phrases that soften a rule.
-const HEDGE_PHRASES: &[&str] =
-    &["when possible", "where possible", "if possible", "as a rule of thumb", "if time permits", "may want", "unless necessary"];
+/// Phrases that soften a rule, word by word.
+const HEDGE_PHRASES: &[&[&str]] = &[
+    &["when", "possible"],
+    &["where", "possible"],
+    &["if", "possible"],
+    &["as", "a", "rule", "of", "thumb"],
+    &["if", "time", "permits"],
+    &["may", "want"],
+    &["unless", "necessary"],
+];
 
-/// Phrases that make a sentence a rule.
-const NORMATIVE_PHRASES: &[&str] = &["do not", "may not", "not allowed", "make sure", "has to", "have to"];
+/// Phrases that make a sentence a rule, word by word.
+const NORMATIVE_PHRASES: &[&[&str]] =
+    &[&["do", "not"], &["may", "not"], &["not", "allowed"], &["make", "sure"], &["has", "to"], &["have", "to"]];
 
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .replace(['\u{2019}', '\u{2018}', '\u{2BC}'], "'")
-        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.trim_matches('\'').to_owned())
-        .filter(|w| !w.is_empty())
-        .collect()
+/// The words of `text` in lower case, with one space between them.
+fn joined_words(text: &str) -> String {
+    let lower = if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_lowercase().replace(['\u{2019}', '\u{2018}', '\u{2BC}'], "'")
+    };
+    let mut out = String::with_capacity(lower.len());
+    for word in lower.split(|c: char| !(c.is_alphanumeric() || c == '\'')) {
+        let word = word.trim_matches('\'');
+        if word.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn classify(text: &str) -> (bool, bool) {
@@ -100,40 +119,35 @@ fn classify(text: &str) -> (bool, bool) {
 }
 
 fn classify_english(text: &str) -> (bool, bool) {
-    let words = words(text);
-    let joined = words.join(" ");
-    let has_phrase = |phrases: &[&str]| {
-        phrases.iter().any(|p| joined == *p || joined.starts_with(&format!("{p} ")) || joined.ends_with(&format!(" {p}")) || joined.contains(&format!(" {p} ")))
+    let joined = joined_words(text);
+    let words: Vec<&str> = joined.split_ascii_whitespace().collect();
+    let has = |single: &[&str], phrases: &[&[&str]]| {
+        words.iter().any(|w| single.contains(w)) || phrases.iter().any(|p| words.windows(p.len()).any(|w| w == *p))
     };
-    let hedged = words.iter().any(|w| HEDGE_WORDS.contains(&w.as_str())) || has_phrase(HEDGE_PHRASES);
-    let normative = hedged
-        || words.iter().any(|w| NORMATIVE_WORDS.contains(&w.as_str()))
-        || has_phrase(NORMATIVE_PHRASES)
-        || starts_with_imperative(text, &words);
+    let hedged = has(HEDGE_WORDS, HEDGE_PHRASES);
+    let normative = hedged || has(NORMATIVE_WORDS, NORMATIVE_PHRASES) || starts_with_imperative(text, &words);
     (normative, hedged)
 }
 
 /// "Run the tests", "Please run the tests", "Sign off every commit", "Ask
 /// before pushing", "Before committing, run the tests".
-fn starts_with_imperative(text: &str, words: &[String]) -> bool {
+fn starts_with_imperative(text: &str, words: &[&str]) -> bool {
     let words = match words {
-        [first, rest @ ..] if first == "please" => rest,
+        ["please", rest @ ..] => rest,
         all => all,
     };
     match words {
         [] => false,
-        [a, b, ..] if IMPERATIVE_PAIRS.contains(&[a.as_str(), b.as_str()]) => true,
-        [first, ..] if IMPERATIVE_STARTS.contains(&first.as_str()) => true,
-        [first, rest @ ..] if ASKING_STARTS.contains(&first.as_str()) => rest.iter().any(|w| w == "before" || w == "prior"),
+        [a, b, ..] if IMPERATIVE_PAIRS.contains(&[*a, *b]) => true,
+        [first, ..] if IMPERATIVE_STARTS.contains(first) => true,
+        [first, rest @ ..] if ASKING_STARTS.contains(first) => rest.iter().any(|w| matches!(*w, "before" | "prior")),
         // What to do comes after the comma, and the first comma may be one of
         // a list ("Before committing, pushing or tagging, run the tests").
-        [first, ..] if first == "before" => text.match_indices(',').any(|(at, _)| {
-            let then = self::words(&text[at + 1..]);
-            let then = match then.as_slice() {
-                [first, rest @ ..] if first == "please" => rest,
-                all => all,
-            };
-            then.first().is_some_and(|w| BEFORE_THAT.contains(&w.as_str()) || ASKING_STARTS.contains(&w.as_str()))
+        ["before", ..] => text.match_indices(',').any(|(at, _)| {
+            let then = joined_words(&text[at + 1..]);
+            let mut then = then.split(' ');
+            let first = then.next().filter(|w| *w != "please").or_else(|| then.next());
+            first.is_some_and(|w| BEFORE_THAT.contains(&w) || ASKING_STARTS.contains(&w))
         }),
         _ => false,
     }
@@ -288,7 +302,7 @@ pub fn split_sentences(source: &str, text: &str) -> Vec<Sentence> {
         let prose = &line[marker_len(line)..];
         for (_, piece) in split_line(prose) {
             let sentence = piece.trim();
-            if sentence.chars().filter(|c| c.is_alphabetic()).count() < 3 {
+            if sentence.chars().filter(|c| c.is_alphabetic()).nth(2).is_none() {
                 continue;
             }
             let (normative, hedged) = if advice.is_some() { (false, false) } else { classify(sentence) };
@@ -322,6 +336,36 @@ mod tests {
         assert_eq!(split_frontmatter("---\nnever closed\n"), (None, "---\nnever closed\n", 1));
         assert_eq!(split_frontmatter(""), (None, "", 1));
         assert_eq!(split_frontmatter("---\r\na: 1\r\n---\r\nBody"), (Some("a: 1\r\n"), "Body", 4));
+    }
+
+    #[test]
+    fn a_phrase_is_whole_words_in_a_row() {
+        for (text, expected) in [
+            ("Do not edit the lockfile.", (true, false)),
+            ("Files here are generated: DO  NOT, ever, touch one.", (true, false)),
+            ("Editing them by hand is what we do. Not", (true, false)),
+            ("The release has to", (true, false)),
+            ("The reader may not", (true, false)),
+            ("Undo nothing here", (false, false)),
+            ("What they do nothing about", (false, false)),
+            ("They do it, not us", (false, false)),
+            ("The team may want a review", (true, true)),
+            ("Small commits as a rule of thumb", (true, true)),
+            ("Small commits as a rule of the team", (false, false)),
+            ("Small commits as a rule of", (false, false)),
+            ("People don\u{2019}t edit this", (true, false)),
+            ("The \u{2018}must\u{2019} is quoted", (true, false)),
+            ("\u{c9}diter \u{2018}cela\u{2019} ''", (false, false)),
+            ("''", (false, false)),
+            ("Please", (false, false)),
+            ("Please run the tests", (true, false)),
+            ("Before committing, please", (false, false)),
+            ("Before committing, please run the tests", (true, false)),
+            ("Before committing or tagging, 'make' the docs", (true, false)),
+            ("Before committing, please please run the tests", (false, false)),
+        ] {
+            assert_eq!(classify_english(text), expected, "{text}");
+        }
     }
 
     #[test]

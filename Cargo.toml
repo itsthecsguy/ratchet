@@ -54,6 +54,7 @@ regex = { version = "1", default-features = false, features = ["std", "perf-back
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions"] }
 clap_complete = { version = "4", default-features = false }
 anyhow = "1"
+memchr = "2"
 thiserror = "2"
 sha2 = "0.10"
 

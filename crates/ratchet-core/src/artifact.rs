@@ -280,6 +280,27 @@ impl CompiledArtifactSet {
         self.rules.is_empty()
     }
 
+    fn line_scopes(&self) -> impl Iterator<Item = &ScopeMatcher> {
+        self.rules.iter().filter(|r| matches!(r.check, CompiledCheck::Line { .. })).map(|r| &r.scope)
+    }
+
+    /// True when a rule reads the added lines of files, not only which files
+    /// changed and how.
+    pub fn reads_lines(&self) -> bool {
+        self.line_scopes().next().is_some()
+    }
+
+    /// True when a line rule without `scope.paths` reads every changed file.
+    pub fn reads_lines_everywhere(&self) -> bool {
+        self.line_scopes().any(|scope| scope.include.is_none())
+    }
+
+    /// True when a line rule reads the added lines of the file at `path`.
+    /// `FileChange::lines` of any other file is not looked at.
+    pub fn reads_lines_of(&self, path: &str) -> bool {
+        self.line_scopes().any(|scope| scope.matches(path))
+    }
+
     /// Evaluates all precompiled artifact rules against `files`.
     /// Produces the same sorted findings as [`evaluate_artifacts`].
     pub fn evaluate_files(&self, files: &[FileChange]) -> Vec<Finding> {
@@ -611,5 +632,20 @@ mod tests {
         assert_eq!(compiled.evaluate_files(&changes.files), found);
         assert_eq!(compiled.evaluate_changes(&changes), found);
         assert!(CompiledArtifactSet::new(&plan(vec![])).is_empty());
+    }
+
+    #[test]
+    fn a_set_says_whose_lines_it_reads() {
+        let diff = rule("d", Level::Warn, &["db/**"], &[], ArtifactCheck::Diff(DiffCheck { added: true, ..DiffCheck::default() }));
+        let mut scoped = line_rule("l", Level::Warn, &["src/**/*.ts"], "x");
+        scoped.scope.exclude = vec!["src/gen/**".into()];
+        let set = |rules: Vec<Rule>| CompiledArtifactSet::new(&plan(rules));
+        let only_paths = set(vec![diff.clone()]);
+        assert!(!only_paths.reads_lines() && !only_paths.reads_lines_everywhere() && !only_paths.reads_lines_of("db/a.sql"));
+        let some = set(vec![diff.clone(), scoped.clone()]);
+        assert!(some.reads_lines() && !some.reads_lines_everywhere());
+        assert!(some.reads_lines_of("src/a.ts") && !some.reads_lines_of("src/gen/a.ts") && !some.reads_lines_of("db/a.sql"));
+        let all = set(vec![scoped, line_rule("every", Level::Warn, &[], "x")]);
+        assert!(all.reads_lines_everywhere() && all.reads_lines_of("db/a.sql"));
     }
 }
