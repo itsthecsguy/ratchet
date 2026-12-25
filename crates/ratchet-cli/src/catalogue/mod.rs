@@ -19,9 +19,9 @@
 //! TODO(slice): importers (stage 1), the transcript/commit backtest, the
 //! `/ratchet-draft` stage 3, `ts-hygiene` / `py-hygiene` (AST).
 
+mod asked;
 mod packs;
 mod pm;
-mod polarity;
 mod templates;
 
 use ratchet_core::types::{ArtifactCheck, Rule, RuleSpec};
@@ -196,7 +196,7 @@ pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Tool
         line,
         text: text.to_string(),
         heading: None,
-        introduced_by: None,
+        alone: false,
         normative: true,
         hedged: false,
         advice: false,
@@ -621,7 +621,7 @@ mod tests {
         let lower = text.to_ascii_lowercase();
         let hedged = ["prefer", "usually", "should", "try to"].iter().any(|h| lower.contains(h));
         let normative = ["always", "never", "must", "don't", "do not", "only", "use "].iter().any(|m| lower.contains(m));
-        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, introduced_by: None, normative, hedged, advice: false }
+        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, alone: false, normative, hedged, advice: false }
     }
 
     fn pnpm() -> Toolchain {
@@ -2252,7 +2252,7 @@ mod tests {
             (false, "ロックファイルは編集しませんでした。", ""),
             (false, "ロックファイルを編集しないか確認する。", ""),
             (false, "ロックファイルを編集しないでいい。", ""),
-            (false, "ロックファイル以外は編集しない。", ""),
+            (false, "ロックファイル以外は編集しない。", "Never edit files other than the lockfile."),
             (false, "マイグレーションファイルは書き換えてはいけない。", "Never rewrite migration files."),
             (false, "一度適用したマイグレーションは変更禁止。", "Never change an applied migration."),
             (false, "マイグレーションは編集できない。", ""),
