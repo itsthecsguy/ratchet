@@ -337,7 +337,7 @@ CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg
 
 `--format` chooses the output: `text`, `json` (as `--json`), `github` (the text report between `::stop-commands::<token>` and `::<token>::`, then one `::error` or `::warning` workflow command per finding; at most ten of a level, the tenth saying how many more there are) and `sarif` (a SARIF 2.1.0 document: one rule per code, `partialFingerprints.ratchetFinding/v1` from the file, the code and the recorded message, columns in Unicode code points). `--fix` prints text or JSON only.
 
-**Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; four codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>`, W110 records ``commands denied by rule `<id>` ``, W112 records ``permissions denied by rule `<id>` `` and W113 records ``skill `<name>` has another version``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/v020_baseline.rs` holds one of each code.
+**Baseline.** `.ratchet/lint-baseline.json` (`ratchet baseline`) is `{"version": 1, "entries": [{"file", "code", "message", "count"?, "reason"?}]}`, sorted, one entry a line. `message` is the diagnostic's message without positions; four codes record less than they print, so that a change that does not matter leaves the entry valid: W107 records `repeats <file>`, W110 records ``commands denied by rule `<id>` ``, W112 records ``permissions denied by rule `<id>` `` and W113 records ``skill `<name>` has another version``. A warning that an entry matches is not reported and does not fail `--strict`; `count` warnings at most per entry. Errors are never recorded. `--no-baseline` reports everything. An entry that matched nothing is reported as fixed when its file was linted (W104 entries only under `--strict`). The recorded messages are a file format: `the_recorded_form_of_every_warning_code_is_pinned` in `crates/ratchet-cli/tests/cli/v020_baseline.rs` holds one of each code.
 
 Exit status: 1 when there is any error; with `--strict` also when there is any warning; else 0. A path that does not exist is a usage error (exit 2).
 
@@ -596,7 +596,7 @@ ev PreToolUse "$2" ',"tool_name":"Bash","tool_input":{"command":"npm install ms"
 ev Stop "$2" ',"stop_hook_active":false'
 ```
 
-The runner's tests live in `crates/ratchet-cli/tests/model_test.rs`, where the built binary is available as `CARGO_BIN_EXE_ratchet`.
+The runner's tests live in `crates/ratchet-cli/tests/cli/model_test.rs`, where the built binary is available as `CARGO_BIN_EXE_ratchet`.
 
 ### 8.6 Output
 

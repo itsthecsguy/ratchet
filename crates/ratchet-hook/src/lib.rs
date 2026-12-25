@@ -114,7 +114,7 @@ impl Options {
 /// The integration tests' helpers: one scratch root and one environment.
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../tests/support/mod.rs"]
+#[path = "../tests/hook/support/mod.rs"]
 mod testutil;
 
 #[cfg(test)]
