@@ -176,9 +176,14 @@ fn internal_error(out: &crate::common::Out) -> bool {
 }
 
 /// A panic in the hook, which allows the call and says nothing: only the event
-/// log has it. The log is removed, so it holds the last call alone.
+/// log has it. The log is removed, so it holds the last call alone. The first
+/// call that keeps state makes the folder; before it there is no log.
 fn hook_panic(repo: &TestRepo) -> Option<String> {
-    let logs = std::fs::read_dir(&repo.state).unwrap().map(|dir| dir.unwrap().path().join("events.jsonl"));
+    let dirs = match std::fs::read_dir(&repo.state) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        dirs => dirs.unwrap(),
+    };
+    let logs = dirs.map(|dir| dir.unwrap().path().join("events.jsonl"));
     let events: String = logs
         .filter_map(|log| {
             let events = std::fs::read_to_string(&log).ok()?;
