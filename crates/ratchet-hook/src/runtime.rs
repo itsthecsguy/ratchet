@@ -146,6 +146,8 @@ pub(crate) fn cmd_slow_threshold(timeout_secs: u32) -> Option<Duration> {
 /// Where a fail-open of the running invocation is recorded.
 #[derive(Debug, Clone)]
 pub(crate) struct FailTarget {
+    /// The repository whose rules judge the call.
+    root: PathBuf,
     state_dir: PathBuf,
     session_id: String,
     surface: &'static str,
@@ -259,6 +261,14 @@ static WATCHDOG_HAS_EVENT: AtomicBool = AtomicBool::new(false);
 static WATCHDOG_QUIET: AtomicBool = AtomicBool::new(false);
 /// Re-entrancy guard for the `panic = "abort"`-ready panic hook in `main_entry`.
 static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// The repository the main thread found from the payload's `cwd`, for the
+/// watchdog and the panic paths: the harness may have started the hook in
+/// another directory. `None` before the payload was read.
+fn call_root() -> Option<PathBuf> {
+    // `try_lock`: never wait on a thread that is stuck.
+    WATCHDOG_TARGET.try_lock().ok()?.as_ref().map(|target| target.root.clone())
+}
 
 fn translate_harness_output(harness: Harness, event: HookEventName, claude: &HookOutput) -> HookOutput {
     match harness {
@@ -410,22 +420,34 @@ pub(crate) fn repo_strictness(hint_cwd: Option<&Path>) -> Strictness {
 /// the deadline already spent, the process is gone within five of them:
 /// 500 ms for `PreToolUse`, under the 1 s the harness gives it.
 const WATCHDOG_LOAD_FACTOR: u32 = 4;
+/// How long the watchdog, with that plan loaded, still leaves the answer to
+/// the main thread. Calls that wait for one plan (`plan.lock`) all get it at
+/// the same moment, and the main thread then has the real answer shortly.
+const WATCHDOG_GRACE: Duration = Duration::from_millis(20);
 
-/// `repo_strictness(None)` for the watchdog, which runs once the deadline
-/// has passed: the answer has to come within `limit`, or nothing is asked.
+/// `repo_strictness` of the call's repository for the watchdog, which runs
+/// once the deadline has passed: the answer has to come within `limit`, or
+/// nothing is asked.
 /// A plan that has to be compiled may be the very thing that overran the
 /// deadline, so the compile runs on a thread of its own and is not waited
 /// for beyond `limit`; the process exits either way.
 fn strictness_within(limit: Duration) -> Strictness {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().spawn(move || {
-        let strict = catch_unwind(AssertUnwindSafe(|| repo_strictness(None))).unwrap_or_default();
+        let strict = catch_unwind(AssertUnwindSafe(|| repo_strictness(call_root().as_deref()))).unwrap_or_default();
         let _ = tx.send(strict);
     });
     if spawned.is_err() {
         return Strictness::default();
     }
     rx.recv_timeout(limit).unwrap_or_default()
+}
+
+/// What `load` gives, `WATCHDOG_GRACE` after it is there.
+fn then_grace(load: impl FnOnce() -> Strictness) -> Strictness {
+    let strict = load();
+    std::thread::sleep(WATCHDOG_GRACE);
+    strict
 }
 
 /// Whether the repository at `hint_cwd` (or `current_dir`) has an active
@@ -481,7 +503,7 @@ pub(crate) fn arm_watchdog_if_needed(enable: bool, event: HookEventName, harness
                 opaque_deny: WATCHDOG_OPAQUE_DENY.load(Ordering::SeqCst),
             };
             if strict == Strictness::default() {
-                strict = strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR);
+                strict = then_grace(|| strictness_within(effective_deadline(ev) * WATCHDOG_LOAD_FACTOR));
             }
             let answer = strict.unevaluated(ev, h, "internal deadline exceeded");
             // The main thread may have answered while the plan loaded: then
@@ -573,7 +595,7 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
         let mut out = if quiet {
             HookOutput::silent()
         } else if has_event
-            && (WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst) || repo_has_fail_closed(None))
+            && (WATCHDOG_FAIL_CLOSED.load(Ordering::SeqCst) || repo_has_fail_closed(call_root().as_deref()))
         {
             fail_closed_output(ev, harness, "panic in hook runtime")
         } else if has_event {
@@ -594,7 +616,7 @@ pub fn main_entry(event: &str, args: &[String]) -> ! {
                 return HookOutput::silent();
             }
             if let Some(ev) = parsed_event {
-                if repo_has_fail_closed(None) {
+                if repo_has_fail_closed(call_root().as_deref()) {
                     return fail_closed_output(ev, options.harness, "panic in hook runtime");
                 }
                 return fail_open_output(ev, options.harness);
@@ -1014,6 +1036,7 @@ fn prepare_session_run(
             return Ok(PrepareOutcome::Early(HookOutput::silent()));
         }
         let fail_target = FailTarget {
+            root: root.clone(),
             state_dir: state_dir.clone(),
             session_id: session_id.to_owned(),
             surface: event.as_str(),
@@ -1044,16 +1067,38 @@ fn prepare_session_run(
     // Hooks this binary has not yet compared with what it writes (see
     // `PlanCache::hooks_checked`); never under the model-test sandbox.
     let hooks_unchecked = !loaded.sandboxed && !loaded.hooks_checked.contains(options.harness.as_str());
+    // The keys this session was told of, as far as `kind` needs them: a
+    // notice that was logged and shown is all there is to know, and a short
+    // list says so (`state::known_warned`). Otherwise the session file does,
+    // which is read once.
+    #[derive(Default)]
+    struct Told {
+        keys: BTreeSet<String>,
+        whole: bool,
+    }
     fn load_warned<'a>(
-        cache: &'a mut Option<BTreeSet<String>>,
+        told: &'a mut Told,
         state_dir: &Path,
         session_id: &str,
+        kind: SessionNoticeKind,
     ) -> &'a mut BTreeSet<String> {
-        cache.get_or_insert_with(|| {
-            state::load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default()
-        })
+        let keys = [kind.logged_key(), kind.shown_key()];
+        let has_both = |set: &BTreeSet<String>| keys.iter().all(|key| set.contains(*key));
+        if !told.whole && !has_both(&told.keys) {
+            let known = state::known_warned(state_dir, session_id);
+            if has_both(&known) {
+                told.keys.extend(known);
+            } else {
+                told.whole = true;
+                told.keys = state::load_session_for_call(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+                if has_both(&told.keys) {
+                    state::note_warned(state_dir, session_id, keys);
+                }
+            }
+        }
+        &mut told.keys
     }
-    let mut warned_cache: Option<BTreeSet<String>> = None;
+    let mut warned_cache = Told::default();
     let plan = match loaded.session_plan {
         plan::SessionPlan::Missing => return Ok(PrepareOutcome::Early(HookOutput::silent())),
         plan::SessionPlan::Invalid(why) => {
@@ -1063,7 +1108,7 @@ fn prepare_session_run(
                 event.as_str(),
                 SessionNoticeKind::Config,
                 &why,
-                load_warned(&mut warned_cache, &state_dir, session_id),
+                load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::Config),
             );
             if due
                 && !options.quiet
@@ -1086,7 +1131,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::PersonalReplaced,
                     &replaced.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::PersonalReplaced),
                 )
             {
                 replaced_line = Some(render::render_replaced_line(replaced.len(), &replaced[0]));
@@ -1100,7 +1145,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::PersonalLocked,
                     &locked_overrides.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::PersonalLocked),
                 )
             {
                 locked_line = Some(render::render_locked_line(locked_overrides.len(), &locked_overrides[0]));
@@ -1113,7 +1158,7 @@ fn prepare_session_run(
                     event.as_str(),
                     SessionNoticeKind::Config,
                     &skipped.join("; "),
-                    load_warned(&mut warned_cache, &state_dir, session_id),
+                    load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::Config),
                 ) {
                     config_line = Some(render::render_config_line(Some(ids.len()), &skipped[0]));
                 }
@@ -1160,7 +1205,7 @@ fn prepare_session_run(
                 options.quiet,
                 installed,
                 &expected,
-                load_warned(&mut warned_cache, &state_dir, session_id),
+                load_warned(&mut warned_cache, &state_dir, session_id, SessionNoticeKind::StaleHooks),
             );
         } else if hooks_unchecked
             && state_dir.is_dir()
@@ -1343,6 +1388,8 @@ fn dispatch_parsed_batch(
 
     let mut warnings: Vec<String> = Vec::new();
     let mut rewritten: Option<HookOutput> = None;
+    // As `dispatch_parsed` has it, for all items together.
+    let mut cmd_elapsed = Duration::ZERO;
     for item in batch {
         let HookEvent::PreToolUse(input) = &item.event else {
             continue;
@@ -1371,6 +1418,7 @@ fn dispatch_parsed_batch(
             cmd_elapsed: Cell::new(Duration::ZERO),
         };
         let out = pre_tool_use(&ctx, input)?;
+        cmd_elapsed += ctx.cmd_elapsed.get();
         match parse_claude_pre_tool_output(&out) {
             PreToolDecision::Deny(_) | PreToolDecision::Ask(_) => {
                 record_slow_hook_if_needed(
@@ -1378,7 +1426,7 @@ fn dispatch_parsed_batch(
                     first.event.session_id(),
                     HookEventName::PreToolUse,
                     started,
-                    Duration::ZERO,
+                    cmd_elapsed,
                 );
                 return Ok(out);
             }
@@ -1399,7 +1447,7 @@ fn dispatch_parsed_batch(
         first.event.session_id(),
         HookEventName::PreToolUse,
         started,
-        Duration::ZERO,
+        cmd_elapsed,
     );
     match rewritten {
         Some(out) if warnings.is_empty() => Ok(out),
@@ -1564,4 +1612,24 @@ pub(crate) fn user_output(ctx: &Ctx<'_>, session_id: &str, mut lines: Vec<String
         lines.push(render::render_label(count));
     }
     HookOutput::system_message(&lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The main thread may have got the same plan at the same moment
+    /// (`plan.lock`): the watchdog does not answer before it can.
+    #[test]
+    fn the_watchdog_leaves_the_main_thread_time_once_it_has_the_plan() {
+        let strict = Strictness { fail_closed: true, opaque_deny: false };
+        let mut loaded = None;
+        let answer = then_grace(|| {
+            loaded = Some(Instant::now());
+            strict
+        });
+        assert_eq!(answer, strict);
+        assert!(loaded.unwrap().elapsed() >= WATCHDOG_GRACE);
+        assert!(WATCHDOG_GRACE >= Duration::from_millis(20));
+    }
 }

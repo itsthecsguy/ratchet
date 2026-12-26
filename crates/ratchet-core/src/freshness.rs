@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::action;
 use crate::artifact::ScopeMatcher;
 use crate::render::{render_template, sanitize};
-use crate::testoutput::{recognise, Capture, OutputVerdict};
+use crate::testoutput::{printed_status, recognise, Capture, OutputVerdict};
 use crate::types::{
     sort_findings, ActionMatch, ChangeSet, FileChange, FileStatus, Finding, FreshnessSpec, HandlerSpec, HookEventName, Kind, Plan, Rule,
     Operator, SimpleCommand, TestEvidence, TraceFixture, TraceStep,
@@ -38,6 +38,9 @@ pub struct TestRun {
     /// `Tail` when there is no pipe or every later stage keeps the end
     /// (`tail`, `cat`, `tee`), `Filtered` otherwise.
     pub capture: Capture,
+    /// The next command prints this run's exit status (`cargo test > log;
+    /// echo "exit=$?"`): the text it puts before and after the number.
+    pub printed: Option<(String, String)>,
 }
 
 /// Pipeline stages that pass the end of their input through unchanged.
@@ -80,6 +83,43 @@ fn capture_of(commands: &[SimpleCommand], index: usize) -> Capture {
     Capture::Tail
 }
 
+/// The text around the exit status of `commands[index]` in the `echo` right
+/// after it (`TestRun::printed`). `None` without a text before the number to
+/// know it by, when the shell would change the text, when another command of
+/// the line has that text too, and so may print it, and when one before it
+/// may keep the text from the output (`may_silence`).
+fn status_label(commands: &[SimpleCommand], index: usize) -> Option<(String, String)> {
+    let (run, echo) = (&commands[index], commands.get(index + 1)?);
+    let one_after_the_other = echo.echoes_status && run.operator_after == Some(Operator::Seq) && run.depth == echo.depth;
+    if !one_after_the_other || run.conditional || run.piped || echo.piped || echo.args.first()?.starts_with('-') {
+        return None;
+    }
+    let text = echo.args.join(" ");
+    let (before, after) = text.split_once("$?")?;
+    let as_written = |s: &str| !s.contains(['$', '`', '\\']) && !s.contains(char::is_control);
+    let elsewhere = commands.iter().enumerate().any(|(i, c)| i != index + 1 && c.text.contains(before));
+    let known_by = before.contains(|c: char| c.is_alphanumeric());
+    let silenced = commands[..=index].iter().any(may_silence);
+    (known_by && !elsewhere && !silenced && as_written(before) && as_written(after)).then(|| (before.to_owned(), after.to_owned()))
+}
+
+/// After `command`, an `echo` later on the line may print nothing, or
+/// something else: `exec > log` sends the output elsewhere, `exit 0` ends the
+/// line as a success, and `alias echo=...` gives the name another meaning. A
+/// line that ends at `exit 1` is a failed call and proves nothing anyway.
+/// `time` and `coproc` may open a group or a loop, which the lexer reads as
+/// their words (`time { ...; } > log`).
+fn may_silence(command: &SimpleCommand) -> bool {
+    match command.program.as_str() {
+        "alias" | "exec" => true,
+        "coproc" | "time" => {
+            command.args.iter().any(|arg| matches!(arg.as_str(), "{" | "case" | "for" | "if" | "select" | "until" | "while"))
+        }
+        "exit" | "return" => !command.args.first().is_some_and(|code| code.parse::<u8>().is_ok_and(|code| code != 0)),
+        _ => false,
+    }
+}
+
 /// Package managers whose scripts may be run as `<pm> run <script>`.
 const PACKAGE_MANAGERS: [&str; 4] = ["bun", "npm", "pnpm", "yarn"];
 
@@ -113,6 +153,7 @@ const SCOPE_VALUE_FLAGS: &[&str] = &[
     "-m",
     "-p",
     "-run",
+    "-skip",
     "-t",
 ];
 
@@ -211,6 +252,8 @@ fn classify_flag(program: &str, name: &str) -> FlagClass {
         }
         // cargo: `-F` is `--features`.
         "-F" if program == "cargo" => FlagClass::NeutralValue,
+        // go: how many packages at once.
+        "-p" if program == "go" => FlagClass::NeutralValue,
         // libtest: `cargo test -- --ignored` runs only the ignored tests.
         "--ignored" if program == "cargo" => FlagClass::ScopeBare,
         _ if SCOPE_VALUE_FLAGS.contains(&name) => FlagClass::ScopeValue,
@@ -286,11 +329,53 @@ fn take_required(required: &mut [RequiredFlag<'_>], args: &[String], i: usize) -
 /// A flag after which the runner builds or lists the tests and runs none:
 /// `cargo test --no-run`, `cargo test -- --list`, `pytest --collect-only`,
 /// `jest --listTests`, `go test -list`. Read before and after `--`, since
-/// a package manager hands the words after it to the runner.
-fn runs_no_tests(program: &str, arg: &str) -> bool {
-    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-    matches!(name, "--no-run" | "--list" | "--collect-only" | "--co" | "--listTests")
-        || (program == "go" && name == "-list")
+/// a package manager hands the words after it to the runner. `go test -c`
+/// only compiles and `-n` only prints the commands; `pytest --fixtures`,
+/// `--markers` and `--setup-plan` print, and `--setup-only` runs only the
+/// fixtures.
+fn runs_no_tests(command: &SimpleCommand) -> bool {
+    let names = command.args.iter().map(|arg| arg.split_once('=').map_or(arg.as_str(), |(name, _)| name));
+    let any = |wanted: &[&str]| names.clone().any(|name| wanted.contains(&name));
+    any(&["--no-run", "--list", "--collect-only", "--co", "--listTests"])
+        // What follows `-args` is for the tests' own program.
+        || (command.program == "go"
+            && any(&["test"])
+            && names.clone().map(go_flag).take_while(|name| *name != "-args").any(|name| matches!(name, "-c" | "-list" | "-n")))
+        || (pytest_args(command).is_some() && any(&["--fixtures", "--fixtures-per-test", "--markers", "--setup-only", "--setup-plan"]))
+}
+
+/// A flag of `go` with one dash: it takes `--run` for `-run`.
+fn go_flag(name: &str) -> &str {
+    if name.starts_with("--") { &name[1..] } else { name }
+}
+
+/// Where in `args` the words for `pytest` begin, when the command runs it: as
+/// `pytest`, `python -m pytest` or `uv run pytest`. The value of another option
+/// is not it (`cargo test -p pytest`, `uv run --with pytest`).
+fn pytest_args(command: &SimpleCommand) -> Option<usize> {
+    let named = |word: &str| matches!(program_of(word), "py.test" | "pytest");
+    if named(&command.program) {
+        return Some(0);
+    }
+    let value = |before: &str| before != "-m" && (SCOPE_VALUE_FLAGS.contains(&before) || NEUTRAL_VALUE_FLAGS.contains(&before));
+    let at = (0..command.args.len()).find(|&i| named(&command.args[i]) && !(i > 0 && value(&command.args[i - 1])))?;
+    Some(at + 1)
+}
+
+/// True for a word that carries a short option and its value at once, where
+/// that option narrows the run: `cargo test -pfoo`, `pytest -xkclock`.
+fn attached_scope(command: &SimpleCommand, word: &str) -> bool {
+    // (options without a value that may stand before it, options that narrow)
+    let (bare, narrowing) = if command.program == "cargo" {
+        ("qrv", "p")
+    } else if pytest_args(command).is_some() {
+        ("lqsvx", "km")
+    } else {
+        return false;
+    };
+    let Some(letters) = word.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else { return false };
+    let rest = letters.trim_start_matches(|c| bare.contains(c));
+    rest.chars().next().is_some_and(|c| narrowing.contains(c)) && rest.len() > 1
 }
 
 /// Whether `command` belongs to `family`; `Some(scoped)` when it does.
@@ -302,10 +387,12 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
     if command.program != program {
         return None;
     }
-    if command.args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
+    // After `--` as well: `cargo test -- --help` prints the help of the test
+    // program and runs no test.
+    if command.args.iter().any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
         return None;
     }
-    if command.args.iter().any(|a| runs_no_tests(program, a)) {
+    if runs_no_tests(command) {
         return None;
     }
     let mut all_words: Vec<&str> = words.collect();
@@ -333,7 +420,7 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
         {
             i += 1;
         } else if arg.starts_with('-') && arg != "--" {
-            i += consume_flag(program, args, i, &mut scoped);
+            i += consume_flag(command, i, &mut scoped);
         } else {
             return None;
         }
@@ -349,7 +436,7 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
             i += 1;
         } else if arg.starts_with('-') {
             let taken = if forwarded { 0 } else { take_required(&mut required, args, i) };
-            i += if taken > 0 { taken } else { consume_flag(program, args, i, &mut scoped) };
+            i += if taken > 0 { taken } else { consume_flag(command, i, &mut scoped) };
         } else {
             if !whole_suite_operand(program, arg) {
                 scoped = true;
@@ -361,7 +448,8 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
 }
 
 /// Classifies the flag at `args[i]`; returns how many words it takes.
-fn consume_flag(program: &str, args: &[String], i: usize, scoped: &mut bool) -> usize {
+fn consume_flag(command: &SimpleCommand, i: usize, scoped: &mut bool) -> usize {
+    let (program, args) = (command.program.as_str(), &command.args);
     let arg = args[i].as_str();
     let (name, has_value) = match arg.split_once('=') {
         Some((name, _)) => (name, true),
@@ -380,7 +468,29 @@ fn consume_flag(program: &str, args: &[String], i: usize, scoped: &mut bool) -> 
         }
         return taken.min(args.len() - i);
     }
-    let class = classify_flag(program, name);
+    if attached_scope(command, arg) {
+        *scoped = true;
+        return 1;
+    }
+    // Only those targets, unless a flag beside it takes in the others. The
+    // benches are with the library and the binaries, so they are all that
+    // `cargo bench` runs and no less than `cargo clippy` looks at.
+    if program == "cargo" && matches!(name, "--benches" | "--examples") {
+        let subcommand = args.iter().find(|a| !a.starts_with(['-', '+'])).map(String::as_str);
+        let benches_are_all = matches!(subcommand, Some("bench" | "build" | "check" | "clippy"));
+        *scoped |= !args.iter().any(|a| match a.as_str() {
+            "--all-targets" | "--tests" => true,
+            "--benches" => benches_are_all,
+            _ => false,
+        });
+        return 1;
+    }
+    let class = if name == "-p" && pytest_args(command).is_some_and(|from| i >= from) {
+        // A plugin to load.
+        FlagClass::NeutralValue
+    } else {
+        classify_flag(program, if program == "go" { go_flag(name) } else { name })
+    };
     if matches!(class, FlagClass::ScopeValue | FlagClass::ScopeBare) {
         *scoped = true;
     }
@@ -464,6 +574,7 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
     // `git stash` earlier on the line: the run tests the code without the
     // changes, until `git stash pop` (or `apply`) brings them back.
     let mut stashed = false;
+    let mut runs = 0;
     for (index, command) in commands.iter().enumerate() {
         match stash_effect(command) {
             Some(on) => stashed = on,
@@ -482,7 +593,9 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
                 piped: command.piped && command.status_masked,
                 may_not_run: command.conditional,
                 capture: capture_of(commands, index),
+                printed: status_label(commands, index),
             };
+            runs += 1;
             let better = best.as_ref().is_none_or(|b| (run.masked, run.scoped) < (b.masked, b.scoped));
             if better {
                 best = Some(run);
@@ -493,6 +606,11 @@ pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Opt
     if let Some(run) = best.as_mut() {
         if commands.iter().any(sets_trap) {
             run.masked = true;
+            run.printed = None;
+        }
+        // The printed status is that of one run, and another may have failed.
+        if runs > 1 {
+            run.printed = None;
         }
     }
     best
@@ -652,6 +770,10 @@ pub fn evidence_for(
 /// - `Fail`: the record is a failed run (`success: false`);
 /// - `Unknown`: the record stays masked and proves nothing.
 ///
+/// A status the line prints right after the run (`TestRun::printed`) goes
+/// before that: 0 is a pass unless the output shows a failure, anything
+/// else is a failed run.
+///
 /// A run that may not have started (`SimpleCommand::conditional`) is never
 /// inferred: the summary could be another command's.
 pub fn evidence_with_output(
@@ -733,7 +855,12 @@ fn evidence_inner(
         let masked = run.masked || exit_unknown;
         if masked {
             let verdict = if success && !run.may_not_run && !streams.is_empty() {
-                recognise(streams, run.capture)
+                let shown = recognise(streams, run.capture);
+                match run.printed.as_ref().and_then(|(before, after)| printed_status(streams, before, after)) {
+                    Some(0) if shown != OutputVerdict::Fail => OutputVerdict::Pass,
+                    Some(_) => OutputVerdict::Fail,
+                    None => shown,
+                }
             } else {
                 OutputVerdict::Unknown
             };
@@ -889,6 +1016,7 @@ fn stale_finding(rule: &Rule, changes: &ChangeSet, evidence: &[TestEvidence]) ->
         line: None,
         observed: Some(files),
         heuristic: false,
+        hidden_write: false,
     })
 }
 
@@ -1183,6 +1311,36 @@ mod tests {
         }
     }
 
+    /// The label of a printed status counts only while nothing before the
+    /// `echo` can keep it from the output.
+    #[test]
+    fn a_printed_status_needs_an_echo_that_prints() {
+        let label = |before: &str| {
+            let mut commands = lex(&format!("{before} cargo test ; echo exit=$? ; cat old"));
+            for c in commands.iter_mut().filter(|c| c.program == "echo") {
+                c.echoes_status = true;
+            }
+            classify_test_run(&commands, &families(&["cargo test"])).unwrap().printed
+        };
+        let read = Some(("exit=".to_owned(), String::new()));
+        for before in ["", "time make ;", "mkdir -p a ;", "cd a || exit 1 ;", "test -d a || return 2 ;"] {
+            assert_eq!(label(before), read, "{before}");
+        }
+        for before in [
+            "exec ;",
+            "test -t 1 && exec ;",
+            "cat old ; exit 0 ;",
+            "exit ;",
+            "test -d a && return ;",
+            "alias echo=true ;",
+            "time -p { true ;",
+            "time if true ;",
+            "coproc { true &&",
+        ] {
+            assert_eq!(label(before), None, "{before}");
+        }
+    }
+
     fn plan(rules: Vec<Rule>) -> Plan {
         Plan { version: 1, rules, source_hash: String::new(), replaces_personal: false }
     }
@@ -1265,9 +1423,53 @@ mod tests {
             ("go test ./pkg/a", "go test"),
             ("go test -run TestA ./...", "go test"),
             ("npm test --workspace api", "npm test"),
+            // Some targets only.
+            ("cargo test --examples", "cargo test"),
+            ("cargo test --benches", "cargo test"),
+            ("cargo test --benches --examples", "cargo test"),
+            ("go test -skip=TestA ./...", "go test"),
+            ("go test -skip TestA ./...", "go test"),
+            ("go test --run=TestA ./...", "go test"),
+            // The value in the same word.
+            ("cargo test -pfoo", "cargo test"),
+            ("cargo test -qpfoo", "cargo test"),
+            ("pytest -kclock", "pytest"),
+            ("pytest -xkclock", "pytest"),
+            ("pytest -mslow", "pytest"),
+            ("python -m pytest -kclock", "python -m pytest"),
+            // `-p` of something else than pytest.
+            ("cargo test -p pytest", "cargo test"),
+            ("cargo test --features pytest -p foo", "cargo test"),
+            ("pdm run -p other pytest", "pdm run pytest"),
+            ("cargo bench --examples", "cargo bench"),
+            ("cargo clippy --examples", "cargo clippy"),
         ] {
             let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
             assert!(run.scoped, "{line}");
+        }
+    }
+
+    #[test]
+    fn flags_that_leave_no_test_out() {
+        for (line, family) in [
+            ("cargo test --tests", "cargo test"),
+            ("cargo test --all-targets --examples", "cargo test"),
+            ("cargo test --tests --benches --examples", "cargo test"),
+            ("cargo test -j4 -q", "cargo test"),
+            ("cargo test --examples", "cargo test --examples"),
+            ("go test -p 1 ./...", "go test"),
+            ("go test --count=1 --tags integration ./...", "go test"),
+            ("go test ./... -args -c conf -n 3", "go test"),
+            ("pytest -p no:cacheprovider", "pytest"),
+            ("python -m pytest -p no:cacheprovider", "python -m pytest"),
+            ("uv run pytest -p xdist -n 4", "uv run pytest"),
+            ("cargo bench --benches", "cargo bench"),
+            ("cargo bench --benches --examples", "cargo bench"),
+            ("cargo clippy --benches", "cargo clippy"),
+            ("pytest -pno:cacheprovider -vsx -n4 -rfEk", "pytest"),
+        ] {
+            let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
+            assert!(!run.scoped || line.contains("-args"), "{line}");
         }
     }
 
@@ -1282,12 +1484,25 @@ mod tests {
             "cargo test --no-run && echo ok",
             "cargo test -- --list",
             "cargo test --workspace -- --list --format terse",
+            // The help of the test program, and no test.
+            "cargo test -- --help",
+            "cargo test --workspace -- -h",
         ] {
             assert_eq!(classify(line, &cargo), None, "{line}");
         }
         assert_eq!(classify("pytest --collect-only -q", &["pytest"]), None);
         assert_eq!(classify("pnpm test -- --listTests", &["pnpm test"]), None);
         assert_eq!(classify("go test -list . ./...", &["go test"]), None);
+        for line in ["go test -c ./...", "go test -n ./...", "go test --n ./..."] {
+            assert_eq!(classify(line, &["go test"]), None, "{line}");
+        }
+        for flag in ["--fixtures", "--markers", "--setup-plan", "--setup-only"] {
+            assert_eq!(classify(&format!("pytest {flag}"), &["pytest"]), None, "{flag}");
+            assert_eq!(classify(&format!("python -m pytest {flag}"), &["python -m pytest"]), None, "{flag}");
+        }
+        // Another program's option of that name, and `go vet -c`.
+        assert!(classify("npm test -- --fixtures=dir", &["npm test"]).is_some());
+        assert!(classify("go vet -c 3", &["go vet"]).is_some());
         // A later full run on the line still counts.
         assert!(classify("cargo test --no-run && cargo test", &cargo).is_some_and(|r| !r.scoped));
 

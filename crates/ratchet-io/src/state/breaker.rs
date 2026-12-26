@@ -14,7 +14,7 @@ use super::events::append_event;
 use super::io::{append_bytes, cut, file_id, now_secs, session_file};
 use super::overrides::update_overrides;
 use super::session::{
-    append_session, load_session, mark_session_notice_shown, note_session_notice_once,
+    append_session, load_session_for_call, mark_session_notice_shown, note_session_notice_once,
     SessionNoticeKind,
 };
 
@@ -137,7 +137,7 @@ pub fn take_label(state_dir: &Path, session_id: &str) -> Option<usize> {
     if count == 0 {
         return None;
     }
-    let shown = load_session(state_dir, session_id).map(|s| s.warned.contains("label")).unwrap_or(true);
+    let shown = load_session_for_call(state_dir, session_id).map(|s| s.warned.contains("label")).unwrap_or(true);
     if shown {
         return None;
     }

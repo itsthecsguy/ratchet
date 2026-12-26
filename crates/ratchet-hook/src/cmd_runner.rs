@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -59,11 +61,63 @@ fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     pick(stderr).or_else(|| pick(stdout)).unwrap_or_default()
 }
 
+/// Ends a command check that ran out of time, and what it started: killing
+/// the shell alone would leave `npm` or `tsc` running after the hook has
+/// answered. On Unix the shell leads a process group of its own (see
+/// `run_bounded_command`), so the hook is not in it, and a `kill` run by
+/// another shell reaches all of it; on Windows `taskkill` ends the tree.
+/// The child is not waited for yet, so its id is still its own.
+fn kill_with_children(child: &mut Child) {
+    #[cfg(unix)]
+    let mut kill = {
+        let mut c = Command::new("sh");
+        c.args(["-c", "kill -s KILL -- \"-$1\"", "sh", &child.id().to_string()]);
+        c
+    };
+    #[cfg(not(unix))]
+    let mut kill = {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &child.id().to_string()]);
+        c
+    };
+    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Ends a command check when the hook itself is killed while it waits, which
+/// a signal to the hook's process group does not do: the check has a group of
+/// its own. A small shell in that group reads from a pipe the hook holds. A
+/// line says the check has ended by itself, and what it left running stays;
+/// a pipe that closes without one says the hook is gone. While that shell
+/// lives, the group's id cannot be given to other processes.
+#[cfg(unix)]
+struct Guard(Option<std::process::ChildStdin>);
+
+#[cfg(unix)]
+impl Guard {
+    fn of(check: &Child) -> Self {
+        const SCRIPT: &str = "trap '' HUP INT TERM; read -r x || kill -s KILL -- \"-$1\"";
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", SCRIPT, "sh", &check.id().to_string()]);
+        std::os::unix::process::CommandExt::process_group(&mut cmd, i32::try_from(check.id()).unwrap_or(0));
+        let shell = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        Self(shell.ok().and_then(|mut shell| shell.stdin.take()))
+    }
+
+    fn dismiss(self) {
+        if let Some(mut pipe) = self.0 {
+            let _ = pipe.write_all(b"\n");
+        }
+    }
+}
+
 fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdCheckOutcome {
     #[cfg(unix)]
     let mut cmd = {
         let mut c = Command::new("sh");
         c.arg("-c").arg(command);
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c
     };
     #[cfg(not(unix))]
@@ -82,6 +136,8 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
         Ok(c) => c,
         Err(e) => return CmdCheckOutcome::SpawnError(e.to_string()),
     };
+    #[cfg(unix)]
+    let guard = Guard::of(&child);
     let out_rx = child.stdout.take().map(spawn_bounded_reader);
     let err_rx = child.stderr.take().map(spawn_bounded_reader);
     let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs));
@@ -90,17 +146,17 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_with_children(&mut child);
                 return CmdCheckOutcome::TimedOut(timeout_secs);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_with_children(&mut child);
                 return CmdCheckOutcome::SpawnError(e.to_string());
             }
         }
     };
+    #[cfg(unix)]
+    guard.dismiss();
     if status.success() {
         return CmdCheckOutcome::Passed;
     }
@@ -192,6 +248,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                     line: None,
                     observed: Some(check.command.clone()),
                     heuristic: false,
+                    hidden_write: false,
                 });
             }
             CmdCheckOutcome::TimedOut(secs) => {
@@ -211,6 +268,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                         line: None,
                         observed: Some(check.command.clone()),
                         heuristic: false,
+                        hidden_write: false,
                     });
                 } else {
                     log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);
@@ -233,6 +291,7 @@ pub(crate) fn evaluate_artifact_commands(ctx: &Ctx<'_>, session_id: &str, change
                         line: None,
                         observed: Some(check.command.clone()),
                         heuristic: false,
+                        hidden_write: false,
                     });
                 } else {
                     log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, Some(&rule.id), detail);

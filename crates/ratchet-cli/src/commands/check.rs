@@ -118,7 +118,7 @@ fn finding_place(f: &Finding) -> String {
 
 fn print_findings(findings: &[Finding], annotate: bool) {
     let id_w = findings.iter().map(|f| f.rule_id.len()).max().unwrap_or(0);
-    let place_w = findings.iter().map(|f| finding_place(f).len()).max().unwrap_or(0);
+    let place_w = findings.iter().map(|f| finding_place(f).chars().count()).max().unwrap_or(0);
     for f in findings {
         let place = finding_place(f);
         let message = f.message.replace('\n', " ");
@@ -187,7 +187,10 @@ fn format_cmd_snippet(stdout: &[u8], stderr: &[u8]) -> String {
     render::truncate_bytes(&combined, MAX_CMD_SNIPPET_BYTES)
 }
 
-fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet, deadline: Instant) -> Vec<Finding> {
+/// Runs the `check: { command: ... }` rules, each for as long as its own
+/// `timeout_secs` allows: the time the git calls of a check get does not
+/// count here.
+fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
     let mut findings = Vec::new();
     for rule in plan.rules_of(Kind::Artifact) {
         let Some(ArtifactCheck::Command(check)) = rule.artifact() else { continue };
@@ -200,7 +203,7 @@ fn evaluate_command_checks(root: &Path, plan: &Plan, changes: &ChangeSet, deadli
             continue;
         }
         let timeout_secs = check.timeout_secs.unwrap_or(DEFAULT_CMD_CHECK_TIMEOUT_SECS).clamp(1, MAX_CMD_CHECK_TIMEOUT_SECS);
-        let cmd_deadline = (Instant::now() + Duration::from_secs(u64::from(timeout_secs))).min(deadline);
+        let cmd_deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs));
         let mut cmd = if cfg!(windows) {
             let mut c = std::process::Command::new("cmd");
             c.arg("/C").arg(&check.command);
@@ -328,6 +331,7 @@ fn command_check_finding(rule: &Rule, detail: String, observed: String) -> Findi
         line: None,
         observed: Some(observed),
         heuristic: false,
+        hidden_write: false,
     }
 }
 
@@ -563,7 +567,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
     }
 
     let mut findings = rules.evaluate_changes(&changes);
-    findings.extend(evaluate_command_checks(&root, &plan, &changes, deadline));
+    findings.extend(evaluate_command_checks(&root, &plan, &changes));
     ratchet_core::types::sort_findings(&mut findings);
     if !json {
         print_findings(&findings, annotate);
@@ -738,7 +742,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
     let rules = CompiledArtifactSet::new(&loaded.plan);
     let changes = git::staged_changes(root, &rules, deadline)?;
     let mut findings = rules.evaluate_changes(&changes);
-    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
     let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
@@ -777,7 +781,7 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
     };
     let changes = git::session_changes(root, &base, None, deadline)?;
     let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
-    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes, deadline));
+    findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
     let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
@@ -823,6 +827,31 @@ mod tests {
             "main".into(),
             "master".into()
         ]));
+    }
+
+    /// Each command rule has its own time: what the ones before it used does
+    /// not shorten it, and the limit in the message is the one that ran out.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_rule_has_the_time_it_is_given() {
+        let rule = |id: &str, run: &str, secs: u32| {
+            format!(
+                "  - id: {id}\n    kind: artifact\n    from: {{ source: \"pack:x\", quote: \"x\" }}\n    level: warn\n    \
+                 check: {{ command: {{ run: \"{run}\", timeout_secs: {secs} }} }}\n    message: \"m\"\n"
+            )
+        };
+        let text = format!(
+            "ratchet: 1\nchecks:\n{}{}{}",
+            rule("a", "sleep 30", 1),
+            rule("b", "sleep 0.1", 30),
+            rule("c", "sleep 30", 2)
+        );
+        let plan = ratchet_syntax::checks::parse_checks(text.as_bytes()).unwrap().plan;
+        let started = Instant::now();
+        let findings = evaluate_command_checks(&std::env::temp_dir(), &plan, &ChangeSet::default());
+        let said: Vec<&str> = findings.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(said, ["m (timed out after 1s)", "m (timed out after 2s)"]);
+        assert!(started.elapsed() >= Duration::from_secs(3), "{:?}", started.elapsed());
     }
 
     #[test]

@@ -1,17 +1,18 @@
 //! `ratchet add`: install curated starter packs into checks.yaml or inline blocks.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
-use ratchet_core::types::{Level, Rule};
+use ratchet_core::artifact::line_rule_matches;
+use ratchet_core::types::{ArtifactCheck, Fixtures, Level, Rule, RuleSpec};
 use ratchet_io::{paths, plan as plan_io, skills, state};
-use ratchet_syntax::{checks, skill};
+use ratchet_syntax::skill;
 
 use crate::catalogue;
 use crate::commands::harness::{resolve_targets, sync_now};
-use crate::commands::shared::{apply_starting_level, detect_toolchain_fast, find_root, parse_level, plural};
+use crate::commands::shared::{apply_starting_level, detect_toolchain_fast, find_root, parse_level, plural, write_or_merge_checks_yaml};
 use crate::style::outln;
 
 fn default_inline_guidance_file(root: &Path) -> String {
@@ -67,9 +68,19 @@ fn append_inline_pack_rules(root: &Path, target_rel: &str, rules: &[Rule]) -> Re
     if let Some(dir) = abs.parent() {
         fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
-    state::write_atomic(&abs, updated.as_bytes())
+    state::write_through_link(&abs, updated.as_bytes())
         .with_context(|| format!("cannot write {}", abs.display()))?;
     Ok(())
+}
+
+/// Is `have` a line check that finds none of the bad examples of `new`, a
+/// line check with the same id? Then it checks another language's code, and
+/// `new` is not there yet. One that finds some is a version of `new`, which
+/// may have been edited.
+fn checks_other_code(have: &Rule, new: &Rule) -> bool {
+    let is_line = |r: &Rule| matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Line(_)));
+    let Fixtures::Snippets { invalid, .. } = &new.tests else { return false };
+    is_line(have) && is_line(new) && !invalid.iter().any(|bad| line_rule_matches(have, bad))
 }
 
 pub(crate) fn add_pack(
@@ -106,38 +117,26 @@ pub(crate) fn add_pack(
     }
     apply_starting_level(&mut pack_rules, level);
 
-    let checks_file = paths::checks_path(&root);
-    let mut existing_sidecar: Vec<Rule> = if checks_file.exists() {
-        let bytes = fs::read(&checks_file).with_context(|| format!("cannot read {}", checks_file.display()))?;
-        checks::parse_checks(&bytes)
-            .map_err(|errs| {
-                anyhow!(
-                    "{} does not parse: {}",
-                    paths::CHECKS_FILE,
-                    errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; ")
-                )
-            })?
-            .plan
-            .rules
-    } else {
-        Vec::new()
-    };
-
-    let mut existing_ids: BTreeSet<String> = existing_sidecar.iter().map(|r| r.id.clone()).collect();
-    // Check repository rules only so `locked: true` personal rules never hide an existing repo id.
-    if let Ok(Some(loaded)) = plan_io::load_repo_plan(&root) {
-        for r in &loaded.plan.rules {
-            existing_ids.insert(r.id.clone());
-        }
-    }
+    // Repository rules only, so that a `locked: true` personal rule never hides an existing repo id. A
+    // rule file that does not load stops here: its ids are not known, and its rules would be written twice.
+    let existing: BTreeMap<String, Rule> = plan_io::load_repo_plan(&root)?
+        .map(|loaded| loaded.plan.rules)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.id.clone(), r))
+        .collect();
 
     let mut added = Vec::new();
     let mut skipped = Vec::new();
-    for r in pack_rules {
-        if existing_ids.insert(r.id.clone()) {
-            added.push(r);
-        } else {
+    for mut r in pack_rules {
+        // `no-skipped-tests` of `ts-hygiene` is not that of `py-hygiene`.
+        if existing.get(&r.id).is_some_and(|have| checks_other_code(have, &r)) {
+            r.id = format!("{}-{}", r.id, pack_name.trim_end_matches("-hygiene"));
+        }
+        if existing.contains_key(&r.id) {
             skipped.push(r.id);
+        } else {
+            added.push(r);
         }
     }
 
@@ -152,32 +151,18 @@ pub(crate) fn add_pack(
         let target_rel = if target_arg.is_empty() {
             default_inline_guidance_file(&root)
         } else {
-            let p = Path::new(target_arg);
-            if p.is_absolute() {
-                paths::repo_relative(&root, &root, target_arg)
-                    .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
-            } else {
-                target_arg.trim_start_matches("./").replace('\\', "/")
-            }
+            let slashes = if Path::new(target_arg).is_absolute() { target_arg.to_string() } else { target_arg.replace('\\', "/") };
+            paths::repo_relative(&root, &root, &slashes)
+                .ok_or_else(|| anyhow!("inline target `{target_arg}` is outside the repository"))?
         };
+        paths::refuse_link_out(&root, &target_rel)?;
         append_inline_pack_rules(&root, &target_rel, &added)?;
         if !skills::is_guidance_path(&target_rel) {
             outln!("note: `{target_rel}` is not in Ratchet's default scanned guidance paths (CLAUDE.md, AGENTS.md, GEMINI.md, .claude/rules/*.md, .agents/rules/*.md, .agent/rules/*.md, SKILL.md).");
         }
         dest_label = target_rel;
     } else {
-        existing_sidecar.extend(added);
-        let text = checks::render_checks(&existing_sidecar, &[]);
-        if let Err(errors) = checks::parse_checks(text.as_bytes()) {
-            let list: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-            bail!("internal error: generated checks.yaml does not validate ({}); nothing written", list.join("; "));
-        }
-        paths::refuse_link_out(&root, paths::CHECKS_FILE)?;
-        if let Some(dir) = checks_file.parent() {
-            fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-        }
-        state::write_atomic(&checks_file, text.as_bytes())
-            .with_context(|| format!("cannot write {}", checks_file.display()))?;
+        write_or_merge_checks_yaml(&root, &added, &[])?;
         dest_label = paths::CHECKS_FILE.to_string();
     }
 
@@ -190,8 +175,11 @@ pub(crate) fn add_pack(
     if !skipped.is_empty() {
         outln!("Skipped already-present checks: {}.", skipped.join(", "));
     }
+    if pack_name == "package-manager" && !added_ids.iter().chain(&skipped).any(|id| id.ends_with("-only")) {
+        outln!("note: no lockfile or `packageManager` field names one package manager this pack knows, so no check says which one to use.");
+    }
     if !no_hooks {
-        if let Ok(Some(loaded)) = plan_io::load_plan(&root) {
+        if let Some(loaded) = plan_io::load_plan(&root)? {
             sync_now(&root, &loaded.plan, &det.targets(), None, false)?;
         }
     }

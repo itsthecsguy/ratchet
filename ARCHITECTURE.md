@@ -21,7 +21,7 @@ The loop and where it lives:
 | `ratchet-syntax` | Pure parsers: strict `checks.yaml` to `Plan`, YAML writer, level edits, no-weaken diff, guidance sentence splitting; the skill scanner, block grammar, shorthand to `Rule`, scenarios and in-block level edits (`skill.rs`) | core |
 | `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), the checked-out branch read from git's files (`branch.rs`), watchdog | core, syntax |
 | `ratchet-hook` | Hook event handlers with the exit discipline | core, shell, syntax, io |
-| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, io |
+| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, shell, io |
 | `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint/` is `ratchet lint` | all |
 
 Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTreeSet, sorted lists). Workspace dependencies are declared in the root `Cargo.toml`.
@@ -234,12 +234,17 @@ events.jsonl                 one Event per line: {"ts","kind","session_id","surf
                              kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
+plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6
+plan.failed                  process id of the last hook that could not write the plan it compiled, as on a full disk; removed when a plan is written
+git-index-<mtime>-<size>     copy of the git index that git has refreshed; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree
+git-index.lock               held by the one hook that makes such a copy; the others use the real index meanwhile. After one that git could not make or read it stays, and counts for a minute
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
                                {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
+sessions/<session-id>.warned keys known to be among the "warned" lines, so that a notice already shown costs no read of the session file
 sessions/<session-id>.fail   one byte per internal error that let a call through; >= 3 bytes = breaker tripped (one stat)
 sessions/<session-id>.open   one line per fail-open not yet labelled
 manifest.json                what init/sync wrote, for uninstall

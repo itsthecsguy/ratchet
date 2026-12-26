@@ -20,9 +20,16 @@ use crate::style::{self, outln};
 /// Single-pass guidance discovery and reading for `audit()` using
 /// `skills::discover` (which covers all 9 harnesses via `classify_guidance`).
 pub(crate) fn discover_audit_guidance(root: &Path) -> Vec<(String, String)> {
+    read_audit_guidance(root).0
+}
+
+/// The guidance files and whether these are all: false when one is too large
+/// to look for sentences in, or could not be read.
+fn read_audit_guidance(root: &Path) -> (Vec<(String, String)>, bool) {
     let Ok(disc) = skills::discover(root) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
+    let found = disc.files.len();
     let mut texts = Vec::with_capacity(disc.files.len());
     for rel in disc.files {
         let p = root.join(&rel);
@@ -35,7 +42,17 @@ pub(crate) fn discover_audit_guidance(root: &Path) -> Vec<(String, String)> {
             }
         }
     }
-    texts
+    let all = texts.len() == found;
+    (texts, all)
+}
+
+/// Can `text` hold a rule or scenario block? True for the word after a fence
+/// character and any space, so for some text that is no block too: the parser
+/// decides, and this only spares it the files that hold none.
+fn may_hold_a_block(text: &str) -> bool {
+    ["rule", "scenario"]
+        .iter()
+        .any(|word| text.match_indices(word).any(|(at, _)| text[..at].trim_end().ends_with(['`', '~'])))
 }
 
 /// How long `ratchet audit` reads git history for.
@@ -43,9 +60,12 @@ const AUDIT_GIT_SECS: u64 = 15;
 
 pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
     let root = find_root()?;
-    let guidance_texts = discover_audit_guidance(&root);
-    let maybe_configured = paths::checks_path(&root).is_file()
-        || guidance_texts.iter().any(|(_, t)| t.contains("```rule") || t.contains("~~~rule"));
+    let (guidance_texts, all_read) = read_audit_guidance(&root);
+    // Loading looks for the guidance files once more and compiles each. Most
+    // repositories audited have no rules yet.
+    let maybe_configured = !all_read
+        || paths::checks_path(&root).parent().is_none_or(|dir| dir.symlink_metadata().is_ok())
+        || guidance_texts.iter().any(|(_, text)| may_hold_a_block(text));
     let existing = if maybe_configured { plan_io::load_repo_plan(&root)? } else { None };
 
     let mut rules: Vec<Rule> = Vec::new();
@@ -238,6 +258,8 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         }
     }
 
+    // As far as `ratchet promote` takes a rule.
+    let highest = |r: &Rule| r.max_level.unwrap_or(Level::Enforce);
     if !configured {
         let top = &hit_rules[0].0.id;
         outln!(
@@ -246,9 +268,9 @@ pub(crate) fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32
         );
     } else if let Some((r, _)) = hit_rules
         .iter()
-        .find(|(r, _)| existing_levels.get(&r.id).is_some_and(|l| *l < Level::Enforce))
+        .find(|(r, _)| existing_levels.get(&r.id).is_some_and(|l| *l < highest(r)))
     {
-        let target = r.max_level.unwrap_or(Level::Enforce).as_str();
+        let target = highest(r).as_str();
         outln!("{} `ratchet promote {} --to {target}`.", style::cyan("Next:"), r.id);
     } else if let Some((r, _)) = hit_rules.iter().find(|(r, _)| !existing_levels.contains_key(&r.id)) {
         outln!(

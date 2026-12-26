@@ -553,8 +553,8 @@ pub fn main_entry() {
             2
         }
     };
-    style::finish();
-    std::process::exit(code);
+    let written = style::finish();
+    std::process::exit(if code == 0 && !written { 2 } else { code });
 }
 
 #[cfg(test)]

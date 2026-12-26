@@ -43,22 +43,17 @@ pub struct RuleInsertion {
     pub block: String,
 }
 
-fn resolve_fix_path(file: &str) -> Option<PathBuf> {
-    let p = Path::new(file);
-    if p.is_file() {
-        return Some(p.to_path_buf());
-    }
-    if !p.is_absolute() {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Some(root) = paths::repo_root(&cwd) {
-                let candidate = root.join(p);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+/// The file on disk a diagnostic is about. The report names a file of the
+/// repository around the current directory from its root, so the name alone
+/// does not say which file it is in a subdirectory that has one of the same
+/// name. `None` as well when two files of the run have that name.
+fn resolve_fix_path(input: &LintInput, file: &str) -> Option<PathBuf> {
+    let mut named = input.files.iter().filter(|f| f.file.path == file).map(|f| match (&f.root, &f.rel) {
+        (Some(root), Some(rel)) => root.join(rel),
+        _ => PathBuf::from(file),
+    });
+    let first = named.next()?;
+    (named.all(|other| other == first) && first.is_file()).then_some(first)
 }
 
 fn split_lines_preserving_eol(text: &str) -> Vec<(String, &'static str)> {
@@ -159,20 +154,21 @@ fn byte_offset_for_col(line: &str, col_1based: u32) -> Option<usize> {
     line.char_indices().nth(idx).map(|(b, _)| b)
 }
 
-/// Applies strictly deterministic, zero-mangle fixes from `report`:
+/// Applies strictly deterministic, zero-mangle fixes from `report`, which
+/// was linted from `input`:
 /// - W103 / W105 unambiguous ASCII case-mismatch path/link/include rewrites.
 /// - E001 unread 4-space indented ```` ```rule ```` / ```` ```scenario ````
 ///   fence dedents (never inside a blockquote).
 ///
 /// Writes modified files atomically via `ratchet_io::state::write_atomic`
 /// unless `dry_run` is `true`.
-pub fn apply_safe_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
+pub fn apply_safe_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
     let mut by_file: BTreeMap<PathBuf, Vec<&Diagnostic>> = BTreeMap::new();
     for d in &report.diagnostics {
         if !matches!(d.code, Code::W103 | Code::W105 | Code::E001) {
             continue;
         }
-        if let Some(resolved) = resolve_fix_path(&d.file) {
+        if let Some(resolved) = resolve_fix_path(input, &d.file) {
             by_file.entry(resolved).or_default().push(d);
         }
     }
@@ -314,7 +310,7 @@ pub fn apply_safe_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             continue;
         }
         if !dry_run {
-            ratchet_io::state::write_atomic(&abs_path, updated.as_bytes())
+            ratchet_io::state::write_through_link(&abs_path, updated.as_bytes())
                 .with_context(|| format!("failed to write {}", abs_path.display()))?;
         }
         file_details.sort_unstable();
@@ -417,7 +413,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
         if !report.is_enforceable_w102(d) && !report.failing_rule_w102.contains(&(d.file.clone(), d.line, d.col)) {
             continue;
         }
-        if let Some(resolved) = resolve_fix_path(&d.file) {
+        if let Some(resolved) = resolve_fix_path(input, &d.file) {
             by_file
                 .entry(resolved)
                 .or_insert_with(|| (d.file.clone(), Vec::new()))
@@ -654,7 +650,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
             continue;
         }
         if !dry_run {
-            ratchet_io::state::write_atomic(&plan.abs_path, updated.as_bytes())
+            ratchet_io::state::write_through_link(&plan.abs_path, updated.as_bytes())
                 .with_context(|| format!("failed to write {}", plan.abs_path.display()))?;
         }
         result.files_modified += 1;

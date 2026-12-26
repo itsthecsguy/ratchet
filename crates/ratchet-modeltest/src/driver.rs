@@ -238,6 +238,8 @@ pub fn check_available(spec: &ModelSpec) -> Result<(), String> {
     }
 }
 
+/// Puts the values in, reading the template once: a `{model}` in the task's
+/// own text is text.
 fn expand_template(
     template: &str,
     task: &str,
@@ -246,11 +248,22 @@ fn expand_template(
     sandbox: &Path,
 ) -> String {
     let sandbox_str = sandbox.to_string_lossy();
-    template
-        .replace("{task}", task)
-        .replace("{model}", model.unwrap_or(""))
-        .replace("{effort}", effort.unwrap_or(""))
-        .replace("{sandbox}", &sandbox_str)
+    let values: [(&str, &str); 4] = [
+        ("{task}", task),
+        ("{model}", model.unwrap_or("")),
+        ("{effort}", effort.unwrap_or("")),
+        ("{sandbox}", &sandbox_str),
+    ];
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (name, value) = values.iter().find(|(name, _)| rest.starts_with(name)).unwrap_or(&("{", "{"));
+        out.push_str(value);
+        rest = &rest[name.len()..];
+    }
+    out + rest
 }
 
 /// The exact command line for a spec (see the module comment). For
@@ -1300,6 +1313,12 @@ drivers:
         let bare = ModelSpec::parse_with_registry("ollama-agent", &reg).unwrap();
         let c = agent_command(&bare, "add tests", Path::new("/sb/repo"));
         assert_eq!(c.args, ["--cwd", "/sb/repo", "--prompt", "add tests"]);
+
+        // A name in braces in the task is the task's own text.
+        let task = "Document {model}, {effort}, {sandbox} and {other} { in README.md";
+        let c = agent_command(&with_model, task, Path::new("/sb/repo"));
+        assert_eq!(c.args.last().map(String::as_str), Some(task));
+        assert_eq!(expand_template("{{model}}={x}", task, Some("{task}"), None, Path::new("/")), "{{task}}={x}");
     }
 
     #[test]

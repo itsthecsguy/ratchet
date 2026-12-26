@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-hook"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "ratchet-io",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "ratchet-io"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "memchr",
@@ -244,11 +244,12 @@ dependencies = [
 
 [[package]]
 name = "ratchet-modeltest"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "ratchet-io",
  "ratchet-rules-core",
+ "ratchet-shell",
  "ratchet-syntax",
  "serde",
  "serde_json",
@@ -257,14 +258,14 @@ dependencies = [
 
 [[package]]
 name = "ratchet-pre-commit"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ratchet-cli",
 ]
 
 [[package]]
 name = "ratchet-rules-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "regex",
  "serde",
@@ -274,14 +275,14 @@ dependencies = [
 
 [[package]]
 name = "ratchet-shell"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ratchet-rules-core",
 ]
 
 [[package]]
 name = "ratchet-syntax"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "ratchet-rules-core",
  "regex",

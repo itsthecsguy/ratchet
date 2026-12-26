@@ -13,11 +13,11 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::{self as skill_types, BlockKind, Code, Origins, Pos, RuleOrigin, Scenario};
@@ -821,6 +821,9 @@ pub struct LoadedSessionPlan {
 pub struct UnwrittenCache {
     state_dir: PathBuf,
     cache: PlanCache,
+    /// Let go of once the cache is written (a field is dropped after its
+    /// owner), so those who wait for it find the plan.
+    lock: Option<BuildLock>,
 }
 
 impl UnwrittenCache {
@@ -833,7 +836,165 @@ impl UnwrittenCache {
 impl Drop for UnwrittenCache {
     fn drop(&mut self) {
         // Best effort: a cache that cannot be written is rebuilt.
-        let _ = write_cache(&self.state_dir, &self.cache);
+        let written = write_cache(&self.state_dir, &self.cache).is_ok();
+        if let Some(lock) = &mut self.lock {
+            lock.plan_is_there = written;
+        }
+    }
+}
+
+/// File name of the lock inside the state directory that the one call which
+/// compiles a changed plan holds, while others wait for that plan.
+const BUILD_LOCK_FILE: &str = "plan.lock";
+/// What the lock is renamed to by a call that could not write its plan, as on
+/// a full disk. It has that call's process id in it, for those who wait for
+/// the plan, and is removed when a plan is written again.
+const NO_PLAN_FILE: &str = "plan.failed";
+/// How long a call waits for another one's plan before it compiles its own,
+/// and the age at which the lock counts as left behind.
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    wait: Duration,
+    stale: Duration,
+}
+
+/// Where it cannot be told whether the holder still works on the plan: the
+/// wait and a compile then have to fit into the 100 ms of a `PreToolUse`.
+const PATIENCE: Patience = Patience { wait: Duration::from_millis(60), stale: Duration::from_millis(100) };
+/// While the holder is seen to run. On a busy machine one compile can take
+/// longer than the deadline, and a second one beside it makes both slower.
+/// The watchdog waits for the same plan, for up to 500 ms in all.
+const PATIENCE_RUNNING: Patience = Patience { wait: Duration::from_millis(350), stale: Duration::from_millis(400) };
+
+/// Holds `BUILD_LOCK_FILE`, which has the process id in it.
+#[derive(Debug)]
+struct BuildLock {
+    path: PathBuf,
+    /// Whether those who wait find a plan when this is let go of.
+    plan_is_there: bool,
+}
+
+impl BuildLock {
+    /// Writes the process id into the lock just made at `path`. On a full disk
+    /// that fails, and a lock nobody has signed would hold up the calls after
+    /// this one for a plan that cannot be written either: it is removed.
+    fn sign(mut file: std::fs::File, path: PathBuf) -> Option<BuildLock> {
+        let signed = write!(file, "{}", std::process::id()).is_ok();
+        // Closed first: Windows keeps the name while the file is open.
+        drop(file);
+        if !signed {
+            let _ = std::fs::remove_file(&path);
+        }
+        signed.then_some(BuildLock { path, plan_is_there: false })
+    }
+
+    fn is_own(path: &Path) -> bool {
+        std::fs::read_to_string(path).is_ok_and(|pid| pid == std::process::id().to_string())
+    }
+
+    /// Whether the process that holds the lock at `path` runs: it was not
+    /// ended, and is not stopped. `None` when that cannot be told: only
+    /// Linux says so in a file, and a new lock has no id in it for a moment.
+    fn holder_runs(path: &Path) -> Option<bool> {
+        let pid: u32 = std::fs::read_to_string(path).ok()?.parse().ok()?;
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            // `<pid> (<name>) <state> ...`, where the name can hold anything.
+            Ok(stat) => Some(!matches!(stat.rsplit_once(") ")?.1.chars().next()?, 'T' | 't' | 'Z' | 'X')),
+            Err(_) => Path::new("/proc/self/stat").exists().then_some(false),
+        }
+    }
+
+    /// Whether the call with the process id `pid` let go of its lock and said
+    /// that it wrote no plan. One that was killed, or ended at its deadline,
+    /// says nothing: the next one can do better.
+    fn wrote_no_plan(state_dir: &Path, pid: &str) -> bool {
+        !pid.is_empty() && std::fs::read_to_string(state_dir.join(NO_PLAN_FILE)).is_ok_and(|by| by == pid)
+    }
+
+    /// Whether the lock at `path`, written at `modified`, still says that a
+    /// plan is on its way, and how long to wait for it.
+    fn holds(path: &Path, modified: SystemTime, unknown: Patience) -> Option<Duration> {
+        let patience = match Self::holder_runs(path) {
+            Some(true) => PATIENCE_RUNNING,
+            Some(false) => return None,
+            None => unknown,
+        };
+        // A time in the future, after the clock was set back, never gets old.
+        let age = SystemTime::now().duration_since(modified).ok()?;
+        (age < patience.stale).then_some(patience.wait)
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        // A lock held for too long may have gone to another call.
+        if !Self::is_own(&self.path) {
+            return;
+        }
+        // A new name takes no room on a full disk.
+        let said = !self.plan_is_there && std::fs::rename(&self.path, self.path.with_file_name(NO_PLAN_FILE)).is_ok();
+        if !said {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The plan another call compiled while this one waited, or the lock with
+/// which this one compiles it. `Err(None)`: compile it without one, because
+/// the lock cannot be had, was not given up in time, or is held by this
+/// process (whose watchdog asks for the plan too).
+///
+/// The lock only saves work. A plan is read through `read_cache`, which
+/// compares every input, and two calls that both compile write the same.
+fn plan_or_lock(root: &Path, state_dir: &Path, unknown: Patience) -> std::result::Result<PlanCache, Option<BuildLock>> {
+    let path = state_dir.join(BUILD_LOCK_FILE);
+    let started = Instant::now();
+    let mut waited = false;
+    // The process id of the call whose plan this one waits for.
+    let mut holder = String::new();
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                let mut lock = BuildLock::sign(file, path);
+                let cache = waited.then(|| read_cache(root, state_dir)).flatten();
+                if let Some(lock) = &mut lock {
+                    lock.plan_is_there = cache.is_some();
+                }
+                return cache.ok_or(lock);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && !BuildLock::is_own(&path) => {}
+            Err(_) => return Err(None),
+        }
+        waited = true;
+        while let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+            match BuildLock::holds(&path, modified, unknown) {
+                Some(wait) if started.elapsed() >= wait => return Err(None),
+                Some(_) => {}
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(None),
+                    _ => break,
+                },
+            }
+            let pid = std::fs::read_to_string(&path).unwrap_or_default();
+            if !pid.is_empty() && pid != holder {
+                if BuildLock::wrote_no_plan(state_dir, &holder) {
+                    break;
+                }
+                holder = pid;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(cache) = read_cache(root, state_dir) {
+            return Ok(cache);
+        }
+        // Where one call cannot write its plan the next one cannot either:
+        // waiting in line for each of them only adds up.
+        if BuildLock::wrote_no_plan(state_dir, &holder) {
+            return Err(None);
+        }
+        if started.elapsed() >= PATIENCE_RUNNING.wait.max(unknown.wait) {
+            return Err(None);
+        }
     }
 }
 
@@ -851,14 +1012,21 @@ pub fn load_effective_session(
         Some(cache) => cache,
         None => {
             on_miss();
-            let cache = build_cache(root)?;
             // A hook that has nothing to say creates no state: the cache
             // is written only into a state directory that exists (`ratchet
             // sync` makes it, see `warm_cache`).
-            if state_dir.is_dir() {
-                unwritten = Some(UnwrittenCache { state_dir: state_dir.to_owned(), cache: cache.clone() });
+            let kept = state_dir.is_dir();
+            let other = if kept { plan_or_lock(root, state_dir, PATIENCE) } else { Err(None) };
+            match other {
+                Ok(cache) => cache,
+                Err(lock) => {
+                    let cache = build_cache(root)?;
+                    if kept {
+                        unwritten = Some(UnwrittenCache { state_dir: state_dir.to_owned(), cache: cache.clone(), lock });
+                    }
+                    cache
+                }
             }
-            cache
         }
     };
     let cached_stamp = cached.cached_hook_stamp().map(str::to_owned);
@@ -1032,7 +1200,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
             }
             let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
             let updated = checks::set_level(&text, id, level, reason).map_err(|d| anyhow!("{d}"))?;
-            state::write_atomic(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
+            state::write_through_link(&path, updated.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
             Ok(paths::CHECKS_FILE.to_owned())
         }
     }
@@ -1400,6 +1568,21 @@ pub fn read_cache(root: &Path, state_dir: &Path) -> Option<PlanCache> {
     read_cache_with(root, state_dir, list.as_deref(), home.as_deref())
 }
 
+/// Whether there is a cache that another version or build of Ratchet wrote.
+/// It is replaced, not damaged. The rest of it is not looked at: another
+/// version may have another format.
+pub fn cache_of_another_binary(state_dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Writer {
+        v: u32,
+        binary: String,
+    }
+    std::fs::read(cache_path(state_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Writer>(&bytes).ok())
+        .is_some_and(|by| by.v != PLAN_CACHE_VERSION || by.binary != binary_id())
+}
+
 /// Where this machine's opt-in list is looked for and the home directory
 /// its `~/` entries resolve against; `None` in unit tests, as
 /// `machine_user_guidance`.
@@ -1476,16 +1659,42 @@ fn plain(input: &CacheInput) -> bool {
 /// Below this many inputs starting threads costs more than it saves.
 const PARALLEL_INPUTS: usize = 512;
 
+/// The first `stat` calls of a list, which tell what the others will take:
+/// when at least half of them are this slow (a local disk takes a few
+/// microseconds), it is not that one was interrupted but that the file system
+/// makes each of them wait, as a network drive may. Many waits can be under
+/// way at once, whatever the number of processors.
+const SLOW_STAT_SAMPLE: usize = 8;
+const SLOW_STAT: Duration = Duration::from_micros(50);
+const SLOW_STAT_THREADS: usize = 16;
+
 /// Whether every `plain` input still has its recorded stamp. A repository
 /// of a thousand skills has over two thousand inputs, and one `stat` after
 /// the other they are most of the time of a warm hook call, so a long list
 /// is shared out between threads. The answer is that of the loop.
 fn unchanged(root: &Path, inputs: &[CacheInput]) -> bool {
-    let same = |input: &CacheInput| !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp);
-    if inputs.len() < PARALLEL_INPUTS {
-        return inputs.iter().all(same);
+    all_same(inputs, |input| {
+        !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp)
+    })
+}
+
+/// Whether `same` holds for all of `inputs`.
+fn all_same(inputs: &[CacheInput], same: impl Fn(&CacheInput) -> bool + Sync) -> bool {
+    let (first, rest) = inputs.split_at(inputs.len().min(SLOW_STAT_SAMPLE));
+    let mut slow = 0;
+    for input in first {
+        let start = Instant::now();
+        if !same(input) {
+            return false;
+        }
+        slow += usize::from(start.elapsed() >= SLOW_STAT);
     }
-    let threads = thread_count();
+    let slow = slow >= SLOW_STAT_SAMPLE / 2;
+    if rest.is_empty() || (!slow && inputs.len() < PARALLEL_INPUTS) {
+        return rest.iter().all(same);
+    }
+    let inputs = rest;
+    let threads = if slow { SLOW_STAT_THREADS } else { thread_count() };
     let changed = AtomicBool::new(false);
     let look = |part: &[CacheInput]| {
         for input in part {
@@ -1588,7 +1797,10 @@ pub fn mark_hooks_checked(root: &Path, state_dir: &Path, harness: &str) {
 /// state directory when needed. Ephemeral: rebuilt automatically if lost.
 pub fn write_cache(state_dir: &Path, cache: &PlanCache) -> Result<()> {
     let bytes = serde_json::to_vec(cache)?;
-    state::write_atomic_nosync(&cache_path(state_dir), &bytes)
+    state::write_atomic_nosync(&cache_path(state_dir), &bytes)?;
+    // What a call said about a disk that took no plan is over.
+    let _ = std::fs::remove_file(state_dir.join(NO_PLAN_FILE));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2095,19 +2307,37 @@ bad: yarn add ms
             paths,
             [
                 ".",
+                ".agent/AGENTS.md",
                 ".agent/rules",
                 ".agent/skills",
+                ".agents/AGENTS.md",
                 ".agents/rules",
                 ".agents/skills",
+                ".amp/rules",
+                ".amp/skills",
+                ".claude/CLAUDE.md",
                 ".claude/rules",
                 ".claude/skills",
+                ".clinerules",
+                ".codex/skills",
                 ".cursor/rules",
+                ".cursor/skills",
                 ".cursorrules",
+                ".gemini/GEMINI.md",
+                ".gemini/skills",
                 ".github/copilot-instructions.md",
                 ".github/instructions",
+                ".github/skills",
+                ".opencode/skills",
                 ".ratchet/checks.yaml",
                 ".ratchet/ignore",
+                ".windsurf/rules",
+                ".windsurf/skills",
+                ".windsurfrules",
+                "AGENT.md",
                 "AGENTS.md",
+                "AGENTS.override.md",
+                "CLAUDE.local.md",
                 "CLAUDE.md",
                 "GEMINI.md",
                 "skills",
@@ -2262,6 +2492,223 @@ bad: yarn add ms
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    const PATIENT: Patience = Patience { wait: Duration::from_secs(600), stale: Duration::from_secs(600) };
+
+    /// Many calls that start after an edit compile the plan once: one holds
+    /// the lock, the others get what it wrote.
+    #[test]
+    fn a_call_waits_for_the_plan_another_one_compiles() {
+        let root = temp_dir("plan-lock-wait");
+        let state_dir = temp_dir("plan-lock-wait-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        // What a call that finds the lock taken gets, with `other` done by
+        // the owner of the lock before it gives it up.
+        let wait_while = |other: &dyn Fn()| {
+            std::fs::write(&lock, "another process").unwrap();
+            let (started, starts) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let (root, state_dir) = (&root, &state_dir);
+                let waiting = scope.spawn(move || {
+                    started.send(()).unwrap();
+                    plan_or_lock(root, state_dir, PATIENT)
+                });
+                starts.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+                other();
+                std::fs::remove_file(&lock).unwrap();
+                waiting.join().unwrap()
+            })
+        };
+        let got = wait_while(&|| write_cache(&state_dir, &build_cache(&root).unwrap()).unwrap());
+        assert_eq!(got.expect("not compiled again"), build_cache(&root).unwrap());
+        assert!(!lock.exists());
+
+        // The plan changed again in the meantime: what the other call wrote
+        // is not used, and this one compiles, with the lock.
+        let got = wait_while(&|| write(&root, "CLAUDE.md", &PNPM.replace("npm *, yarn *", "npm *")));
+        let held = got.expect_err("an old plan is not served").expect("the lock is free");
+        // This process has it, so its watchdog does not wait for it.
+        assert!(plan_or_lock(&root, &state_dir, PATIENT).expect_err("compiles for itself").is_none());
+        drop(held);
+        assert!(!lock.exists());
+    }
+
+    /// A holder that ends without a plan and says nothing was killed or ran
+    /// out of time: those who waited for it wait for the next one, and do not
+    /// all compile at once. Only one that says it could not write its plan (a
+    /// full disk) ends the wait, or the calls would compile one after the other.
+    #[test]
+    fn a_call_waits_for_the_next_holder_unless_no_plan_can_be_written() {
+        let root = temp_dir("plan-lock-line");
+        let state_dir = temp_dir("plan-lock-line-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        let failed = state_dir.join(NO_PLAN_FILE);
+        let new_plan = build_cache(&root).unwrap();
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum First {
+            Ended,
+            WroteAnOldPlan,
+            SaidItWroteNone,
+        }
+        for first in [First::Ended, First::WroteAnOldPlan, First::SaidItWroteNone] {
+            // Left by a call of another day: it says nothing about these.
+            std::fs::write(&failed, "one of yesterday").unwrap();
+            std::fs::write(&lock, "the first").unwrap();
+            let got = std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| plan_or_lock(&root, &state_dir, PATIENT));
+                std::thread::sleep(Duration::from_millis(500));
+                assert!(!waiting.is_finished(), "{first:?}: waits for the first");
+                match first {
+                    First::Ended => {}
+                    First::WroteAnOldPlan => {
+                        let old = PlanCache { inputs: Vec::new(), ..new_plan.clone() };
+                        write_cache(&state_dir, &old).unwrap();
+                    }
+                    First::SaidItWroteNone => std::fs::write(&failed, "the first").unwrap(),
+                }
+                // The next ones have the lock before anyone sees it free.
+                for next in ["the second", "the third"] {
+                    let new = state_dir.join("next");
+                    std::fs::write(&new, next).unwrap();
+                    std::fs::rename(&new, &lock).unwrap();
+                    if first == First::SaidItWroteNone {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    assert!(!waiting.is_finished(), "{first:?}: waits for {next}");
+                }
+                if first != First::SaidItWroteNone {
+                    write_cache(&state_dir, &new_plan).unwrap();
+                    std::fs::remove_file(&lock).unwrap();
+                }
+                waiting.join().unwrap()
+            });
+            match got {
+                Ok(cache) => assert!(first != First::SaidItWroteNone && cache == new_plan, "{first:?}"),
+                Err(own) => assert!(first == First::SaidItWroteNone && own.is_none(), "{first:?}: {own:?}"),
+            }
+            assert_eq!(failed.exists(), first == First::SaidItWroteNone, "{first:?}: goes when a plan is written");
+            let _ = std::fs::remove_file(cache_path(&state_dir));
+        }
+    }
+
+    /// The lock tells those who wait whether its owner wrote a plan.
+    #[test]
+    fn a_lock_let_go_of_without_a_plan_says_so() {
+        let root = temp_dir("plan-lock-says");
+        let state_dir = temp_dir("plan-lock-says-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let own = std::process::id().to_string();
+        let compile = || load_effective_session(&root, &state_dir, None, || {}).unwrap().unwritten.expect("compiled");
+        // A directory in the place of the cache: no plan can be written.
+        let cache = cache_path(&state_dir);
+        std::fs::create_dir_all(cache.join("in the way")).unwrap();
+        drop(compile());
+        assert!(!state_dir.join(BUILD_LOCK_FILE).exists());
+        assert!(BuildLock::wrote_no_plan(&state_dir, &own));
+        assert!(!BuildLock::wrote_no_plan(&state_dir, "another") && !BuildLock::wrote_no_plan(&state_dir, ""));
+
+        std::fs::remove_dir_all(&cache).unwrap();
+        drop(compile());
+        assert!(!state_dir.join(BUILD_LOCK_FILE).exists() && !state_dir.join(NO_PLAN_FILE).exists());
+        assert!(read_cache(&root, &state_dir).is_some());
+        // An empty note is about nobody, also not about a lock without an id.
+        std::fs::write(state_dir.join(NO_PLAN_FILE), "").unwrap();
+        assert!(!BuildLock::wrote_no_plan(&state_dir, ""));
+    }
+
+    /// Where the first `stat` calls are slow, the others are made side by
+    /// side, and the answer is still that of the loop.
+    #[test]
+    fn slow_stat_calls_are_made_side_by_side() {
+        let input = |i: usize| CacheInput { path: format!("f{i}"), stamp: InputStamp::Absent, user: false };
+        let inputs: Vec<CacheInput> = (0..100).map(input).collect();
+        let look = |wait: Duration, changed: Option<usize>| {
+            let threads = std::sync::Mutex::new(Vec::new());
+            let same = all_same(&inputs, |input| {
+                std::thread::sleep(wait);
+                let id = std::thread::current().id();
+                let mut threads = threads.lock().unwrap();
+                if !threads.contains(&id) {
+                    threads.push(id);
+                }
+                changed.is_none_or(|i| input.path != format!("f{i}"))
+            });
+            (same, threads.into_inner().unwrap().len())
+        };
+        let (same, threads) = look(Duration::from_millis(2), None);
+        assert!(same && threads > 4, "{threads} threads");
+        for changed in [0, 7, 8, 9, 50, 99] {
+            assert!(!look(Duration::from_millis(1), Some(changed)).0, "{changed}");
+        }
+        assert!(all_same(&inputs[..3], |_| true) && all_same(&[], |_| false));
+    }
+
+    /// A lock without a living owner costs a short wait at most, and the
+    /// rules of the working tree are what the call gets.
+    #[test]
+    fn a_left_over_plan_lock_does_not_hold_a_call_up() {
+        let root = temp_dir("plan-lock-left");
+        let state_dir = temp_dir("plan-lock-left-state");
+        write(&root, "CLAUDE.md", PNPM);
+        let lock = state_dir.join(BUILD_LOCK_FILE);
+        let leave = |owner: &str, mtime: SystemTime| {
+            std::fs::write(&lock, owner).unwrap();
+            std::fs::File::options().write(true).open(&lock).unwrap().set_modified(mtime).unwrap();
+        };
+        let (now, hour) = (SystemTime::now(), Duration::from_secs(3600));
+        let mut left = vec![("old", "?", now - hour), ("from the future", "?", now + hour)];
+        if cfg!(target_os = "linux") {
+            // No Linux pid reaches u32::MAX.
+            left.push(("of a call that was killed", "4294967295", now));
+        }
+        for (what, owner, mtime) in left {
+            leave(owner, mtime);
+            let took = plan_or_lock(&root, &state_dir, PATIENT).expect_err("no plan yet");
+            assert!(took.is_some(), "a lock that is {what} is taken over");
+            drop(took);
+            assert!(!lock.exists(), "{what}");
+            leave(owner, mtime);
+            assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"], "{what}");
+            assert!(!lock.exists(), "{what}");
+            std::fs::remove_file(cache_path(&state_dir)).unwrap();
+        }
+        // One that looks held: the call compiles for itself after the wait,
+        // writes the plan, and leaves the lock to its owner.
+        leave("?", SystemTime::now());
+        let short = Patience { wait: Duration::from_millis(5), ..PATIENT };
+        assert!(plan_or_lock(&root, &state_dir, short).expect_err("no plan yet").is_none());
+        assert!(lock.exists());
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+    }
+
+    /// The owner of a lock is looked up by the process id in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_process_does_not_hold_the_plan_lock() {
+        let lock = temp_dir("plan-lock-owner").join(BUILD_LOCK_FILE);
+        std::fs::write(&lock, "").unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), None, "no id in it yet");
+        let mut child = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        std::fs::write(&lock, child.id().to_string()).unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), Some(true));
+        assert_eq!(BuildLock::holds(&lock, SystemTime::now(), PATIENCE), Some(PATIENCE_RUNNING.wait));
+        assert_eq!(BuildLock::holds(&lock, SystemTime::now() - Duration::from_secs(1), PATIENCE), None);
+        std::process::Command::new("kill").args(["-STOP", &child.id().to_string()]).status().unwrap();
+        // The signal is on its way when `kill` returns.
+        let until = Instant::now() + Duration::from_secs(30);
+        while BuildLock::holder_runs(&lock) == Some(true) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(BuildLock::holder_runs(&lock), Some(false));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(BuildLock::holder_runs(&lock), Some(false));
+    }
+
     #[test]
     fn unusable_caches_are_rebuilt() {
         let root = temp_dir("plan-cache-bad");
@@ -2386,6 +2833,22 @@ bad: yarn add ms
         let blocks_only = temp_dir("plan-set-level-none");
         write(&blocks_only, "CLAUDE.md", PNPM);
         assert_eq!(format!("{:#}", set_rule_level(&blocks_only, "nope", Level::Warn, None).unwrap_err()), "no check named `nope`");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_level_is_set_in_the_checks_file_a_link_leads_to() {
+        let root = temp_dir("plan-set-level-link");
+        crate::testutil::git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "config/checks.yaml", SIDECAR);
+        let link = root.join(CHECKS_FILE);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("../config/checks.yaml", &link).unwrap();
+        set_rule_level(&root, "no-verify", Level::Enforce, None).unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        let written = std::fs::read_to_string(root.join("config/checks.yaml")).unwrap();
+        assert_eq!(written, SIDECAR.replace("level: warn", "level: enforce"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // ---- a commit's plan and the no-weaken check --------------------------
@@ -2680,6 +3143,78 @@ bad: yarn add ms
         write(&root, "packages/web/AGENTS.md", bun);
         assert!(read_cache(&root, &state_dir).is_none(), "packages/web/AGENTS.md is new");
         assert!(ids(&ready(&root, &state_dir).0).contains(&"web-no-bun"));
+    }
+
+    /// Every place a hook reads rules from is watched from the start, whether
+    /// or not its harness directory is there already.
+    #[test]
+    fn a_first_guidance_file_anywhere_is_seen_by_the_next_hook() {
+        const PLACES: [&str; 32] = [
+            "AGENTS.md",
+            "AGENT.md",
+            "AGENTS.override.md",
+            "CLAUDE.local.md",
+            "GEMINI.md",
+            ".agent/AGENTS.md",
+            ".agents/AGENTS.md",
+            ".claude/CLAUDE.md",
+            ".cursorrules",
+            ".gemini/GEMINI.md",
+            ".github/copilot-instructions.md",
+            ".windsurfrules",
+            ".clinerules",
+            ".agent/rules/x.md",
+            ".amp/rules/x.md",
+            ".claude/rules/x.md",
+            ".cursor/rules/x.mdc",
+            ".github/instructions/x.instructions.md",
+            ".windsurf/rules/x.md",
+            ".clinerules/x.md",
+            ".amp/skills/x/SKILL.md",
+            ".codex/skills/x/SKILL.md",
+            ".cursor/skills/x/SKILL.md",
+            ".github/skills/x/SKILL.md",
+            ".opencode/skills/x/SKILL.md",
+            ".other/skills/x/SKILL.md",
+            "skills/x/SKILL.md",
+            "pkg/AGENTS.md",
+            "pkg/.claude/CLAUDE.md",
+            "pkg/.claude/rules/x.md",
+            "pkg/.agents/skills/x/SKILL.md",
+            "pkg/.gemini/GEMINI.md",
+        ];
+        let yarn = "# no-yarn\n```rule\nid: no-yarn\nwhen: run\nlevel: enforce\ndeny: yarn *\nok: pnpm add x\nbad: yarn add x\n```\n";
+        let root = temp_dir("plan-first-guidance");
+        let state_dir = temp_dir("plan-first-guidance-state");
+        write(&root, "CLAUDE.md", PNPM);
+        write(&root, "pkg/index.ts", "export {};\n");
+        for harness_dir_exists in [false, true] {
+            for place in PLACES {
+                let top = place.split_once("/x").map_or(place, |(dir, _)| dir);
+                if let Some((dir, _)) = top.rsplit_once('/').filter(|_| harness_dir_exists) {
+                    std::fs::create_dir_all(root.join(dir)).unwrap();
+                }
+                assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+                assert!(read_cache(&root, &state_dir).is_some(), "{place}");
+                past_the_timestamp_granularity();
+                write(&root, place, yarn);
+                assert!(read_cache(&root, &state_dir).is_none(), "{place} is new (its directory was there: {harness_dir_exists})");
+                assert!(ids(&ready(&root, &state_dir).0).contains(&"no-yarn"), "{place}");
+                let made = if harness_dir_exists { top } else { place.split_once('/').filter(|(d, _)| *d != "pkg").map_or(top, |(d, _)| d) };
+                let made = root.join(made);
+                if made.is_dir() { std::fs::remove_dir_all(made).unwrap() } else { std::fs::remove_file(made).unwrap() }
+            }
+        }
+
+        // A root with too many entries for a listing looks for each by name.
+        for n in 0..=skills::MAX_LISTED_ENTRIES {
+            write(&root, &format!("n{n}.txt"), "");
+        }
+        assert_eq!(ids(&ready(&root, &state_dir).0), ["pnpm-only"]);
+        assert!(read_cache(&root, &state_dir).is_some());
+        write(&root, "CLAUDE.local.md", yarn);
+        assert!(read_cache(&root, &state_dir).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Repeated, because a cache that is stale the moment it is written shows

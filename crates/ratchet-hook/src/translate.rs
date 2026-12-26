@@ -8,6 +8,7 @@
 //! for multi-file Codex `apply_patch`), and translates the resulting Claude
 //! [`HookOutput`] into the harness's wire contract.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -532,7 +533,8 @@ pub(crate) fn take_tool_input_field(payload: &mut Value, keys: &[&str]) -> Value
     for &key in keys {
         if let Some(val) = map.shift_remove(key) {
             return match val {
-                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
+                // Text that is no JSON is the input itself (a patch).
+                Value::String(s) => serde_json::from_str::<Value>(&s).unwrap_or(Value::String(s)),
                 other => other,
             };
         }
@@ -641,31 +643,113 @@ pub(crate) fn normalize_tool(
     (!tool_name.is_empty()).then(|| NormalizedTool::other(tool_name.to_owned(), tool_input))
 }
 
+/// Tools whose input is a patch in the `apply_patch` format, where an adapter
+/// lists them as write tools.
+const PATCH_TOOLS: [&str; 2] = ["apply_patch", "patch"];
+/// Where the input of a patch tool may hold the patch: Codex's `command`,
+/// OpenCode's and Amp's `patchText`.
+const PATCH_TEXT_KEYS: [&str; 4] = ["command", "patch", "input", "patchText"];
+
+/// Translates a `PreToolUse` call: one event, or one per file for a patch.
+pub(crate) fn pre_tool_translation(
+    meta: EventMeta,
+    tool_name: &str,
+    tool_input: Value,
+    map: &ToolMap<'_>,
+) -> Option<Translation> {
+    if PATCH_TOOLS.contains(&tool_name) && map.extra_write_tools.contains(&tool_name) {
+        let own_path = extract_write_path(&tool_input, map.write_path_keys);
+        let writes = patch_writes(&tool_input, map.write_path_keys);
+        // Only the path the input names itself: no patch, a write as any other.
+        if writes.iter().any(|(path, added)| added.is_some() || own_path.as_ref() != Some(path)) {
+            return Some(patch_batch(&meta, writes));
+        }
+    }
+    Some(Translation::single(meta.pre_tool(normalize_tool(tool_name, tool_input, map)?)))
+}
+
+/// One write event for each file of `patch_writes`.
+pub(crate) fn patch_batch(meta: &EventMeta, writes: Vec<(String, Option<String>)>) -> Translation {
+    Translation::Batch(writes.into_iter().map(|(path, added)| meta.clone().pre_tool_write(path, added)).collect())
+}
+
+/// The files the input of a patch tool writes, in order and without
+/// repeats, each with the lines the patch adds to it: the path the input
+/// names itself (`path_keys`), if any, then the paths
+/// `ratchet_shell::apply_patch_paths` finds in the patch. The lines after a
+/// `*** Move to:` are added to the old path and the new one.
+///
+/// A header with a blank before it is a header where a file's section
+/// starts, and an unchanged line of the file inside one. It is read both
+/// ways: up to the next header without a blank, the lines after it are added
+/// to its file and to all that were named before it.
+pub(crate) fn patch_writes(tool_input: &Value, path_keys: &[&str]) -> Vec<(String, Option<String>)> {
+    let mut writes: Vec<(String, Option<String>)> = Vec::new();
+    let mut at: BTreeMap<String, usize> = BTreeMap::new();
+    // The files the next lines are added to.
+    let mut open: BTreeSet<usize> = BTreeSet::new();
+    if let Some(path) = extract_write_path(tool_input, path_keys) {
+        at.insert(path.clone(), 0);
+        writes.push((path, None));
+        open.insert(0);
+    }
+    let texts = std::iter::once(tool_input.as_str())
+        .chain(PATCH_TEXT_KEYS.iter().map(|key| tool_input.get(*key).and_then(Value::as_str)))
+        .flatten();
+    for line in texts.flat_map(str::lines) {
+        if let Some(added) = line.strip_prefix('+') {
+            for &i in &open {
+                match &mut writes[i].1 {
+                    Some(text) => {
+                        text.push('\n');
+                        text.push_str(added);
+                    }
+                    none => *none = Some(added.to_owned()),
+                }
+            }
+            continue;
+        }
+        let header = line.trim_start();
+        if !header.starts_with("*** ") {
+            continue;
+        }
+        let Some(path) = ratchet_shell::apply_patch_paths(header).pop() else { continue };
+        let i = *at.entry(path).or_insert_with_key(|path| {
+            writes.push((path.clone(), None));
+            writes.len() - 1
+        });
+        // Only this one surely ends the section before it.
+        if header.len() == line.len() && !header.starts_with("*** Move to:") {
+            open.clear();
+        }
+        open.insert(i);
+    }
+    writes
+}
+
 /// Lazily extracts write/edit content directly from a harness's `tool_input`
 /// JSON `Value` (called only when `plan.has_write_content_rules()` is true).
 pub(crate) fn extract_write_content_from_value(src: &Value) -> Option<String> {
     if let Some(s) = first_non_empty_str(src, &["content", "Content", "CodeContent", "code"]) {
         return Some(s);
     }
-    if let Some(s) = first_non_empty_str(
-        src,
-        &["new_string", "newString", "new_str", "newText", "ReplacementContent", "Replacement"],
-    ) {
+    if let Some(s) = first_non_empty_str(src, &NEW_TEXT_KEYS) {
         return Some(s);
     }
     if let Some(s) = non_empty_str(src, "new_source") {
         return Some(s);
     }
-    if let Some(edits) = src.get("edits").and_then(Value::as_array) {
-        let joined: Vec<&str> = edits
-            .iter()
-            .filter_map(|e| e.get("new_string").and_then(Value::as_str))
-            .collect();
-        if !joined.is_empty() {
-            return Some(joined.join("\n"));
-        }
-    }
-    None
+    let joined: Vec<String> = edits_of(src)?.iter().filter_map(|e| first_non_empty_str(e, &NEW_TEXT_KEYS)).collect();
+    (!joined.is_empty()).then(|| joined.join("\n"))
+}
+
+/// What the harnesses call the new text of an edit.
+const NEW_TEXT_KEYS: [&str; 6] = ["new_string", "newString", "new_str", "newText", "ReplacementContent", "Replacement"];
+
+/// The edits of a call that makes several: `edits`, or Antigravity's
+/// `ReplacementChunks`.
+fn edits_of(src: &Value) -> Option<&Vec<Value>> {
+    ["edits", "ReplacementChunks"].iter().find_map(|key| src.get(*key).and_then(Value::as_array))
 }
 
 /// Copies write-content fields (`content`, `new_string`, `new_source`, `edits`)
@@ -677,14 +761,11 @@ pub(crate) fn copy_write_content(dst: &mut Value, src: &Value) {
         ("Content", "content"),
         ("CodeContent", "content"),
         ("code", "content"),
-        ("new_string", "new_string"),
-        ("newString", "new_string"),
-        ("new_str", "new_string"),
-        ("newText", "new_string"),
-        ("ReplacementContent", "new_string"),
-        ("Replacement", "new_string"),
         ("new_source", "new_source"),
-    ] {
+    ]
+    .into_iter()
+    .chain(NEW_TEXT_KEYS.map(|key| (key, "new_string")))
+    {
         if !dst_obj.contains_key(dst_key) {
             if let Some(s) = src.get(src_key).and_then(Value::as_str) {
                 if !s.is_empty() {
@@ -694,8 +775,39 @@ pub(crate) fn copy_write_content(dst: &mut Value, src: &Value) {
         }
     }
     if !dst_obj.contains_key("edits") {
-        if let Some(edits @ Value::Array(_)) = src.get("edits") {
-            dst_obj.insert("edits".to_owned(), edits.clone());
+        if let Some(edits) = edits_of(src) {
+            let mut edits = edits.clone();
+            for edit in &mut edits {
+                let text = first_non_empty_str(edit, &NEW_TEXT_KEYS);
+                if let (Some(edit), Some(text)) = (edit.as_object_mut(), text) {
+                    edit.insert("new_string".to_owned(), Value::String(text));
+                }
+            }
+            dst_obj.insert("edits".to_owned(), Value::Array(edits));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn added_lines_go_to_the_file_they_are_added_to() {
+        let writes = |input: Value| {
+            let writes = patch_writes(&input, &["path"]).into_iter();
+            writes.map(|(path, added)| format!("{path}: {}", added.unwrap_or_else(|| "-".to_owned()))).collect::<Vec<_>>()
+        };
+        let patch = "*** Begin Patch\r\n*** Update File: a\r\n*** Move to: b\r\n@@\r\n-0\r\n+1\r\n+++2\r\n*** Delete File: c\r\n*** Add File: d\r\n+*** Add File: e\r\n*** Update File: a\r\n+3\r\n*** End Patch";
+        let expected = ["a: 1\n++2\n3", "b: 1\n++2", "c: -", "d: *** Add File: e"];
+        for input in [json!({ "command": patch }), json!({ "patchText": patch }), json!(patch)] {
+            assert_eq!(writes(input), expected);
+        }
+        // An indented header: a header, or an unchanged line of the file.
+        assert_eq!(writes(json!({ "patch": "*** Update File: a\n *** Update File: b\n+1\n *** Add File: c\n+2\n*** Add File: d\n+3" })), ["a: 1\n2", "b: 1\n2", "c: 2", "d: 3"]);
+        assert_eq!(writes(json!(" *** Update File: a\n*** Move to: b\n+1\n *** Move to: c\n+2\n*** Delete File: d")), ["a: 1\n2", "b: 1\n2", "c: 2", "d: -"]);
+        // The path the input names itself.
+        assert_eq!(writes(json!({ "path": "a", "patch": "@@\n+1" })), ["a: 1"]);
+        assert!(writes(json!({ "patch": "@@\n+1" })).is_empty());
     }
 }

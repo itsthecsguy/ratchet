@@ -36,6 +36,11 @@ pub struct Finding {
     /// True for `heuristic` determinism class results (pre-session cap).
     #[serde(default)]
     pub heuristic: bool,
+    /// The command in `observed` writes `path` and does not show it: a
+    /// redirect (`echo x > path`), a variable, a file put into a folder, a
+    /// name far into a long command. Messages then show both.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden_write: bool,
 }
 
 impl Finding {

@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Directories never descended into.
 const SKIP_DIRS: [&str; 14] = [
@@ -24,24 +23,7 @@ const SKIP_DIRS: [&str; 14] = [
     ".ratchet",
 ];
 
-/// Hidden directories that may hold guidance across all 9 harnesses.
-const HIDDEN_OK: [&str; 11] = [
-    ".claude",
-    ".agents",
-    ".agent",
-    ".cursor",
-    ".github",
-    ".windsurf",
-    ".clinerules",
-    ".gemini",
-    ".amp",
-    ".codex",
-    ".opencode",
-];
-
-const MAX_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 50_000;
-/// Guidance files larger than this are skipped.
+/// Guidance files larger than this are skipped by `ratchet audit`.
 pub const MAX_GUIDANCE_BYTES: u64 = 512 * 1024;
 
 /// What kind of guidance a file is (used for the summary line).
@@ -119,182 +101,29 @@ pub fn classify_guidance(path: &str) -> Option<GuidanceKind> {
     Some(GuidanceKind::AgentsRule)
 }
 
-/// Finds guidance files under `root`, sorted by path. Symlinks are not
-/// followed.
-pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
-    let mut out = BTreeSet::new();
-    let mut budget = WalkBudget::of(MAX_ENTRIES);
-
-    let top_dirs = scan_guidance_dir(root, "", 0, &mut budget, &mut out);
-
-    // Expand depth 1 -> depth 2 work items so large monorepos load-balance
-    // cleanly across workers.
-    let mut work_items: Vec<String> = Vec::new();
-    for top in top_dirs {
-        if !budget.left() {
-            break;
-        }
-        let children = scan_guidance_dir(root, &top, 1, &mut budget, &mut out);
-        for child in children {
-            work_items.push(format!("{top}/{child}"));
-        }
-    }
-    if work_items.is_empty() || !budget.left() {
-        return out.into_iter().collect();
-    }
-
-    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-    if max_workers <= 1 || work_items.len() < 8 {
-        for rel in work_items {
-            if !budget.left() {
-                break;
-            }
-            walk(root, &rel, 2, &mut budget, &mut out);
-        }
-        return out.into_iter().collect();
-    }
-
-    let worker_count = max_workers.min(work_items.len());
-    let shared_budget = AtomicUsize::new(budget.local);
-    let next_idx = AtomicUsize::new(0);
-    let results: Vec<BTreeSet<GuidanceFile>> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let work = &work_items;
-            let shared_budget = &shared_budget;
-            let next_idx = &next_idx;
-            handles.push(s.spawn(move || {
-                let mut local_out = BTreeSet::new();
-                let mut budget = WalkBudget::sharing(shared_budget);
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(rel) = work.get(idx) else { break };
-                    if !budget.left() {
-                        break;
-                    }
-                    walk(root, rel, 2, &mut budget, &mut local_out);
-                }
-                local_out
-            }));
-        }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
-    for local in results {
-        out.extend(local);
-    }
-    out.into_iter().collect()
-}
-
-/// The directory entries a walk may still read.
+/// The guidance files of the repository at `root`, sorted by path: those the
+/// hooks and `ratchet lint` read, so without what `.ratchet/ignore` lists.
 ///
-/// A worker of the parallel walk holds a part of a count it shares with
-/// the other workers, and draws the next part when its own is used up. A
-/// directory is cut short only when the whole count is spent: a part that
-/// runs out in the middle of a directory is not the end of the walk.
-struct WalkBudget<'a> {
-    local: usize,
-    shared: Option<&'a AtomicUsize>,
-}
-
-impl<'a> WalkBudget<'a> {
-    /// How much a worker draws from the shared count at a time.
-    const CHUNK: usize = 256;
-
-    fn of(entries: usize) -> Self {
-        WalkBudget { local: entries, shared: None }
-    }
-
-    fn sharing(shared: &'a AtomicUsize) -> Self {
-        WalkBudget { local: 0, shared: Some(shared) }
-    }
-
-    /// Whether an entry is left, drawing on the shared count if need be.
-    fn left(&mut self) -> bool {
-        if self.local > 0 {
-            return true;
-        }
-        let Some(shared) = self.shared else { return false };
-        let mut cur = shared.load(Ordering::Relaxed);
-        while cur > 0 {
-            let take = cur.min(Self::CHUNK);
-            match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => {
-                    self.local = take;
-                    return true;
-                }
-                Err(actual) => cur = actual,
-            }
-        }
-        false
-    }
-
-    /// Counts one entry. False when none is left.
-    fn take(&mut self) -> bool {
-        if !self.left() {
-            return false;
-        }
-        self.local -= 1;
-        true
-    }
-}
-
-fn scan_guidance_dir(
-    root: &Path,
-    rel: &str,
-    depth: usize,
-    budget: &mut WalkBudget<'_>,
-    out: &mut BTreeSet<GuidanceFile>,
-) -> Vec<String> {
-    if depth > MAX_DEPTH {
-        return Vec::new();
-    }
-    let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
-    let Ok(read) = fs::read_dir(&dir) else { return Vec::new() };
-    let mut entries: Vec<(String, fs::FileType)> = read
-        .filter_map(|e| e.ok())
-        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.file_type().ok()?)))
+/// A file two of the places lead to (`.claude -> docs/claude`) is one file,
+/// under the path that has no link in it: a rule that names the other one as
+/// its source cannot be compared with it at a commit, where git has a link
+/// and no file.
+pub fn find_guidance(root: &Path) -> Vec<GuidanceFile> {
+    let files = ratchet_io::skills::discover(root).map(|found| found.files).unwrap_or_default();
+    let top = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let (own, linked): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .map(|path| (fs::canonicalize(root.join(&path)).unwrap_or_else(|_| top.join(&path)), path))
+        .partition(|(real, path)| *real == top.join(path));
+    let mut seen = BTreeSet::new();
+    let mut out: Vec<GuidanceFile> = own
+        .into_iter()
+        .chain(linked)
+        .filter(|(real, _)| seen.insert(real.clone()))
+        .filter_map(|(_, path)| Some(GuidanceFile { kind: classify_guidance(&path)?, path }))
         .collect();
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut subdirs = Vec::new();
-    for (name, ty) in entries {
-        if !budget.take() {
-            break;
-        }
-        let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-        if ty.is_symlink() {
-            continue;
-        }
-        if ty.is_dir() {
-            if SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            if name.starts_with('.') && !HIDDEN_OK.contains(&name.as_str()) {
-                continue;
-            }
-            if depth < MAX_DEPTH {
-                subdirs.push(name);
-            }
-        } else if ty.is_file() {
-            if let Some(kind) = classify_guidance(&path) {
-                let small = fs::metadata(root.join(&path)).map(|m| m.len() <= MAX_GUIDANCE_BYTES).unwrap_or(false);
-                if small {
-                    out.insert(GuidanceFile { path, kind });
-                }
-            }
-        }
-    }
-    subdirs
-}
-
-fn walk(root: &Path, rel: &str, depth: usize, budget: &mut WalkBudget<'_>, out: &mut BTreeSet<GuidanceFile>) {
-    let subdirs = scan_guidance_dir(root, rel, depth, budget, out);
-    for name in subdirs {
-        if !budget.left() {
-            break;
-        }
-        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        walk(root, &path, depth + 1, budget, out);
-    }
+    out.sort_unstable();
+    out
 }
 
 /// `AGENTS.md, CLAUDE.md, 3 skills, 1 cursor rule` for the summary line.
@@ -949,9 +778,8 @@ mod tests {
     }
 
     #[test]
-    fn parallel_find_guidance_and_pruned_migration_dirs() {
+    fn guidance_of_packages_and_pruned_migration_dirs() {
         let root = tmp("parallel-guidance");
-        // Create >= 12 depth-2 subdirs so the parallel worker path executes.
         for i in 0..12 {
             write(&root, &format!("packages/p{i:02}/CLAUDE.md"), "# pkg\n");
         }
@@ -974,22 +802,47 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// What the hooks and lint leave out or read, init does too.
     #[test]
-    fn a_part_of_the_walk_budget_running_out_does_not_cut_a_directory_short() {
-        let root = tmp("budget-refill");
-        // Eight directories two levels down, so that the parallel walk
-        // runs. One has more entries than a worker draws at a time, with
-        // its guidance sorted after all of them.
-        for n in 1..=8 {
-            write(&root, &format!("a/{n}/keep"), "");
-        }
-        for i in 0..(2 * WalkBudget::CHUNK + 50) {
-            write(&root, &format!("a/1/f{i:04}"), "");
-        }
-        write(&root, "a/1/zz/CLAUDE.md", "# nested\n");
-        write(&root, "a/1/zz/deeper/AGENTS.md", "# nested\n");
+    fn guidance_is_what_the_hooks_read() {
+        let root = tmp("as-the-hooks");
+        write(&root, "AGENTS.md", "x");
+        write(&root, ".ratchet/ignore", "# examples\nsample\n");
+        write(&root, "sample/AGENTS.md", "x");
+        write(&root, "sample2/AGENTS.md", "x");
+        write(&root, ".foo/skills/a/SKILL.md", "x");
+        write(&root, ".foo/AGENTS.md", "x");
         let found: Vec<String> = find_guidance(&root).into_iter().map(|f| f.path).collect();
-        assert_eq!(found, ["a/1/zz/CLAUDE.md", "a/1/zz/deeper/AGENTS.md"]);
+        assert_eq!(found, [".foo/skills/a/SKILL.md", "AGENTS.md", "sample2/AGENTS.md"]);
+        assert_eq!(found, ratchet_io::skills::discover(&root).unwrap().files);
+        assert_eq!(describe_guidance(&find_guidance(&root)), "2 AGENTS.md files, 1 skill");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A file reached in two ways is named once, by the path git has it at.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_link_is_one_file() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("linked");
+        write(&root, "docs/claude/CLAUDE.md", "x");
+        write(&root, "docs/claude/rules/a.md", "x");
+        write(&root, ".zed/skills/s/SKILL.md", "x");
+        symlink("docs/claude", root.join(".claude")).unwrap();
+        // Sorts before the directory it leads to.
+        symlink(".zed", root.join(".agents")).unwrap();
+        let all = ratchet_io::skills::discover(&root).unwrap().files;
+        let twice = [".agents/skills/s/SKILL.md", ".claude/CLAUDE.md"];
+        assert!(twice.iter().all(|path| all.iter().any(|file| file == path)), "{all:?}");
+        // Without a path of its own, it has the one the hooks read it at.
+        let found: Vec<String> = find_guidance(&root).into_iter().map(|f| f.path).collect();
+        assert_eq!(found, [".claude/rules/a.md", ".zed/skills/s/SKILL.md", "docs/claude/CLAUDE.md"]);
+        // The same when the repository itself is named through a link.
+        let named = root.with_extension("link");
+        let _ = fs::remove_file(&named);
+        symlink(&root, &named).unwrap();
+        assert_eq!(find_guidance(&named), find_guidance(&root));
+        let _ = fs::remove_file(named);
         let _ = fs::remove_dir_all(root);
     }
 

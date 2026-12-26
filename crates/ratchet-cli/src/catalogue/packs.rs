@@ -134,6 +134,7 @@ fn pack_sentence(pack: &str, text: &str) -> Sentence {
         line: 1,
         text: text.to_string(),
         heading: None,
+        alone: false,
         normative: true,
         hedged: false,
         advice: false,
@@ -152,23 +153,14 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
             propose(&s, tc).proposals.into_iter().map(|p| p.rule).collect()
         }
         "package-manager" => {
-            let mut effective = tc.clone();
-            let pm = effective
-                .package_manager
-                .clone()
-                .filter(|pm| manager_table(pm).is_some())
-                .unwrap_or_else(|| match effective.language {
-                    Language::Python => "uv".to_string(),
-                    _ => "pnpm".to_string(),
-                });
-            // Two lockfiles that disagree name no manager to enforce.
-            let s = if crate::detect::js_lockfiles_disagree(tc) {
-                vec![pack_sentence(name, "Never hand-edit the lockfile.")]
-            } else {
-                effective.package_manager = Some(pm.clone());
-                vec![pack_sentence(name, &format!("Always use {pm}.")), pack_sentence(name, "Never hand-edit the lockfile.")]
-            };
-            propose(&s, &effective).proposals.into_iter().map(|p| p.rule).collect()
+            // No detected manager, or two lockfiles that disagree, name none
+            // to enforce.
+            let mut s = Vec::new();
+            if let Some(pm) = tc.package_manager.as_deref().filter(|pm| manager_table(pm).is_some()) {
+                s.push(pack_sentence(name, &format!("Always use {pm}.")));
+            }
+            s.push(pack_sentence(name, "Never hand-edit the lockfile."));
+            propose(&s, tc).proposals.into_iter().map(|p| p.rule).collect()
         }
         "tests-before-done" => {
             let mut effective = tc.clone();

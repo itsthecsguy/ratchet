@@ -21,8 +21,12 @@ use crate::paths;
 
 /// Total byte cap across all scanned transcript files (64 MiB).
 pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum bytes read for any single JSONL line or Gemini session JSON file (2 MiB).
+/// Maximum bytes read for any single JSONL line (2 MiB).
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size of a session that is one JSON document (Gemini CLI's
+/// `session-*.json`): a part of one cannot be parsed, so a larger one is left
+/// out whole and `TranscriptScan::truncated` is set.
+const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum Antigravity brain conversation directories inspected per brain root.
 const MAX_AGY_CONVERSATIONS: usize = 64;
 /// Maximum Antigravity provider directories inspected under `~/.t3/userdata/providers/antigravity`.
@@ -63,7 +67,8 @@ pub struct TranscriptScan {
     pub actions: Vec<TranscriptAction>,
     /// Total bytes read across all files.
     pub bytes_read: u64,
-    /// True when the `max_bytes` budget was reached before all files finished.
+    /// True when the `max_bytes` budget was reached before all files finished,
+    /// or a session was left out for its size (`MAX_DOCUMENT_BYTES`).
     pub truncated: bool,
 }
 
@@ -81,26 +86,7 @@ pub fn claude_project_slug(root: &Path) -> String {
 /// (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`).
 /// Preserves order and deduplicates paths.
 pub fn extract_apply_patch_paths(patch: &str) -> Vec<String> {
-    const PREFIXES: [&str; 4] = [
-        "*** Add File:",
-        "*** Update File:",
-        "*** Delete File:",
-        "*** Move to:",
-    ];
-    let mut out = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        for prefix in PREFIXES {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let path = rest.trim();
-                if !path.is_empty() && !out.iter().any(|p| p == path) {
-                    out.push(path.to_owned());
-                }
-                break;
-            }
-        }
-    }
-    out
+    ratchet_shell::apply_patch_paths(patch)
 }
 
 /// Parses a JSONL stream (or single Gemini session JSON document) in memory
@@ -114,7 +100,7 @@ pub fn parse_stream_actions(bytes: &[u8]) -> Vec<TranscriptAction> {
         }
         parse_line(line, "stream", &mut out);
     }
-    if out.is_empty() && bytes.len() <= MAX_LINE_BYTES {
+    if out.is_empty() && bytes.len() <= MAX_DOCUMENT_BYTES {
         let trimmed = trim_ascii_whitespace(bytes);
         if trimmed.starts_with(b"{") && contains_bytes(trimmed, b"\"messages\"") {
             if let Ok(val) = serde_json::from_slice::<Value>(trimmed) {
@@ -186,9 +172,10 @@ fn is_path_boundary(b: u8) -> bool {
     )
 }
 
-/// True when `haystack` contains `needle` followed by a path/token boundary
-/// (or end-of-buffer), preventing `/tmp/app` from matching `/tmp/app-v2`.
-fn contains_path_needle(haystack: &[u8], needle: &[u8]) -> bool {
+/// True when `haystack` contains `needle` followed by a path/token boundary,
+/// preventing `/tmp/app` from matching `/tmp/app-v2`. The end of `haystack`
+/// is a boundary only when it is the end of the file (`at_end`).
+fn contains_path_needle(haystack: &[u8], needle: &[u8], at_end: bool) -> bool {
     let Some(&first) = needle.first() else { return false };
     if needle.len() > haystack.len() {
         return false;
@@ -201,7 +188,7 @@ fn contains_path_needle(haystack: &[u8], needle: &[u8]) -> bool {
                 let idx = i + rel;
                 if &haystack[idx..idx + needle.len()] == needle {
                     let after = idx + needle.len();
-                    if after == haystack.len() || is_path_boundary(haystack[after]) {
+                    if haystack.get(after).map_or(at_end, |b| is_path_boundary(*b)) {
                         return true;
                     }
                 }
@@ -229,13 +216,15 @@ fn file_matches_repo(path: &Path, needles: &[Vec<u8>]) -> bool {
     while total_read < MAX_PROBE_BYTES {
         let to_read = CHUNK.min(MAX_PROBE_BYTES - total_read);
         let Ok(n) = file.read(&mut chunk[..to_read]) else { break };
-        if n == 0 {
-            break;
-        }
         total_read += n;
         buf.extend_from_slice(&chunk[..n]);
-        if needles.iter().any(|needle| contains_path_needle(&buf, needle)) {
+        // A path at the end of a chunk is still in `buf` when the next one
+        // says what comes after it.
+        if needles.iter().any(|needle| contains_path_needle(&buf, needle, n == 0)) {
             return true;
+        }
+        if n == 0 {
+            break;
         }
         if buf.len() > overlap {
             let drain_to = buf.len() - overlap;
@@ -595,9 +584,12 @@ pub fn scan_dirs(dirs: &[PathBuf], max_bytes: u64) -> TranscriptScan {
         let remaining = max_bytes - assigned;
         let file_len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let is_json = path.extension().and_then(|e| e.to_str()) == Some("json");
-        let cap = if is_json { remaining.min(MAX_LINE_BYTES as u64) } else { remaining };
+        if is_json && file_len > remaining.min(MAX_DOCUMENT_BYTES as u64) {
+            truncated = true;
+            continue;
+        }
         planned.push((path, remaining));
-        assigned = assigned.saturating_add(file_len.min(cap));
+        assigned = assigned.saturating_add(file_len.min(remaining));
     }
 
     let mut scan = TranscriptScan { truncated, ..TranscriptScan::default() };
@@ -689,7 +681,7 @@ fn scan_file(path: &Path, budget: u64, scan: &mut TranscriptScan) {
 
     // Gemini CLI whole-file JSON sessions (`session-*.json`).
     if path.extension().and_then(|e| e.to_str()) == Some("json") {
-        let cap = budget.min(MAX_LINE_BYTES as u64);
+        let cap = budget.min(MAX_DOCUMENT_BYTES as u64);
         let mut buf = Vec::new();
         if file.take(cap).read_to_end(&mut buf).is_ok() {
             scan.bytes_read = scan.bytes_read.saturating_add(buf.len() as u64);
@@ -1257,6 +1249,53 @@ mod tests {
             extract_apply_patch_paths(patch),
             vec!["src/app.ts", ".env.local", "old.txt", "src/old_name.ts", "src/new_name.ts"]
         );
+    }
+
+    /// The hook strips them (`ratchet_shell::apply_patch_paths`), so what
+    /// `ratchet audit` reads must too.
+    #[test]
+    fn quotes_round_a_patched_path_are_no_part_of_it() {
+        assert_eq!(extract_apply_patch_paths("*** Update File: \".env\"\n*** Add File: 'a b.ts'\n"), [".env", "a b.ts"]);
+    }
+
+    #[test]
+    fn a_long_session_document_is_read_whole_or_left_out_and_said_so() {
+        let dir = temp_dir("transcript-long-document");
+        let session = |text: usize| {
+            format!(
+                "{{\"sessionId\":\"g\",\"messages\":[{{\"type\":\"user\",\"content\":\"{}\"}},{{\"type\":\"gemini\",\"toolCalls\":[{{\"name\":\"run_shell_command\",\"args\":{{\"command\":\"npm install zod\"}}}}]}}]}}",
+                "x".repeat(text)
+            )
+        };
+        write(&dir, "session-1.json", &session(MAX_LINE_BYTES + 100));
+        let scan = scan_dirs(std::slice::from_ref(&dir), MAX_TOTAL_BYTES);
+        assert_eq!((scan.sessions_scanned, scan.actions.len(), scan.truncated), (1, 1, false));
+
+        assert_eq!(parse_stream_actions(session(MAX_LINE_BYTES + 100).as_bytes()).len(), 1);
+        assert_eq!(parse_stream_actions(session(MAX_DOCUMENT_BYTES).as_bytes()).len(), 0);
+
+        // Too large, or more than is left to read: not counted as read.
+        let scan = scan_dirs(std::slice::from_ref(&dir), MAX_LINE_BYTES as u64);
+        assert_eq!((scan.sessions_scanned, scan.actions.len(), scan.truncated), (0, 0, true));
+        write(&dir, "session-1.json", &session(MAX_DOCUMENT_BYTES));
+        write(&dir, "session-2.json", &session(10));
+        let scan = scan_dirs(&[dir], MAX_TOTAL_BYTES);
+        assert_eq!((scan.sessions_scanned, scan.actions.len(), scan.truncated), (1, 1, true));
+    }
+
+    /// The probe reads the file in parts, and a path can end where one does.
+    #[test]
+    fn a_path_that_ends_a_part_of_the_file_is_not_the_end_of_the_path() {
+        const PART: usize = 16 * 1024;
+        let dir = temp_dir("transcript-chunk-edge");
+        let needles = [b"/work/app".to_vec()];
+        for at in [PART, 2 * PART, PART - 1, PART + 1] {
+            let pad = " ".repeat(at - "/work/app".len());
+            for (rest, ours) in [("-v2\"}", false), ("\"}", true), ("", true)] {
+                write(&dir, "r.jsonl", &format!("{pad}/work/app{rest}"));
+                assert_eq!(file_matches_repo(&dir.join("r.jsonl"), &needles), ours, "ends at {at}, then {rest:?}");
+            }
+        }
     }
 
     #[test]

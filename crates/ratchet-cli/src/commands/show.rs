@@ -12,7 +12,7 @@ use ratchet_core::types::{
 use ratchet_io::{paths, state};
 
 use crate::commands::shared::{
-    event_kind_label, find_root, format_utc_ts, load, origin_label_or_sidecar, personal_badge, short_source, unknown_rule,
+    event_kind_label, events_or_note, find_root, format_utc_ts, load, origin_label_or_sidecar, personal_badge, short_source, unknown_rule,
 };
 use crate::commands::status::aggregate_events;
 use crate::style::{self, outln};
@@ -177,8 +177,7 @@ pub(crate) fn show(id: &str, json: bool) -> Result<i32> {
 
     let state_dir = paths::state_dir(&root);
     let muted = state::load_overrides(&state_dir).wrong.contains(id);
-    let events: Vec<Event> = state::read_events(&state_dir)
-        .unwrap_or_default()
+    let events: Vec<Event> = events_or_note(&state_dir)
         .into_iter()
         .filter(|e| e.rule_id.as_deref() == Some(id))
         .collect();

@@ -11,9 +11,11 @@ use anyhow::Result;
 use ratchet_core::types::{
     normalize_deny_subject, Event, EventKind, SessionEntry, SessionState, MAX_APPEND_BYTES,
 };
+use serde::Deserialize;
 
 use super::events::append_event;
-use super::io::{append_bytes, cut, now_secs, read_lines, session_file, SESSIONS_DIR};
+use super::io::{append_bytes, cut, now_secs, read_log, session_file, SESSIONS_DIR};
+use crate::git::text_lines;
 
 /// Appends one entry to `sessions/<session-id>.jsonl`.
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()> {
@@ -64,6 +66,93 @@ pub fn clear_pending_deny_if_empty(state_dir: &Path, session_id: &str, session: 
     }
 }
 
+/// The tag of a line as `append_session` writes it (`{"type":"<tag>"`), or
+/// nothing.
+fn entry_tag(line: &[u8]) -> &[u8] {
+    let rest = line.strip_prefix(b"{\"type\":\"").unwrap_or_default();
+    rest.iter().position(|b| *b == b'"').map_or(b"", |end| &rest[..end])
+}
+
+/// Reads one line straight into the type behind its tag: serde copies all of
+/// a line into a buffer of its own before it reads an internally tagged enum,
+/// and a long session has thousands of lines. A line with another tag, or
+/// one that is not what its tag says, is read as the enum.
+fn parse_entry(line: &[u8]) -> Option<SessionEntry> {
+    #[derive(Deserialize)]
+    struct Warned {
+        key: String,
+    }
+    #[derive(Deserialize)]
+    struct Deny {
+        rule_id: String,
+        subject: String,
+        #[serde(default)]
+        tool_kind: String,
+        #[serde(default)]
+        ts: u64,
+    }
+    #[derive(Deserialize)]
+    struct SelfCorrected {
+        #[serde(default)]
+        tool_kind: String,
+        #[serde(default)]
+        ts: u64,
+    }
+    fn read<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Option<T> {
+        serde_json::from_slice(line).ok()
+    }
+    let direct = match entry_tag(line) {
+        b"evidence" => read(line).map(SessionEntry::Evidence),
+        b"stop" => read(line).map(SessionEntry::Stop),
+        b"warned" => read(line).map(|Warned { key }| SessionEntry::Warned { key }),
+        b"deny" => read(line)
+            .map(|Deny { rule_id, subject, tool_kind, ts }| SessionEntry::Deny { rule_id, subject, tool_kind, ts }),
+        b"self_corrected" => {
+            read(line).map(|SelfCorrected { tool_kind, ts }| SessionEntry::SelfCorrected { tool_kind, ts })
+        }
+        _ => None,
+    };
+    direct.or_else(|| read(line))
+}
+
+/// `load_session` for one tool call, without the test runs and the Stops,
+/// which are most of a long session: `evidence`, `stops` and `blocked_keys`
+/// stay empty. Only for a caller that looks at none of them.
+pub fn load_session_for_call(state_dir: &Path, session_id: &str) -> Result<SessionState> {
+    let bytes = read_log(&session_file(state_dir, session_id, "jsonl"))?;
+    let lines = text_lines(&bytes).filter(|line| !matches!(entry_tag(line), b"evidence" | b"stop"));
+    Ok(SessionState::from_entries(lines.filter_map(parse_entry)))
+}
+
+/// The `SessionEntry::Warned` keys known to be in the session file, from
+/// `sessions/<session-id>.warned`, one on a line. A key gets there only once
+/// it was read from the session file, so one that is found saves reading that
+/// file, which grows with every test run; one that is not says nothing. The
+/// list of a session whose file is gone is removed: it starts over.
+pub fn known_warned(state_dir: &Path, session_id: &str) -> BTreeSet<String> {
+    let path = session_file(state_dir, session_id, "warned");
+    let Ok(text) = fs::read_to_string(&path) else { return BTreeSet::new() };
+    if !session_exists(state_dir, session_id) {
+        let _ = fs::remove_file(&path);
+        return BTreeSet::new();
+    }
+    // What follows the last newline is a key cut short.
+    text.rsplit_once('\n').map(|(whole, _)| whole.lines().map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Adds keys that were read from the session file to `known_warned`. Best
+/// effort: without them the session file is read again.
+pub fn note_warned<'a>(state_dir: &Path, session_id: &str, keys: impl IntoIterator<Item = &'a str>) {
+    let mut text = String::new();
+    for key in keys.into_iter().filter(|key| !key.contains(['\n', '\r'])) {
+        text.push_str(key);
+        text.push('\n');
+    }
+    if !text.is_empty() {
+        let _ = append_bytes(&session_file(state_dir, session_id, "warned"), text.as_bytes());
+    }
+}
+
 /// Loads and folds a session file (`SessionState::from_entries`). A missing
 /// file gives the default state (no record).
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState> {
@@ -77,11 +166,12 @@ pub fn load_session_since(
     session_id: &str,
     min_ts: Option<u64>,
 ) -> Result<SessionState> {
-    let entries: Vec<SessionEntry> = read_lines(&session_file(state_dir, session_id, "jsonl"))?;
+    let bytes = read_log(&session_file(state_dir, session_id, "jsonl"))?;
+    let entries = text_lines(&bytes).filter_map(parse_entry);
     let Some(cutoff) = min_ts else {
         return Ok(SessionState::from_entries(entries));
     };
-    let filtered = entries.into_iter().filter(|e| match e {
+    let filtered = entries.filter(|e| match e {
         SessionEntry::Deny { ts, .. }
         | SessionEntry::SelfCorrected { ts, .. }
         | SessionEntry::Approved { ts, .. } => *ts >= cutoff,
@@ -101,7 +191,7 @@ pub fn record_session_deny(
     tool_kind: &str,
 ) -> Result<u32> {
     let mut session = if session_exists(state_dir, session_id) {
-        load_session(state_dir, session_id)?
+        load_session_for_call(state_dir, session_id)?
     } else {
         SessionState::default()
     };
@@ -132,7 +222,7 @@ pub fn record_self_correction_if_pending(
     if !has_pending_deny(state_dir, session_id) {
         return Ok(0);
     }
-    let mut session = load_session(state_dir, session_id)?;
+    let mut session = load_session_for_call(state_dir, session_id)?;
     if !session.has_pending_correction(tool_kind) {
         clear_pending_deny_if_empty(state_dir, session_id, &session);
         return Ok(0);
@@ -234,7 +324,7 @@ impl SessionNoticeKind {
 
 /// Logs one `Deferral` event per session for `kind` using an already-loaded
 /// `warned` set (mutating `warned` in place when logged so multiple notices in
-/// one hook call share a single `load_session` read). Returns `true` when the
+/// one hook call share a single `load_session_for_call` read). Returns `true` when the
 /// user-visible line has not yet been shown in this session.
 pub fn note_session_notice_with_warned(
     state_dir: &Path,
@@ -279,7 +369,7 @@ pub fn note_session_notice_once(
     kind: SessionNoticeKind,
     detail: &str,
 ) -> bool {
-    let mut warned = load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+    let mut warned = load_session_for_call(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
     note_session_notice_with_warned(state_dir, session_id, surface, kind, detail, &mut warned)
 }
 

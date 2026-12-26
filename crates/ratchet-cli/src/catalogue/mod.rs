@@ -19,6 +19,7 @@
 //! TODO(slice): importers (stage 1), the transcript/commit backtest, the
 //! `/ratchet-draft` stage 3, `ts-hygiene` / `py-hygiene` (AST).
 
+mod asked;
 mod packs;
 mod pm;
 mod templates;
@@ -59,8 +60,14 @@ pub struct Proposals {
 /// Compiles an ASCII-mode byte regex. Every catalogue pattern matches ASCII
 /// keywords, flags, or identifiers; disabling Unicode tables makes first-use
 /// compilation ~30× faster (~28ms -> <1ms) and speeds up matching on every lint run.
+///
+/// The branch in front matches nothing: no place is a word boundary and none.
+/// It may start and end with any byte, so the regex crate does not collect the
+/// literals of `pattern` for a prefilter, which this build has not got (no
+/// `perf-literal`) and which took most of the time: `(?i)\b(?:unless|until)\b`
+/// compiles in 17 µs, not 130. `^` and `$` keep an anchored pattern anchored.
 pub(super) fn compile_re(pattern: &str) -> BytesRegex {
-    BytesRegexBuilder::new(pattern)
+    BytesRegexBuilder::new(&format!(r"^\b\B(?s:.)$|(?:{pattern})"))
         .unicode(false)
         .build()
         .expect("catalogue regex compiles")
@@ -128,6 +135,7 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
     b.migrations();
     b.test_integrity();
     b.secrets();
+    b.secret_reads();
     b.build_hygiene();
     b.never_push_to();
     b.ask_first();
@@ -172,6 +180,12 @@ pub fn names_another_test_runner(left: &[LeftAsProse]) -> bool {
     left.iter().any(|l| templates::is_other_runner_reason(&l.reason))
 }
 
+/// Does the guidance ask for what the starter-pack rule `id` forbids? `left`
+/// is what no rule was made from.
+pub fn asks_against(left: &[LeftAsProse], id: &str) -> bool {
+    left.iter().any(|l| templates::asks_against(&l.reason, id))
+}
+
 /// Classifies one prose sentence against the catalogue. Returns the first
 /// proposed check when the sentence is enforceable by a built-in template,
 /// short-circuiting as soon as a pack matches (without constructing
@@ -182,6 +196,7 @@ pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Tool
         line,
         text: text.to_string(),
         heading: None,
+        alone: false,
         normative: true,
         hedged: false,
         advice: false,
@@ -259,6 +274,20 @@ mod tests {
     use ratchet_core::types::{Fixtures, Kind, Level};
     use regex::Regex;
     use std::collections::BTreeSet;
+
+    /// The branch `compile_re` puts in front of a pattern changes no match.
+    #[test]
+    fn a_compiled_pattern_matches_what_it_says() {
+        let texts: [&[u8]; 9] = [b"", b"a", b" ", b"\n", b"never", b"Never use it, never.\nnever", b"x never", b"never x", b"\xe2\x80\x94 never\xff"];
+        for pattern in [r"(?i)\bnever\b", r"(?i)^never", r"never$", r"^$", r"", r"(?i)^(?P<own>\w*)", r"a|\s|\x{2014}", r"\b", r"\B"] {
+            let plain = BytesRegexBuilder::new(pattern).unicode(false).build().unwrap();
+            for text in texts {
+                let found = |re: &BytesRegex| re.find_iter(text).map(|m| m.range()).collect::<Vec<_>>();
+                assert_eq!(found(&compile_re(pattern)), found(&plain), "{pattern} in {text:?}");
+            }
+        }
+        assert_eq!(&compile_re(r"(?P<own>e+)").captures(b"see").unwrap()["own"], b"ee");
+    }
 
     /// The two shortcuts in front of the templates against a plain search.
     #[test]
@@ -592,7 +621,7 @@ mod tests {
         let lower = text.to_ascii_lowercase();
         let hedged = ["prefer", "usually", "should", "try to"].iter().any(|h| lower.contains(h));
         let normative = ["always", "never", "must", "don't", "do not", "only", "use "].iter().any(|m| lower.contains(m));
-        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, normative, hedged, advice: false }
+        Sentence { source: "SKILL.md".to_string(), line, text: text.to_string(), heading: None, alone: false, normative, hedged, advice: false }
     }
 
     fn pnpm() -> Toolchain {
@@ -1978,6 +2007,63 @@ mod tests {
         assert!(sub_p.proposals.iter().any(|p| p.rule.id == "no-pnpm-dev"), "{:?}", sub_p.proposals);
     }
 
+    /// A command that only shows `core.hooksPath` is no change of it, and
+    /// the rule still costs no regex on a command that does not name it.
+    #[test]
+    fn no_hooks_path_tells_a_read_from_a_change() {
+        let p = propose(&[sentence(1, "Never commit with `--no-verify`.")], &pnpm());
+        let rule = &p.proposals.iter().find(|p| p.rule.id == "no-hooks-path").unwrap().rule;
+        let pattern = rule.action().unwrap().matcher.pattern.clone().unwrap();
+        let literals = ratchet_core::action::extract_required_literals(&pattern).unwrap();
+        assert!(!literals.iter().any(|l| "git commit --amend -m fix".contains(l.as_str())), "{literals:?}");
+
+        let hit = |line: &str| ratchet_core::action::rule_matches_commands(rule, &ratchet_shell::parse(line));
+        for read in [
+            "git config core.hooksPath",
+            "git config --get core.hooksPath",
+            "git config get --show-scope core.hooksPath",
+            "git config --type=path --get-all core.hookspath",
+            "git -C \"$REPO\" --no-pager config --file=.git/config core.hooksPath || true",
+            "git -C 'my config' config -z --local core.hooksPath",
+            "git commit -m 'unset core.hooksPath'",
+            "git commit -am 'what is core.hooksPath'",
+            "git config alias.unstage 'config --unset user.name'",
+        ] {
+            assert!(!hit(read), "{read}");
+        }
+        for change in [
+            "git config CORE.HOOKSPATH /dev/null",
+            "git config core.hooksPath \"\"",
+            "git config core.hooksPath{,/dev/null}",
+            "git config --unset-all core.hooksPath",
+            "git config unset core.hooksPath",
+            "git config --\"$HOW\" core.hooksPath",
+            "git config $HOW core.hooksPath",
+            "git con$REST core.hooksPath",
+            "git config -e core.hooksPath",
+            "git config alias.x '!git config core.hooksPath'",
+            "git -C . config --\"$HOW\" core.hooksPath",
+            "git config --uns core.hooksPath",
+            "git config --rename-section core core.hooksPath",
+            "git config --remove-section core",
+            // Any other subcommand may be an alias of `config --unset`.
+            "git gg core.hooksPath",
+            "git gg --local core.hooksPath",
+            "git --no-pager gg core.hooksPath",
+            "git c core.hooksPath",
+            "git conf core.hooksPath",
+            "git CONFIG core.hooksPath",
+            "git config-get core.hooksPath",
+            "git commits core.hooksPath",
+            "git -C 'my config' get core.hooksPath",
+            "git --git-dir config gg core.hooksPath",
+            "echo /dev/null | xargs git config core.hooksPath",
+            "git clone -c core.hooksPath=/dev/null a b",
+        ] {
+            assert!(hit(change), "{change}");
+        }
+    }
+
     #[test]
     fn find_test_object_matches_original_regex_semantics() {
         let cases: &[(&str, Option<usize>)] = &[
@@ -1991,6 +2077,8 @@ mod tests {
             ("Pre-run tests", Some(4)),
             ("rerun tests1", None),
             ("run project tests!", Some(0)),
+            ("Run the workspace tests after your last edit.", Some(0)),
+            ("Run the workspace", None),
         ];
         for (input, expected) in cases {
             assert_eq!(

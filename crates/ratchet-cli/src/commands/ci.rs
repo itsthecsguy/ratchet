@@ -8,7 +8,7 @@ use ratchet_io::{githook, paths, state};
 
 use crate::commands::harness::Manifest;
 use crate::commands::shared::{find_root, plural};
-use crate::style::{self, out, outln};
+use crate::style::{self, errln, out, outln};
 use crate::{CiAction, GitHookAction};
 
 pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
@@ -107,6 +107,11 @@ pub(crate) fn git_hook_install(root: &Path, force: bool) -> Result<i32> {
             outln!("Detected external hook manager `{manager}`; pre-commit hook not modified.");
             outln!("Add this to your {manager} pre-commit hook (or re-run with --force):");
             outln!("  {snippet}");
+        }
+        // Setup and init go on with the rest.
+        githook::InstallOutcome::SkippedOtherLanguage { message } => {
+            errln!("ratchet: {message}");
+            return Ok(2);
         }
     }
     Ok(0)
@@ -229,7 +234,7 @@ pub(crate) fn lint_cmd(
     let base = crate::lint::LintOptions { no_baseline: true, ..shown.clone() };
     let input = crate::lint::collect(&base)?;
     let report = crate::lint::lint(&input, &crate::lint::DiskFacts, strict);
-    let safe_result = crate::lint::apply_safe_fixes(&report, dry_run)?;
+    let safe_result = crate::lint::apply_safe_fixes(&input, &report, dry_run)?;
     let (mid_input, mid_report) = if !dry_run && safe_result.fixes_applied > 0 {
         let refreshed = crate::lint::collect(&base)?;
         let report = crate::lint::lint(&refreshed, &crate::lint::DiskFacts, strict);

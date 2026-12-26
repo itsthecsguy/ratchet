@@ -409,7 +409,10 @@ fn is_under_skill_dir(path: &str) -> bool {
         || dir.ends_with("/.agent/skills")
 }
 
-fn is_always_loaded(path: &str) -> bool {
+/// Is this a file a harness loads in every session? Told by where it is in
+/// its repository, not by how the path was given to `ratchet lint`.
+fn is_always_loaded(file: &LintFile) -> bool {
+    let path = file.rel.as_deref().unwrap_or(&file.file.path);
     if is_under_skill_dir(path) {
         return false;
     }
@@ -616,7 +619,7 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
 
 fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_file: bool) -> PerFileResult {
     let mut diagnostics = Vec::new();
-    let always_loaded_tokens = if is_always_loaded(&file.file.path) {
+    let always_loaded_tokens = if is_always_loaded(file) {
         file.raw_bytes.div_ceil(4)
     } else {
         0
@@ -2256,16 +2259,17 @@ Use `.github/PULL_REQUEST_TEMPLATE.md` and see [guide](docs/GUIDE.md#intro) and 
             Some(dir.clone()),
             Some("CLAUDE.md".to_owned()),
         );
-        let report = lint(&input(vec![lf]), &DiskFacts, false);
+        let fix_input = input(vec![lf]);
+        let report = lint(&fix_input, &DiskFacts, false);
 
         // Dry run reports fixes without modifying disk.
-        let dry = apply_safe_fixes(&report, true).unwrap();
+        let dry = apply_safe_fixes(&fix_input, &report, true).unwrap();
         assert_eq!(dry.files_modified, 1, "{dry:?}");
         assert_eq!(dry.fixes_applied, 4, "{dry:?}");
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         // Real run writes atomically and preserves the blockquote fence.
-        let real = apply_safe_fixes(&report, false).unwrap();
+        let real = apply_safe_fixes(&fix_input, &report, false).unwrap();
         assert_eq!(real, dry);
         let after = std::fs::read_to_string(&claude_path).unwrap();
         assert!(after.contains("`.github/pull_request_template.md`"), "{after}");

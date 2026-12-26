@@ -11,6 +11,9 @@ use anyhow::{bail, Context, Result};
 use ratchet_core::types::MAX_APPEND_BYTES;
 use serde::de::DeserializeOwned;
 
+use crate::git::text_lines;
+use crate::paths;
+
 pub(super) const SESSIONS_DIR: &str = "sessions";
 /// Log files larger than this are not read (they are append-only and tiny
 /// in practice; this only bounds memory on a damaged file).
@@ -88,21 +91,27 @@ pub(super) fn cut(s: &str, max: usize) -> &str {
 
 /// Parses every complete, valid line; a torn or foreign line is skipped.
 pub(super) fn read_lines<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
-    let bytes = match fs::metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    Ok(text_lines(&read_log(path)?).filter_map(|l| serde_json::from_slice(l).ok()).collect())
+}
+
+/// The bytes of a log file: none when it does not exist, an error when it is
+/// larger than `MAX_LOG_BYTES`.
+pub(super) fn read_log(path: &Path) -> Result<Vec<u8>> {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
         Ok(m) if m.len() > MAX_LOG_BYTES => bail!("{} is too large to read", path.display()),
         Ok(_) => match fs::read(path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            read => Ok(read?),
         },
-    };
-    Ok(bytes
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_slice(l).ok())
-        .collect())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread has waited for the disk in `write_atomic`.
+    pub(super) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
@@ -128,6 +137,8 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         if sync {
+            #[cfg(test)]
+            SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
             file.sync_all()?;
         }
         // Close handle before renaming so Windows never fails with ERROR_SHARING_VIOLATION.
@@ -151,9 +162,30 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, true)
 }
 
+/// `write_atomic` for a file of the user's, which may be a symbolic link to
+/// another file of the same repository (`CLAUDE.md -> AGENTS.md`): that file
+/// is written and the link stays. The rename would put a regular file in the
+/// place of the link, and the two would go their own ways. A link that leads
+/// out of the repository is not followed: it is replaced, and nothing is
+/// written outside.
+pub fn write_through_link(path: &Path, bytes: &[u8]) -> Result<()> {
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = linked.then(|| linked_file(path)).flatten();
+    write_atomic(target.as_deref().unwrap_or(path), bytes)
+}
+
+/// The file the link `path` leads to, when it is one of the repository the
+/// link is in.
+fn linked_file(path: &Path) -> Option<PathBuf> {
+    let root = paths::repo_root(path.parent()?)?;
+    let file = fs::canonicalize(path).ok()?;
+    (file.is_file() && file.starts_with(paths::canonical_root(&root)?)).then_some(file)
+}
+
 /// Writes `bytes` to `path` through a temporary file and an atomic rename
 /// WITHOUT calling `sync_all()`. Use for regeneratable/ephemeral files on the
-/// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`).
+/// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`), and
+/// for `overrides.json` when a hook takes a use of an approval.
 pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_impl(path, bytes, false)
 }

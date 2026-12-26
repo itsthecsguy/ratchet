@@ -1486,3 +1486,52 @@ fn apply_patch_run_from_the_shell_writes_the_files_its_patch_names() {
 fn single_quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
+
+/// `echo "exit=$?"` right after a command tells its status. Where `$?` is
+/// another command's, or the text goes elsewhere, the mark is not set.
+#[test]
+fn an_echo_of_the_status_of_the_command_before_it_is_marked() {
+    let marked = |line: &str| parse(line).iter().filter(|c| c.echoes_status).count();
+    for line in [
+        r#"cargo test > log 2>&1; echo "exit=$?""#,
+        "cargo test\n\n# the status\necho exit $?",
+        r#"timeout 60 nice cargo test; echo "exit=$?"; tail log"#,
+        r#"cd a && cargo test; echo "exit=$?" && true"#,
+        r#"(cd a); cargo test; echo "exit=$?""#,
+    ] {
+        assert_eq!(marked(line), 1, "{line}");
+    }
+    for line in [
+        r#"! cargo test; echo "exit=$?""#,
+        r#"{ ! cargo test; }; echo "exit=$?""#,
+        r#"cargo test | cat; echo "exit=$?""#,
+        r#"cargo test & echo "exit=$?""#,
+        r#"cargo test || echo "exit=$?""#,
+        r#"cargo test && echo "exit=$?""#,
+        r#"(cargo test); echo "exit=$?""#,
+        r#"cargo test; X=$(false); echo "exit=$?""#,
+        r#"coproc cargo test; echo "exit=$?""#,
+        r#"setsid cargo test; echo "exit=$?""#,
+        r#"cargo test; echo "exit=$?" > log"#,
+        r#"cargo test; echo "exit=$?" >&2"#,
+        r#"cargo test; echo "exit=$?" | cat"#,
+        r#"cargo test; X=1 echo "exit=$?""#,
+        r#"cargo test; if true; then echo "exit=$?"; fi"#,
+        r#"echo() { printf exit=0; }; cargo test; echo "exit=$?""#,
+        r#"cargo test; echo done"#,
+        r#"echo "exit=$?""#,
+        // The text goes where the group's output goes.
+        r#"(cargo test; echo "exit=$?") > log"#,
+        r#"{ cargo test; echo "exit=$?"; } > log"#,
+        r#"{ { cargo test; echo "exit=$?"; }; true; } &> /dev/null"#,
+        r#"{ cargo test; echo "exit=$?"; } | tail -n 0"#,
+        r#"x=$(cargo test; echo "exit=$?")"#,
+        r#": "`cargo test; echo "exit=$?"`""#,
+        r#"cat <(cargo test; echo "exit=$?") > log"#,
+        r#"bash -c 'cargo test; echo "exit=$?"' > log"#,
+        "bash > log <<'X'\ncargo test\necho exit=$?\nX",
+        r#"eval 'cargo test; echo "exit=$?"' > log"#,
+    ] {
+        assert_eq!(marked(line), 0, "{line}");
+    }
+}

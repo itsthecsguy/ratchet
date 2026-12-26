@@ -286,7 +286,13 @@ fn scan_line(line: &str, seen: &mut Seen) {
     if line.strip_prefix("Errors ").is_some_and(|rest| leading_number(rest.trim()).is_some_and(|(n, _)| n > 0)) {
         seen.fail = true;
     }
-    if lower.contains("coverage threshold") && lower.contains("not met") {
+    // Coverage below its threshold fails the run after every test passed:
+    // jest, then vitest, c8 and nyc (`ERROR: Coverage for lines (61%) does not
+    // meet global threshold (80%)`, `ERROR: Uncovered lines (12) exceed global
+    // threshold (5)`).
+    let below = line.starts_with("ERROR: Coverage for ") && line.contains(" does not meet ")
+        || line.starts_with("ERROR: Uncovered ") && line.contains(" exceed ");
+    if (lower.contains("coverage threshold") && lower.contains("not met")) || (below && line.contains(" threshold ")) {
         seen.fail = true;
     }
     // jest / vitest failed file, go failed package, go's last line.
@@ -421,6 +427,25 @@ pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict {
     }
 }
 
+/// The exit status that an `echo` printed between the texts `before` and
+/// `after` (`exit=0`). `None` unless `before` is in the output once, and the
+/// line it is in holds the status and nothing else: anything else may have
+/// been printed by another command.
+pub fn printed_status(streams: &[&str], before: &str, after: &str) -> Option<u64> {
+    let mut found = None;
+    for stream in streams {
+        let text = strip_ansi(stream);
+        for line in text.lines().filter(|line| line.contains(before)) {
+            if found.is_some() || line.matches(before).count() > 1 {
+                return None;
+            }
+            let digits = line.trim_end().strip_prefix(before)?.strip_suffix(after.trim_end())?;
+            found = Some(leading_number(digits).filter(|(_, rest)| rest.is_empty())?.0);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::Capture::{Filtered, Tail};
@@ -513,6 +538,18 @@ mod tests {
         assert_eq!(one(fail, Tail), Fail);
         assert_eq!(one(&tail_of(fail, 3), Tail), Fail);
         assert_eq!(one(&grep(fail, &["Tests:"]), Filtered), Fail);
+        for line in [
+            "ERROR: Coverage for lines (61%) does not meet global threshold (80%)",
+            "ERROR: Coverage for branches (61%) does not meet \"src/**\" threshold (80%) for src/a.ts",
+            "\u{1b}[31mERROR: Uncovered lines (12) exceed global threshold (5)\u{1b}[39m",
+        ] {
+            for capture in [Capture::Tail, Capture::Filtered] {
+                assert_eq!(one(&format!("{pass}{line}\n"), capture), OutputVerdict::Fail, "{line}");
+            }
+        }
+        // A test about it is no failure.
+        let named = format!("{pass}  ok says Coverage for lines (61%) does not meet global threshold (80%)\n");
+        assert_eq!(one(&named, Capture::Tail), OutputVerdict::Pass);
         let threshold = format!("{pass}Jest: \"global\" coverage threshold for lines (80%) not met: 61%\n");
         assert_eq!(one(&threshold, Tail), Fail);
     }
@@ -639,6 +676,17 @@ mod tests {
         assert_eq!(one("10 tests completed, 0 failed\n", Filtered), Pass);
         assert_eq!(one("10 tests completed, 2 failed\n", Filtered), Fail);
         assert_eq!(one("> Task :test FAILED\nBUILD FAILED in 2s\n", Tail), Fail);
+    }
+
+    #[test]
+    fn a_printed_status_is_read_from_a_line_of_its_own() {
+        assert_eq!(printed_status(&["exit=0\n", ""], "exit=", ""), Some(0));
+        assert_eq!(printed_status(&["log\nexit=101\nmore\n"], "exit=", ""), Some(101));
+        assert_eq!(printed_status(&["", "tests: 2 (see log)\r\n"], "tests: ", " (see log)"), Some(2));
+        for output in ["", "0\n", "exit=\n", "exit=$?\n", "exit=0 of 3\n", "4 passedexit=0\n", "exit=0\nexit=0\n", "exit=0exit=0\n", "exit=-1\n"] {
+            assert_eq!(printed_status(&[output], "exit=", ""), None, "{output:?}");
+        }
+        assert_eq!(printed_status(&["exit=0\n", "exit=1\n"], "exit=", ""), None);
     }
 
     #[test]

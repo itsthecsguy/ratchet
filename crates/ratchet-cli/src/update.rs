@@ -655,6 +655,13 @@ fn swap_executable(staged_path: &Path, dest_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+fn up_to_date_line(current_tag: &str, latest: Option<&str>) -> String {
+    match latest {
+        Some(latest) => format!("ratchet {current_tag} is already up to date (latest: {latest})."),
+        None => format!("ratchet {current_tag} is already installed."),
+    }
+}
+
 pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
     let target = release_target()?;
     let base_url = repo_base_url();
@@ -665,6 +672,10 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         None => resolve_latest_tag(&base_url)?,
     };
 
+    // Known only where it was asked for: `--version` names a release, which
+    // need not be the latest one.
+    let latest = opts.version.is_none().then_some(target_tag.as_str());
+
     let same_version = current_tag == target_tag;
     let newer = is_newer(CURRENT_VERSION, &target_tag);
 
@@ -673,19 +684,23 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             let doc = serde_json::json!({
                 "version": 1,
                 "current": current_tag,
-                "latest": target_tag,
+                "latest": latest,
                 "target_version": target_tag,
                 "target": target,
                 "update_available": newer,
-                "up_to_date": !newer,
+                "up_to_date": same_version || (latest.is_some() && !newer),
                 "updated": false,
             });
             crate::style::out_json(&doc)?;
         } else if newer {
             outln!("Update available: {current_tag} -> {target_tag} ({target})");
-            outln!("Run `ratchet update` to install.");
+            let which = if latest.is_some() { String::new() } else { format!(" --version {target_tag}") };
+            outln!("Run `ratchet update{which}` to install.");
+        } else if same_version || latest.is_some() {
+            outln!("{}", up_to_date_line(&current_tag, latest));
         } else {
-            outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
+            outln!("{target_tag} is older than ratchet {current_tag}, which is installed.");
+            outln!("Run `ratchet update --version {target_tag}` to go back to it.");
         }
         return Ok(0);
     }
@@ -695,7 +710,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             let doc = serde_json::json!({
                 "version": 1,
                 "current": current_tag,
-                "latest": target_tag,
+                "latest": latest,
                 "target_version": target_tag,
                 "target": target,
                 "update_available": false,
@@ -704,7 +719,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
             });
             crate::style::out_json(&doc)?;
         } else {
-            outln!("ratchet {current_tag} is already up to date (latest: {target_tag}).");
+            outln!("{}", up_to_date_line(&current_tag, latest));
         }
         return Ok(0);
     }
@@ -800,7 +815,7 @@ pub(crate) fn run(opts: UpdateOptions<'_>) -> Result<i32> {
         let doc = serde_json::json!({
             "version": 1,
             "current": current_tag,
-            "latest": target_tag,
+            "latest": latest,
             "target_version": target_tag,
             "target": target,
             "update_available": newer,

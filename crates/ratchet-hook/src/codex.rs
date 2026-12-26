@@ -30,9 +30,9 @@ use sha2::{Digest, Sha256};
 
 use crate::translate::{
     extract_exit_code, extract_system_message, extract_write_path, first_non_empty_str,
-    json_output, non_empty_error, non_empty_str, parse_claude_pre_tool_output, run_adapter_entry,
-    take_post_response, translate_input_bytes, EventMeta, HookTranslator, NormalizedTool,
-    PreToolDecision, TranslatedEvent, Translation,
+    json_output, non_empty_error, non_empty_str, parse_claude_pre_tool_output, patch_batch,
+    patch_writes, run_adapter_entry, take_post_response, translate_input_bytes, EventMeta,
+    HookTranslator, NormalizedTool, PreToolDecision, Translation,
 };
 use crate::runtime::{Ctx, ToolExtra};
 use crate::{Harness, Options};
@@ -108,15 +108,22 @@ fn shell_command_forms(tool_input: &Value) -> Option<(String, Option<String>)> {
     {
         return Some((parts[2].to_owned(), None));
     }
-    let quoted: Vec<String> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| if i > 0 && is_plain_assignment(p) { (*p).to_owned() } else { quote_word(p) })
-        .collect();
-    let line = quoted.join(" ");
+    let line = command_line(&parts);
     let joined = parts.join(" ");
     let legacy = (joined != line).then_some(joined);
     Some((line, legacy))
+}
+
+/// The words of a program call, its name first, as a command line the lexer
+/// reads back as those words.
+pub(crate) fn command_line<S: AsRef<str>>(words: &[S]) -> String {
+    let quoted: Vec<String> = words
+        .iter()
+        .map(AsRef::as_ref)
+        .enumerate()
+        .map(|(i, p)| if i > 0 && is_plain_assignment(p) { p.to_owned() } else { quote_word(p) })
+        .collect();
+    quoted.join(" ")
 }
 
 /// The working directory a shell call names for itself (`workdir`, or
@@ -351,41 +358,6 @@ fn is_rewrite(output: &HookOutput) -> bool {
         })
 }
 
-fn patch_text_of(tool_input: &Value) -> Option<&str> {
-    match tool_input {
-        Value::String(s) if !s.is_empty() => Some(s.as_str()),
-        Value::Object(_) => ["command", "patch", "input"]
-            .iter()
-            .find_map(|k| tool_input.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())),
-        _ => None,
-    }
-}
-
-fn extract_apply_patch_targets(tool_input: &Value) -> Vec<String> {
-    if let Some(text) = patch_text_of(tool_input) {
-        let paths = extract_apply_patch_paths(text);
-        if !paths.is_empty() {
-            return paths;
-        }
-    }
-    extract_write_path(tool_input, &WRITE_PATH_KEYS).into_iter().collect()
-}
-
-fn extract_apply_patch_added_content(tool_input: &Value) -> Option<String> {
-    let patch_text = patch_text_of(tool_input)?;
-    let added: Vec<&str> = patch_text
-        .lines()
-        .filter_map(|line| {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                Some(&line[1..])
-            } else {
-                None
-            }
-        })
-        .collect();
-    (!added.is_empty()).then(|| added.join("\n"))
-}
-
 fn normalize_codex_single(tool_name: &str, tool_input: Value) -> Option<NormalizedTool> {
     if SHELL_TOOLS.contains(&tool_name) {
         let command = extract_shell_command(&tool_input)?;
@@ -424,16 +396,8 @@ impl HookTranslator for CodexTranslator {
                 let tool_name = non_empty_str(payload, "tool_name")?;
                 let tool_input = payload.as_object_mut()?.shift_remove("tool_input").unwrap_or(Value::Null);
                 if APPLY_PATCH_TOOLS.contains(&tool_name.as_str()) {
-                    let targets = extract_apply_patch_targets(&tool_input);
-                    if targets.is_empty() {
-                        return None;
-                    }
-                    let added = extract_apply_patch_added_content(&tool_input);
-                    let batch: Vec<TranslatedEvent> = targets
-                        .into_iter()
-                        .map(|path| meta.clone().pre_tool_write(path, added.clone()))
-                        .collect();
-                    return Some(Translation::Batch(batch));
+                    let writes = patch_writes(&tool_input, &WRITE_PATH_KEYS);
+                    return (!writes.is_empty()).then(|| patch_batch(&meta, writes));
                 }
                 if SHELL_TOOLS.contains(&tool_name.as_str()) {
                     let (line, legacy) = shell_command_forms(&tool_input)?;

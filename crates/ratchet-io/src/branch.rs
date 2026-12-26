@@ -1,10 +1,11 @@
 //! What is checked out where a command runs, for `on_branch` rules: read from
 //! the repository's own files, so that a hook starts no `git` for it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ratchet_core::branch::{places, Branches};
+use ratchet_core::branch::{parts_apart, places, Branches};
 use ratchet_core::types::SimpleCommand;
 
 use crate::{git, paths};
@@ -46,9 +47,12 @@ impl<'a> Checkouts<'a> {
     }
 }
 
-/// True for a name that can be looked up as a file under `refs/`.
+/// True for a name that can be looked up as a file under `refs/`. `HEAD` is
+/// no branch, though `git clone` writes a file `refs/remotes/origin/HEAD`:
+/// `git checkout HEAD` stays where it is.
 fn plain_ref_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "HEAD"
         && !name.starts_with('-')
         && !name.contains(['\\', ':'])
         && name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && part != "..")
@@ -98,6 +102,45 @@ impl Branches for Checkouts<'_> {
                     || full.strip_prefix("refs/remotes/").and_then(|r| r.split_once('/')).is_some_and(|(_, r)| r == name)
             })
         })
+    }
+
+    fn in_the_way(&self, dir: &str, name: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        if !plain_ref_name(name) {
+            return found;
+        }
+        let Some(top) = self.top(dir) else { return found };
+        let Some(git_dir) = git::git_dir(&top) else { return found };
+        let bars = |branch: &&str| *branch == name || parts_apart(branch, name);
+        if std::fs::read_to_string(git_dir.join("HEAD")).is_ok_and(|h| h.trim().ends_with(REFTABLE_HEAD)) {
+            let list = ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"];
+            if let Some(out) = git::run(&top, &list, self.deadline).ok().filter(|out| out.ok()) {
+                found.extend(out.text().lines().filter(bars).map(str::to_owned));
+            }
+            return found;
+        }
+        let common = git::common_dir(&git_dir);
+        let heads = common.join("refs/heads");
+        add_refs(&heads.join(name), name, &mut found);
+        let above = name.match_indices('/').map(|(at, _)| &name[..at]);
+        found.extend(above.filter(|above| heads.join(above).is_file()).map(str::to_owned));
+        if let Ok(packed) = std::fs::read_to_string(common.join("packed-refs")) {
+            let branches = packed.lines().filter_map(|line| line.split_once(' ')?.1.strip_prefix("refs/heads/"));
+            found.extend(branches.filter(bars).map(str::to_owned));
+        }
+        found
+    }
+}
+
+/// Adds the branch `name` when `path` is its file, or those below it when it
+/// is a directory. Git leaves empty directories behind.
+fn add_refs(path: &Path, name: &str, found: &mut BTreeSet<String>) {
+    if path.is_file() {
+        found.insert(name.to_owned());
+    } else if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            add_refs(&entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()), found);
+        }
     }
 }
 
@@ -150,6 +193,8 @@ mod tests {
         commit(&dir);
         git(&dir, &["branch", "topic/a"]);
         git(&dir, &["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+        // As `git clone` leaves it.
+        git(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/theirs"]);
         let check = || {
             let at = Checkouts::new(&dir, soon());
             for (name, want) in [
@@ -157,6 +202,7 @@ mod tests {
                 ("topic/a", true),
                 ("theirs", true),
                 ("topic", false),
+                ("HEAD", false),
                 ("a.txt", false),
                 ("../HEAD", false),
                 ("", false),
@@ -168,6 +214,44 @@ mod tests {
         check();
         git(&dir, &["pack-refs", "--all"]);
         check();
+    }
+
+    /// Against git itself: `git branch name` fails when one is in the way.
+    #[test]
+    fn knows_when_a_branch_cannot_be_made() {
+        for format in ["files", "reftable"] {
+            let dir = repo(&format!("branch-taken-{format}"));
+            if format == "reftable" {
+                std::fs::remove_dir_all(dir.join(".git")).unwrap();
+                let made = std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+                    .current_dir(&dir)
+                    .output()
+                    .unwrap();
+                // Git before 2.45.
+                if !made.status.success() {
+                    continue;
+                }
+            }
+            commit(&dir);
+            git(&dir, &["branch", "topic/a"]);
+            git(&dir, &["branch", "gone/b"]);
+            git(&dir, &["branch", "-D", "gone/b"]);
+            git(&dir, &["update-ref", "refs/remotes/origin/theirs", "HEAD"]);
+            for packed in [false, true] {
+                for name in ["main", "topic/a", "topic", "topic/a/b", "main/x", "topic/b", "topic/ab", "gone", "gone/b", "theirs", "new"] {
+                    let made = std::process::Command::new("git").args(["branch", name]).current_dir(&dir).output().unwrap();
+                    if made.status.success() {
+                        git(&dir, &["branch", "-D", name]);
+                    }
+                    let there = Checkouts::new(&dir, soon()).in_the_way("", name);
+                    assert_eq!(!there.is_empty(), !made.status.success(), "{format}, packed {packed}: {name}");
+                }
+                let there = Checkouts::new(&dir, soon()).in_the_way("", "topic");
+                assert_eq!(there, BTreeSet::from(["topic/a".to_owned()]), "{format}, packed {packed}");
+                git(&dir, &["pack-refs", "--all"]);
+            }
+        }
     }
 
     #[test]

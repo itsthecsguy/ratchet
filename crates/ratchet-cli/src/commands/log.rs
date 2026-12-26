@@ -1,6 +1,6 @@
 //! `ratchet log`: inspect recent events from `events.jsonl` with filters.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratchet_core::types::{Event, EventKind};
 use ratchet_io::{paths, state};
 
@@ -41,7 +41,8 @@ pub(crate) fn log_events(opts: LogOptions<'_>) -> Result<i32> {
         None => None,
     };
 
-    let events = state::read_events(&state_dir).unwrap_or_default();
+    let events = state::read_events(&state_dir)
+        .with_context(|| format!("cannot read the recorded events in {}", state_dir.display()))?;
     let filtered: Vec<&Event> = events
         .iter()
         .filter(|e| {

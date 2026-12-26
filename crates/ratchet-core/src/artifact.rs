@@ -72,9 +72,37 @@ pub fn any_glob_matches(globs: &[String], path: &str) -> bool {
     globs.iter().any(|g| FastGlob::matches_pattern(g, path))
 }
 
-/// True when `line` is a pure comment line (`//`, `/*`, `*`, or `#` —
-/// excluding Rust attributes `#[` / `#![`).
-pub fn is_comment_line(line: &str) -> bool {
+/// Extensions of languages where a line that starts with `#` is code: the C
+/// preprocessor and its kind, a private field of JavaScript, an id selector
+/// of CSS, a heading of Markdown.
+const HASH_IS_CODE: &[&str] = &[
+    "astro", "c", "cc", "cjs", "cpp", "cs", "css", "cts", "cxx", "dart", "fs", "fsx", "go", "h", "hh", "hpp", "htm", "html", "hxx",
+    "java", "js", "jsx", "kt", "kts", "less", "m", "markdown", "md", "mdx", "mjs", "mm", "mts", "rs", "scala", "scss", "svelte",
+    "swift", "ts", "tsx", "vue",
+];
+
+/// True when `#` starts a comment in the file at `path`, by its extension:
+/// also for one that is not known, such as `Makefile`.
+fn hash_comments(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    !name.rsplit_once('.').is_some_and(|(_, ext)| HASH_IS_CODE.iter().any(|known| known.eq_ignore_ascii_case(ext)))
+}
+
+/// `hash_comments` for an example, which has no path: false when every glob
+/// of the rule's scope ends in an extension where `#` is code
+/// (`**/*.ts`, `src/**/*.{js,ts}`).
+fn hash_comments_in(scope: &Scope) -> bool {
+    let is_code = |glob: &String| match glob.rsplit_once(".{").and_then(|(_, list)| list.strip_suffix('}')) {
+        Some(list) => list.split(',').all(|ext| !hash_comments(&format!("x.{ext}"))),
+        None => !hash_comments(glob),
+    };
+    scope.paths.is_empty() || !scope.paths.iter().all(is_code)
+}
+
+/// True when `line` is a pure comment line: `//`, `/*`, `*`, a `#!` line,
+/// or, where `#` starts a comment (`hash`), `#` (excluding Rust attributes
+/// `#[` / `#![`).
+fn is_comment_line(line: &str, hash: bool) -> bool {
     let t = line.trim_start();
     t.starts_with("//")
         || t.starts_with("/*")
@@ -82,7 +110,7 @@ pub fn is_comment_line(line: &str) -> bool {
         || t.starts_with("* ")
         || t.starts_with("*\t")
         || t.starts_with("*/")
-        || (t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!["))
+        || (t.starts_with('#') && (hash || t.starts_with("#!")) && !t.starts_with("#[") && !t.starts_with("#!["))
 }
 
 /// True when a line-check regex targets comment syntax or comment-resident
@@ -135,6 +163,8 @@ pub fn line_rule_matches(rule: &Rule, text: &str) -> bool {
 pub struct LineMatcher {
     re: Regex,
     skip_comments: bool,
+    /// `#` starts a comment in the files of the rule.
+    hash: bool,
 }
 
 impl LineMatcher {
@@ -143,14 +173,14 @@ impl LineMatcher {
     pub fn new(rule: &Rule) -> Option<LineMatcher> {
         let Some(ArtifactCheck::Line(check)) = rule.artifact() else { return None };
         let re = Regex::new(&check.pattern).ok()?;
-        Some(LineMatcher { re, skip_comments: !pattern_targets_comments(&check.pattern) })
+        Some(LineMatcher { re, skip_comments: !pattern_targets_comments(&check.pattern), hash: hash_comments_in(&rule.scope) })
     }
 
     /// True when a line of `text` matches.
     pub fn matches(&self, text: &str) -> bool {
         text.lines().any(|line| {
             let line = line.trim_end_matches('\r');
-            (!self.skip_comments || !is_comment_line(line)) && self.re.is_match(line)
+            (!self.skip_comments || !is_comment_line(line, self.hash)) && self.re.is_match(line)
         })
     }
 }
@@ -226,6 +256,7 @@ fn finding(rule: &Rule, path: &str, line: Option<u32>, observed: Option<String>,
         line,
         observed,
         heuristic: pre_session,
+        hidden_write: false,
     }
 }
 
@@ -320,10 +351,11 @@ impl CompiledArtifactSet {
                         if file.binary || file.status == FileStatus::Deleted || !entry.scope.matches(&file.path) {
                             continue;
                         }
+                        let hash = hash_comments(&file.path);
                         for line in file
                             .lines
                             .iter()
-                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text)) && re.is_match(&l.text))
+                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text))
                         {
                             let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                             out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
@@ -380,10 +412,11 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
                     if file.binary || file.status == FileStatus::Deleted || !scope.matches(&file.path) {
                         continue;
                     }
+                    let hash = hash_comments(&file.path);
                     for line in file
                         .lines
                         .iter()
-                        .filter(|l| (!skip_comments || !is_comment_line(&l.text)) && re.is_match(&l.text))
+                        .filter(|l| (!skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text))
                     {
                         let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                         out.push(finding(rule, &file.path, Some(line.line), Some(observed), file.pre_session));
@@ -591,13 +624,13 @@ mod tests {
 
     #[test]
     fn comment_lines_skipped_for_symbol_rules_but_matched_for_suppressions() {
-        assert!(is_comment_line("  // hello"));
-        assert!(is_comment_line("/* block */"));
-        assert!(is_comment_line(" * `JSON.parse` is used deliberately"));
-        assert!(is_comment_line("# python comment"));
-        assert!(!is_comment_line("#[allow(dead_code)]"));
-        assert!(!is_comment_line("#![allow(unused)]"));
-        assert!(!is_comment_line("const x = JSON.parse(raw); // trailing"));
+        assert!(is_comment_line("  // hello", true));
+        assert!(is_comment_line("/* block */", true));
+        assert!(is_comment_line(" * `JSON.parse` is used deliberately", true));
+        assert!(is_comment_line("# python comment", true));
+        assert!(!is_comment_line("#[allow(dead_code)]", true));
+        assert!(!is_comment_line("#![allow(unused)]", true));
+        assert!(!is_comment_line("const x = JSON.parse(raw); // trailing", true));
 
         let no_json = line_rule("no-json-parse", Level::Warn, &["**/*.ts"], r"\bJSON\.parse\b");
         let no_ts = line_rule("no-ts-ignore", Level::Enforce, &["**/*.ts"], r"@ts-ignore|eslint-disable");
@@ -651,6 +684,38 @@ mod tests {
         ]));
         assert!(!scoped.reads_every_file());
         assert!(scoped.reads_lines_of("a.lock") && scoped.reads_lines_of("docs/src/a.ts") && !scoped.reads_lines_of("docs/a.md"));
+    }
+
+    #[test]
+    fn a_hash_is_a_comment_only_where_the_language_says_so() {
+        let eval = line_rule("no-eval", Level::Warn, &["**/*"], r"\beval\(");
+        let lines: &[(u32, &str)] = &[(1, "#!/usr/bin/env node eval("), (2, "  #run = eval(src);"), (3, "  run = eval(src);")];
+        let found = |path: &str| -> Vec<u32> {
+            let changes = ChangeSet { files: vec![file(path, FileStatus::Modified, lines)], ..ChangeSet::default() };
+            let p = plan(vec![eval.clone()]);
+            let found = evaluate_artifacts(&p, &changes);
+            assert_eq!(CompiledArtifactSet::new(&p).evaluate_changes(&changes), found);
+            found.iter().filter_map(|f| f.line).collect()
+        };
+        for path in ["a.js", "src/b.test.tsx", "lib/a.H", "x.css", "README.md"] {
+            assert_eq!(found(path), [2, 3], "{path}");
+        }
+        for path in ["a.py", "run.sh", "ci.yml", "Makefile", ".env", "a.b/Dockerfile", "a.php", "x.unknown"] {
+            assert_eq!(found(path), [3], "{path}");
+        }
+
+        // An example has no path: the rule's files say it, when they agree.
+        for (scope, hit) in [
+            (&["**/*.c", "include/**/*.h"][..], true),
+            (&["src/**/*.{c,h}"], true),
+            (&["**/*.c", "**/*.py"], false),
+            (&["**/*.{c,py}"], false),
+            (&["src/**"], false),
+            (&[], false),
+        ] {
+            let r = line_rule("no-strings-h", Level::Warn, scope, r"<strings\.h>");
+            assert_eq!(line_rule_matches(&r, "#include <strings.h>"), hit, "{scope:?}");
+        }
     }
 
     #[test]

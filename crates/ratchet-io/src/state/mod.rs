@@ -31,16 +31,16 @@ pub use events::{
 };
 pub use io::{
     auto_sync_stamp_path, clear_auto_sync_stamp, now_millis, now_secs, remove_state,
-    set_auto_sync_stamp, write_atomic, write_atomic_nosync,
+    set_auto_sync_stamp, write_atomic, write_atomic_nosync, write_through_link,
 };
 pub use overrides::{
     active_waivers, add_waiver, clear_waivers, consume_waiver_batch, disabled, load_overrides,
     save_overrides, update_overrides,
 };
 pub use session::{
-    append_session, clear_pending_deny_if_empty, has_pending_deny, list_sessions, load_session,
-    load_session_since, mark_session_notice_shown, note_session_notice_once,
-    note_session_notice_with_warned, prune_sessions, record_self_correction_if_pending,
+    append_session, clear_pending_deny_if_empty, has_pending_deny, known_warned, list_sessions, load_session,
+    load_session_for_call, load_session_since, mark_session_notice_shown, note_session_notice_once,
+    note_session_notice_with_warned, note_warned, prune_sessions, record_self_correction_if_pending,
     record_session_deny, session_exists, SessionNoticeKind,
 };
 
@@ -136,6 +136,119 @@ mod tests {
         let long = TestEvidence { command: "x".repeat(10_000), ..Default::default() };
         append_session(&dir, "long", &SessionEntry::Evidence(long)).unwrap();
         assert_eq!(load_session(&dir, "long").unwrap().evidence[0].command.len(), 512);
+    }
+
+    /// A line read by its tag is what serde makes of it, whatever the kind and
+    /// also when it is damaged; and what a tool call loads is the session
+    /// without its test runs and Stops.
+    #[test]
+    fn session_lines_read_by_their_tag_are_the_same_entries() {
+        let dir = temp_dir("state-tags");
+        let record = SessionRecord { session_id: "s".into(), base: "abc".into(), started_at: 5, started_at_ms: 5001, late: true };
+        let evidence = TestEvidence {
+            ts: 6,
+            command: "pnpm test \"a\\b\"\n\u{e9}".into(),
+            family: "pnpm test".into(),
+            success: true,
+            piped: true,
+            digests: [("r".to_owned(), "d".to_owned())].into(),
+            ..Default::default()
+        };
+        let stop = StopRecord {
+            ts: 7,
+            digest: "d".into(),
+            rule_ids: vec!["r".into()],
+            blocked: true,
+            block_key: Some("k".into()),
+            block_keys: vec!["k2".into()],
+            continued: true,
+        };
+        let text = |s: &str| s.to_owned();
+        let entries = [
+            SessionEntry::Base(record),
+            SessionEntry::Evidence(evidence),
+            SessionEntry::Stop(stop),
+            SessionEntry::Warned { key: text("a \"quoted\" key") },
+            SessionEntry::Rebase { base: text("def"), ts: 8 },
+            SessionEntry::Deny { rule_id: text("r"), subject: text("npm i"), tool_kind: text("bash"), ts: 9 },
+            SessionEntry::Deny { rule_id: text("r2"), subject: text(".env"), tool_kind: text("write"), ts: 9 },
+            SessionEntry::SelfCorrected { tool_kind: text("bash"), ts: 10 },
+            SessionEntry::Approved { rule_id: text("r2"), subject: text(".env"), tool_kind: text("write"), ts: 11 },
+        ];
+        // Every kind there is: a new one belongs in the list above.
+        for entry in &entries {
+            match entry {
+                SessionEntry::Base(_) | SessionEntry::Evidence(_) | SessionEntry::Stop(_) | SessionEntry::Warned { .. } => {}
+                SessionEntry::Rebase { .. } | SessionEntry::Deny { .. } => {}
+                SessionEntry::SelfCorrected { .. } | SessionEntry::Approved { .. } => {}
+            }
+            append_session(&dir, "s", entry).unwrap();
+        }
+        let path = session_file(&dir, "s", "jsonl");
+        let whole = fs::read_to_string(&path).unwrap();
+        // Lines without the optional fields, with the tag elsewhere, with an
+        // unknown field or tag, of the wrong type, twice in one, and torn.
+        let mut lines: Vec<String> = whole.lines().map(str::to_owned).collect();
+        lines.extend(
+            [
+                r#"{"type":"deny","rule_id":"r","subject":"x"}"#,
+                r#"{"type":"self_corrected"}"#,
+                r#"{"key":"later","type":"warned"}"#,
+                r#"{"type":"warned","key":"k","more":[1,{"a":2}]}"#,
+                r#"{"type":"warned"}"#,
+                r#"{"type":"warned","key":3}"#,
+                r#"{"type":"deny","rule_id":"r"}"#,
+                r#"{"type":"deny","rule_id":"r","subject":"x","ts":-1}"#,
+                r#"{"type":"evidence","ts":1}"#,
+                r#"{"type":"nope","key":"k"}"#,
+                r#"{"type":""}"#,
+                r#"{"type":"warned"#,
+                r#"{ "type" : "warned", "key" : "spaced" }"#,
+            ]
+            .map(str::to_owned),
+        );
+        for line in whole.lines() {
+            lines.push(format!("{line}{line}"));
+            lines.push(line[..line.len() - 3].to_owned());
+        }
+        for line in &lines {
+            let plain: Vec<SessionEntry> = serde_json::from_str(line).into_iter().collect();
+            fs::write(&path, format!("{line}\n")).unwrap();
+            let want = SessionState::from_entries(plain.clone());
+            assert_eq!(load_session(&dir, "s").unwrap(), want, "{line}");
+            let call = SessionState::from_entries(
+                plain.into_iter().filter(|e| !matches!(e, SessionEntry::Evidence(_) | SessionEntry::Stop(_))),
+            );
+            assert_eq!(load_session_for_call(&dir, "s").unwrap(), call, "{line}");
+        }
+
+        fs::write(&path, &whole).unwrap();
+        let all = load_session(&dir, "s").unwrap();
+        assert_eq!(all, SessionState::from_entries(entries));
+        assert!(!all.evidence.is_empty() && !all.stops.is_empty() && !all.blocked_keys.is_empty());
+        let want = SessionState { evidence: Vec::new(), stops: Vec::new(), blocked_keys: Default::default(), ..all };
+        assert_eq!(load_session_for_call(&dir, "s").unwrap(), want);
+    }
+
+    #[test]
+    fn known_warned_keys_are_those_of_a_session_that_exists() {
+        let dir = temp_dir("state-warned");
+        let known = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
+        append_session(&dir, "s", &SessionEntry::Warned { key: "a".into() }).unwrap();
+        note_warned(&dir, "s", ["a", "two\nlines", "b"]);
+        note_warned(&dir, "s", []);
+        assert_eq!(known_warned(&dir, "s"), known(&["a", "b"]));
+        // A key cut short is not that shorter key.
+        let list = session_file(&dir, "s", "warned");
+        fs::write(&list, "a\nno-npm").unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&["a"]));
+        // The session file is gone: nothing was said in this session.
+        fs::remove_file(session_file(&dir, "s", "jsonl")).unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
+        assert!(!list.exists());
+        append_session(&dir, "s", &SessionEntry::Warned { key: "b".into() }).unwrap();
+        assert_eq!(known_warned(&dir, "s"), known(&[]));
     }
 
     #[test]
@@ -397,6 +510,82 @@ mod tests {
         assert!(has_pending_deny(&dir, "s-read"));
         assert_eq!(record_self_correction_if_pending(&dir, "s-read", "read").unwrap(), 1);
         assert!(!has_pending_deny(&dir, "s-read"));
+    }
+
+    /// A call no approval covers is answered without `overrides.lock`: with
+    /// the lock left behind by a hook that was killed, a wait for it would
+    /// outlast the hook's deadline.
+    #[test]
+    fn a_call_that_takes_no_approval_does_not_wait_for_the_lock() {
+        let dir = temp_dir("state-waiver-lock").join("state");
+        let now = now_secs();
+        let waiver = |subject: &str, expires_at: u64| Waiver {
+            rule_id: None,
+            subject: subject.into(),
+            tool_kind: "bash".into(),
+            created_at: now,
+            expires_at,
+            remaining: 1,
+        };
+        let ask = |command: &str, id: &str| consume_waiver_batch(&dir, &[("pnpm-only", command, "bash")], Some(id), now);
+        add_waiver(&dir, waiver("npm i zod", now + 600)).unwrap();
+        add_waiver(&dir, waiver("npm i other", now + 600)).unwrap();
+        assert!(ask("npm i zod", "t0"));
+        assert!(!dir.join("overrides.lock").exists());
+
+        let lock = dir.join("overrides.lock");
+        fs::write(&lock, "1\n").unwrap();
+        // Kept new, as one that a series of hooks leaves behind.
+        fs::File::options().write(true).open(&lock).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(600)).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!ask("npm i ms", "t1"), "no approval names it");
+        assert!(!ask("npm i zod", "t2"), "its one use is taken");
+        assert!(ask("npm i zod", "t0"), "another handler of the approved call");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "waited for the lock");
+        assert!(!ask("npm i other", "t3"), "a use is only taken under the lock");
+        fs::remove_file(&lock).unwrap();
+        assert!(ask("npm i other", "t3"));
+        assert!(!ask("npm i other", "t4"));
+        assert_eq!(load_overrides(&dir).waivers, vec![]);
+    }
+
+    /// The hook holds `overrides.lock` while it writes: a slow disk must not
+    /// keep it, and the calls after it, past their deadline.
+    #[test]
+    fn a_use_of_an_approval_is_taken_without_waiting_for_the_disk() {
+        let dir = temp_dir("state-waiver-sync").join("state");
+        let now = now_secs();
+        let syncs = || super::io::SYNCS.with(std::cell::Cell::get);
+        let waiver = Waiver { rule_id: None, subject: "npm i".into(), tool_kind: "bash".into(), created_at: now, expires_at: now + 600, remaining: 1 };
+        add_waiver(&dir, waiver).unwrap();
+        let given = syncs();
+        assert!(given > 0, "`ratchet approve` waits for the disk");
+        assert!(consume_waiver_batch(&dir, &[("pnpm-only", "npm i", "bash")], Some("t"), now));
+        assert_eq!(load_overrides(&dir).waivers, vec![], "the use was written");
+        assert_eq!(syncs(), given);
+    }
+
+    /// However many calls ask at once, one approval lets one of them through.
+    #[test]
+    fn one_approval_is_used_once_by_calls_side_by_side() {
+        let dir = temp_dir("state-waiver-race").join("state");
+        let now = now_secs();
+        for round in 0..10 {
+            let waiver = Waiver { rule_id: None, subject: "npm i".into(), tool_kind: "bash".into(), created_at: now, expires_at: now + 600, remaining: 1 };
+            add_waiver(&dir, waiver).unwrap();
+            let allowed = std::thread::scope(|scope| {
+                let calls: Vec<_> = (0..8)
+                    .map(|i| {
+                        let dir = &dir;
+                        scope.spawn(move || {
+                            consume_waiver_batch(dir, &[("pnpm-only", "npm i", "bash")], Some(&format!("t{round}-{i}")), now)
+                        })
+                    })
+                    .collect();
+                calls.into_iter().filter_map(|c| c.join().ok()).filter(|allowed| *allowed).count()
+            });
+            assert_eq!(allowed, 1, "round {round}");
+        }
     }
 
     #[test]

@@ -235,13 +235,15 @@ impl ModelRegistry {
     }
 
     /// Parses one YAML document and merges its `aliases` and `drivers` on top
-    /// of this registry.
+    /// of this registry. A driver takes the place of an alias of the same
+    /// name, unless this document has both: then the alias is read first.
     pub fn apply_yaml(&mut self, yaml: &str, source: &str) -> Result<()> {
         if yaml.trim().is_empty() {
             return Ok(());
         }
         let parsed: ModelsFile = serde_yaml_ng::from_str(yaml)
             .with_context(|| format!("parsing model registry YAML in {source}"))?;
+        let aliases_here: BTreeSet<String> = parsed.aliases.keys().cloned().collect();
         for (name, target) in parsed.aliases {
             validate_alias_name(&name, source)?;
             let target = target.trim().to_owned();
@@ -253,6 +255,11 @@ impl ModelRegistry {
         }
         for (name, cfg) in parsed.drivers {
             validate_driver_name(&name, source)?;
+            // The alias was made in a layer below this file.
+            if !aliases_here.contains(&name) {
+                self.aliases.remove(&name);
+                self.custom_aliases.remove(&name);
+            }
             if cfg.program.trim().is_empty() {
                 bail!("{source}: driver `{name}` has an empty `program`");
             }
@@ -384,8 +391,8 @@ pub fn list_available_models(root: Option<&Path>) -> Vec<ModelCatalogEntry> {
 pub fn list_available_models_with_registry(registry: &ModelRegistry) -> Vec<ModelCatalogEntry> {
     let mut entries = Vec::new();
 
-    // 1. Built-in harnesses.
-    for harness in BUILTIN_HARNESSES {
+    // 1. Built-in harnesses, but those a driver of the same name replaces.
+    for harness in BUILTIN_HARNESSES.into_iter().filter(|h| registry.driver(h).is_none()) {
         let (cli, cli_path, hook_target) = resolve_cli_for_harness(harness, registry);
         entries.push(ModelCatalogEntry {
             name: harness.to_owned(),
@@ -571,6 +578,46 @@ drivers:
         // Unknown top-level field is rejected.
         let mut bad3 = ModelRegistry::builtins();
         assert!(bad3.apply_yaml("drivres: {}\n", "bad3.yaml").is_err());
+    }
+
+    #[test]
+    fn a_driver_comes_before_an_alias_of_a_lower_layer() {
+        let driver = |name: &str| format!("drivers:\n  {name}: {{ program: mine, args: ['{{task}}'] }}\n");
+        let harness = |reg: &ModelRegistry, spec: &str| {
+            let spec = ModelSpec::parse_with_registry(spec, reg).unwrap();
+            (spec.agent.harness().to_owned(), spec.agent.model().map(str::to_owned))
+        };
+
+        // Over a built-in alias, and over one of the user's file.
+        let mut reg = ModelRegistry::builtins();
+        reg.apply_yaml("aliases:\n  quick: codex:gpt-5.4\n", "user").unwrap();
+        assert_eq!(harness(&reg, "quick").0, "codex");
+        reg.apply_yaml(&driver("flash"), "repo").unwrap();
+        reg.apply_yaml(&driver("quick"), "repo").unwrap();
+        assert_eq!(harness(&reg, "flash"), ("flash".to_owned(), None));
+        assert_eq!(harness(&reg, "quick"), ("quick".to_owned(), None));
+        assert_eq!(harness(&reg, "opus").0, "claude");
+        let rows = list_available_models_with_registry(&reg);
+        assert_eq!(rows.iter().filter(|e| e.name == "flash" || e.name == "quick").count(), 2);
+
+        // An alias written next to the driver, or above it, still names it.
+        let both = format!("aliases:\n  flash: flash:small\n{}", driver("flash"));
+        let mut reg = ModelRegistry::builtins();
+        reg.apply_yaml(&both, "repo").unwrap();
+        assert_eq!(harness(&reg, "flash"), ("flash".to_owned(), Some("small".to_owned())));
+        let mut reg = ModelRegistry::builtins();
+        reg.apply_yaml(&driver("flash"), "user").unwrap();
+        reg.apply_yaml("aliases:\n  flash: codex:gpt-5.4\n", "repo").unwrap();
+        assert_eq!(harness(&reg, "flash").0, "codex");
+    }
+
+    #[test]
+    fn a_driver_that_replaces_a_harness_is_listed_once() {
+        let mut reg = ModelRegistry::builtins();
+        reg.apply_yaml("drivers:\n  codex: { program: my-codex, args: ['{task}'] }\n", "repo").unwrap();
+        let rows: Vec<_> = list_available_models_with_registry(&reg).into_iter().filter(|e| e.name == "codex").collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].kind, rows[0].cli.as_str()), (CatalogKind::CustomDriver, "my-codex"));
     }
 
     #[test]

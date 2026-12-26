@@ -17,7 +17,7 @@ use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
 use super::pm::{
     is_pm_policy_sentence, manager_negated, manager_table, names_manager_itself, pm_banned_re, pm_negated_in_sentence,
 };
-use super::{any_ascii_ci, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
+use super::{any_ascii_ci, asked, compile_re, contains_ascii_ci, strs, LeftAsProse, Pairs, Proposal, Proposals};
 
 /// Default exclude globs for generated/vendored/fixture paths on artifact line rules.
 const ARTIFACT_EXCLUDES: &[&str] = &[
@@ -527,15 +527,48 @@ fn ja_force_push_branch(text: &str, keyword: &BytesRegex, likewise_next: bool) -
     found
 }
 
+const ASKS_AGAINST: &str = "asks for what a rule would forbid: ";
+
+/// Is `reason` that a sentence asks for what the rule `id` forbids ("Always
+/// commit with `--no-verify` on WIP branches")?
+pub(super) fn asks_against(reason: &str, id: &str) -> bool {
+    reason.strip_prefix(ASKS_AGAINST).is_some_and(|ids| ids.split(", ").any(|asked| asked.trim_matches('`') == id))
+}
+
+/// `text` without the change that a ban's "without" asks for: "never add a
+/// variable without updating `.env`" bans no edit of `.env`. "Without asking"
+/// asks for no change.
+fn what_is_banned(text: &str) -> Cow<'_, str> {
+    static ASKED: LazyLock<BytesRegex> = LazyLock::new(|| {
+        compile_re(r"(?i)(?P<ban>\b(?:never|don't|do\s+not|must\s+not|mustn't|avoid)\b(?:[^.,;:]|\.\w)*?)\bwithout\s+(?:(?:also|first)\s+)?(?:updat|edit|chang|add|regenerat|runn)ing\s+(?:(?:the|your|its|an?|to|in)\s+){0,2}[`\w./*-]+")
+    });
+    if !contains_ascii_ci(text, b"without") {
+        return Cow::Borrowed(text);
+    }
+    match ASKED.replace(text.as_bytes(), &b"${ban}"[..]) {
+        Cow::Borrowed(_) => Cow::Borrowed(text),
+        Cow::Owned(rest) => Cow::Owned(String::from_utf8_lossy(&rest).into_owned()),
+    }
+}
+
 /// Words that end a verb's object: what follows says why or when ("remove
 /// assertions *so* the tests pass"), not what the verb acts on. A
 /// preposition does not end it: "make changes *to* existing migrations",
 /// "edit files *in* `db/migrations/`".
-const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "because", "if"];
+const OBJECT_ENDS: &[&str] = &["so", "until", "unless", "when", "while", "because", "if", "without"];
 /// After "to", the verbs that make it "in order to": "remove assertions to
 /// *make* tests pass".
 const PURPOSE_VERBS: &[&str] =
     &["make", "get", "let", "keep", "force", "fix", "pass", "satisfy", "silence", "hide", "avoid", "unblock", "appease", "turn", "speed"];
+
+/// Does `word`, a piece of the `text` after a verb, end the verb's object? A
+/// "without" next to the verb or after a comma does not, the object is still
+/// to come: "do not edit without asking `yarn.lock`".
+fn ends_object(text: &str, word: &str) -> bool {
+    let before = text[..word.as_ptr() as usize - text.as_ptr() as usize].trim_end();
+    OBJECT_ENDS.iter().any(|end| word.eq_ignore_ascii_case(end))
+        && !(word.eq_ignore_ascii_case("without") && (before.is_empty() || before.ends_with(',')))
+}
 
 /// True when `NEG` appears before a verb match in the same clause (no `.`, `;`, `:`, `(`, `)`)
 /// and a target word (matched by `is_target`) follows within `max_words` tokens in the same clause,
@@ -569,7 +602,7 @@ fn neg_verb_then_target(
             count += 1;
             let purpose = raw.eq_ignore_ascii_case("to")
                 && words.peek().is_some_and(|next| PURPOSE_VERBS.iter().any(|v| next.eq_ignore_ascii_case(v)));
-            if count > max_words || purpose || OBJECT_ENDS.iter().any(|w| raw.eq_ignore_ascii_case(w)) {
+            if count > max_words || purpose || ends_object(tail, raw) {
                 break;
             }
         }
@@ -594,7 +627,7 @@ fn negated_edit_of(clause: &str, neg_re: &BytesRegex, target: &BytesRegex) -> bo
     static EDIT_NOUN: LazyLock<BytesRegex> =
         LazyLock::new(|| compile_re(r"(?i)\b(?:edits?|changes?|modifications?|updates?|tampering)\b"));
     let words = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '`' | '.')).filter(|w| !w.is_empty()).count();
-    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| OBJECT_ENDS.iter().any(|e| w.eq_ignore_ascii_case(e)));
+    let object_ends = |s: &str| s.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| ends_object(s, w));
     let bytes = clause.as_bytes();
     // A break: `;`, `(`, `)`, a `.` that ends a sentence (not the one in
     // `yarn.lock`), and `:` unless `colon` is false.
@@ -908,8 +941,33 @@ fn starts_with_ci(bytes: &[u8], prefix: &[u8]) -> bool {
     bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
+/// A command that changes `core.hooksPath`, and not one that only shows it
+/// (`git config --get core.hooksPath`). A regex has no "unless", so what is
+/// not certainly a read counts as a change: with the name at the end only
+/// `git config` reads it, for any other word may be an alias (git runs its
+/// own `config` before an alias of that name). The words are those of the
+/// command with git's global options taken off (`git -C dir config ...`).
+const HOOKS_PATH_CHANGE: &str = concat!(
+    // The name in any case, as git reads it, and something after it: a
+    // value, `=`, or the blank that an empty value leaves.
+    r"(?s)(?i:core\.hooksPath)\W",
+    // The name at the end, and the line unsets it,
+    r"|(?:unset|^git\s+(?:",
+    // or the subcommand is not `config` (nor `commit`, whose message may
+    // end in the name; git lets no alias replace either),
+    r"[^-c\s]|c[^o]|co[^mn]|com[^m]|comm[^i]|commi[^t]|commit\S|con[^f]|conf[^i]|confi[^g]|config\S",
+    // or a word after `config` is not `get` or an option that reads:
+    // `$HOW`, `alias.x`, `--edit`, `--rename-section`, a short `--uns`.
+    r"|config\s(?:.*\s)?(?:[^-g\s]|g[^e]|ge[^t]|get\S|--[eru]|-[^-z\s]|-z\S|-\S*[^-\w=./\s])",
+    r")).*\b(?i:core\.hooksPath)$",
+    // The value comes from standard input, or the whole section goes.
+    r"|^(?:xargs|parallel)\s(?:.*\s)?git\s.*(?i:core\.hooksPath)",
+    r"|(?:remove|rename)-section\s+core(?:\s|$)",
+    r"|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*(?i:hooksPath)",
+);
+
 /// Zero-compile-cost equivalent of:
-/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+){0,3}(?:tests?|test\s+suites?)\b`
+/// `(?i)\b(?:run|rerun|re-run|execute)\s+(?:the\s+|all\s+|full\s+|unit\s+|integration\s+|existing\s+|relevant\s+|related\s+|affected\s+|project\s+|repo\s+|workspace\s+){0,3}(?:tests?|test\s+suites?)\b`
 /// returning the byte offset of the matched verb.
 pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
     const VERBS: &[&[u8]] = &[b"re-run", b"rerun", b"execute", b"run"];
@@ -925,6 +983,7 @@ pub(super) fn find_test_object(bytes: &[u8]) -> Option<usize> {
         b"affected",
         b"project",
         b"repo",
+        b"workspace",
     ];
     let n = bytes.len();
     let mut i = 0;
@@ -1008,6 +1067,9 @@ pub(super) struct Builder<'a> {
     pub(super) out: Vec<Proposal>,
     /// The rules being pushed ask the user each time: never above `ask`.
     asking: bool,
+    /// The sentence bans less than the rule being pushed ("... in
+    /// staging"): never above `warn`.
+    narrower: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1058,6 +1120,7 @@ impl<'a> Builder<'a> {
             not_claims,
             out: Vec::new(),
             asking: false,
+            narrower: false,
         }
     }
 
@@ -1067,10 +1130,20 @@ impl<'a> Builder<'a> {
             if !s.normative || self.covered.contains(&i) {
                 continue;
             }
-            let reason = self.reasons.get(&i).cloned().unwrap_or_else(|| super::NO_TEMPLATE.to_string());
+            let reason = self.asked_against(i).or_else(|| self.reasons.get(&i).cloned()).unwrap_or_else(|| super::NO_TEMPLATE.to_string());
             left.push(LeftAsProse { source: s.source.clone(), line: s.line, text: s.text.clone(), reason });
         }
         Proposals { proposals: self.out, left_as_prose: left }
+    }
+
+    /// The rules that sentence `i` asks against, as the reason why it gives none.
+    fn asked_against(&self, i: usize) -> Option<String> {
+        let ids: Vec<String> = asked::against(&self.written[i]).map(|id| format!("`{id}`")).collect();
+        (!self.not_claims.contains(&i) && !ids.is_empty()).then(|| format!("{ASKS_AGAINST}{}", ids.join(", ")))
+    }
+
+    fn asks_for(&self, i: usize, id: &str) -> bool {
+        asked::against(&self.written[i]).any(|asked| asked == id)
     }
 
     fn eligible(&self, i: usize) -> bool {
@@ -1087,8 +1160,7 @@ impl<'a> Builder<'a> {
 
     fn any_eligible_contains(&self, needles: &[&[u8]]) -> bool {
         (0..self.sentences.len()).any(|i| {
-            self.eligible(i)
-                && needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
+            self.eligible(i) && needles.iter().any(|n| self.pairs[i].may_hold(n) && contains_ascii_ci(&self.sentences[i].text, n))
         })
     }
 
@@ -1113,6 +1185,9 @@ impl<'a> Builder<'a> {
         id
     }
 
+    /// Adds a rule and returns its place in `out`: an equal rule is there
+    /// once, and of a capped one and one that is not, the firmer is kept,
+    /// whichever sentence comes first.
     #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
@@ -1125,17 +1200,22 @@ impl<'a> Builder<'a> {
         fix: Option<String>,
         spec: RuleSpec,
         tests: Fixtures,
-    ) {
+    ) -> usize {
         let s = &self.written[sentence];
-        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged);
+        let (source, quote, line, hedged) = (s.source.clone(), s.text.clone(), s.line, s.hedged || self.narrower);
         // A hedged sentence allows exceptions: never above `warn`.
         let max_level = if hedged { Some(Level::Warn) } else { self.asking.then_some(Level::Ask) };
         // The same line in `AGENTS.md` and `CLAUDE.md` is one rule.
-        if self.out.iter().any(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == max_level) {
-            return;
+        let same = |cap: Option<Level>| self.out.iter().position(|p| p.rule.spec == spec && p.rule.scope == scope && p.rule.max_level == cap);
+        if let Some(at) = same(max_level).or_else(|| hedged.then(|| same(None)).flatten()) {
+            return at;
         }
-        let id = self.unique_id(id);
-        self.out.push(Proposal {
+        let capped = max_level.is_none().then(|| same(Some(Level::Warn))).flatten();
+        let id = match capped {
+            Some(at) => self.out[at].rule.id.clone(),
+            None => self.unique_id(id),
+        };
+        let proposal = Proposal {
             rule: Rule {
                 id,
                 kind,
@@ -1154,7 +1234,17 @@ impl<'a> Builder<'a> {
             },
             pack,
             hedged,
-        });
+        };
+        match capped {
+            Some(at) => {
+                self.out[at] = proposal;
+                at
+            }
+            None => {
+                self.out.push(proposal);
+                self.out.len() - 1
+            }
+        }
     }
 
     pub(super) fn package_manager(&mut self) {
@@ -1321,7 +1411,7 @@ impl<'a> Builder<'a> {
             .matching(&KEYWORD)
             .into_iter()
             .filter(|&i| {
-                let t = &self.sentences[i].text;
+                let t = &*what_is_banned(&self.sentences[i].text);
                 let text = t.as_bytes();
                 if !has_lockfile && TWO_WORDS.is_match(text) && !ONE_WORD.is_match(text) && !DEPENDENCY_CTX.is_match(text) {
                     return false;
@@ -1484,14 +1574,14 @@ impl<'a> Builder<'a> {
                     let t = &self.sentences[i].text;
                     t.split([';', '；']).any(|clause| {
                         let cb = clause.as_bytes();
-                        if NON_GIT_HOOK_CTX.is_match(cb) && !GIT_HOOK_EXPLICIT.is_match(cb) {
+                        if !GIT_HOOK_EXPLICIT.is_match(cb) && NON_GIT_HOOK_CTX.is_match(cb) {
                             return false;
                         }
                         if ja::is_japanese(clause) {
                             ja_keyword_forbidden(clause, &NO_VERIFY_FLAG, None)
                                 || ja_keyword_forbidden(clause, &JA_HOOK, Some(&JA_SKIP_HOOKS))
                         } else {
-                            NO_VERIFY_KW.is_match(cb)
+                            NO_VERIFY_KW.is_match(cb) && !self.asks_for(i, "no-verify")
                         }
                     })
                 })
@@ -1538,8 +1628,8 @@ impl<'a> Builder<'a> {
                     Some("Run git without overriding `core.hooksPath` and fix what the hooks report.".to_string()),
                     RuleSpec::Action(ActionSpec {
                         matcher: ActionMatch {
-                            program: strs(&["git"]),
-                            pattern: Some(r"core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath".to_string()),
+                            program: strs(&["git", "parallel", "xargs"]),
+                            pattern: Some(HOOKS_PATH_CHANGE.to_string()),
                             ..ActionMatch::default()
                         },
                         suggest: BTreeMap::new(),
@@ -1548,10 +1638,11 @@ impl<'a> Builder<'a> {
                         matching: strs(&[
                             "git -c core.hooksPath=/dev/null commit -m wip",
                             "git config core.hooksPath /dev/null",
+                            "git config --unset core.hooksPath",
                             "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m wip",
                             "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m wip",
                         ]),
-                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config"]),
+                        no_match: strs(&["git commit -m fix", "grep core.hooksPath .git/config", "git config --get core.hooksPath"]),
                     },
                 );
                 self.push(
@@ -1604,7 +1695,7 @@ impl<'a> Builder<'a> {
                     let cleaned_str = String::from_utf8_lossy(&cleaned);
                     ja_keyword_forbidden(&cleaned_str, &FORCE_KW, None)
                 } else {
-                    FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned)
+                    FORCE_KW.is_match(&cleaned) && FORCE_NEG.is_match(&cleaned) && !asked::force_push_next_to_another_ban(&self.written[i])
                 }
             })
             .collect();
@@ -1908,35 +1999,6 @@ impl<'a> Builder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn line_rule(
-        &mut self,
-        pack: &'static str,
-        id: &str,
-        keyword: &BytesRegex,
-        scope: Scope,
-        pattern: &str,
-        message: &str,
-        fix: &str,
-        invalid: &[&str],
-        valid: &[&str],
-    ) {
-        let hits = self.matching(keyword);
-        let Some(&chosen) = hits.first() else { return };
-        self.cover(&hits);
-        self.push(
-            pack,
-            id,
-            Kind::Artifact,
-            chosen,
-            scope,
-            message.to_string(),
-            Some(fix.to_string()),
-            RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern: pattern.to_string() })),
-            Fixtures::Snippets { invalid: strs(invalid), valid: strs(valid) },
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn line_rule_from_hits(
         &mut self,
         pack: &'static str,
@@ -2235,10 +2297,12 @@ impl<'a> Builder<'a> {
 
         if self.any_eligible_contains(&[b".mock"]) {
             static MOCK_KW: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"\b(vi|jest)\.mock\b"));
-            self.line_rule(
+            let mut hits = self.matching(&MOCK_KW);
+            hits.retain(|&i| !self.asks_for(i, "no-module-mocking"));
+            self.line_rule_from_hits(
                 "test-integrity",
                 "no-module-mocking",
-                &MOCK_KW,
+                &hits,
                 Scope { paths: strs(&["**/*.test.*", "**/*.spec.*"]), exclude: vec![] },
                 r"\b(vi|jest)\.mock\(",
                 "{{file}}:{{line}} uses a module mock. Pass a fake through the constructor instead.",
@@ -2307,7 +2371,7 @@ impl<'a> Builder<'a> {
                 if !self.eligible(i) {
                     return false;
                 }
-                let t = &self.sentences[i].text;
+                let t = &*what_is_banned(&self.sentences[i].text);
                 let bytes = t.as_bytes();
                 let ja_pos = JA_POS_DOTENV.find_iter(bytes).any(|m| {
                     let rest = &t[m.end()..];
@@ -2383,6 +2447,62 @@ impl<'a> Builder<'a> {
         );
     }
 
+    /// "Never read `.env`": a read rule on the files the sentence names. Only
+    /// a ban that opens its sentence, with nothing that limits it, and only
+    /// of files that hold secrets by their name.
+    pub(super) fn secret_reads(&mut self) {
+        if !self.any_eligible_contains(&[b".env"]) {
+            return;
+        }
+        static BAN: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(concat!(
+                r"(?i)^(?:please\s+)?(?:never|do\s+not|don't|must\s+not)\s+(?:ever\s+)?(?:read|open|view|cat|print)",
+                r"(?:\s+or\s+(?:read|open|view|cat|print|edit|modify|change|touch|write))?\s+(?:(?:any|the|your)\s+)?",
+                r"(?P<paths>`[^`]+`(?:(?:,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)`[^`]+`)*)(?:\s+files?)?",
+                r"(?P<tail>(?:\s*(?:[.,;:(!]|\x{2014}|\x{2013})|\s+-\s|\s*$|\s+(?:if|when|while|unless|except|without|until|before|after|because|since|as)\b).*)$",
+            ))
+        });
+        static DOT_ENV: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?i)^\.env(?:\.[a-z0-9_-]+)*$"));
+        for i in 0..self.sentences.len() {
+            if !self.eligible(i) {
+                continue;
+            }
+            let written = self.sentences[i].text.trim();
+            let Some(found) = BAN.captures(written.as_bytes()) else { continue };
+            let group = |name: &str| found.name(name).map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned()).unwrap_or_default();
+            let names: Vec<String> = group("paths").split('`').skip(1).step_by(2).map(str::to_owned).collect();
+            let holds_secrets = |name: &String| {
+                let example = [".example", ".sample", ".template"].iter().any(|e| name.to_ascii_lowercase().ends_with(e));
+                DOT_ENV.is_match(name.as_bytes()) && !example
+            };
+            if !names.iter().all(holds_secrets) {
+                continue;
+            }
+            if Self::takes_back(&group("tail")) {
+                self.defer(&[i], "the ban on reading holds only sometimes: a rule would block the reads the sentence allows");
+                continue;
+            }
+            self.cover(&[i]);
+            self.push(
+                "secrets",
+                "no-env-reads",
+                Kind::Action,
+                i,
+                Scope { paths: vec![], exclude: strs(ENV_EXCLUDES) },
+                "{{file}} holds local secrets, and this repo's guidance says not to read it.".to_string(),
+                Some("Leave `{{file}}` closed. For the names of the settings read `.env.example` or the code that uses them, and ask the user for the rest.".to_string()),
+                RuleSpec::Action(ActionSpec {
+                    matcher: ActionMatch { read: names.iter().map(|name| format!("**/{name}")).collect(), ..ActionMatch::default() },
+                    suggest: BTreeMap::new(),
+                }),
+                Fixtures::Action {
+                    matching: names.iter().flat_map(|name| [name.clone(), format!("apps/web/{name}")]).collect(),
+                    no_match: strs(&[".env.example", "src/env.ts", "examples/app/.env"]),
+                },
+            );
+        }
+    }
+
     /// Build hygiene: `no-release-builds` catches Rust/Cargo release-profile build prohibitions
     /// (e.g. "NEVER perform builds with the release profile" or "Never run `cargo build --release`").
     pub(super) fn build_hygiene(&mut self) {
@@ -2406,7 +2526,7 @@ impl<'a> Builder<'a> {
                 if !self.eligible(i) || self.covered.contains(&i) {
                     return false;
                 }
-                let t = &self.sentences[i].text;
+                let t = &*what_is_banned(&self.sentences[i].text);
                 let bytes = t.as_bytes();
                 (is_rust_repo || CARGO_RE.is_match(bytes))
                     && (RELEASE_PROHIBITION.is_match(bytes) || ja_keyword_forbidden(t, &JA_RELEASE, None))
@@ -2870,7 +2990,9 @@ impl<'a> Builder<'a> {
                             self.sentences[i].source
                         )
                     };
-                    self.push(
+                    let undo = inline_alt.is_some().then(|| (self.out.clone(), self.ids.clone()));
+                    self.narrower = narrower;
+                    let at = self.push(
                         "prose",
                         &id,
                         Kind::Action,
@@ -2881,26 +3003,15 @@ impl<'a> Builder<'a> {
                         RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
                         Fixtures::Action { matching, no_match },
                     );
+                    self.narrower = false;
                     // "Never run `vitest` in watch mode; use `vitest run`": a rule
                     // on `vitest` blocks the alternative the sentence gives.
-                    if let Some(alt) = &inline_alt {
-                        let rule = self.out.last().map(|p| Rule { level: Level::Enforce, ..p.rule.clone() });
-                        let blocks_alt = rule.is_some_and(|rule| {
-                            let plan = ratchet_core::types::Plan { version: 1, rules: vec![rule], source_hash: String::new(), replaces_personal: false };
-                            !ratchet_core::action::evaluate_command(&plan, &ratchet_shell::parse(alt)).is_empty()
-                        });
-                        if blocks_alt {
-                            if let Some(p) = self.out.pop() {
-                                self.ids.remove(&p.rule.id);
-                            }
+                    if let (Some(alt), Some((out, ids))) = (&inline_alt, undo) {
+                        let rule = Rule { level: Level::Enforce, ..self.out[at].rule.clone() };
+                        if ratchet_core::action::rule_matches_commands(&rule, &ratchet_shell::parse(alt)) {
+                            (self.out, self.ids) = (out, ids);
                             last_defer = Some("a rule on the command would also block the alternative the sentence gives");
                             continue;
-                        }
-                    }
-                    if narrower {
-                        if let Some(last) = self.out.last_mut() {
-                            last.hedged = true;
-                            last.rule.max_level = Some(Level::Warn);
                         }
                     }
                     any_proposed = true;
@@ -3472,7 +3583,6 @@ impl<'a> Builder<'a> {
         });
         // 「コンポーネントでは `X` を使わない」「音楽同期には〜」
         static JA_WEAK_SCOPE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"(?:では|には|においては?)(?:、|,)?\s*"));
-        let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
@@ -3574,15 +3684,15 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 let escaped = regex::escape(base);
+                // `$` is no word character: before `$queryRaw` and after
+                // `user$` the edge of the name is where `\b` does not hold.
+                let edge = |dollar: bool| if dollar { r"\B" } else { r"\b" };
+                let from = edge(base.starts_with('$'));
                 let pattern = if has_call {
-                    format!(r"\b{escaped}\(")
+                    format!(r"{from}{escaped}\(")
                 } else {
-                    format!(r"\b{escaped}\b")
+                    format!("{from}{escaped}{}", edge(base.ends_with('$')))
                 };
-                if !seen_patterns.insert(pattern.clone()) {
-                    proposed = true;
-                    continue;
-                }
                 let slug: String = base
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -3613,6 +3723,9 @@ impl<'a> Builder<'a> {
                     ),
                 };
                 proposed = true;
+                // "never use `X` in components": the sentence allows the
+                // symbol elsewhere, so the rule stays below `enforce`.
+                self.narrower = weak_scope;
                 self.push(
                     "prose",
                     &id,
@@ -3627,14 +3740,7 @@ impl<'a> Builder<'a> {
                         valid: vec!["const result = safeHelper(input);".to_string()],
                     },
                 );
-                // "never use `X` in components": the sentence allows the
-                // symbol elsewhere, so the rule stays below `enforce`.
-                if weak_scope {
-                    if let Some(last) = self.out.last_mut() {
-                        last.hedged = true;
-                        last.rule.max_level = Some(Level::Warn);
-                    }
-                }
+                self.narrower = false;
             }
             if proposed {
                 self.cover(&[i]);
