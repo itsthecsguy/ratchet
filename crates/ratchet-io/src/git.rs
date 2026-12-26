@@ -81,6 +81,10 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
         // of `git diff` it would win over `submodule.<name>.ignore` too, which
         // is how a repository keeps git out of a large submodule.
         .args(["-c", "diff.ignoreSubmodules=untracked"])
+        // Else a `git diff` that finds files with new times but old content
+        // writes the user's index, and one ended at its deadline leaves
+        // `.git/index.lock` there. It prints the same.
+        .args(["-c", "diff.autoRefreshIndex=false"])
         .arg("-C")
         .arg(root)
         .args(args)
@@ -3241,6 +3245,44 @@ index 587be6b..0000000
         (to, state_dir(name))
     }
 
+    #[test]
+    fn a_copied_checkout_gets_a_copy_of_the_index_and_keeps_its_own() {
+        let (dir, keep_in) = copied_repo("git-stale");
+        let own = dir.join(".git/index");
+        let (bytes, time) = (std::fs::read(&own).unwrap(), modified(&own));
+        write(&dir, "f3.txt", "LINE 3\n");
+        write(&dir, "new.txt", "n\n");
+        next_second();
+        assert_eq!(doubt_about(&dir, &own, false), Some(Doubt::Stale));
+        let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
+        assert_eq!(plain.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["f3.txt", "new.txt"]);
+        assert_eq!(asked_plainly(&dir), ["f3.txt"]);
+        assert_eq!(kept(&dir, &keep_in), plain);
+        let copy = Settled::of(&dir, &keep_in).unwrap().copy;
+        let made = modified(&copy).unwrap();
+        assert_eq!(doubt_about(&dir, &copy, true), Some(Doubt::None));
+        assert_eq!(doubt_about(&dir, &copy, false), Some(Doubt::None), "git has the new data of every file");
+        assert_eq!(kept(&dir, &keep_in), plain);
+        assert_eq!(modified(&copy).unwrap(), made);
+        assert_eq!((std::fs::read(&own).unwrap(), modified(&own)), (bytes, time), "the user's index");
+
+        // Every file is written again with what it had: the copy is made anew,
+        // once. In the second it was made in it would be left as it is.
+        touch(&copy, made - Duration::from_secs(10));
+        for i in 0..200 {
+            let file = dir.join(format!("f{i}.txt"));
+            std::fs::write(&file, std::fs::read(&file).unwrap()).unwrap();
+        }
+        next_second();
+        assert_eq!(doubt_about(&dir, &copy, true), Some(Doubt::Stale));
+        assert_eq!(kept(&dir, &keep_in), plain);
+        let again = modified(&copy).unwrap();
+        assert!(again > made - Duration::from_secs(10));
+        assert_eq!(doubt_about(&dir, &copy, true), Some(Doubt::None));
+        assert_eq!(kept(&dir, &keep_in), plain);
+        assert_eq!(modified(&copy).unwrap(), again);
+    }
+
     /// git keeps the `ctime` in whole seconds: with one of this second in the
     /// copy, an edit in the rest of it could be hidden.
     #[cfg(unix)]
@@ -3301,6 +3343,21 @@ index 587be6b..0000000
             assert_eq!(kept(&dir, &keep_in), plain, "{setting:?}");
             assert_eq!(names_in(&copies(&keep_in)).len(), 1);
         }
+    }
+
+    /// git runs a clean filter for each file it reads: this one stands still
+    /// where git has locked the index of the repository.
+    #[test]
+    fn a_diff_that_runs_out_of_time_leaves_no_lock_behind() {
+        let (dir, _) = copied_repo("git-stale-lock");
+        git(&dir, &["config", "filter.slow.clean", "test -e .git/index.lock && sleep 20; cat"]);
+        std::fs::write(dir.join(".git/info/attributes"), "f1.txt filter=slow\n").unwrap();
+        let own = dir.join(".git/index");
+        let before = (std::fs::read(&own).unwrap(), modified(&own));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(session_changes(&dir, "HEAD", None, deadline).map(|changes| changes.files.len()).ok(), Some(0));
+        assert!(!dir.join(".git/index.lock").exists());
+        assert_eq!((std::fs::read(&own).unwrap(), modified(&own)), before);
     }
 
     /// Writes 1.8 MB and commits it within one second, as a checkout
