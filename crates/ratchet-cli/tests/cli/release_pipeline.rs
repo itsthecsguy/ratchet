@@ -617,6 +617,39 @@ fn a_prerelease_tag_makes_a_github_prerelease_that_is_not_latest() {
     assert!(asked.is_empty(), "{asked}");
 }
 
+/// The release's own version check, run on the manifest of this commit: what it
+/// does not understand is found here, and not after the tag is pushed. Only on
+/// Linux, where the release runs it, as it needs Python 3.11.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_version_check_of_a_release_accepts_this_workspace_and_no_other_version() {
+    let yml = release_yml();
+    let check = step_run(step(job(&yml, "preflight"), "Verify release tag matches Cargo.toml workspace version"));
+    let scratch = scratch("version-check");
+    let run = |manifest: &str, tag: &str| {
+        fs::write(scratch.path.join("Cargo.toml"), manifest).unwrap();
+        output(Command::new("bash").args(["-e", "-c", &check]).current_dir(&scratch.path).env("RELEASE_TAG", tag))
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let tag = format!("v{version}");
+    let manifest = fs::read_to_string(workspace_root().join("Cargo.toml")).unwrap();
+    let pin = format!("version = \"={version}\", path = \"crates/");
+    assert_eq!(manifest.matches(&pin).count(), 6, "every crate of the workspace is pinned to this version");
+
+    let out = run(&manifest, &tag);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    // The tags before 0.8.0 have no `=`, and can be published by hand.
+    let out = run(&manifest.replace(&pin, &pin.replace("\"=", "\"")), &tag);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+
+    assert_ne!(run(&manifest, "v0.0.1").code, 0);
+    for other in ["=0.0.1", "0.0.1", "^0.0.1"] {
+        let out = run(&manifest.replacen(&pin, &format!("version = \"{other}\", path = \"crates/"), 1), &tag);
+        assert_ne!(out.code, 0, "{other}");
+        assert!(out.stderr.contains("does not match workspace version"), "{}", out.stderr);
+    }
+}
+
 /// A release whose archives could not be attested is not published: the
 /// workflow `ratchet ci init` writes refuses an archive without an
 /// attestation, and one cannot be added to a published tag. A failed
