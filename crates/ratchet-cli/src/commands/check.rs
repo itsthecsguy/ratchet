@@ -780,8 +780,8 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
         None => git::head(root, deadline)?.unwrap_or_default(),
     };
     let rules = CompiledArtifactSet::new(&loaded.plan);
-    let (mut changes, patch) = git::session_files(root, &base, None, None, deadline)?;
-    git::read_lines(root, &patch, &mut changes.files, git::WantLines::FoundBy(&rules), deadline)?;
+    let (mut changes, source) = git::session_files(root, &base, None, None, deadline)?;
+    git::read_lines(root, &source, &mut changes.files, git::WantLines::FoundBy(&rules))?;
     let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
     ratchet_core::types::sort_findings(&mut findings);

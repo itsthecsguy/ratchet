@@ -151,8 +151,8 @@ pub fn is_ancestor(root: &Path, ancestor: &str, descendant: &str, deadline: Inst
 pub fn merge_base(root: &Path, a: &str, b: &str, deadline: Instant) -> Result<String>;
 pub fn rewritten_from(root: &Path, base: &str, head: &str, deadline: Instant) -> Result<bool>; // HEAD's reflog: commit, amend, reset only
 pub fn session_changes(root: &Path, base: &str, session_started_at: Option<u64> /* Unix ms */, deadline: Instant) -> Result<ChangeSet>;
-pub fn session_files(root: &Path, base: &str, session_started_at: Option<u64>, keep_in: Option<&Path>, deadline: Instant) -> Result<(ChangeSet, Patch)>; // `session_changes` without the lines
-pub fn read_lines(root: &Path, patch: &Patch, files: &mut [FileChange], want: WantLines, deadline: Instant) -> Result<()>; // all lines, or those with a finding
+pub fn session_files(root: &Path, base: &str, session_started_at: Option<u64>, keep_in: Option<&Path>, deadline: Instant) -> Result<(ChangeSet, LineSource)>; // `session_changes` without the lines
+pub fn read_lines(root: &Path, source: &LineSource, files: impl IntoIterator<Item = &mut FileChange>, want: WantLines) -> Result<bool>; // all lines, or those with a finding; true: a file was written to since, and is as it is now
 pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifactSet, deadline: Instant) -> Result<ChangeSet>; // only the lines `rules` find something in
 pub fn show_file(root: &Path, rev: &str, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>>;
 pub fn list_tree(root: &Path, rev: &str, paths: &[&str], deadline: Instant) -> Result<Vec<TreeFile>>;
