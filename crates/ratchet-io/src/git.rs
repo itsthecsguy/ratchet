@@ -2452,8 +2452,9 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
     let mut cur: Option<Section> = None;
     // Lines still expected in the current hunk, and the next new-side line.
     let (mut rem_old, mut rem_new, mut new_line) = (0u32, 0u32, 0u32);
-    // Whether the lines of the current hunk are kept.
-    let mut keep = true;
+    // Whether the lines of the current file are kept: asked at its first hunk,
+    // when its path is known, and once, as a file may have thousands of them.
+    let mut keep: Option<bool> = None;
 
     let body = diff.strip_suffix(b"\n").unwrap_or(diff);
     for line in text_lines(body) {
@@ -2466,7 +2467,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                     }
                     Some(b'+') if rem_new > 0 => {
                         rem_new -= 1;
-                        if keep {
+                        if keep == Some(true) {
                             sec.lines.push(ChangedLine { line: new_line, text: cut_line(&line[1..]) });
                         }
                         new_line += 1;
@@ -2493,6 +2494,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                 out.push(done);
             }
             cur = Some(Section::new(header_path(rest), compute_hash));
+            keep = None;
             continue;
         }
         let Some(sec) = cur.as_mut() else { continue };
@@ -2509,7 +2511,7 @@ fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -
                 rem_old = b;
                 rem_new = d;
                 new_line = c;
-                keep = sec.path.as_deref().is_none_or(want_lines);
+                keep.get_or_insert_with(|| sec.path.as_deref().is_none_or(want_lines));
             }
         } else if let Some(rest) = line.strip_prefix(b"--- ") {
             match side_path(rest) {
@@ -2563,6 +2565,28 @@ mod tests {
 
     fn far() -> Instant {
         Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn a_file_is_asked_about_once_however_many_hunks_it_has() {
+        let mut diff = String::new();
+        for name in ["a.csv", "b.rs", "c.csv"] {
+            diff.push_str(&format!("diff --git a/{name} b/{name}\nindex 1..2 100644\n--- a/{name}\n+++ b/{name}\n"));
+            for line in [1, 3, 5] {
+                diff.push_str(&format!("@@ -{line} +{line} @@\n-old\n+new\n"));
+            }
+        }
+        let asked = std::sync::Mutex::new(Vec::new());
+        let files = parse_diff_impl(diff.as_bytes(), true, &|path| {
+            asked.lock().unwrap().push(path.to_owned());
+            path.ends_with(".rs")
+        });
+        assert_eq!(asked.into_inner().unwrap(), ["a.csv", "b.rs", "c.csv"]);
+        let lines: Vec<Vec<u32>> = files.iter().map(|f| f.lines.iter().map(|l| l.line).collect()).collect();
+        assert_eq!(lines, [vec![], vec![1, 3, 5], vec![]]);
+        // The hashes are of all lines either way.
+        let hashes = |files: &[FileChange]| files.iter().map(|f| f.change_hash.clone()).collect::<Vec<_>>();
+        assert_eq!(hashes(&files), hashes(&parse_diff(diff.as_bytes())));
     }
 
     #[test]
