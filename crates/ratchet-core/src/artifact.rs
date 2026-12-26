@@ -267,10 +267,10 @@ struct LinePattern {
 }
 
 impl LinePattern {
-    /// True when the changed line `text` is a finding. `hash`: `#` starts a
-    /// comment in its file.
-    fn finds(&self, text: &str, hash: bool) -> bool {
-        (!self.skip_comments || !is_comment_line(text, hash)) && self.re.is_match(text)
+    /// True when the changed line `text` is a finding. `comment` says whether
+    /// it is a comment line.
+    fn finds(&self, text: &str, comment: impl FnOnce() -> bool) -> bool {
+        (!self.skip_comments || !comment()) && self.re.is_match(text)
     }
 }
 
@@ -290,12 +290,21 @@ pub struct LineFilter<'a> {
 }
 
 impl LineFilter<'_> {
-    /// True when [`CompiledArtifactSet::evaluate_files`] has a finding for
-    /// the changed line `text` of the file.
-    pub fn finds(&self, text: &str) -> bool {
-        self.rules
-            .iter()
-            .any(|i| matches!(&self.set.rules[*i].check, CompiledCheck::Line(pattern) if pattern.finds(text, self.hash)))
+    /// Leaves of `lines`, changed lines of the file whose text `text` gives,
+    /// those [`CompiledArtifactSet::evaluate_files`] has a finding for. One
+    /// rule after the other goes over all of them: with many rules, taking
+    /// turns at every line is slower.
+    pub fn retain_found<T>(&self, lines: &mut Vec<T>, text: impl Fn(&T) -> &str) {
+        // Of each line: whether it is a comment, and whether it is found.
+        let mut state: Vec<(bool, bool)> = lines.iter().map(|line| (is_comment_line(text(line), self.hash), false)).collect();
+        for i in &self.rules {
+            let CompiledCheck::Line(pattern) = &self.set.rules[*i].check else { continue };
+            for (line, (comment, found)) in lines.iter().zip(&mut state).filter(|(_, (_, found))| !found) {
+                *found = pattern.finds(text(line), || *comment);
+            }
+        }
+        let mut state = state.into_iter();
+        lines.retain(|_| state.next().is_none_or(|(_, found)| found));
     }
 
     /// The same filter with the rules of `clone`, a clone of its set: threads
@@ -408,7 +417,7 @@ impl CompiledArtifactSet {
                             continue;
                         }
                         let hash = hash_comments(&file.path);
-                        for line in file.lines.iter().filter(|l| pattern.finds(&l.text, hash)) {
+                        for line in file.lines.iter().filter(|l| pattern.finds(&l.text, || is_comment_line(&l.text, hash))) {
                             let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                             out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
                         }
@@ -611,10 +620,10 @@ mod tests {
         let texts = ["console.log(1)", "// console.log(1)", "# console.log(1)", "#[console.log]", "# TODO", "* TODO", "a", ""];
         for path in ["src/a.ts", "./src/a.ts", "src/a.py", "docs/a.md", "docs/Makefile"] {
             let filter = set.line_filter(path).unwrap();
-            for text in texts {
-                let found = set.evaluate_files(&[file(path, FileStatus::Modified, &[(1, text)])]);
-                assert_eq!(filter.finds(text), !found.is_empty(), "{path}: {text}");
-            }
+            let mut kept = texts.to_vec();
+            filter.retain_found(&mut kept, |text| text);
+            let found = |text: &str| !set.evaluate_files(&[file(path, FileStatus::Modified, &[(1, text)])]).is_empty();
+            assert_eq!(kept, texts.into_iter().filter(|text| found(text)).collect::<Vec<_>>(), "{path}");
         }
         assert!(set.line_filter("lib/a.ts").is_none());
         assert_eq!(set.clone().evaluate_files(&[file("src/a.ts", FileStatus::Added, &[(1, texts[0])])]).len(), 2);

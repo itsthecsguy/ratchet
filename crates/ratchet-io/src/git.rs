@@ -41,6 +41,8 @@ const MAX_UNTRACKED_READ: usize = 400;
 /// Untracked files that one thread reads at a time. Below two such parts one
 /// thread reads them all.
 const UNTRACKED_PART: usize = 16;
+/// So many lines are held against the rules at a time.
+const LINES_AT_A_TIME: usize = 512;
 /// The most threads that read untracked files.
 const UNTRACKED_THREADS: usize = 4;
 /// How much canonical text is put together before it is hashed.
@@ -539,20 +541,28 @@ enum Keep<'a> {
     Found(LineFilter<'a>),
 }
 
-impl Keep<'_> {
-    /// Adds `bytes`, the line with the number `line`, to `lines` if it is
-    /// kept. A rule is asked about the text it would be given later on, not
-    /// about the bytes.
-    fn push(&self, lines: &mut Vec<ChangedLine>, line: u32, bytes: &[u8]) {
-        let text = cut_line(bytes);
-        let kept = match self {
-            Keep::None => false,
-            Keep::All => true,
-            Keep::Found(filter) => filter.finds(&text),
-        };
-        if kept {
-            lines.push(ChangedLine { line, text: text.into_owned() });
+/// Changed lines of one file that `Keep` has not been asked about yet: their
+/// numbers and texts. A rule is asked about the text it would be given later
+/// on, not about the bytes.
+#[derive(Default)]
+struct Waiting<'t>(Vec<(u32, Cow<'t, str>)>);
+
+impl<'t> Waiting<'t> {
+    fn push(&mut self, line: u32, bytes: &'t [u8], keep: &Keep<'_>, lines: &mut Vec<ChangedLine>) {
+        self.0.push((line, cut_line(bytes)));
+        if self.0.len() == LINES_AT_A_TIME {
+            self.settle(keep, lines);
         }
+    }
+
+    /// Adds those that are kept to `lines`, and is empty again.
+    fn settle(&mut self, keep: &Keep<'_>, lines: &mut Vec<ChangedLine>) {
+        match keep {
+            Keep::None => self.0.clear(),
+            Keep::All => {}
+            Keep::Found(filter) => filter.retain_found(&mut self.0, |(_, text)| text),
+        }
+        lines.extend(self.0.drain(..).map(|(line, text)| ChangedLine { line, text: text.into_owned() }));
     }
 }
 
@@ -639,13 +649,14 @@ fn untracked_change(root: &Path, rel: &str, started: Option<u64>, read_content: 
 
 /// The kept lines of an untracked file `untracked_change` read as text.
 fn untracked_lines(root: &Path, rel: &str, keep: &Keep<'_>, buf: &mut Vec<u8>) -> Vec<ChangedLine> {
-    let mut lines = Vec::new();
+    let (mut waiting, mut lines) = (Waiting::default(), Vec::new());
     let abs = root.join(rel);
     let Ok(meta) = std::fs::symlink_metadata(&abs) else { return lines };
     if let Some(bytes) = untracked_content(&abs, &meta, buf).filter(|bytes| !bytes.is_empty() && is_text(bytes)) {
         for (i, l) in text_lines(bytes.strip_suffix(b"\n").unwrap_or(bytes)).enumerate() {
-            keep.push(&mut lines, i as u32 + 1, l);
+            waiting.push(i as u32 + 1, l, keep, &mut lines);
         }
+        waiting.settle(keep, &mut lines);
     }
     lines
 }
@@ -2573,6 +2584,7 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
     let (mut rem_old, mut rem_new, mut new_line) = (0u32, 0u32, 0u32);
     // Which lines of the current file are kept, from its first hunk on.
     let mut kept: Option<Keep<'a>> = None;
+    let mut waiting = Waiting::default();
 
     let body = diff.strip_suffix(b"\n").unwrap_or(diff);
     for line in text_lines(body) {
@@ -2586,7 +2598,7 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                     Some(b'+') if rem_new > 0 => {
                         rem_new -= 1;
                         if let Some(kept @ (Keep::All | Keep::Found(_))) = &kept {
-                            kept.push(&mut sec.lines, new_line, &line[1..]);
+                            waiting.push(new_line, &line[1..], kept, &mut sec.lines);
                         }
                         new_line += 1;
                         true
@@ -2605,6 +2617,12 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
             // Not what the hunk header promised: resynchronise on headers.
             rem_old = 0;
             rem_new = 0;
+        }
+        // The end of a hunk need not be the end of the lines of its file.
+        if !waiting.0.is_empty() && !line.starts_with(b"@@ ") {
+            if let (Some(sec), Some(kept)) = (cur.as_mut(), &kept) {
+                waiting.settle(kept, &mut sec.lines);
+            }
         }
 
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
@@ -2669,6 +2687,9 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                 sec.index = rest.split(|b| *b == b' ').next().unwrap_or(rest).to_vec();
             }
         }
+    }
+    if let (Some(sec), Some(kept)) = (cur.as_mut(), &kept) {
+        waiting.settle(kept, &mut sec.lines);
     }
     if let Some(done) = cur.take().and_then(Section::finish) {
         out.push(done);
