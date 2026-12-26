@@ -4104,7 +4104,7 @@ index 587be6b..0000000
     fn what_a_gitignore_outside_a_sparse_checkout_ignores_is_not_new() {
         let dir = repo("git-untracked-sparse");
         write(&dir, "src/a.ts", "a\n");
-        write(&dir, "app/.gitignore", "dist/\n");
+        write(&dir, "app/.gitignore", "dist/\n*.o\n");
         write(&dir, "app/b.ts", "b\n");
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-qm", "base"]);
@@ -4113,6 +4113,8 @@ index 587be6b..0000000
         git(&dir, &["read-tree", "-m", "-u", "HEAD"]);
         assert!(!dir.join("app").exists());
         write(&dir, "app/dist/b.js", "built\n");
+        // A folder that is let through is listed again by git; a file is not.
+        write(&dir, "app/c.o", "o\n");
         write(&dir, "app/new.ts", "n\n");
 
         for setting in ["true", "1", "false"] {
