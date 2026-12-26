@@ -1290,11 +1290,22 @@ impl Settled {
         let home = paths::home_dir();
         files.extend(home.iter().map(|home| home.join(".gitconfig")));
         let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        for dir in xdg.or_else(|| Some(home?.join(".config"))) {
+        if let Some(dir) = xdg.or_else(|| Some(home?.join(".config"))) {
             files.extend([dir.join("git/config"), dir.join("git/attributes")]);
         }
         let changed = files.iter().filter_map(|file| Stat::of(&std::fs::metadata(file).ok()?)).map(|is| is.mtime.max(is.ctime)).max();
         index_time(made).is_some_and(|made| changed.is_none_or(|changed| changed < made))
+    }
+
+    /// The bytes of the index, if a copy of it is worth making.
+    fn in_doubt(&self) -> Option<Vec<u8>> {
+        // Written this second it can be written again without a new time, and
+        // git would be left with the same doubt.
+        if file_secs() <= self.secs {
+            return None;
+        }
+        let bytes = std::fs::read(&self.own).ok()?;
+        (unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? >= MIN_UNSETTLED_BYTES).then_some(bytes)
     }
 
     /// Makes the copy before the diff, where `settled_by_clock` shows that it
@@ -1302,18 +1313,12 @@ impl Settled {
     /// checkout writes most of its files, and until there is a copy each hook
     /// reads them all: too long, on a busy machine, for the copy that git
     /// makes to ever have its turn.
-    fn make_by_clock(&self, root: &Path, deadline: Instant) -> Option<()> {
-        let now = file_secs();
+    fn make_by_clock(&self, root: &Path, bytes: &[u8], deadline: Instant) -> Option<()> {
         // Not at once again after a copy that could not be used.
-        if now <= self.secs || is_recent(&self.copy.with_file_name(SETTLED_LOCK_FILE)) {
+        if is_recent(&self.copy.with_file_name(SETTLED_LOCK_FILE)) {
             return None;
         }
-        let bytes = std::fs::read(&self.own).ok()?;
-        let written = index_time(self.modified)?;
-        if unsettled_bytes(&bytes, written.0)? < MIN_UNSETTLED_BYTES {
-            return None;
-        }
-        settled_by_clock(root, &bytes, written, deadline)?;
+        settled_by_clock(root, bytes, index_time(self.modified)?, deadline)?;
         // Replaced since: these bytes may not be those of that time.
         if std::fs::metadata(&self.own).and_then(|meta| meta.modified()).ok()? != self.modified {
             return None;
@@ -1322,28 +1327,19 @@ impl Settled {
         if self.copy.is_file() {
             return Some(());
         }
-        let keep_in = self.copy.parent()?;
+        let (keep_in, now) = (self.copy.parent()?, crate::state::now_secs());
         remove_settled(keep_in, now);
         let tmp = keep_in.join(format!("{SETTLED_TMP_PREFIX}{now}-{}", std::process::id()));
-        let made = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &self.copy));
+        let made = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &self.copy));
         if made.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
         made.ok()
     }
 
-    /// Makes the copy, unless it is not worth it or another call is at it.
-    fn make(&self, root: &Path, deadline: Instant) -> Option<()> {
-        // Written this second it can be written again without a new time, and
-        // git would be left with the same doubt.
-        let now = file_secs();
-        if now <= self.secs {
-            return None;
-        }
-        let bytes = std::fs::read(&self.own).ok()?;
-        if unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? < MIN_UNSETTLED_BYTES {
-            return None;
-        }
+    /// Has git make the copy of the index, which is `bytes`, unless another
+    /// call is at it.
+    fn make(&self, root: &Path, bytes: &[u8], deadline: Instant) -> Option<()> {
         if !can_have_copy(root, deadline) {
             return None;
         }
@@ -1353,10 +1349,10 @@ impl Settled {
         }
         // Another call may have made it since this one looked for it.
         if !self.copy.is_file() {
-            let keep_in = self.copy.parent()?;
+            let (keep_in, now) = (self.copy.parent()?, crate::state::now_secs());
             remove_settled(keep_in, now);
             let tmp = keep_in.join(format!("{SETTLED_TMP_PREFIX}{now}-{}", std::process::id()));
-            if self.write(root, &bytes, &tmp, deadline).is_none() {
+            if self.write(root, bytes, &tmp, deadline).is_none() {
                 let _ = std::fs::remove_file(&tmp);
                 // git's lock on the copy, when it was ended at the deadline.
                 let mut git_lock = tmp.into_os_string();
@@ -1474,21 +1470,22 @@ fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: I
     let Some(settled) = keep_in.and_then(|dir| Settled::of(root, dir)) else {
         return Ok((run(root, args, deadline)?, None));
     };
-    let has_copy = settled.has_copy();
-    if !has_copy {
+    let half_from = |now: Instant| deadline.saturating_duration_since(now) / 2;
+    let mut in_doubt = None;
+    let has_copy = settled.has_copy() || {
         let _ = std::fs::remove_file(&settled.copy);
-    }
-    let started = Instant::now();
-    let by_clock = started + deadline.saturating_duration_since(started) / 2;
-    if has_copy || settled.make_by_clock(root, by_clock).is_some() {
+        in_doubt = settled.in_doubt();
+        let now = Instant::now();
+        in_doubt.as_ref().is_some_and(|bytes| settled.make_by_clock(root, bytes, now + half_from(now)).is_some())
+    };
+    if has_copy {
         return Ok((diff_on_copy(root, args, &settled.copy, deadline)?, Some(settled.copy)));
     }
     let started = Instant::now();
     let diff = run(root, args, deadline)?;
     let now = Instant::now();
-    let half = deadline.saturating_duration_since(now) / 2;
-    if diff.ok() && half > (now - started) * 6 / 5 {
-        settled.make(root, now + half);
+    if let Some(bytes) = in_doubt.filter(|_| diff.ok() && half_from(now) > (now - started) * 6 / 5) {
+        settled.make(root, &bytes, now + half_from(now));
     }
     Ok((diff, None))
 }
@@ -3288,7 +3285,8 @@ index 587be6b..0000000
     /// Makes the copy without git, where the clock is enough for that.
     #[cfg(unix)]
     fn by_clock(dir: &Path, keep_in: &Path) -> bool {
-        Settled::of(dir, keep_in).unwrap().make_by_clock(dir, far()).is_some()
+        let settled = Settled::of(dir, keep_in).unwrap();
+        settled.make_by_clock(dir, &settled.in_doubt().unwrap(), far()).is_some()
     }
 
     #[cfg(unix)]
