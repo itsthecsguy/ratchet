@@ -12,3 +12,20 @@
   entry: ratchet-pre-commit lint
   language: rust
   pass_filenames: false
+
+# The same two with the `ratchet` that is on PATH: nothing is compiled. They
+# fail when there is none, or when it is older than this repository at `rev`.
+- id: ratchet-check-installed
+  name: ratchet check
+  description: As ratchet-check, with the installed `ratchet` instead of one built from source
+  entry: scripts/pre-commit-installed.sh check
+  args: [--staged]
+  language: script
+  pass_filenames: false
+
+- id: ratchet-lint-installed
+  name: ratchet lint
+  description: As ratchet-lint, with the installed `ratchet` instead of one built from source
+  entry: scripts/pre-commit-installed.sh lint
+  language: script
+  pass_filenames: false

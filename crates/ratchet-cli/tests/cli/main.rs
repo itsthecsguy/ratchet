@@ -27,6 +27,8 @@ mod model_test;
 #[cfg(unix)]
 mod partial_clones;
 mod patch_by_name;
+#[cfg(unix)]
+mod pre_commit_hooks;
 mod random_input;
 mod release_pipeline;
 #[cfg(unix)]
