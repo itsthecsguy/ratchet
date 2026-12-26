@@ -657,13 +657,14 @@ pub fn render_stop_block(findings: &[Finding]) -> String {
     const FOOTER: &str = "wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.";
     let total = findings.len();
     // The first entry of each rule takes the findings that differ from it
-    // only in their place.
+    // only in their place. One with more places than the block has bytes
+    // takes the rest unseen: they are only counted.
     let mut entries: Vec<StopEntry> = Vec::new();
     let mut first_of_rule: BTreeMap<&str, usize> = BTreeMap::new();
     let mut repeats: Vec<usize> = Vec::new();
     for finding in findings {
         match first_of_rule.get(finding.rule_id.as_str()) {
-            Some(&i) if differ_only_in_place(entries[i].first, finding) => {
+            Some(&i) if entries[i].others.len() > STOP_MAX_BYTES || differ_only_in_place(entries[i].first, finding) => {
                 entries[i].others.push(finding);
                 continue;
             }
@@ -1138,6 +1139,16 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
                 assert_eq!(out, render_stop_block(&many));
             }
         }
+    }
+
+    /// A change with very many hits: the numbers still add up.
+    #[test]
+    fn stop_block_with_very_many_places() {
+        let many: Vec<Finding> =
+            (1..=20_000).map(|n| line_finding("r", &format!("{}", n % 7), n, "Do not read the clock.")).collect();
+        let out = render_stop_block(&many);
+        assert!(out.len() <= STOP_MAX_BYTES && out.len() > STOP_MAX_BYTES - 20, "{}", out.len());
+        assert_eq!(named_and_more(&out), (20_000, true), "{out}");
     }
 
     /// What says something else keeps its own entry.
