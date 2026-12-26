@@ -91,13 +91,13 @@ fn request_of(stream: &mut TcpStream) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&request).to_ascii_lowercase())
 }
 
-/// A proxy that takes three seconds for each connection it makes.
-fn slow_proxy() -> String {
+/// A proxy that takes three seconds for each of the first `slow` connections.
+fn slow_proxy(slow: usize) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let connect = |mut client: TcpStream| -> std::io::Result<()> {
+    let connect = |mut client: TcpStream, wait: u64| -> std::io::Result<()> {
         let request = request_of(&mut client)?;
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(wait));
         let mut server = TcpStream::connect(request.split(' ').nth(1).unwrap())?;
         client.write_all(b"HTTP/1.1 200 OK\r\n\r\n")?;
         let (mut from, mut to) = (client.try_clone()?, server.try_clone()?);
@@ -106,9 +106,10 @@ fn slow_proxy() -> String {
         client.shutdown(Shutdown::Both)
     };
     std::thread::spawn(move || {
-        for client in listener.incoming().map_while(Result::ok) {
+        for (n, client) in listener.incoming().map_while(Result::ok).enumerate() {
+            let wait = if n < slow { 3 } else { 0 };
             // An error is the client's end of the connection.
-            std::thread::spawn(move || drop(connect(client)));
+            std::thread::spawn(move || drop(connect(client, wait)));
         }
     });
     url
@@ -279,7 +280,7 @@ fn install_sh(name: &str, acts: &[Act], env: &[(&str, &str)]) -> Installed {
     let mirror = Mirror::new(name);
     mirror.publish_release("v9.9.9", &release_script(), false);
     let server = Server::start(&mirror.root, acts);
-    let text = replaced(&script("install.sh"), "$((15 + 60 * idle))", "$((2 + 2 * idle))").replace("https://github.com/${REPO}/releases", &format!("{}/releases", server.url));
+    let text = replaced(&script("install.sh"), "$((15 + 60 * idle))", "$((${RATCHET_UPDATE_WAIT_SECONDS:-2} * (1 + idle)))").replace("https://github.com/${REPO}/releases", &format!("{}/releases", server.url));
     let path = mirror.scratch.write("install.sh", &text);
     let started = Instant::now();
     let out = Command::new("sh")
@@ -335,7 +336,7 @@ fn a_server_that_cannot_resume_sends_the_file_from_its_start() {
 /// Three tries in a row that get no further than an earlier one are the end.
 #[test]
 fn a_server_that_never_answers_ends_the_download() {
-    for run in each_way("mute", &[Act::Mute]) {
+    for run in each_way_with("mute", &[Act::Mute], &[("RATCHET_UPDATE_WAIT_SECONDS", "1")]) {
         run.is_as_before();
         assert_eq!(run.server.asked(), [None; 3], "{}", run.context());
         assert!(run.took < Duration::from_secs(40), "{}", run.context());
@@ -361,15 +362,21 @@ fn a_slow_line_that_lives_finishes_in_one_try() {
 }
 
 /// A server or a proxy that needs longer than a stall may take before the file
-/// comes, each time it is asked, gets the time in a later try. The few bytes
-/// it may send to keep the line open are no progress.
+/// comes, each time it is asked, gets the time in a later try.
 #[test]
 fn a_server_that_is_late_each_time_gets_more_time() {
-    for (name, act) in [("late", Act::Late(3000)), ("dribble", Act::Dribble(3000))] {
-        for run in each_way(name, &[act]) {
-            run.is_the_release();
-            assert!((2..=3).contains(&run.server.asked().len()), "{}", run.context());
-        }
+    for run in each_way("late", &[Act::Late(3000)]) {
+        run.is_the_release();
+        assert!((2..=3).contains(&run.server.asked().len()), "{}", run.context());
+    }
+}
+
+/// The few bytes it may send to keep the line open are no progress.
+#[test]
+fn a_few_bytes_before_the_file_are_no_progress() {
+    for run in each_way("dribble", &[Act::Dribble(3000)]) {
+        run.is_the_release();
+        assert!((2..=3).contains(&run.server.asked().len()), "{}", run.context());
     }
 }
 
@@ -377,15 +384,23 @@ fn a_server_that_is_late_each_time_gets_more_time() {
 /// than the first try waits.
 #[test]
 fn a_proxy_that_is_slow_to_connect_gets_more_time() {
-    let home = crate::common::ScratchDir::new("stalled-downloads", "proxy");
-    let curlrc = format!("proxy = {}\nproxytunnel\n", slow_proxy());
-    home.write(if cfg!(windows) { "_curlrc" } else { ".curlrc" }, &curlrc);
-    let env = [("CURL_HOME", home.path.to_str().unwrap()), ("NO_PROXY", ""), ("no_proxy", "")];
-    for run in each_way_with("proxy", &[Act::Whole], &env) {
-        run.is_the_release();
-        assert!(run.took > Duration::from_secs(5), "{}", run.context());
-        assert!(run.out.stderr.contains("trying again"), "{}", run.context());
+    if !has("curl") {
+        return;
     }
+    let slow = |run: fn(&[(&str, &str)]) -> Installed, name: &str| {
+        let home = crate::common::ScratchDir::new("stalled-downloads", name);
+        let curlrc = format!("proxy = {}\nproxytunnel\n", slow_proxy(2));
+        home.write(if cfg!(windows) { "_curlrc" } else { ".curlrc" }, &curlrc);
+        let run = run(&[("CURL_HOME", home.path.to_str().unwrap()), ("NO_PROXY", ""), ("no_proxy", ""), ("RATCHET_VERSION", "v9.9.9")]);
+        run.is_the_release();
+        assert_eq!(run.server.asked(), [None], "{}", run.context());
+        assert_eq!(run.out.stderr.matches("trying again").count(), 1, "{}", run.context());
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| slow(|env| update("proxy-update", &[Act::Whole], &["update", "--version", "v9.9.9"], env), "proxy-update-home"));
+        #[cfg(unix)]
+        s.spawn(|| slow(|env| install_sh("proxy-install", &[Act::Whole], env), "proxy-install-home"));
+    });
 }
 
 /// Options in the user's curlrc that curl refuses together with a resume.
