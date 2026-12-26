@@ -221,14 +221,16 @@ struct Probe {
     label: String,
     pos: Pos,
     /// `Some(true)` when the rule catches it; `None` when it cannot be
-    /// evaluated.
+    /// evaluated, or was not to be.
     hit: Option<bool>,
     /// The example as a string other rules can be asked about (E005).
     text: Option<String>,
 }
 
-fn probes(rule: &BlockRule) -> Vec<Probe> {
+/// The examples of `rule`; `evaluate` asks the rule about each of them.
+fn probes(rule: &BlockRule, evaluate: bool) -> Vec<Probe> {
     let r = &rule.rule;
+    let hit = |text: &str| if evaluate { example_hit(r, text) } else { None };
     if matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Unsupported { .. })) {
         return Vec::new();
     }
@@ -236,12 +238,12 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
         return rule
             .examples
             .iter()
-            .map(|e| Probe { bad: e.bad, label: clip(&e.text, 100), pos: e.pos, hit: example_hit(r, &e.text), text: Some(e.text.clone()) })
+            .map(|e| Probe { bad: e.bad, label: clip(&e.text, 100), pos: e.pos, hit: hit(&e.text), text: Some(e.text.clone()) })
             .collect();
     }
     // A `kind:` block: its fixtures are in `tests`, without positions.
     let pos = Pos::new(rule_line(rule), 1);
-    let text_probe = |bad: bool, s: &String| Probe { bad, label: clip(s, 100), pos, hit: example_hit(r, s), text: Some(s.clone()) };
+    let text_probe = |bad: bool, s: &String| Probe { bad, label: clip(s, 100), pos, hit: hit(s), text: Some(s.clone()) };
     match &r.tests {
         Fixtures::None => Vec::new(),
         Fixtures::Action { matching, no_match } => {
@@ -257,7 +259,7 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
                 bad: f.expect == Expect::Fail,
                 label: format!("diff fixture {}", i + 1),
                 pos,
-                hit: matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Diff(_))).then(|| artifact::diff_rule_fails(r, f)),
+                hit: (evaluate && matches!(r.spec, RuleSpec::Artifact(ArtifactCheck::Diff(_)))).then(|| artifact::diff_rule_fails(r, f)),
                 text: None,
             })
             .collect(),
@@ -268,7 +270,7 @@ fn probes(rule: &BlockRule) -> Vec<Probe> {
                 bad: f.expect == Expect::Fail,
                 label: format!("trace fixture {}", i + 1),
                 pos,
-                hit: matches!(r.spec, RuleSpec::Freshness(_)).then(|| freshness::trace_fails(r, f, &|s| ratchet_shell::parse(s))),
+                hit: (evaluate && matches!(r.spec, RuleSpec::Freshness(_))).then(|| freshness::trace_fails(r, f, &|s| ratchet_shell::parse(s))),
                 text: None,
             })
             .collect(),
@@ -284,7 +286,7 @@ pub fn check_examples(file: &str, rule: &BlockRule) -> (Vec<Diagnostic>, usize) 
     let mut ran = 0;
     let (mut oks, mut bads) = (0, 0);
     let unsupported = matches!(rule.rule.spec, RuleSpec::Artifact(ArtifactCheck::Unsupported { .. }));
-    for probe in probes(rule) {
+    for probe in probes(rule, true) {
         if probe.bad {
             bads += 1;
         } else {
@@ -439,7 +441,7 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                 let Some(own) = shape(&rule.rule) else { continue };
                 let id = rule.rule.id.as_str();
                 let here = format!("{}:{}", file.file.path, rule_line(rule));
-                for probe in probes(rule).into_iter().filter(|p| !p.bad) {
+                for probe in probes(rule, false).into_iter().filter(|p| !p.bad) {
                     let Some(text) = &probe.text else { continue };
                     let example = Example::new(text);
                     for (other, place, other_shape, matcher) in &catchers {

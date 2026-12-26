@@ -14,7 +14,7 @@ use crate::detect::{self, Language, Toolchain};
 
 use super::prose::{col_at, find_absolute, mask_code};
 use super::rules::{fence_marker, visible_prose, Visible};
-use super::{lint, DiskFacts, LintFile, LintInput, LintReport};
+use super::{InputErrors, LintFile, LintInput, LintReport};
 
 // ---------------------------------------------------------------------------
 // Deterministic `ratchet lint --fix`
@@ -403,6 +403,8 @@ fn unique_id(wanted: &str, taken: &BTreeSet<String>) -> String {
 ///   `E001`–`E005` error is skipped and named in `skipped`, the others are
 ///   written. Then the whole input is re-linted with every file changed, so
 ///   that a block that conflicts with a rule of another file is skipped too.
+///   A re-lint looks for errors only (`InputErrors`): no warning decides
+///   about a block, and no error needs the disk or git.
 /// - Writes modified files atomically via `ratchet_io::state::write_atomic`
 ///   unless `dry_run` is `true`.
 pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -> Result<LintFixResult> {
@@ -565,7 +567,7 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
                     check_input.sidecars.insert(r.clone(), sidecar.clone());
                 }
             }
-            errors_of(&lint(&check_input, &DiskFacts, false))
+            InputErrors::new(check_input).all()
         };
         let mut plan = FilePlan { abs_path, display: display.clone(), original, accepted: Vec::new() };
         let before = relint(&plan.original);
@@ -607,41 +609,48 @@ pub fn apply_rule_fixes(input: &LintInput, report: &LintReport, dry_run: bool) -
     // `ok` example, against a rule of another file). If it does, the
     // blocks are taken one at a time.
     let before = errors_of(report);
-    let errors_with = |chosen: &[(usize, Vec<Candidate>)]| -> Vec<Diagnostic> {
-        let mut changed = input.clone();
-        for (i, blocks) in chosen {
-            let plan = &plans[*i];
-            let Some(text) = plan.text_with(blocks) else { continue };
-            if let Some(f) = changed.files.iter_mut().find(|f| f.file.path == plan.display) {
-                *f = LintFile::new(&plan.display, &text, f.root.clone(), f.rel.clone());
+    // The place of each plan's file in the input.
+    let places: Vec<Option<usize>> = plans.iter().map(|plan| input.files.iter().position(|f| f.file.path == plan.display)).collect();
+    // The file of a plan with these blocks in it.
+    let file_with = |i: usize, blocks: &[Candidate]| -> Option<(usize, LintFile)> {
+        let (plan, at) = (&plans[i], places[i]?);
+        let old = &input.files[at];
+        Some((at, LintFile::new(&plan.display, &plan.text_with(blocks)?, old.root.clone(), old.rel.clone())))
+    };
+    let mut chosen: Vec<Vec<Candidate>> = plans.iter().map(|plan| plan.accepted.clone()).collect();
+    if !plans.is_empty() {
+        let mut now = InputErrors::new(input.clone());
+        for (i, blocks) in chosen.iter().enumerate() {
+            if let Some((at, file)) = file_with(i, blocks) {
+                now.replace(at, file);
             }
         }
-        errors_of(&lint(&changed, &DiskFacts, false))
-    };
-    let all: Vec<(usize, Vec<Candidate>)> = plans.iter().enumerate().map(|(i, p)| (i, p.accepted.clone())).collect();
-    let chosen: Vec<(usize, Vec<Candidate>)> = if plans.is_empty() || errors_with(&all).len() <= before.len() {
-        all
-    } else {
-        let mut chosen: Vec<(usize, Vec<Candidate>)> = Vec::new();
-        let mut now = before.clone();
-        for (i, plan) in plans.iter().enumerate() {
-            chosen.push((i, Vec::new()));
-            for c in &plan.accepted {
-                chosen.last_mut().expect("pushed above").1.push(c.clone());
-                let errors = errors_with(&chosen);
-                if errors.len() <= before.len() {
-                    now = errors;
-                } else {
-                    chosen.last_mut().expect("pushed above").1.pop();
-                    result.skipped.push(skipped(&plan.display, c, reason(&errors, &now)));
+        if now.all().len() > before.len() {
+            for at in places.iter().flatten() {
+                now.replace(*at, input.files[*at].clone());
+            }
+            let mut errors = before.clone();
+            for (i, plan) in plans.iter().enumerate() {
+                chosen[i].clear();
+                for c in &plan.accepted {
+                    chosen[i].push(c.clone());
+                    let old = file_with(i, &chosen[i]).map(|(at, file)| (at, now.replace(at, file)));
+                    let with_it = now.all();
+                    if with_it.len() <= before.len() {
+                        errors = with_it;
+                        continue;
+                    }
+                    chosen[i].pop();
+                    if let Some((at, file)) = old {
+                        now.replace(at, file);
+                    }
+                    result.skipped.push(skipped(&plan.display, c, reason(&with_it, &errors)));
                 }
             }
         }
-        chosen
-    };
+    }
 
-    for (i, blocks) in chosen {
-        let plan = &plans[i];
+    for (plan, blocks) in plans.iter().zip(chosen) {
         if blocks.is_empty() {
             continue;
         }

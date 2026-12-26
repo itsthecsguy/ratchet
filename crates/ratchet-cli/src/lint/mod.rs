@@ -617,6 +617,92 @@ fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R>
     indexed.into_iter().map(|(_, res)| res).collect()
 }
 
+/// The checks of one file that need nothing but its text, and how many
+/// examples they evaluated: every error a file can have on its own (E001,
+/// E003, E004, E006) is found here.
+fn check_file_text(file: &LintFile, visible: &[Visible<'_>]) -> (Vec<Diagnostic>, usize) {
+    let mut out: Vec<Diagnostic> = file.compiled.diagnostics.clone();
+    out.extend(file.frontmatter.errors.iter().cloned());
+    out.extend(check_unread_blocks_from_visible(&file.file, visible));
+    let mut examples = 0usize;
+    for rule in &file.compiled.rules {
+        let (found, ran) = check_examples(&file.file.path, rule);
+        // `check_examples` cannot see the fence's indentation.
+        let pos = block_pos(&file.file, rule);
+        out.extend(found.into_iter().map(|mut d| {
+            if d.line == pos.line && d.col == 1 {
+                d.col = pos.col;
+            }
+            d
+        }));
+        examples += ran;
+    }
+    (out, examples)
+}
+
+/// The checks of the files of a repository against each other that need
+/// nothing but their text: every error that takes two of them (E001 of a
+/// scenario's target, E002, E005) is found here.
+fn check_texts_together(input: &LintInput) -> Vec<Diagnostic> {
+    let mut out = check_duplicate_ids(input);
+    out.extend(check_conflicts(input));
+    out.extend(check_scenario_targets(input));
+    out
+}
+
+/// The errors of one file on its own, as `lint` reports them.
+fn file_errors(file: &LintFile) -> Vec<Diagnostic> {
+    only_errors(check_file_text(file, &visible_prose(&file.file)).0)
+}
+
+fn only_errors(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    found.retain(|d| d.severity() == Severity::Error);
+    add_default_hints(&mut found);
+    found
+}
+
+fn add_default_hints(found: &mut [Diagnostic]) {
+    for d in found {
+        if d.hint.is_none() {
+            d.hint = Some(default_hint(d.code).to_owned());
+        }
+    }
+}
+
+/// The errors of a `LintInput`, equal to the ones in the report of `lint`.
+/// No error depends on what is on disk, so this reads no file and asks git
+/// nothing. `--fix --rules` asks it for every block it tries: replacing one
+/// file looks again at that file and at the files together, not at the
+/// other files on their own.
+struct InputErrors {
+    input: LintInput,
+    /// `file_errors` of each file of `input`.
+    of_file: Vec<Vec<Diagnostic>>,
+}
+
+impl InputErrors {
+    fn new(input: LintInput) -> InputErrors {
+        let of_file = par_map(input.files.iter().collect(), file_errors);
+        InputErrors { input, of_file }
+    }
+
+    /// Puts `file` in the place of file `at`, and returns the one that was
+    /// there.
+    fn replace(&mut self, at: usize, file: LintFile) -> LintFile {
+        self.of_file[at] = file_errors(&file);
+        std::mem::replace(&mut self.input.files[at], file)
+    }
+
+    /// Sorted and without duplicates, as in a report.
+    fn all(&self) -> Vec<Diagnostic> {
+        let mut out = only_errors(check_texts_together(&self.input));
+        out.extend(self.of_file.iter().flatten().cloned());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_file: bool) -> PerFileResult {
     let mut diagnostics = Vec::new();
     let always_loaded_tokens = if is_always_loaded(file) {
@@ -624,8 +710,6 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
     } else {
         0
     };
-    diagnostics.extend(file.compiled.diagnostics.iter().cloned());
-    diagnostics.extend(file.frontmatter.errors.iter().cloned());
     diagnostics.extend(skillcheck::check_skill_name(file));
     diagnostics.extend(check_dead_globs(file, cached));
     diagnostics.extend(check_quoted_excepts(file));
@@ -640,21 +724,9 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>, multi_f
         })
         .collect();
 
-    diagnostics.extend(check_unread_blocks_from_visible(&file.file, &visible));
     let rules = file.compiled.rules.len();
-    let mut examples = 0usize;
-    for rule in &file.compiled.rules {
-        let (found, ran) = check_examples(&file.file.path, rule);
-        // `check_examples` cannot see the fence's indentation.
-        let pos = block_pos(&file.file, rule);
-        diagnostics.extend(found.into_iter().map(|mut d| {
-            if d.line == pos.line && d.col == 1 {
-                d.col = pos.col;
-            }
-            d
-        }));
-        examples += ran;
-    }
+    let (found, examples) = check_file_text(file, &visible);
+    diagnostics.extend(found);
     let needs_migrations = prose_lines
         .iter()
         .any(|p| p.text.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"migration")) || p.text.contains("マイグレーション"));
@@ -759,9 +831,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
     }
 
     summary.checks_file_rules = groups(input).iter().map(|group| group.sidecar.len()).sum();
-    diagnostics.extend(check_duplicate_ids(input));
-    diagnostics.extend(check_conflicts(input));
-    diagnostics.extend(check_scenario_targets(input));
+    diagnostics.extend(check_texts_together(input));
     diagnostics.extend(check_never_run(input));
     let scenarios: Vec<Scenario> = input.files.iter().flat_map(|f| f.compiled.scenarios.iter().cloned()).collect();
     diagnostics.extend(check_scenarios(input, &scenarios, strict));
@@ -773,11 +843,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         diagnostics.extend(skillcheck::check_duplicate_skill_names(&group.files));
     }
 
-    for d in &mut diagnostics {
-        if d.hint.is_none() {
-            d.hint = Some(default_hint(d.code).to_owned());
-        }
-    }
+    add_default_hints(&mut diagnostics);
     diagnostics.sort_unstable();
     diagnostics.dedup();
     for d in &diagnostics {
@@ -939,8 +1005,16 @@ mod tests {
         LintInput { files, sidecars: BTreeMap::from([(PathBuf::from(ROOT), plan.rules)]), ..LintInput::default() }
     }
 
+    /// Every report of these tests also has the errors `InputErrors` finds:
+    /// one that `lint` finds elsewhere would be missing in `--fix --rules`.
     fn run_lint(input: &LintInput) -> LintReport {
-        lint(input, &repo(), false)
+        let report = lint(input, &repo(), false);
+        assert_eq!(InputErrors::new(input.clone()).all(), errors(&report));
+        report
+    }
+
+    fn errors(report: &LintReport) -> Vec<Diagnostic> {
+        report.diagnostics.iter().filter(|d| d.severity() == Severity::Error).cloned().collect()
     }
 
     /// `line:col CODE` of every diagnostic with one of `codes`.
@@ -975,6 +1049,43 @@ mod tests {
         assert_eq!(command_refs("cd ../sibling && make build").len(), 0);
         assert_eq!(command_refs("make lint && cd ~/other && make build").len(), 1);
         assert_eq!(command_refs("pushd /srv/app | make build").len(), 0);
+    }
+
+    /// Each error code there is, alone and between files, and with one file
+    /// put in the place of another and back.
+    #[test]
+    fn the_errors_alone_are_the_errors_of_lint() {
+        let block = |id: &str, deny: &str, ok: &str, bad: &str| format!("## {id}\n\n```rule\nwhen: run\ndeny: {deny}\nok: {ok}\nbad: {bad}\n```\n\n");
+        let clean = "# A\n\nHello.\n".to_owned();
+        let texts = [
+            clean.clone(),
+            block("a", "npm publish", "npm test", "npm publish"),
+            // E002 with the one above, and an E005 with the one below.
+            block("a", "yarn publish", "make x", "yarn publish"),
+            block("b", "make *", "npm publish", "make y"),
+            // E003, E004, and a warning (W101).
+            block("c", "foo", "foo", "bar") + "## d\n\n```rule\nwhen: run\ndeny: baz\n```\n",
+            // E001 of the parser, of a fence nobody reads, and of a target.
+            "## e\n\n```rule\ndenny: x\n```\n\n1. step\n\n    ```rule\n    when: run\n    ```\n\n```scenario\nrule: nowhere\ntask: t\n```\n".to_owned(),
+            "---\nname: \"x\n---\n\nText.\n".to_owned(),
+            block("f", "gem push", "gem list", "gem push"),
+        ];
+        assert!(texts.len() >= PARALLEL_FILE_THRESHOLD, "enough files for the threads");
+        let path = |i: usize| format!("skills/s{i}/SKILL.md");
+        let all = with_sidecar(texts.iter().enumerate().map(|(i, text)| in_repo(&path(i), text)).collect(), SIDECAR);
+        let found = errors(&run_lint(&all));
+        let codes: BTreeSet<Code> = found.iter().map(|d| d.code).collect();
+        assert_eq!(codes, Code::ALL.into_iter().filter(|c| c.severity() == Severity::Error).collect(), "{found:?}");
+
+        let mut errors_now = InputErrors::new(all.clone());
+        for at in 0..texts.len() {
+            for text in &texts {
+                let old = errors_now.replace(at, in_repo(&path(at), text));
+                assert_eq!(errors_now.all(), errors(&run_lint(&errors_now.input)), "{at} {text}");
+                errors_now.replace(at, old);
+            }
+            assert_eq!(errors_now.all(), found);
+        }
     }
 
     #[test]

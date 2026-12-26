@@ -21,6 +21,7 @@ mod fresh_worktree;
 mod history_out_of_time;
 mod launch_polish;
 mod lint;
+mod lint_fix_rules;
 mod lint_gaps;
 #[cfg(unix)]
 mod model_test;
