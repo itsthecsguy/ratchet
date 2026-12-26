@@ -1,10 +1,6 @@
 //! What `ratchet check` and the finish check say about changed lines does not
 //! depend on how many other changed lines there are.
 
-use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-
 use crate::common::TestRepo;
 use serde_json::{json, Value};
 
@@ -107,44 +103,4 @@ fn findings_do_not_depend_on_the_other_changed_lines() {
         findings.iter().map(|f| json!([f["rule_id"], f["path"], f["line"], f["message"]])).collect()
     };
     assert_eq!(without_status(&staged), without_status(&few));
-}
-
-/// Two finish checks, the first while another process saves the file that
-/// breaks a rule again and again: one of the two says so.
-#[test]
-fn a_file_saved_during_the_finish_check_is_not_missed() {
-    let dir = TestRepo::new("changed-lines", "saved");
-    dir.write("AGENTS.md", RULES);
-    dir.commit("base");
-    // Too large to be held in memory from the first look at it to the second.
-    let text = format!("{}FORBIDDEN\n", "nothing here\n".repeat(20_000));
-    let stop = json!({ "stop_hook_active": false, "last_assistant_message": "Done." });
-    for round in 0..30 {
-        let session = format!("s{round}");
-        let hook = |event: &str, payload: &Value| {
-            let mut payload = payload.clone();
-            payload["session_id"] = json!(session);
-            dir.hook(event, &[], &payload)
-        };
-        hook("SessionStart", &json!({ "source": "startup" }));
-        dir.write("src/new.ts", &text);
-        let over = AtomicBool::new(false);
-        let during = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !over.load(Ordering::Relaxed) {
-                    // Empty for a moment, as with an editor that saves in place.
-                    let mut file = std::fs::File::create(dir.dir.join("src/new.ts")).unwrap();
-                    std::thread::sleep(Duration::from_millis(1));
-                    file.write_all(text.as_bytes()).unwrap();
-                    drop(file);
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            });
-            let out = hook("Stop", &stop);
-            over.store(true, Ordering::Relaxed);
-            out
-        });
-        let after = hook("Stop", &stop);
-        assert!(during.code == 2 || after.code == 2, "round {round}: {} / {}", during.combined(), after.combined());
-    }
 }

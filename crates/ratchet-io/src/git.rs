@@ -11,7 +11,7 @@
 //! whether the file is untracked, staged or committed.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use ratchet_core::artifact::{CompiledArtifactSet, LineFilter};
+use ratchet_core::artifact::CompiledArtifactSet;
 use ratchet_core::types::{ChangeSet, ChangedLine, FileChange, FileStatus};
 use sha2::{Digest, Sha256};
 
@@ -41,14 +41,6 @@ const MAX_UNTRACKED_READ: usize = 400;
 /// Untracked files that one thread reads at a time. Below two such parts one
 /// thread reads them all.
 const UNTRACKED_PART: usize = 16;
-/// One more thread looks for the kept lines for each so many bytes of text.
-const LINES_PART: u64 = 128 * 1024;
-/// So many lines are held against the rules at a time.
-const LINES_AT_A_TIME: usize = 512;
-/// Of the untracked files read, so many bytes in all are held on to for
-/// `read_lines`, from files of at most `MAX_HELD_FILE` bytes.
-const MAX_HELD_BYTES: usize = 2 * 1024 * 1024;
-const MAX_HELD_FILE: usize = 64 * 1024;
 /// The most threads that read untracked files.
 const UNTRACKED_THREADS: usize = 4;
 /// How much canonical text is put together before it is hashed.
@@ -499,77 +491,17 @@ fn opaque_hash(path: &Path, meta: &std::fs::Metadata, read_content: bool) -> Str
     sha_hex(&[b"binary\0stat\0", stat.as_bytes()])
 }
 
-/// `ChangedLine::text` of the line `bytes`.
-fn cut_line(bytes: &[u8]) -> Cow<'_, str> {
+fn cut_line(bytes: &[u8]) -> String {
     let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
-    let text = String::from_utf8_lossy(bytes);
-    if text.len() <= MAX_LINE_BYTES {
-        return text;
-    }
-    let mut end = MAX_LINE_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    match text {
-        Cow::Borrowed(text) => Cow::Borrowed(&text[..end]),
-        Cow::Owned(mut text) => {
-            text.truncate(end);
-            Cow::Owned(text)
+    let mut s = String::from_utf8_lossy(bytes).into_owned();
+    if s.len() > MAX_LINE_BYTES {
+        let mut end = MAX_LINE_BYTES;
+        while !s.is_char_boundary(end) {
+            end -= 1;
         }
+        s.truncate(end);
     }
-}
-
-/// Which changed lines go into `FileChange::lines`.
-#[derive(Clone, Copy)]
-pub enum WantLines<'a> {
-    All,
-    /// For the caller that only evaluates these rules: the lines with a
-    /// finding, which is all they say about a line. Of all a change holds,
-    /// the lines cost the most.
-    FoundBy(&'a CompiledArtifactSet),
-}
-
-impl<'a> WantLines<'a> {
-    /// The same for the lines of the file at `path`.
-    fn of(self, path: &str) -> Keep<'a> {
-        match self {
-            WantLines::All => Keep::All,
-            WantLines::FoundBy(rules) => rules.line_filter(path).map_or(Keep::None, Keep::Found),
-        }
-    }
-}
-
-/// Which changed lines of one file are kept.
-#[derive(Clone)]
-enum Keep<'a> {
-    None,
-    All,
-    Found(LineFilter<'a>),
-}
-
-/// Changed lines of one file that `Keep` has not been asked about yet: their
-/// numbers and texts. A rule is asked about the text it would be given later
-/// on, not about the bytes.
-#[derive(Default)]
-struct Waiting<'t>(Vec<(u32, Cow<'t, str>)>);
-
-impl<'t> Waiting<'t> {
-    fn push(&mut self, line: u32, bytes: &'t [u8], keep: &Keep<'_>, lines: &mut Vec<ChangedLine>) {
-        self.0.push((line, cut_line(bytes)));
-        if self.0.len() == LINES_AT_A_TIME {
-            self.settle(keep, lines);
-        }
-    }
-
-    /// Adds those that are kept to `lines`, and is empty again.
-    fn settle(&mut self, keep: &Keep<'_>, lines: &mut Vec<ChangedLine>) {
-        match keep {
-            Keep::None => self.0.clear(),
-            Keep::All => {}
-            Keep::Found(filter) => filter.retain_found(&mut self.0, |(_, text)| text),
-        }
-        lines.extend(self.0.drain(..).map(|(line, text)| ChangedLine { line, text: text.into_owned() }));
-    }
+    s
 }
 
 /// The lines of `text` without their newlines, as `split` gives them.
@@ -582,35 +514,17 @@ pub(crate) fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// The content of the untracked file at `path` as far as it is read, in `buf`.
-fn untracked_content<'b>(path: &Path, meta: &std::fs::Metadata, buf: &'b mut Vec<u8>) -> Option<&'b [u8]> {
-    if !meta.is_file() || meta.len() > MAX_UNTRACKED_BYTES {
-        return None;
-    }
-    read_into(path, buf).ok()?;
-    Some(buf)
-}
-
-fn read_into(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<usize> {
-    buf.clear();
-    std::fs::File::open(path)?.read_to_end(buf)
-}
-
-fn is_text(content: &[u8]) -> bool {
-    !content[..content.len().min(8000)].contains(&0)
-}
-
 /// One untracked file as a change, in the same canonical form an added file
-/// has in a diff, without its lines. `buf` is only lent, so that a run of
-/// files is read into one buffer: of a change that is not `binary`, it has
-/// the content afterwards. The metadata is from just before the reading.
+/// has in a diff. `keep_lines`: fill `FileChange::lines` too. `buf` is only
+/// lent, so that a run of files is read into one buffer.
 fn untracked_change(
     root: &Path,
     rel: &str,
     started: Option<u64>,
     read_content: bool,
+    keep_lines: bool,
     buf: &mut Vec<u8>,
-) -> Option<(FileChange, std::fs::Metadata)> {
+) -> Option<FileChange> {
     let abs = root.join(rel);
     let meta = std::fs::symlink_metadata(&abs).ok()?;
     if meta.is_dir() {
@@ -626,22 +540,30 @@ fn untracked_change(
         pre_session,
         binary: false,
     };
-    let content = if read_content { untracked_content(&abs, &meta, buf) } else { None };
+    let content = if read_content && meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES {
+        buf.clear();
+        std::fs::File::open(&abs).and_then(|mut file| file.read_to_end(buf)).ok().map(|_| buf.as_slice())
+    } else {
+        None
+    };
     match content {
-        Some(bytes) if is_text(bytes) => {
+        Some(bytes) if !bytes[..bytes.len().min(8000)].contains(&0) => {
             let mut h = Sha256::new();
             if !bytes.is_empty() {
                 let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
                 h.update(format!("@@ 0 0 1 {}\n", memchr::memchr_iter(b'\n', body).count() + 1));
                 // `+<line>\n` for each line, a block at a time.
                 let mut block: Vec<u8> = Vec::with_capacity(HASH_BLOCK.min(bytes.len() * 2) + 1024);
-                for l in text_lines(body) {
+                for (i, l) in text_lines(body).enumerate() {
                     block.push(b'+');
                     block.extend_from_slice(l);
                     block.push(b'\n');
                     if block.len() >= HASH_BLOCK {
                         h.update(&block);
                         block.clear();
+                    }
+                    if keep_lines {
+                        change.lines.push(ChangedLine { line: i as u32 + 1, text: cut_line(l) });
                     }
                 }
                 h.update(&block);
@@ -661,144 +583,52 @@ fn untracked_change(
             change.change_hash = opaque_hash(&abs, &meta, false);
         }
     }
-    Some((change, meta))
+    Some(change)
 }
 
-/// What tells whether a file was written to since it was looked at.
-#[derive(PartialEq)]
-struct Stamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    /// The inode and the time of its last change, which no program can set.
-    #[cfg(unix)]
-    inode: (u64, i64, i64),
-}
-
-impl Stamp {
-    fn of(meta: &std::fs::Metadata) -> Stamp {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Stamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            inode: (meta.ino(), meta.ctime(), meta.ctime_nsec()),
-        }
-    }
-}
-
-/// An untracked file `untracked_change` read as text.
-struct Seen {
-    stamp: Stamp,
-    /// The content, of a small file.
-    content: Option<Box<[u8]>>,
-}
-
-/// `untracked_change` of every path, in their order, and those read as text.
-/// An error when `deadline` passes first.
+/// `untracked_change` of every path, in their order. A long list is shared
+/// out between threads. An error when `deadline` passes first.
 fn untracked_changes(
     root: &Path,
     rels: &[String],
     started: Option<u64>,
+    want_lines: WantLines<'_>,
     deadline: Instant,
-) -> Result<(Vec<FileChange>, HashMap<String, Seen>)> {
-    let held = AtomicUsize::new(0);
-    let hold = |content: &[u8]| {
-        let fits = content.len() <= MAX_HELD_FILE
-            && held.fetch_add(content.len(), Ordering::Relaxed) + content.len() <= MAX_HELD_BYTES;
-        fits.then(|| content.into())
-    };
-    let read = share_out(rels.len(), UNTRACKED_PART, rels.len() / UNTRACKED_PART, Some(deadline), |_| Vec::new(), |buf, i| {
-        let (change, meta) = untracked_change(root, &rels[i], started, i < MAX_UNTRACKED_READ, buf)?;
-        let seen = (!change.binary).then(|| Seen { stamp: Stamp::of(&meta), content: hold(buf) });
-        Some((change, seen))
-    })?;
-    let mut seen_files = HashMap::new();
-    let mut changes = Vec::with_capacity(read.len());
-    for (change, seen) in read.into_iter().flatten() {
-        if let Some(seen) = seen {
-            seen_files.insert(change.path.clone(), seen);
-        }
-        changes.push(change);
-    }
-    Ok((changes, seen_files))
-}
-
-/// The kept lines of the untracked file at `rel`, of the content it was
-/// `seen` with. If it was written to since, the file as a change once more,
-/// whose lines and hash are of one content again, or `None` without the file.
-fn untracked_lines(
-    root: &Path,
-    rel: &str,
-    seen: &Seen,
-    started: Option<u64>,
-    keep: &Keep<'_>,
-    buf: &mut Vec<u8>,
-) -> Result<Vec<ChangedLine>, Option<FileChange>> {
-    let kept = |content: &[u8]| {
-        let (mut waiting, mut lines) = (Waiting::default(), Vec::new());
-        if !content.is_empty() {
-            for (i, l) in text_lines(content.strip_suffix(b"\n").unwrap_or(content)).enumerate() {
-                waiting.push(i as u32 + 1, l, keep, &mut lines);
-            }
-        }
-        waiting.settle(keep, &mut lines);
-        lines
-    };
-    if let Some(content) = &seen.content {
-        return Ok(kept(content));
-    }
-    let abs = root.join(rel);
-    let same = || std::fs::symlink_metadata(&abs).is_ok_and(|meta| Stamp::of(&meta) == seen.stamp);
-    if same() && read_into(&abs, buf).is_ok() && same() {
-        return Ok(kept(buf));
-    }
-    Err(untracked_change(root, rel, started, true, buf).map(|(mut change, _)| {
-        if !change.binary {
-            change.lines = kept(buf);
-        }
-        change
-    }))
-}
-
-/// `each` of the untracked files `0..count`, in their order. They are shared
-/// out, `part` at a time, between up to `threads` threads, of which each has
-/// its own `state`; thread 0 is this one. An error when `deadline` passes
-/// first.
-fn share_out<S, T: Send>(
-    count: usize,
-    part: usize,
-    threads: usize,
-    deadline: Option<Instant>,
-    state: impl Fn(usize) -> S + Sync,
-    each: impl Fn(&mut S, usize) -> T + Sync,
-) -> Result<Vec<T>> {
+) -> Result<Vec<FileChange>> {
     let next = AtomicUsize::new(0);
     let timed_out = AtomicBool::new(false);
-    // Takes parts until there are none left: `(index of the part, results)`.
-    let work = |thread: usize| {
+    // Takes parts until there are none left: `(index of the part, changes)`.
+    let work = || {
         let mut done = Vec::new();
-        let mut state = state(thread);
+        let mut buf = Vec::new();
         loop {
-            let start = next.fetch_add(part, Ordering::Relaxed);
-            if start >= count || timed_out.load(Ordering::Relaxed) {
+            let start = next.fetch_add(UNTRACKED_PART, Ordering::Relaxed);
+            if start >= rels.len() || timed_out.load(Ordering::Relaxed) {
                 return done;
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if Instant::now() >= deadline {
                 timed_out.store(true, Ordering::Relaxed);
                 return done;
             }
-            done.push((start, (start..count.min(start + part)).map(|i| each(&mut state, i)).collect::<Vec<T>>()));
+            let part = rels[start..].iter().take(UNTRACKED_PART).zip(start..);
+            let changes: Vec<FileChange> = part
+                .filter_map(|(rel, i)| {
+                    let read = i < MAX_UNTRACKED_READ;
+                    untracked_change(root, rel, started, read, read && want_lines(rel), &mut buf)
+                })
+                .collect();
+            done.push((start, changes));
         }
     };
-    let threads = threads.min(UNTRACKED_THREADS).min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(UNTRACKED_THREADS)
+        .min(rels.len() / UNTRACKED_PART);
     let mut parts = std::thread::scope(|scope| {
         // A thread that cannot be started leaves its parts to the others.
-        let work = &work;
-        let others: Vec<_> = (1..threads)
-            .filter_map(|thread| std::thread::Builder::new().spawn_scoped(scope, move || work(thread)).ok())
-            .collect();
-        let mut parts = work(0);
+        let others: Vec<_> =
+            (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+        let mut parts = work();
         for other in others {
             parts.extend(other.join().map_err(|_| anyhow!("reading untracked files: worker thread panicked"))?);
         }
@@ -808,7 +638,7 @@ fn share_out<S, T: Send>(
         bail!("reading untracked files: deadline exceeded");
     }
     parts.sort_unstable_by_key(|(start, _)| *start);
-    Ok(parts.into_iter().flat_map(|(_, part)| part).collect())
+    Ok(parts.into_iter().flat_map(|(_, changes)| changes).collect())
 }
 
 /// Parses NUL-delimited `git ls-files` output into sorted, deduplicated
@@ -1375,6 +1205,9 @@ fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> R
     Ok(own)
 }
 
+/// Whether `FileChange::lines` of a path will be looked at.
+pub type WantLines<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+
 /// Session changes: one `git diff -U0 --no-color --no-ext-diff -M <base>`
 /// of the worktree against the session base (committed and uncommitted
 /// session work in one pass), plus untracked files (read from disk, each
@@ -1395,30 +1228,21 @@ pub fn session_changes(
     session_started_at: Option<u64>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    let (mut changes, source) = session_files(root, base, session_started_at, None, deadline)?;
-    read_lines(root, &source, &mut changes.files, WantLines::All)?;
-    Ok(changes)
+    session_changes_with(root, base, session_started_at, &|_| true, None, deadline)
 }
 
-/// Where `read_lines` finds the lines of the files of `session_files`.
-pub struct LineSource {
-    /// The output of `git diff`.
-    patch: Vec<u8>,
-    untracked: HashMap<String, Seen>,
-    session_started_at: Option<u64>,
-}
-
-/// `session_changes` with every `FileChange::lines` empty: hashes and
-/// everything else are the same. The lines are read with `read_lines`, once
-/// it is known that they are needed. With `keep_in`, the state directory, a
-/// copy of the index may be kept there (`Settled`).
-pub fn session_files(
+/// `session_changes` with `FileChange::lines` left empty for every path
+/// `want_lines` is false for: of all a change holds, the lines cost the most.
+/// Hashes and everything else are the same. With `keep_in`, the state
+/// directory, a copy of the index may be kept there (`Settled`).
+pub fn session_changes_with(
     root: &Path,
     base: &str,
     session_started_at: Option<u64>,
+    want_lines: WantLines<'_>,
     keep_in: Option<&Path>,
     deadline: Instant,
-) -> Result<(ChangeSet, LineSource)> {
+) -> Result<ChangeSet> {
     let base_rev = if base.is_empty() { empty_tree(root) } else { base };
     check_rev(base_rev)?;
     let head_id = head(root, deadline)?.unwrap_or_default();
@@ -1435,7 +1259,7 @@ pub fn session_files(
             if !diff.ok() {
                 bail!("git diff {base_rev}: exit {:?}", diff.code);
             }
-            Ok((parse_diff_impl(&diff.stdout, true, &|_| Keep::None), diff.stdout))
+            Ok(parse_diff_impl(&diff.stdout, true, want_lines))
         });
         let others_res = others_handle
             .join()
@@ -1443,7 +1267,7 @@ pub fn session_files(
             .and_then(|r| r);
         (parsed_diff, others_res)
     });
-    let (mut files, patch) = diff_res?;
+    let mut files = diff_res?;
     for f in &mut files {
         if f.status == FileStatus::Deleted {
             continue;
@@ -1457,81 +1281,10 @@ pub fn session_files(
         }
     }
 
-    let (others, untracked) = untracked_changes(root, &others_res?, session_started_at, deadline)?;
-    files.extend(others);
+    files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok((ChangeSet { base: base.to_owned(), head: head_id, files }, LineSource { patch, untracked, session_started_at }))
-}
-
-/// Fills `FileChange::lines` of `files`, all or some of what `session_files`
-/// returned with `source`. Lines and hash of a file are always of the same
-/// content: an untracked file that was written to in the meantime is replaced
-/// by what it is now, and the result is true. There is no deadline here: the
-/// one of `session_files` is for `git`, and what may take long now is asking
-/// the rules, whose answer is wanted late rather than not at all.
-pub fn read_lines<'f>(
-    root: &Path,
-    source: &LineSource,
-    files: impl IntoIterator<Item = &'f mut FileChange>,
-    want: WantLines<'_>,
-) -> Result<bool> {
-    let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
-    for file in files.into_iter().filter(|f| !f.binary && f.status != FileStatus::Deleted) {
-        match (want.of(&file.path), source.untracked.get(&file.path)) {
-            (Keep::None, _) => {}
-            (keep, Some(seen)) => untracked.push((file, keep, seen)),
-            (keep, None) => tracked.push((file, keep)),
-        }
-    }
-
-    if !tracked.is_empty() {
-        let keeps: HashMap<&str, &Keep<'_>> = tracked.iter().map(|(file, keep)| (file.path.as_str(), keep)).collect();
-        let keep = |path: &str| keeps.get(path).map_or(Keep::None, |keep| (*keep).clone());
-        let mut read: HashMap<String, Vec<ChangedLine>> = HashMap::new();
-        for file in parse_diff_impl(&source.patch, false, &keep).into_iter().filter(|f| !f.lines.is_empty()) {
-            read.entry(file.path).or_default().extend(file.lines);
-        }
-        for (file, _) in tracked {
-            file.lines = read.remove(&file.path).unwrap_or_default();
-        }
-    }
-
-    let clone = |thread: usize| match want {
-        WantLines::FoundBy(rules) if thread > 0 => Some(rules.clone()),
-        _ => None,
-    };
-    let bytes: u64 = untracked.iter().map(|(_, _, seen)| seen.stamp.len).sum();
-    let lines = share_out(
-        untracked.len(),
-        1,
-        (bytes / LINES_PART) as usize,
-        None,
-        |thread| (clone(thread), Vec::new()),
-        |(clone, buf), i| {
-            let (file, keep, seen) = &untracked[i];
-            let own = match (keep, clone) {
-                (Keep::Found(filter), Some(rules)) => Some(Keep::Found(filter.on_clone(rules))),
-                _ => None,
-            };
-            untracked_lines(root, &file.path, seen, source.session_started_at, own.as_ref().unwrap_or(keep), buf)
-        },
-    )?;
-    let mut changed = false;
-    for ((file, _, _), lines) in untracked.into_iter().zip(lines) {
-        match lines {
-            Ok(lines) => file.lines = lines,
-            Err(now) => {
-                match now {
-                    Some(now) => *file = now,
-                    // Whatever is there later has another hash than none.
-                    None => file.change_hash.clear(),
-                }
-                changed = true;
-            }
-        }
-    }
-    Ok(changed)
+    Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
 }
 
 /// CI changes: `git diff -U0 -M <base> <head>` (no worktree, no untracked
@@ -1556,20 +1309,20 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
 
 /// The files changed between `sides` (the arguments of `git diff` that name
 /// them), sorted by path, as far as `rules` can tell: every file has its
-/// path, status and `old_path`, and a file some line rule reads has the
-/// lines with a finding and `binary`. Any other file, a lockfile or a deleted
-/// one say, has no lines, and no file has a `change_hash`.
+/// path, status and `old_path`, and a file some line rule reads has its
+/// lines and `binary`. Any other file, a lockfile or a deleted one say, may
+/// be without them, and no file has a `change_hash`.
 fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Result<Vec<FileChange>> {
     let mut files = match changes_read_by(root, sides, rules, deadline) {
         Some(files) => files,
-        None => diff_files(root, sides, &[], WantLines::FoundBy(rules), deadline)?,
+        None => diff_files(root, sides, &[], deadline)?,
     };
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
 /// `git diff -U0 -M <sides> -- <paths>`, without hashes.
-fn diff_files(root: &Path, sides: &[&str], paths: &[String], want_lines: WantLines<'_>, deadline: Instant) -> Result<Vec<FileChange>> {
+fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
     let mut args: Vec<&str> = DIFF_ARGS.to_vec();
     args.extend_from_slice(sides);
     args.push("--");
@@ -1578,7 +1331,7 @@ fn diff_files(root: &Path, sides: &[&str], paths: &[String], want_lines: WantLin
     if !diff.ok() {
         bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
     }
-    Ok(parse_diff_impl(&diff.stdout, false, &|path| want_lines.of(path)))
+    Ok(parse_diff_without_hash(&diff.stdout))
 }
 
 /// `changes_for` with a patch of only the files a line rule reads. The
@@ -1616,7 +1369,7 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
         return None;
     }
     if !specs.is_empty() {
-        for file in diff_files(root, sides, &specs, WantLines::FoundBy(rules), deadline).ok()? {
+        for file in diff_files(root, sides, &specs, deadline).ok()? {
             let (listed, _) = &mut files[asked.remove(&file.path)?];
             if listed.status != file.status {
                 return None;
@@ -2684,25 +2437,23 @@ impl Section {
 /// and fixtures). `change_hash` is the SHA-256 of each file's diff section
 /// in canonical form (see the module documentation).
 pub fn parse_diff(diff: &[u8]) -> Vec<FileChange> {
-    parse_diff_impl(diff, true, &|_| Keep::All)
+    parse_diff_impl(diff, true, &|_| true)
 }
 
 /// Parses `git diff -U0` output without computing per-file SHA-256 `change_hash`
 /// values (`change_hash` is left empty). Used by backtesting over large commit
 /// logs and by `ratchet check`, where `change_hash` is never inspected.
 pub fn parse_diff_without_hash(diff: &[u8]) -> Vec<FileChange> {
-    parse_diff_impl(diff, false, &|_| Keep::All)
+    parse_diff_impl(diff, false, &|_| true)
 }
 
-/// `keep` says which lines of the file at a path are kept.
-fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> Keep<'a>) -> Vec<FileChange> {
+fn parse_diff_impl(diff: &[u8], compute_hash: bool, want_lines: WantLines<'_>) -> Vec<FileChange> {
     let mut out = Vec::new();
     let mut cur: Option<Section> = None;
     // Lines still expected in the current hunk, and the next new-side line.
     let (mut rem_old, mut rem_new, mut new_line) = (0u32, 0u32, 0u32);
-    // Which lines of the current file are kept, from its first hunk on.
-    let mut kept: Option<Keep<'a>> = None;
-    let mut waiting = Waiting::default();
+    // Whether the lines of the current hunk are kept.
+    let mut keep = true;
 
     let body = diff.strip_suffix(b"\n").unwrap_or(diff);
     for line in text_lines(body) {
@@ -2715,8 +2466,8 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                     }
                     Some(b'+') if rem_new > 0 => {
                         rem_new -= 1;
-                        if let Some(kept @ (Keep::All | Keep::Found(_))) = &kept {
-                            waiting.push(new_line, &line[1..], kept, &mut sec.lines);
+                        if keep {
+                            sec.lines.push(ChangedLine { line: new_line, text: cut_line(&line[1..]) });
                         }
                         new_line += 1;
                         true
@@ -2736,19 +2487,12 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
             rem_old = 0;
             rem_new = 0;
         }
-        // The end of a hunk need not be the end of the lines of its file.
-        if !waiting.0.is_empty() && !line.starts_with(b"@@ ") {
-            if let (Some(sec), Some(kept)) = (cur.as_mut(), &kept) {
-                waiting.settle(kept, &mut sec.lines);
-            }
-        }
 
         if let Some(rest) = line.strip_prefix(b"diff --git ") {
             if let Some(done) = cur.take().and_then(Section::finish) {
                 out.push(done);
             }
             cur = Some(Section::new(header_path(rest), compute_hash));
-            kept = None;
             continue;
         }
         let Some(sec) = cur.as_mut() else { continue };
@@ -2765,8 +2509,7 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                 rem_old = b;
                 rem_new = d;
                 new_line = c;
-                // Once for a file, not for each of its hunks.
-                kept.get_or_insert_with(|| sec.path.as_deref().map_or(Keep::All, keep));
+                keep = sec.path.as_deref().is_none_or(want_lines);
             }
         } else if let Some(rest) = line.strip_prefix(b"--- ") {
             match side_path(rest) {
@@ -2780,7 +2523,6 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                 None => sec.status = FileStatus::Added,
             }
         } else if let Some(rest) = line.strip_prefix(b"+++ ") {
-            kept = None;
             match side_path(rest) {
                 Some(p) => sec.path = Some(p),
                 None => sec.status = FileStatus::Deleted,
@@ -2805,9 +2547,6 @@ fn parse_diff_impl<'a>(diff: &[u8], compute_hash: bool, keep: &dyn Fn(&str) -> K
                 sec.index = rest.split(|b| *b == b' ').next().unwrap_or(rest).to_vec();
             }
         }
-    }
-    if let (Some(sec), Some(kept)) = (cur.as_mut(), &kept) {
-        waiting.settle(kept, &mut sec.lines);
     }
     if let Some(done) = cur.take().and_then(Section::finish) {
         out.push(done);
@@ -2945,13 +2684,6 @@ index 587be6b..0000000
         names
     }
 
-    /// `session_changes` since `HEAD` that may keep a copy of the index.
-    fn changes_with_a_copy(root: &Path, keep_in: &Path) -> ChangeSet {
-        let (mut changes, source) = session_files(root, "HEAD", None, Some(keep_in), far()).unwrap();
-        read_lines(root, &source, &mut changes.files, WantLines::All).unwrap();
-        changes
-    }
-
     #[test]
     fn a_settled_copy_of_the_index_gives_the_same_changes() {
         let (dir, keep_in, then) = unsettled_repo("git-settled");
@@ -2980,7 +2712,7 @@ index 587be6b..0000000
         let before = std::fs::read(&own).unwrap();
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
         assert_eq!(plain.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file(3), "new.txt".to_owned()]);
-        let kept = || changes_with_a_copy(&dir, &keep_in);
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
         assert_eq!(kept(), plain);
         let copy = format!("git-index-{}-{}", then.duration_since(UNIX_EPOCH).unwrap().as_nanos(), before.len());
         // Of the older copies the last one stays: a call may be reading it.
@@ -3018,7 +2750,7 @@ index 587be6b..0000000
         let (dir, keep_in, _) = unsettled_repo("git-settled-many");
         write(&dir, "new.txt", "n\n");
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
-        let kept = || changes_with_a_copy(&dir, &keep_in);
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
         // Another call is at it.
         let lock = keep_in.join(SETTLED_LOCK_FILE);
         std::fs::write(&lock, "").unwrap();
@@ -3086,7 +2818,7 @@ index 587be6b..0000000
         assert_eq!(unsettled_bytes(&std::fs::read(&own).unwrap(), written), None);
         git(&dir, &["update-index", "--no-split-index"]);
 
-        let kept = || changes_with_a_copy(&dir, &keep_in);
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
         // Written this second: it may change again without a new time.
         touch(&own, std::time::SystemTime::now() + Duration::from_secs(5));
         kept();
@@ -3263,189 +2995,16 @@ index 587be6b..0000000
         }
         assert!(all.files[contents.len()].binary);
 
-        let (none, source) = session_files(&dir, &base, None, None, far()).unwrap();
-        let mut want = all.clone();
-        want.files.iter_mut().for_each(|f| f.lines.clear());
-        assert_eq!(none, want);
-        for asked in ["new/f001.txt", "tracked.txt"] {
-            let rules = rules(&[("any-line", &format!("paths: ['{asked}']"), "^")]);
-            let mut some = none.clone();
-            assert!(!read_lines(&dir, &source, &mut some.files, WantLines::FoundBy(&rules)).unwrap());
+        for asked in ["", "new/f001.txt", "tracked.txt"] {
+            let some = session_changes_with(&dir, &base, None, &|path| path == asked, None, far()).unwrap();
             let mut want = all.clone();
             want.files.iter_mut().filter(|f| f.path != asked).for_each(|f| f.lines.clear());
             assert_eq!(some, want, "lines asked for: {asked:?}");
         }
 
         let rels: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-        let late = untracked_changes(&dir, &rels, None, Instant::now());
-        assert!(late.is_err_and(|e| e.to_string().contains("deadline exceeded")));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// `FileChange::lines` of `files` as the caller that evaluates `rules`
-    /// gets them: the lines with a finding.
-    fn only_found(files: &[FileChange], rules: &CompiledArtifactSet) -> Vec<FileChange> {
-        let mut files = files.to_vec();
-        for file in &mut files {
-            let found: HashSet<Option<u32>> =
-                rules.evaluate_files(std::slice::from_ref(file)).iter().map(|finding| finding.line).collect();
-            file.lines.retain(|line| found.contains(&Some(line.line)));
-        }
-        files
-    }
-
-    /// The deadline of `session_files` does not end the search for lines.
-    #[test]
-    fn lines_are_read_after_the_deadline_for_git() {
-        let dir = repo("git-late-lines");
-        for i in 0..3 * UNTRACKED_PART {
-            write(&dir, &format!("new/{i}.txt"), "TODO\n");
-        }
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let (mut changes, source) = session_files(&dir, "", None, None, deadline).unwrap();
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        read_lines(&dir, &source, &mut changes.files, WantLines::FoundBy(&rules(&[("no-todo", "", "TODO")]))).unwrap();
-        assert!(changes.files.iter().all(|f| f.lines.len() == 1));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Whatever happens to a file between `session_files` and `read_lines`,
-    /// its lines and its hash are of the same content.
-    #[test]
-    fn lines_and_hash_are_of_one_content() {
-        let dir = repo("git-one-content");
-        let rules = rules(&[("no-todo", "", "TODO")]);
-        let big = format!("{}TODO\n", "nothing here\n".repeat(MAX_HELD_FILE / 8));
-        let names = ["big/binary", "big/emptied", "big/gone", "big/moved", "big/same", "small/emptied", "small/gone"];
-        for name in names {
-            write(&dir, name, if name.starts_with("big") { &big } else { "TODO\n" });
-        }
-        let found = |changes: &ChangeSet| -> Vec<(String, Vec<u32>)> {
-            changes.files.iter().map(|f| (f.path.clone(), f.lines.iter().map(|l| l.line).collect())).collect()
-        };
-        let (mut changes, source) = session_files(&dir, "", None, None, far()).unwrap();
-        let before = changes.clone();
-        assert!(!read_lines(&dir, &source, &mut changes.files, WantLines::FoundBy(&rules)).unwrap());
-        assert!(found(&changes).iter().all(|(_, lines)| lines.len() == 1));
-
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(dir.join("big/binary"), b"TODO\0").unwrap();
-        write(&dir, "big/emptied", "");
-        std::fs::remove_file(dir.join("big/gone")).unwrap();
-        write(&dir, "big/moved", &format!("TODO\n{}", &big[..big.len() - 5]));
-        write(&dir, "small/emptied", "");
-        std::fs::remove_file(dir.join("small/gone")).unwrap();
-        let mut changes = before.clone();
-        assert!(read_lines(&dir, &source, &mut changes.files, WantLines::FoundBy(&rules)).unwrap());
-
-        let last = (MAX_HELD_FILE / 8 + 1) as u32;
-        let want: [&[u32]; 7] = [&[], &[], &[], &[1], &[last], &[1], &[1]];
-        assert_eq!(found(&changes), names.iter().zip(want).map(|(name, lines)| ((*name).to_owned(), lines.to_vec())).collect::<Vec<_>>());
-        let now = session_changes(&dir, "", None, far()).unwrap();
-        for (file, before) in changes.files.iter().zip(&before.files) {
-            // The small ones are as they were seen, the big ones as they are.
-            let hash = match file.path.strip_prefix("big/") {
-                None | Some("same") => &before.change_hash,
-                Some("gone") => "",
-                Some(_) => &now.files.iter().find(|f| f.path == file.path).unwrap().change_hash,
-            };
-            assert_eq!(file.change_hash, hash, "{}", file.path);
-        }
-        assert!(changes.files[0].binary);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Every kind of line a rule can see in a way of its own, in tracked,
-    /// staged, moved and untracked files, enough of them for several threads.
-    /// The findings are those over all lines, and no other line is kept.
-    #[test]
-    fn only_lines_with_a_finding_are_kept() {
-        let dir = repo("git-found-lines");
-        let rules = rules(&[
-            ("no-log", "exclude: ['docs/**']", r"console\.log\("),
-            ("no-todo", "paths: ['src/**', 'docs/**']", "TODO"),
-            ("no-space-at-end", "paths: ['src/**']", " $"),
-            ("no-odd-character", "", "\u{fffd}"),
-        ]);
-        write(&dir, "src/moved.ts", &"const a = 1;\n".repeat(30));
-        write(&dir, "src/edited.ts", "one\ntwo\nthree\n");
-        write(&dir, "src/gone.ts", "TODO\n");
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-qm", "base"]);
-
-        let mut content: Vec<u8> = Vec::new();
-        for line in [
-            &b"const a = 1;"[..],
-            b"console.log(1)",
-            b"console.log(2)\r",
-            b"ends in a space \r",
-            b"ends in a tab\t\r",
-            b"  // console.log(3)",
-            b"# console.log(4)",
-            b" * console.log(5)",
-            b"// TODO",
-            b"",
-            b"\xff\xfe console.log(6)",
-            b"@@ -1 +1 @@ TODO",
-            b"+++ b/docs/TODO",
-            b"diff --git a/TODO b/TODO",
-        ] {
-            content.extend_from_slice(line);
-            content.push(b'\n');
-        }
-        // Text that ends before, across and after the cut of a long line.
-        for before in [MAX_LINE_BYTES - 4, MAX_LINE_BYTES - 2, MAX_LINE_BYTES] {
-            content.extend_from_slice("x".repeat(before).as_bytes());
-            content.extend_from_slice(b"TODO\n");
-            content.extend_from_slice("\u{e9}".repeat(before / 2).as_bytes());
-            content.extend_from_slice(b" \n");
-        }
-        content.extend_from_slice(b"no newline, TODO");
-        let put = |path: &str, content: &[u8]| {
-            write(&dir, path, "");
-            std::fs::write(dir.join(path), content).unwrap();
-        };
-        for name in ["src/a.ts", "src/b.py", "docs/c.md", "Makefile"] {
-            put(name, &content);
-        }
-        put("src/bin.ts", b"TODO\0console.log(1)\n");
-        write(&dir, "src/edited.ts", "one\nTODO\nthree\nfour\nconsole.log(1)\n");
-        std::fs::remove_file(dir.join("src/gone.ts")).unwrap();
-        git(&dir, &["mv", "src/moved.ts", "docs/moved.ts"]);
-        write(&dir, "docs/moved.ts", &format!("{}TODO\nplain\n", "const a = 1;\n".repeat(30)));
-        git(&dir, &["add", "."]);
-        for i in 0..5 * UNTRACKED_PART {
-            put(&format!("src/new/{i:02}.{}", if i % 2 == 0 { "ts" } else { "py" }), &content);
-        }
-        put("src/new/bin.ts", b"TODO\0console.log(1)\n");
-        write(&dir, "src/new/none.ts", &"nothing here\n".repeat(50_000));
-
-        let whole = session_changes(&dir, "HEAD", None, far()).unwrap();
-        let mut found = whole.clone();
-        found.files = only_found(&whole.files, &rules);
-        let (mut got, source) = session_files(&dir, "HEAD", None, None, far()).unwrap();
-        assert!(!read_lines(&dir, &source, &mut got.files, WantLines::FoundBy(&rules)).unwrap());
-        assert!(got == found, "other lines are kept");
-        let lines = |files: &[FileChange], path: &str| files.iter().find(|f| f.path == path).unwrap().lines.len();
-        assert_eq!((lines(&whole.files, "src/new/none.ts"), lines(&got.files, "src/new/none.ts")), (50_000, 0));
-        let findings = rules.evaluate_changes(&whole);
-        assert_eq!(rules.evaluate_changes(&got), findings);
-        for id in ["no-log", "no-todo", "no-space-at-end", "no-odd-character"] {
-            assert!(findings.iter().any(|f| f.rule_id == id && f.path.as_deref() == Some("src/a.ts")), "{id}");
-            assert!(findings.iter().any(|f| f.rule_id == id && f.path.as_deref() == Some("src/new/00.ts")), "{id}");
-        }
-        assert!(findings.iter().any(|f| f.path.as_deref() == Some("docs/moved.ts") && f.line == Some(31)));
-
-        // Some of the files only.
-        let mut some: Vec<FileChange> = session_files(&dir, "HEAD", None, None, far()).unwrap().0.files;
-        some.retain(|f| f.path != "src/a.ts" && f.path != "src/new/01.py");
-        assert!(!read_lines(&dir, &source, &mut some, WantLines::FoundBy(&rules)).unwrap());
-        found.files.retain(|f| f.path != "src/a.ts" && f.path != "src/new/01.py");
-        assert!(some == found.files);
-
-        assert!(assert_same_as_whole_patch(&dir, &["--cached"], &rules).0 > 40);
-        git(&dir, &["commit", "-qam", "changes"]);
-        assert!(assert_same_as_whole_patch(&dir, &["HEAD~1", "HEAD"], &rules).0 > 40);
+        let late = untracked_changes(&dir, &rels, None, &|_| true, Instant::now());
+        assert!(late.unwrap_err().to_string().contains("deadline exceeded"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3562,7 +3121,7 @@ index 587be6b..0000000
         assert_eq!(merge_base(&dir, "main", "feature", far()).unwrap(), c1);
         assert!(merge_base(&dir, "main", "no-such-branch", far()).is_err());
 
-        let cs = range_changes(&dir, &c1, &c2, &rules(&[("any", "", ".")]), far()).unwrap();
+        let cs = range_changes(&dir, &c1, &c2, &rules(&[("any", "", "x")]), far()).unwrap();
         let got: Vec<(&str, FileStatus)> = cs.files.iter().map(|f| (f.path.as_str(), f.status)).collect();
         assert_eq!(got, vec![("a.txt", FileStatus::Modified), ("b.txt", FileStatus::Added)]);
         assert_eq!(cs.files[0].lines, vec![ChangedLine { line: 2, text: "2".into() }]);
@@ -3609,14 +3168,14 @@ index 587be6b..0000000
     /// Asserts that `changes_for` tells `rules` what one patch of everything
     /// tells them. Returns the findings and whether the short way was taken.
     fn assert_same_as_whole_patch(root: &Path, sides: &[&str], rules: &CompiledArtifactSet) -> (usize, bool) {
-        let mut whole = diff_files(root, sides, &[], WantLines::All, far()).unwrap();
+        let mut whole = diff_files(root, sides, &[], far()).unwrap();
         whole.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let got = changes_for(root, sides, rules, far()).unwrap();
         let names = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone())).collect::<Vec<_>>();
         assert_eq!(names(&got), names(&whole), "{sides:?}");
         let read = |f: &FileChange| f.status != FileStatus::Deleted && rules.reads_lines_of(&f.path);
-        for (got, found) in got.iter().zip(&only_found(&whole, rules)).filter(|(got, _)| read(got)) {
-            assert_eq!(got, found, "{sides:?}");
+        for (got, whole) in got.iter().zip(&whole).filter(|(got, _)| read(got)) {
+            assert_eq!(got, whole, "{sides:?}");
         }
         let findings = rules.evaluate_files(&whole);
         assert_eq!(rules.evaluate_files(&got), findings, "{sides:?}");
@@ -3660,7 +3219,7 @@ index 587be6b..0000000
                 ("src/mode.ts", 0),
                 ("src/new.gen.ts", 0),
                 (odd, 1),
-                ("src/old.ts", 0),
+                ("src/old.ts", 1),
             ]
         );
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (3, true));
@@ -4213,7 +3772,7 @@ index 587be6b..0000000
             for files in [
                 session_changes(&dir, &tips[0], None, far()).unwrap().files,
                 range_changes(&dir, &tips[0], &tips[1], &rules(&[]), far()).unwrap().files,
-                diff_files(&dir, &["--cached", &tips[0]], &[], WantLines::All, far()).unwrap(),
+                diff_files(&dir, &["--cached", &tips[0]], &[], far()).unwrap(),
             ] {
                 assert!(files.iter().any(|f| f.path == "vendor/lib"), "{key}={how}: {files:?}");
             }
@@ -4352,7 +3911,7 @@ index 587be6b..0000000
         assert!(recent_commits_diff(&dir, 10, far()).unwrap().is_empty());
         write(&dir, "init.ts", "export const x = 1;\n");
         git(&dir, &["add", "init.ts"]);
-        let initial_staged = staged_changes(&dir, &rules(&[("any", "", ".")]), far()).unwrap();
+        let initial_staged = staged_changes(&dir, &rules(&[("any", "", "x")]), far()).unwrap();
         assert_eq!(initial_staged.files.len(), 1);
         assert_eq!(initial_staged.files[0].path, "init.ts");
         assert_eq!(initial_staged.files[0].status, FileStatus::Added);
@@ -4375,7 +3934,7 @@ index 587be6b..0000000
         write(&dir, "unstaged.ts", "// not staged\n");
         git(&dir, &["add", "src/api.ts"]);
 
-        let staged = staged_changes(&dir, &rules(&[("any", "", ".")]), far()).unwrap();
+        let staged = staged_changes(&dir, &rules(&[("any", "", "x")]), far()).unwrap();
         assert_eq!(staged.files.len(), 1);
         assert_eq!(staged.files[0].path, "src/api.ts");
         assert_eq!(staged.files[0].lines.len(), 1);

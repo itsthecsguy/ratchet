@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
+    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
     PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
     StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
@@ -228,7 +228,7 @@ pub(crate) fn record_evidence(
 
     let mut session = state::load_session_for_call(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
-    let (changes, _) = git::session_files(ctx.root, &record.base, Some(record.started_ms()), Some(ctx.state_dir), ctx.deadline)?;
+    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), ctx.deadline)?;
     let captured = candidate
         .filter(|(_, digest)| {
             ctx.plan
@@ -382,7 +382,7 @@ pub(crate) fn gated_findings(
         let mut session = state::load_session(ctx.state_dir, session_id)?;
         let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
         let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
-            let (changes, _) = git::session_files(ctx.root, base, Some(record.started_ms()), Some(ctx.state_dir), deadline)?;
+            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), deadline)?;
             Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
         };
         // The runs so far were recorded against this base, so a run after a
@@ -452,16 +452,33 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
-    let (mut changes, source) = git::session_files(ctx.root, &base, Some(record.started_ms()), Some(ctx.state_dir), ctx.deadline)?;
+    // The changed lines are read by the rules with a line pattern only.
+    let line_scopes: Vec<artifact::ScopeMatcher> = ctx
+        .plan
+        .rules_of(Kind::Artifact)
+        .filter(|r| matches!(r.artifact(), Some(ArtifactCheck::Line(_))))
+        .map(|r| artifact::ScopeMatcher::from_scope(&r.scope))
+        .collect();
+    let want_lines = |path: &str| line_scopes.iter().any(|scope| scope.matches(path));
+    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_lines, Some(ctx.state_dir), ctx.deadline)?;
     // Freshness rules need only paths and change hashes, so they are
     // decided over any number of files. Artifact rules read lines and run
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
     // session's own files (work older than the session only ever warns),
     // and past the cap on those too they are skipped with one line.
     let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
-    let all = changes.files.len() <= cap;
-    let few = all || changes.files.iter().filter(|f| !f.pre_session).count() <= cap;
-    if !few && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
+    let session_files;
+    let artifact_changes = if changes.files.len() <= cap {
+        Some(&changes)
+    } else {
+        session_files = ratchet_core::types::ChangeSet {
+            base: changes.base.clone(),
+            head: changes.head.clone(),
+            files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+        };
+        (session_files.files.len() <= cap).then_some(&session_files)
+    };
+    if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
             ctx,
             session_id,
@@ -474,8 +491,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         );
     }
 
-    let mut digest = freshness::scope_digest(&changes, &[], &[]);
-    let mut same_digest = session.last_stop_digest() == Some(digest.as_str());
+    let digest = freshness::scope_digest(&changes, &[], &[]);
+    let same_digest = session.last_stop_digest() == Some(digest.as_str());
     if same_digest {
         // Nothing changed since the last Stop. If that Stop left nothing
         // open (no warn or enforce finding), its result stands.
@@ -489,29 +506,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     }
 
     let mut findings = Vec::new();
-    if few {
-        // The changed lines are read only now that they are needed, and of
-        // them only those with a finding are kept.
-        let rules = artifact::CompiledArtifactSet::new(ctx.plan);
-        let judged = changes.files.iter_mut().filter(|f| all || !f.pre_session);
-        if git::read_lines(ctx.root, &source, judged, git::WantLines::FoundBy(&rules))? {
-            // A file was written to since: the result below is recorded for
-            // what it is now.
-            digest = freshness::scope_digest(&changes, &[], &[]);
-            same_digest = session.last_stop_digest() == Some(digest.as_str());
-        }
-        let own;
-        let artifact_changes = if all {
-            &changes
-        } else {
-            own = ratchet_core::types::ChangeSet {
-                base: changes.base.clone(),
-                head: changes.head.clone(),
-                files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
-            };
-            &own
-        };
-        findings.extend(rules.evaluate_changes(artifact_changes));
+    if let Some(artifact_changes) = artifact_changes {
+        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
         findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
