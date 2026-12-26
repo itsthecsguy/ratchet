@@ -2,7 +2,7 @@
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
 //! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
-//! most four of them, and up to three more in a sparse checkout of a clone
+//! most four of them, and up to four more in a sparse checkout of a clone
 //! made with `--filter`.
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
@@ -1319,10 +1319,34 @@ fn session_changes_by(
         }
     }
 
+    if untold_moves > 0 {
+        mark_moves_from_before(root, &mut files, deadline);
+    }
+
     files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files, untold_moves })
+}
+
+/// A deleted file is the user's work from before the session (`pre_session`)
+/// when it is the first end of a file that was moved, edited and not committed
+/// then, as the one renamed file would be. For that git compares the worktree
+/// with HEAD, where all these files are here and none has to be fetched.
+/// Without an answer they stay the session's.
+fn mark_moves_from_before(root: &Path, files: &mut [FileChange], deadline: Instant) {
+    let from_before: HashSet<String> =
+        files.iter().filter(|f| f.status == FileStatus::Added && f.pre_session).map(|f| f.path.clone()).collect();
+    if from_before.is_empty() {
+        return;
+    }
+    let args = [&DIFF_ARGS[..], &["--diff-filter=R", "HEAD", "--"]].concat();
+    let Some(diff) = run(root, &args, deadline).ok().filter(Output::ok) else { return };
+    let moved = parse_diff_impl(&diff.stdout, false, &|_| false).into_iter().filter(|f| from_before.contains(&f.path));
+    let gone: HashSet<String> = moved.filter_map(|f| f.old_path).collect();
+    for f in files.iter_mut().filter(|f| f.status == FileStatus::Deleted && gone.contains(&f.path)) {
+        f.pre_session = true;
+    }
 }
 
 /// Gives the added files of `changes`, a `ChangeSet` with `untold_moves`, the
@@ -4421,6 +4445,35 @@ index 587be6b..0000000
             f.lines = of(&before, "src/new.txt").lines;
         }
         assert_eq!(changes, before);
+        pulled.remove();
+    }
+
+    /// A file that was moved and edited before the session, and not committed,
+    /// is the user's work at both ends, also after a pull. One that was deleted
+    /// upstream or in the session is not.
+    #[test]
+    fn both_ends_of_a_file_moved_before_the_session_are_from_before_it() {
+        let pulled = pulled("moved-before");
+        for (from, to) in [("src/b.txt", "src/c.txt"), ("libs/in/x.txt", "libs/in/z.txt")] {
+            git(&pulled.sparse, &["mv", from, to]);
+        }
+        let text = std::fs::read_to_string(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/c.txt", &(0..31).map(|n| format!("src/b.txt {n}\n")).collect::<String>());
+        std::fs::remove_file(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/aa.txt", &(text + "in the session\n"));
+        git(&pulled.sparse, &["add", "-A"]);
+        let in_an_hour = SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(pulled.sparse.join("src/aa.txt")).unwrap().set_modified(in_an_hour).unwrap();
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+
+        let changes = session_changes_with(&pulled.sparse, &pulled.base, Some(started), &|_| false, None, far()).unwrap();
+        assert!(changes.untold_moves > 0);
+        let gone = changes.files.iter().filter(|f| f.status == FileStatus::Deleted && !f.path.starts_with("docs/"));
+        let gone: Vec<(&str, bool)> = gone.map(|f| (f.path.as_str(), f.pre_session)).collect();
+        assert_eq!(
+            gone,
+            [("libs/in/x.txt", true), ("src/a.txt", false), ("src/b.txt", true), ("src/moved-out.txt", false), ("src/old.txt", false)]
+        );
         pulled.remove();
     }
 
