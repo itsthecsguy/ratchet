@@ -1167,8 +1167,8 @@ fn settled_by_clock(root: &Path, index: &[u8], written: IndexTime, deadline: Ins
     if cfg!(not(unix)) {
         return None;
     }
-    // The files may be elsewhere.
-    if has_setting(root, r"^core\.worktree$", deadline) || !can_have_copy(root, deadline) {
+    // As in `can_have_copy`, or the files are elsewhere.
+    if has_setting(root, r"^(core\.(trustctime|checkstat|worktree)|extensions\.objectformat)$", deadline) {
         return None;
     }
     let (mut ids, mut sizes, mut files, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1202,10 +1202,15 @@ fn settled_by_clock(root: &Path, index: &[u8], written: IndexTime, deadline: Ins
         }
         Some(())
     })?;
-    is_as_stored(root, &files, names, deadline)?;
     // What git converted at the checkout, under settings that may be gone by
     // now, has another size than what it was made from.
-    let stored = run_with_stdin(root, &["cat-file", "--buffer", "--batch-check=%(objectsize)"], ids, deadline).ok()?;
+    let (as_stored, stored) = std::thread::scope(|s| {
+        let as_stored = s.spawn(|| is_as_stored(root, &files, names, deadline));
+        let stored = run_with_stdin(root, &["cat-file", "--buffer", "--batch-check=%(objectsize)"], ids, deadline);
+        (as_stored.join().ok().flatten(), stored.ok())
+    });
+    as_stored?;
+    let stored = stored?;
     let mut stored = std::str::from_utf8(&stored.stdout).ok()?.lines();
     let is_same = sizes.iter().all(|size| stored.next().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n as u32 == *size));
     is_same.then_some(())
