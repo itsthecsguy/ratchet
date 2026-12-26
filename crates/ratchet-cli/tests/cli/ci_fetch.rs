@@ -358,7 +358,7 @@ fn the_workflow_gives_git_the_token_in_the_step_that_fetches_alone() {
     let git_in_step = |args: &[&str]| {
         let mut cmd = std::process::Command::new("git");
         crate::common::isolate(&mut cmd, &repo.base).args(args).current_dir(&repo.dir);
-        for name in ["COUNT", "KEY_0", "VALUE_0", "KEY_1", "VALUE_1"] {
+        for name in ["COUNT", "KEY_0", "VALUE_0", "KEY_1", "VALUE_1", "KEY_2", "VALUE_2"] {
             let name = format!("GIT_CONFIG_{name}");
             cmd.env(&name, value(&name).replace("${{ github.server_url }}", "https://github.com"));
         }
@@ -367,6 +367,21 @@ fn the_workflow_gives_git_the_token_in_the_step_that_fetches_alone() {
     };
     let out = feed(&mut git_in_step(&["credential", "fill"]), "protocol=https\nhost=github.com\n\n");
     assert!(out.stdout.contains("username=x-access-token\n") && out.stdout.contains("password=t0ken\n"), "{}", out.combined());
+    // A runner may have a helper that keeps every login that worked.
+    let kept = repo.base.join("kept");
+    let config = repo.base.join("runner.gitconfig");
+    std::fs::write(&config, format!("[credential]\n\thelper = \"store --file='{}'\"\n", kept.display())).unwrap();
+    let login = "protocol=https\nhost=github.com\nusername=x-access-token\npassword=t0ken\n\n";
+    for (in_step, stored) in [(false, true), (true, false)] {
+        let mut cmd = git_in_step(&["credential", "approve"]);
+        cmd.env("GIT_CONFIG_GLOBAL", &config);
+        if !in_step {
+            cmd.env("GIT_CONFIG_COUNT", "0");
+        }
+        let _ = std::fs::remove_file(&kept);
+        assert_eq!(feed(&mut cmd, login).code, 0);
+        assert_eq!(kept.exists(), stored, "in the step: {in_step}");
+    }
     // No other server gets the token.
     let out = feed(&mut git_in_step(&["credential", "fill"]), "protocol=https\nhost=example.com\n\n");
     assert!(out.code != 0 && !out.combined().contains("t0ken"), "{}", out.combined());
