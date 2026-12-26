@@ -253,7 +253,7 @@ Beside the state directories, one folder for the repositories of all of them, `g
 ```text
 <repo-id>-<mtime>-<size>     copy of the git index of that state, in which no file is in doubt; made where the real one has git read many unchanged files for every diff, as in a fresh clone or worktree, or in a checkout that was copied. git diffs on it; the real index is neither written nor locked
 <repo-id>-noted              name of the state whose diff read many unchanged files that nothing pointed to before: the next hook has git refresh the copy first. After that, the name and time of the copy
-<repo-id>-failed             git could not make or read a copy; for a minute the hooks of that repository use the real index
+<repo-id>-failed             git could not make or read a copy, or had no time to: then the milliseconds that hook had. For a minute no hook of that repository tries it again, except one with more time
 ```
 
 A call that makes a copy removes those nobody needs: older ones of its own repository except the newest, and those of other repositories after 14 days, since a worktree that is gone never asks again.
