@@ -68,7 +68,8 @@ jobs:
           for name, spec in data.get("workspace", {}).get("dependencies", {}).items():
               if isinstance(spec, dict) and str(spec.get("path", "")).startswith("crates/"):
                   dep_ver = spec.get("version")
-                  if dep_ver != version:
+                  # Pinned (`=0.8.0`) since 0.8.0, plain in older tags.
+                  if dep_ver not in (f"={version}", version):
                       print(
                           f"ERROR: workspace dependency '{name}' version '{dep_ver}' does not match workspace version '{version}'",
                           file=sys.stderr,
