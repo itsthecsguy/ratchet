@@ -1617,6 +1617,19 @@ fn remove_settled(dir: &Path, prefix: &str, now: u64) {
     }
 }
 
+/// Removes the copies of the repository with this state directory, and what is
+/// noted of them, and the folder after the last one.
+pub(crate) fn remove_copies_of(state_dir: &Path) {
+    let Some(prefix) = state_dir.file_name().and_then(|name| name.to_str()).map(|name| format!("{name}-")) else { return };
+    let dir = state_dir.with_file_name(SETTLED_DIR);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// Ratchet 0.8.0 kept the copies in the state directories, `git-index-*` and
 /// `git-index.lock`, where nothing removed those of a worktree that is gone.
 /// Looked for once, by the call that makes `SETTLED_DIR` in `state_root`.
@@ -3832,6 +3845,12 @@ index 587be6b..0000000
         std::fs::remove_file(folder.join(&copy)).unwrap();
         kept(&dir, &keep_in);
         assert_eq!(copies_in(&keep_in), ["00000000000000aa-3-4".to_owned(), at_work, copy, "0123456789abcdef-3-4".to_owned()]);
+
+        // `ratchet uninstall` takes those of its repository along.
+        crate::state::remove_state(&keep_in).unwrap();
+        assert!(names_in(&folder).iter().all(|name| name.starts_with("00000000000000aa-")) && names_in(&folder).len() == 2);
+        crate::state::remove_state(&other).unwrap();
+        assert!(!folder.exists() && not_ours.exists());
     }
 
     /// Entries git treats in a way of their own, in an index that is copied.

@@ -205,8 +205,10 @@ pub fn clear_auto_sync_stamp(state_dir: &Path, harness: &str) {
     let _ = fs::remove_file(auto_sync_stamp_path(state_dir, harness));
 }
 
-/// Removes the whole state directory (`ratchet uninstall`).
+/// Removes the whole state directory (`ratchet uninstall`), and the copies of
+/// the git index beside it.
 pub fn remove_state(state_dir: &Path) -> Result<()> {
+    crate::git::remove_copies_of(state_dir);
     match fs::remove_dir_all(state_dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
