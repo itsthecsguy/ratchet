@@ -1,8 +1,10 @@
 //! `check --ci` in a clone made with `--filter=blob:none`, with and without
 //! a sparse checkout: what is missing is fetched together, not file by file,
-//! and the report is that of a full clone.
+//! and the report is that of a full clone. The hooks of a session fetch
+//! nothing for files that are not checked out.
 
-use crate::common::{git, Out, TestRepo};
+use crate::common::{feed, git, is_deny, Out, TestRepo};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 const FILES: usize = 40;
@@ -167,4 +169,67 @@ fn a_file_of_ratchet_that_cannot_be_fetched_is_not_a_missing_one() {
         assert_eq!(gone.code, code, "{tag}: {}", gone.combined());
         assert!(gone.combined().contains(&format!("{file} is in the commit and git could not read it")), "{tag}: {}", gone.combined());
     }
+}
+
+/// A session in a clone that has `src` and the files of the root, after a
+/// pull that changed `docs` too. The remote is gone by then: a hook that
+/// fetches has no changes to judge, and lets everything through.
+#[test]
+fn a_session_after_a_pull_needs_nothing_of_the_remote() {
+    let repo = TestRepo::new("partial", "session");
+    repo.write(
+        "AGENTS.md",
+        "# Rules\n\n## tests-first\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**, docs/**\nbefore: git push\n\
+         ok: edit src/a.rs -> run cargo test -> run git push -> stop\nbad: edit src/a.rs -> run git push\n```\n",
+    );
+    repo.write("src/a.rs", "fn a() {}\n");
+    repo.write("docs/a.md", "one\n");
+    repo.commit("base");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = blobless(&repo, "sparse", &["--sparse"]);
+    git(&clone, &["sparse-checkout", "set", "src"]);
+
+    let trace = repo.base.join("trace");
+    let hook = |event: &str, rest: Value| {
+        let mut payload = json!({ "session_id": "s1", "cwd": clone, "hook_event_name": event });
+        payload.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        let mut cmd = repo.cmd_in(&clone, &["hook", event]);
+        feed(cmd.env("GIT_TRACE", &trace).env("RATCHET_DEADLINE_SCALE", "20"), &payload.to_string())
+    };
+    let push = |id: &str| is_deny(&hook("PreToolUse", json!({ "tool_name": "Bash", "tool_use_id": id, "tool_input": { "command": "git push" } })));
+    let stop = || hook("Stop", json!({ "stop_hook_active": false })).code;
+    let tested = || {
+        let run = json!({
+            "tool_name": "Bash", "tool_use_id": "test", "tool_input": { "command": "cargo test" },
+            "tool_response": { "stdout": "", "stderr": "", "interrupted": false },
+        });
+        assert_eq!(hook("PostToolUse", run).code, 0);
+    };
+    assert_eq!(hook("SessionStart", json!({ "source": "startup" })).code, 0);
+
+    repo.write("src/b.rs", "fn b() {}\n");
+    repo.write("docs/a.md", "two\n");
+    repo.write("docs/b.md", "new\n");
+    repo.commit("upstream");
+    git(&clone, &["pull", "-q", "--ff-only"]);
+    git(&clone, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+    assert!(clone.join("src/b.rs").exists() && !clone.join("docs").exists());
+
+    std::fs::write(clone.join("src/a.rs"), "fn a() { b() }\n").unwrap();
+    assert!(push("p1"));
+    tested();
+    assert!(!push("p2"));
+    assert_eq!(stop(), 0);
+    // A commit is no edit, and an edit is one.
+    git(&clone, &["commit", "-qam", "mine"]);
+    assert!(!push("p3"));
+    std::fs::write(clone.join("src/a.rs"), "fn a() {}\n// again\n").unwrap();
+    assert!(push("p4"));
+    assert_eq!(stop(), 2);
+
+    let trace = std::fs::read_to_string(&trace).unwrap();
+    assert!(trace.contains("git diff") && !trace.contains("git fetch"), "{trace}");
+    let log = Out::from_output(repo.cmd_in(&clone, &["log"]).output().unwrap());
+    assert!(!log.stdout.contains("fail-open") && !log.stdout.contains("not held back"), "{}", log.stdout);
 }
