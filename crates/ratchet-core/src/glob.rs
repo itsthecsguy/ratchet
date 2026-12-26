@@ -1149,6 +1149,52 @@ mod tests {
         }
     }
 
+    /// Written answers for every kind of step a pattern can have. The random test below
+    /// compares ways that share the test of one character, so it cannot see a change there.
+    #[test]
+    fn each_kind_of_step_matches_these_paths_and_no_other() {
+        let paths = [
+            "", "a", "b", "A", "é", "ab", "-", "*", "/", "a/", "/a", "a/b", "a/c/b", "a/c", r"\", r"a\b", "a0b", "acb",
+        ];
+        let answers: &[(&str, &[&str])] = &[
+            ("?", &["a", "b", "A", "é", "-", "*"]),
+            ("??", &["ab"]),
+            ("*", &["", "a", "b", "A", "é", "ab", "-", "*", "a0b", "acb"]),
+            ("a*", &["a", "ab", "a0b", "acb"]),
+            ("a?b", &["a0b", "acb"]),
+            ("a*b", &["ab", "a0b", "acb"]),
+            ("a**b", &["ab", "a0b", "acb"]),
+            ("**/?", &["a", "b", "A", "é", "-", "*", "/a", "a/b", "a/c/b", "a/c", r"a\b"]),
+            ("a/**", &["a/", "a/b", "a/c/b", "a/c", r"a\b"]),
+            ("a/**/b", &["a/b", "a/c/b", r"a\b"]),
+            ("[ab]", &["a", "b"]),
+            ("[!a]", &["b", "A", "é", "-", "*"]),
+            ("[^a-z]", &["A", "é", "-", "*"]),
+            ("[a-]", &["a", "-"]),
+            ("[a-é]", &["a", "b", "é"]),
+            ("a[.-0]b", &["a0b"]),
+            ("a[!c]b", &["a0b"]),
+            (r"a[\]b", &[r"a\b"]),
+            (r"a[!\]b", &["a0b", "acb"]),
+            (r"a\\b", &[r"a\b"]),
+            (r"\*", &["*"]),
+            ("[[:lower:]]", &["a", "b"]),
+            ("[[:punct:]]", &["-", "*", r"\"]),
+            ("{a,b}", &["a", "b"]),
+            ("{a,}", &["a"]),
+            ("a{/,/c/}b", &["a/b", "a/c/b", r"a\b"]),
+            ("{?,**/b}", &["a", "b", "A", "é", "-", "*", "a/b", "a/c/b", r"a\b"]),
+        ];
+        for (pattern, matching) in answers {
+            let glob = nfa(pattern);
+            for path in paths {
+                let want = matching.contains(&path);
+                assert_eq!(glob.is_match(path), want, "{pattern} on {path}");
+                assert_eq!(glob.is_match_lists(path), want, "{pattern} on {path}");
+            }
+        }
+    }
+
     /// The short cuts say what the plain lists say, for random patterns and paths.
     #[test]
     fn needed_text_and_bits_agree_with_the_lists() {
