@@ -27,6 +27,7 @@ use ratchet_syntax::skill;
 
 use crate::git;
 use crate::plan::{self, InputStamp};
+use crate::waits;
 
 /// Classification metadata for a guidance file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,90 +375,115 @@ fn record_stamp(stamps: &mut Option<&mut BTreeMap<String, InputStamp>>, rel: &st
 fn record_absent(
     root: &Path,
     rel: &str,
+    place: &Place,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     out.absent.push(rel.to_owned());
     if let Some(map) = stamps.as_deref_mut() {
-        map.insert(rel.to_owned(), plan::stamp(root, rel));
+        let stamp = match place {
+            Place::Nothing => InputStamp::Absent,
+            Place::Found(_) | Place::Outside => plan::stamp(root, rel),
+        };
+        map.insert(rel.to_owned(), stamp);
     }
 }
 
-/// Lists `dir` (repo-relative `rel`) and the directories below it for `SKILL.md`.
-/// The caller has already recorded `rel`'s `InputStamp` before calling this.
-fn walk_skills(
+/// Below this many entries of one directory a walk goes on alone.
+const SHARED_ENTRIES: usize = 8;
+
+/// What one part of a walk that is shared out has found.
+struct Found {
+    out: Discovery,
+    stamps: Option<BTreeMap<String, InputStamp>>,
+}
+
+impl Found {
+    fn new(stamped: bool) -> Found {
+        Found { out: Discovery::default(), stamps: stamped.then(BTreeMap::new) }
+    }
+
+    /// Puts it with what the other parts have found. `discover_inner` sorts
+    /// the lists, so the order of the parts does not show.
+    fn add_to(self, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
+        let Discovery { files, dirs, absent, skipped, ignored, packages } = self.out;
+        out.files.extend(files);
+        out.dirs.extend(dirs);
+        out.absent.extend(absent);
+        out.skipped.extend(skipped);
+        out.ignored.extend(ignored);
+        out.packages.extend(packages);
+        if let (Some(all), Some(own)) = (stamps.as_deref_mut(), self.stamps) {
+            all.extend(own);
+        }
+    }
+}
+
+/// Lists the directory `rel` and the ones below it (up to `MAX_SKILL_DEPTH`,
+/// no symlink following) for files with a `wanted` name, on up to `threads`
+/// threads. The caller has already recorded `rel`'s `InputStamp`.
+///
+/// A listed entry keeps its directory open, so a thread is done with all of
+/// one directory before it goes into the next: it holds one open and not one
+/// for each level, and many threads stay far below what a process may open.
+fn walk_guides(
     root: &Path,
     rel: &str,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
     depth: usize,
+    threads: usize,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
+    let mut entries = entries.flatten();
     out.dirs.push(rel.to_owned());
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
+    // Records a guide, or stamps and returns a directory to go into.
+    let look = |entry: &std::fs::DirEntry, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>| {
+        let kind = entry.file_type().ok()?;
         if kind.is_symlink() {
-            continue;
+            return None;
         }
         let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        if kind.is_dir() {
-            if SKIP_DIRS.contains(&name) {
-                continue;
-            }
-            if depth < MAX_SKILL_DEPTH {
-                let path = format!("{rel}/{name}");
-                if let Some(map) = stamps.as_deref_mut() {
-                    if let Ok(meta) = entry_meta(&entry) {
-                        map.insert(path.clone(), plan::stamp_from_meta(&meta));
-                    }
-                }
-                walk_skills(root, &path, depth + 1, out, stamps);
-            }
-        } else if kind.is_file() && name == SKILL_FILE_NAME {
-            record_file(&entry, format!("{rel}/{name}"), out, stamps);
+        let name = fname.to_str()?;
+        if kind.is_file() && wanted(name) {
+            record_file(entry, format!("{rel}/{name}"), out, stamps);
         }
+        if !kind.is_dir() || depth >= MAX_SKILL_DEPTH || SKIP_DIRS.contains(&name) {
+            return None;
+        }
+        let path = format!("{rel}/{name}");
+        if let Some(map) = stamps.as_deref_mut() {
+            if let Ok(meta) = entry_meta(entry) {
+                map.insert(path.clone(), plan::stamp_from_meta(&meta));
+            }
+        }
+        Some(path)
+    };
+    let to_share: Vec<_> = if threads > 1 { entries.by_ref().collect() } else { Vec::new() };
+    if to_share.len() >= SHARED_ENTRIES {
+        let stamped = stamps.is_some();
+        let parts = waits::side_by_side(threads, &to_share, |entry| {
+            let mut found = Found::new(stamped);
+            let mut own = found.stamps.as_mut();
+            if let Some(below) = look(entry, &mut found.out, &mut own) {
+                walk_guides(root, &below, wanted, depth + 1, 1, &mut found.out, &mut own);
+            }
+            found
+        });
+        for part in parts {
+            part.add_to(out, stamps);
+        }
+        return;
+    }
+    let below: Vec<String> = to_share.into_iter().chain(entries).filter_map(|entry| look(&entry, out, stamps)).collect();
+    for rel in below {
+        walk_guides(root, &rel, wanted, depth + 1, threads, out, stamps);
     }
 }
 
-/// Recursively lists files matching `suffixes` inside a rules directory (up to
-/// `MAX_SKILL_DEPTH`, no symlink following).
-fn walk_rules_dir(
-    root: &Path,
-    rel: &str,
-    suffixes: &[&str],
-    depth: usize,
-    record_dir: bool,
-    out: &mut Discovery,
-    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
-) {
-    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
-    if record_dir {
-        out.dirs.push(rel.to_owned());
-    }
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else { continue };
-        if kind.is_symlink() {
-            continue;
-        }
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
-        if kind.is_file() {
-            if has_suffix(name, suffixes) {
-                record_file(&entry, format!("{rel}/{name}"), out, stamps);
-            }
-        } else if kind.is_dir() && depth < MAX_SKILL_DEPTH && !SKIP_DIRS.contains(&name) {
-            let sub = format!("{rel}/{name}");
-            if record_dir {
-                if let Some(map) = stamps.as_deref_mut() {
-                    if let Ok(meta) = entry_meta(&entry) {
-                        map.insert(sub.clone(), plan::stamp_from_meta(&meta));
-                    }
-                }
-            }
-            walk_rules_dir(root, &sub, suffixes, depth + 1, record_dir, out, stamps);
-        }
-    }
+fn is_skill_file(name: &str) -> bool {
+    name == SKILL_FILE_NAME
 }
 
 /// The metadata of a listed entry that is not a symlink, as a later `stat` of
@@ -500,8 +526,8 @@ fn record_direct_file(
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
-    match inside_metadata(root, rel) {
-        Ok(meta) if meta.is_file() => {
+    match place(root, rel) {
+        Place::Found(meta) if meta.is_file() => {
             record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
             if meta.len() > MAX_SKILL_BYTES {
                 out.skipped.push((rel.to_owned(), too_large(meta.len())));
@@ -509,7 +535,7 @@ fn record_direct_file(
                 out.files.push(rel.to_owned());
             }
         }
-        _ => record_absent(root, rel, out, stamps),
+        other => record_absent(root, rel, &other, out, stamps),
     }
 }
 
@@ -623,16 +649,16 @@ fn keep_listings(stamps: &mut BTreeMap<String, InputStamp>, files: &[String], pa
 /// nested walk came upon. A missing one is watched: the directory it would
 /// be in is there, and is no `Listing` of its own.
 fn scan_guidance_dir(root: &Path, rel: &str, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
-    match inside_metadata(root, rel) {
-        Ok(meta) if meta.is_dir() => {
+    match place(root, rel) {
+        Place::Found(meta) if meta.is_dir() => {
             record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
             if rel.ends_with("/skills") {
-                walk_skills(root, rel, 0, out, stamps);
+                walk_guides(root, rel, &is_skill_file, 0, 1, out, stamps);
             } else {
-                walk_rules_dir(root, rel, &[".md"], 0, true, out, stamps);
+                walk_guides(root, rel, &|name| has_suffix(name, &[".md"]), 0, 1, out, stamps);
             }
         }
-        _ => record_absent(root, rel, out, stamps),
+        other => record_absent(root, rel, &other, out, stamps),
     }
 }
 
@@ -745,29 +771,25 @@ fn scan_nested_dir(
     subdirs
 }
 
-/// The directory entries a walk may still read.
-///
-/// A worker of the parallel walk holds a part of a count it shares with
-/// the other workers, and draws the next part when its own is used up. A
-/// directory is cut short only when the whole count is spent: a part that
-/// runs out in the middle of a directory is not the end of the walk.
+/// The directory entries a walk may still read: a part of the count the whole
+/// walk has. The next part is drawn when this one is used up, and what is
+/// left of it at the end goes back. A directory is cut short only when the
+/// whole count is spent: a part that runs out in the middle of a directory is
+/// not the end of the walk.
 struct WalkBudget<'a> {
     local: usize,
-    shared: Option<&'a AtomicUsize>,
+    shared: &'a AtomicUsize,
     /// An entry was asked for and there was none left.
     ran_out: bool,
 }
 
 impl<'a> WalkBudget<'a> {
-    /// How much a worker draws from the shared count at a time.
-    const CHUNK: usize = 256;
-
-    fn of(entries: usize) -> Self {
-        WalkBudget { local: entries, shared: None, ran_out: false }
-    }
+    /// How much is drawn from the shared count at a time: little enough that
+    /// `waits::THREADS` parts hold a small share of `MAX_WALK_ENTRIES`.
+    const CHUNK: usize = 64;
 
     fn sharing(shared: &'a AtomicUsize) -> Self {
-        WalkBudget { local: 0, shared: Some(shared), ran_out: false }
+        WalkBudget { local: 0, shared, ran_out: false }
     }
 
     /// Whether an entry is left, drawing on the shared count if need be.
@@ -775,17 +797,15 @@ impl<'a> WalkBudget<'a> {
         if self.local > 0 {
             return true;
         }
-        if let Some(shared) = self.shared {
-            let mut cur = shared.load(Ordering::Relaxed);
-            while cur > 0 {
-                let take = cur.min(Self::CHUNK);
-                match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => {
-                        self.local = take;
-                        return true;
-                    }
-                    Err(actual) => cur = actual,
+        let mut cur = self.shared.load(Ordering::Relaxed);
+        while cur > 0 {
+            let take = cur.min(Self::CHUNK);
+            match self.shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    self.local = take;
+                    return true;
                 }
+                Err(actual) => cur = actual,
             }
         }
         self.ran_out = true;
@@ -799,6 +819,12 @@ impl<'a> WalkBudget<'a> {
         }
         self.local -= 1;
         true
+    }
+}
+
+impl Drop for WalkBudget<'_> {
+    fn drop(&mut self) {
+        self.shared.fetch_add(self.local, Ordering::Relaxed);
     }
 }
 
@@ -820,8 +846,8 @@ fn walk_nested(
     }
 }
 
-fn walk_nested_root(root: &Path, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
-    if walk_nested_within(root, MAX_WALK_ENTRIES, out, stamps) {
+fn walk_nested_root(root: &Path, threads: usize, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>) {
+    if walk_nested_within(root, MAX_WALK_ENTRIES, threads, out, stamps) {
         out.skipped.push((
             String::from("."),
             format!(
@@ -833,125 +859,116 @@ fn walk_nested_root(root: &Path, out: &mut Discovery, stamps: &mut Option<&mut B
 
 /// Walks the tree for nested guidance, reading at most `max_entries`
 /// directory entries. True when that was not enough for the whole tree.
+/// `threads` is 1 on a file system that answers at once: the top of the tree
+/// is then read by this thread, and what is below by one for each processor.
 fn walk_nested_within(
     root: &Path,
     max_entries: usize,
+    threads: usize,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) -> bool {
-    let mut budget = WalkBudget::of(max_entries);
-    let top_dirs = scan_nested_dir(root, "", 0, &mut budget, out, stamps);
-
-    let mut work_items: Vec<String> = Vec::new();
-    for top in top_dirs {
-        if !budget.left() {
-            break;
-        }
-        let children = scan_nested_dir(root, &top, 1, &mut budget, out, stamps);
-        for child in children {
-            work_items.push(format!("{top}/{child}"));
-        }
+    let entries_left = AtomicUsize::new(max_entries);
+    let stamped = stamps.is_some();
+    let (top_dirs, ran_out) = {
+        let mut budget = WalkBudget::sharing(&entries_left);
+        (scan_nested_dir(root, "", 0, &mut budget, out, stamps), budget.ran_out)
+    };
+    if ran_out {
+        return true;
     }
-    if work_items.is_empty() || budget.ran_out {
-        return budget.ran_out;
-    }
-
-    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
-    if max_workers <= 1 || work_items.len() < 8 {
-        for rel in work_items {
-            if !budget.left() {
-                break;
-            }
-            walk_nested(root, &rel, 2, &mut budget, out, stamps);
+    // `scan` of each directory, with a budget of its own, and what it found
+    // put with the rest. Returns the directories to go on with, and whether
+    // the count was spent.
+    let mut each = |threads: usize, dirs: &[String], scan: &(dyn Fn(&str, &mut WalkBudget<'_>, &mut Found) -> Vec<String> + Sync)| {
+        let scanned = waits::side_by_side(threads, dirs, |rel| {
+            let mut found = Found::new(stamped);
+            let mut budget = WalkBudget::sharing(&entries_left);
+            let below = if budget.left() { scan(rel, &mut budget, &mut found) } else { Vec::new() };
+            (found, below, budget.ran_out)
+        });
+        let (mut below, mut ran_out) = (Vec::new(), false);
+        for (rel, (found, names, spent)) in dirs.iter().zip(scanned) {
+            found.add_to(out, stamps);
+            below.extend(names.into_iter().map(|name| format!("{rel}/{name}")));
+            ran_out |= spent;
         }
-        return budget.ran_out;
-    }
-
-    let worker_count = max_workers.min(work_items.len());
-    let collect_stamps = stamps.is_some();
-    let shared_budget = AtomicUsize::new(budget.local);
-    let next_idx = AtomicUsize::new(0);
-
-    // What one worker found, its stamps, and whether it ran out of budget.
-    type Found = (Discovery, Option<BTreeMap<String, InputStamp>>, bool);
-    let results: Vec<Found> = std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for _ in 0..worker_count {
-            let work = &work_items;
-            let shared_budget = &shared_budget;
-            let next_idx = &next_idx;
-            handles.push(s.spawn(move || {
-                let mut local_out = Discovery::default();
-                let mut local_stamps = collect_stamps.then(BTreeMap::new);
-                let mut budget = WalkBudget::sharing(shared_budget);
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    let Some(rel) = work.get(idx) else { break };
-                    if !budget.left() {
-                        break;
-                    }
-                    let mut stamp_opt = local_stamps.as_mut();
-                    walk_nested(root, rel, 2, &mut budget, &mut local_out, &mut stamp_opt);
-                }
-                (local_out, local_stamps, budget.ran_out)
-            }));
-        }
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        (below, ran_out)
+    };
+    let (work, ran_out) = each(threads, &top_dirs, &|rel, budget, found| {
+        scan_nested_dir(root, rel, 1, budget, &mut found.out, &mut found.stamps.as_mut())
     });
-
-    let mut ran_out = false;
-    for (local_out, local_stamps, worker_ran_out) in results {
-        ran_out |= worker_ran_out;
-        out.files.extend(local_out.files);
-        out.dirs.extend(local_out.dirs);
-        out.absent.extend(local_out.absent);
-        out.skipped.extend(local_out.skipped);
-        out.packages.extend(local_out.packages);
-        if let (Some(dst), Some(src)) = (stamps.as_deref_mut(), local_stamps) {
-            dst.extend(src);
-        }
+    if ran_out {
+        return true;
     }
-    ran_out
+    let workers = match threads {
+        _ if work.len() < 8 => 1,
+        1 => std::thread::available_parallelism().map_or(1, usize::from).min(8),
+        threads => threads,
+    };
+    each(workers, &work, &|rel, budget, found| {
+        walk_nested(root, rel, 2, budget, &mut found.out, &mut found.stamps.as_mut());
+        Vec::new()
+    })
+    .1
 }
 
-/// `symlink_metadata` of `<root>/<rel>`, for a place guidance is looked for.
-/// A place reached through a link out of the repository is not there
-/// (`paths::leaves_root`): `.claude -> ../elsewhere` gives this repository
-/// no rules, and `ratchet lint --fix` nothing to rewrite outside it. A link
-/// to another place in the repository is followed as before.
-fn inside_metadata(root: &Path, rel: &str) -> std::io::Result<std::fs::Metadata> {
-    let meta = std::fs::symlink_metadata(root.join(rel))?;
-    match crate::paths::leaves_root(root, rel) {
-        None => Ok(meta),
-        Some(_) => Err(std::io::ErrorKind::NotFound.into()),
+/// What is at a place guidance is looked for.
+enum Place {
+    /// Its `symlink_metadata`.
+    Found(std::fs::Metadata),
+    /// It is reached through a link out of the repository
+    /// (`paths::leaves_root`), which counts as not there: `.claude ->
+    /// ../elsewhere` gives this repository no rules, and `ratchet lint
+    /// --fix` nothing to rewrite outside it. A link to another place in the
+    /// repository is followed.
+    Outside,
+    Nothing,
+}
+
+fn place(root: &Path, rel: &str) -> Place {
+    match std::fs::symlink_metadata(root.join(rel)) {
+        Err(_) => Place::Nothing,
+        Ok(_) if crate::paths::leaves_root(root, rel).is_some() => Place::Outside,
+        Ok(meta) => Place::Found(meta),
     }
 }
 
-fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputStamp>>) -> Result<Discovery> {
+/// `sample` times the first looks. They tell how many the others may be at a
+/// time: `waits::THREADS` or 1. What is found is the same. Returned with it:
+/// that number.
+fn discover_inner(
+    root: &Path,
+    mut sample: waits::Sample,
+    mut stamps: Option<&mut BTreeMap<String, InputStamp>>,
+) -> Result<(Discovery, usize)> {
     let mut out = Discovery::default();
     // Stamped before it is read, present or not: the list appearing,
     // changing or going away is a different set of rules.
     record_stamp(&mut stamps, IGNORE_FILE, plan::stamp(root, IGNORE_FILE));
     let ignore = Ignore::load(root);
     for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
-        record_direct_file(root, name, &mut out, &mut stamps);
+        sample.time(|| record_direct_file(root, name, &mut out, &mut stamps));
     }
-    for dir in ALL_SKILL_DIRS {
-        match inside_metadata(root, dir) {
-            Ok(meta) if meta.is_dir() => {
+    let threads = if sample.waits() { waits::THREADS } else { 1 };
+    let dirs: Vec<&str> = ALL_SKILL_DIRS.into_iter().chain(RULES_DIRS.map(|(dir, _)| dir)).collect();
+    let mut places = waits::side_by_side(threads, &dirs, |dir| place(root, dir)).into_iter();
+    for (dir, place) in ALL_SKILL_DIRS.into_iter().zip(&mut places) {
+        match place {
+            Place::Found(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
-                walk_skills(root, dir, 0, &mut out, &mut stamps);
+                walk_guides(root, dir, &is_skill_file, 0, threads, &mut out, &mut stamps);
             }
-            _ => record_absent(root, dir, &mut out, &mut stamps),
+            other => record_absent(root, dir, &other, &mut out, &mut stamps),
         }
     }
-    for (dir, suffixes) in RULES_DIRS {
-        match inside_metadata(root, dir) {
-            Ok(meta) if meta.is_dir() => {
+    for ((dir, suffixes), place) in RULES_DIRS.into_iter().zip(places) {
+        match place {
+            Place::Found(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
-                walk_rules_dir(root, dir, suffixes, 0, true, &mut out, &mut stamps);
+                walk_guides(root, dir, &|name| has_suffix(name, suffixes), 0, threads, &mut out, &mut stamps);
             }
-            Ok(meta) if dir == ".clinerules" && meta.is_file() => {
+            Place::Found(meta) if dir == ".clinerules" && meta.is_file() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
                 if meta.len() > MAX_SKILL_BYTES {
                     out.skipped.push((dir.to_owned(), too_large(meta.len())));
@@ -959,10 +976,10 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
                     out.files.push(dir.to_owned());
                 }
             }
-            _ => record_absent(root, dir, &mut out, &mut stamps),
+            other => record_absent(root, dir, &other, &mut out, &mut stamps),
         }
     }
-    walk_nested_root(root, &mut out, &mut stamps);
+    walk_nested_root(root, threads, &mut out, &mut stamps);
     if let Some(map) = stamps {
         keep_listings(map, &out.files, &out.packages);
     }
@@ -983,21 +1000,22 @@ fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputSta
     out.absent.dedup();
     out.skipped.sort_unstable();
     out.skipped.dedup();
-    Ok(out)
+    Ok((out, threads))
 }
 
 /// Lists the guidance files of the working tree at `root`. Missing
 /// directories are not an error.
 pub fn discover(root: &Path) -> Result<Discovery> {
-    discover_inner(root, None)
+    Ok(discover_inner(root, waits::Sample::default(), None)?.0)
 }
 
 /// Single-pass race-safe discovery that also records `InputStamp`s for every
-/// discovered file, watched directory, absent entry, and skipped file.
-pub(crate) fn discover_with_stamps(root: &Path) -> Result<(Discovery, BTreeMap<String, InputStamp>)> {
+/// discovered file, watched directory, absent entry, and skipped file. The
+/// number is how many files to read at a time (`discover_inner`).
+pub(crate) fn discover_with_stamps(root: &Path) -> Result<(Discovery, BTreeMap<String, InputStamp>, usize)> {
     let mut stamps = BTreeMap::new();
-    let found = discover_inner(root, Some(&mut stamps))?;
-    Ok((found, stamps))
+    let (found, threads) = discover_inner(root, waits::Sample::default(), Some(&mut stamps))?;
+    Ok((found, stamps, threads))
 }
 
 /// True when `path` (repo-relative) is one of the scanned guidance locations.
@@ -1430,7 +1448,7 @@ mod tests {
         write(&root, "services/gamma/.claude/rules/sec.md", RULE);
         write(&root, "tools/delta/.agents/rules/ops.md", RULE);
 
-        let (found, stamps) = discover_with_stamps(&root).unwrap();
+        let (found, stamps, _) = discover_with_stamps(&root).unwrap();
         assert_eq!(
             found.files,
             [
@@ -1446,6 +1464,93 @@ mod tests {
                 "missing file stamp for {f}"
             );
         }
+    }
+
+    /// On a file system that makes each call wait, many looks are under way at
+    /// a time. What they find is what one after the other finds.
+    #[test]
+    fn many_threads_discover_what_one_does() {
+        let root = temp_dir("skills-waits");
+        write(&root, "CLAUDE.md", RULE);
+        write(&root, ".clinerules/a.md", RULE);
+        for i in 0..40 {
+            write(&root, &format!(".claude/skills/s{i:02}/SKILL.md"), RULE);
+            write(&root, &format!(".claude/skills/s{i:02}/references/more.md"), "x");
+            write(&root, &format!(".cursor/rules/r{i:02}.mdc"), RULE);
+            write(&root, &format!("skills/group/s{i:02}/SKILL.md"), RULE);
+            write(&root, &format!("top{i:02}/AGENTS.md"), RULE);
+            write(&root, &format!("packages/p{i:02}/package.json"), "{}");
+            write(&root, &format!("packages/p{i:02}/a/b/CLAUDE.md"), RULE);
+        }
+        write(&root, ".cursor/rules/deep/er/r.md", RULE);
+        write(&root, "packages/p03/.claude/rules/r.md", RULE);
+        write(&root, "packages/p04/.agents/skills/s/SKILL.md", RULE);
+        write(&root, "skills/group/node_modules/x/SKILL.md", RULE);
+        write(&root, "skills/large/SKILL.md", &"x".repeat(MAX_SKILL_BYTES as usize + 1));
+        write(&root, ".ratchet/ignore", "top07\n");
+        #[cfg(unix)]
+        {
+            let elsewhere = temp_dir("skills-waits-elsewhere");
+            write(&elsewhere, "skills/out/SKILL.md", RULE);
+            std::os::unix::fs::symlink(&elsewhere, root.join(".gemini")).unwrap();
+            std::os::unix::fs::symlink(root.join("skills/group/s01"), root.join("skills/linked")).unwrap();
+        }
+        let sample = |waits: bool| waits::Sample::slow_from(if waits { Duration::ZERO } else { Duration::MAX });
+        let look = |threads: usize| {
+            let mut stamps = BTreeMap::new();
+            let (found, used) = discover_inner(&root, sample(threads > 1), Some(&mut stamps)).unwrap();
+            assert_eq!(used, threads, "the first looks decide");
+            (found, stamps)
+        };
+        let one = look(1);
+        assert_eq!(one.0.files.len(), 5 * 40 + 5 - 1, "{:?}", one.0.files);
+        assert_eq!((one.0.ignored.len(), one.0.skipped.len()), (1, 1));
+        assert!(one.0.packages.len() == 40 && one.0.absent.iter().any(|path| path == ".amp/skills"));
+        for _ in 0..3 {
+            assert_eq!(look(waits::THREADS), one);
+        }
+        // The lists alone, as `discover` asks for them.
+        assert_eq!(discover_inner(&root, sample(true), None).unwrap().0, one.0);
+
+        // And a tree of too many entries is said to be one, wherever the
+        // count ends: in the root, a level down, further down.
+        for threads in [1, waits::THREADS] {
+            for (entries, spent) in [(3, true), (60, true), (150, true), (10_000, false)] {
+                assert_eq!(walk_nested_within(&root, entries, threads, &mut Discovery::default(), &mut None), spent, "{threads} {entries}");
+            }
+        }
+    }
+
+    /// Many threads may be in deep directories at once, and a process may have
+    /// only so many files open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_holds_one_directory_open_for_each_thread() {
+        use std::sync::Mutex;
+        let root = temp_dir("skills-open");
+        for i in 0..40 {
+            write(&root, &format!("skills/s{i:02}/a/b/c/d/e/SKILL.md"), RULE);
+        }
+        write(&root, "few/a/b/c/d/e/f/SKILL.md", RULE);
+        let walk = |rel: &str, threads: usize| {
+            let (open, seen) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
+            let wanted = |name: &str| {
+                // Not the ones of the other tests of this process.
+                let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                let ours = fds.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(&root))).count();
+                open.fetch_max(ours, Ordering::Relaxed);
+                seen.lock().unwrap().insert(format!("{:?}", std::thread::current().id()));
+                std::thread::sleep(Duration::from_millis(2));
+                is_skill_file(name)
+            };
+            let mut out = Discovery::default();
+            walk_guides(&root, rel, &wanted, 0, threads, &mut out, &mut Some(&mut BTreeMap::new()));
+            (out.files.len(), open.into_inner(), seen.into_inner().unwrap().len())
+        };
+        assert_eq!(walk("skills", 1), (40, 1, 1));
+        assert_eq!(walk("few", waits::THREADS), (1, 1, 1));
+        let (files, open, threads) = walk("skills", waits::THREADS);
+        assert!(files == 40 && threads > 4 && open <= threads + 1, "{files} files, {open} open, {threads} threads");
     }
 
     #[test]
@@ -1487,7 +1592,7 @@ mod tests {
             }
         }
         for _ in 0..3 {
-            let (found, stamps) = discover_with_stamps(&root).unwrap();
+            let (found, stamps, _) = discover_with_stamps(&root).unwrap();
             assert_eq!(found.files.len(), 2 + 7 * 6, "{:?}", found.files);
             assert!(found.files.iter().any(|f| f == "a/1/b/AGENTS.md"));
             assert!(found.skipped.is_empty(), "{:?}", found.skipped);
@@ -1505,10 +1610,15 @@ mod tests {
             write(&root, &format!("a/{n}/AGENTS.md"), RULE);
         }
         let mut out = Discovery::default();
-        assert!(walk_nested_within(&root, 60, &mut out, &mut None));
+        assert!(walk_nested_within(&root, 60, 1, &mut out, &mut None));
         assert!(out.files.len() < 10, "{:?}", out.files);
         let mut out = Discovery::default();
-        assert!(!walk_nested_within(&root, 10_000, &mut out, &mut None));
+        assert!(!walk_nested_within(&root, 10_000, 1, &mut out, &mut None));
+        // Files only: there is no directory left to notice that it ended.
+        let flat = temp_dir("skills-budget-flat");
+        (0..9).for_each(|i| write(&flat, &format!("f{i}"), ""));
+        assert!(walk_nested_within(&flat, 5, 1, &mut Discovery::default(), &mut None));
+        assert!(!walk_nested_within(&flat, 9, 1, &mut Discovery::default(), &mut None));
         assert_eq!(out.files.len(), 10);
         // The real walk has room for this tree, and says nothing.
         assert!(discover(&root).unwrap().skipped.is_empty());
@@ -1524,7 +1634,7 @@ mod tests {
         write(&root, "packages/app/.claude/rules/r1.md", RULE);
         write(&root, "packages/app/.agents/rules/r1.md", RULE);
 
-        let (found, stamps) = discover_with_stamps(&root).unwrap();
+        let (found, stamps, _) = discover_with_stamps(&root).unwrap();
         for dir in [
             "packages/app/.agent/skills",
             "packages/app/.claude/skills",

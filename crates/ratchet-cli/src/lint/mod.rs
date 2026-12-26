@@ -425,7 +425,7 @@ fn is_always_loaded(file: &LintFile) -> bool {
 
 fn probe_facts_dir(root: &Path, dir: &str, facts: &Cached<'_>) -> (Option<String>, Option<String>, Option<String>, Language) {
     let rel = |p: &str| if dir.is_empty() { p.to_string() } else { format!("{dir}/{p}") };
-    let exists = |p: &str| facts.inner.path_exists(root, &rel(p));
+    let exists = |p: &str| facts.path_exists(root, &rel(p));
 
     let mut package_manager = None;
     let mut lockfile = None;

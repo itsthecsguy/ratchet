@@ -1305,7 +1305,6 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
     }
 
     let mut out = Vec::new();
-    let facts = cached.inner;
     // Where a file a pattern matches has to be: below the directory the
     // pattern starts with. One pattern that starts with a wildcard, and it
     // is anywhere.
@@ -1323,19 +1322,19 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
     // Every pattern names a directory that does not exist: dead whatever
     // else is known about the repository.
     let all_missing_dir =
-        |patterns: &[&str]| patterns.iter().all(|p| explicit_dir_prefix(p).is_some_and(|dir| !facts.path_exists(root, &dir)));
+        |patterns: &[&str]| patterns.iter().all(|p| explicit_dir_prefix(p).is_some_and(|dir| !cached.path_exists(root, &dir)));
 
     // 1. Frontmatter `globs:`, `paths:`, `applyTo:`.
     for (key, list) in fm_groups {
         let patterns: Vec<&str> = list.iter().map(|g| g.pattern.trim()).collect();
-        if patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
+        if patterns.iter().any(|p| targets_skipped_dir(p, &|dir| cached.path_exists(root, dir))) {
             continue;
         }
         let compiled: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, true)).collect();
         let first = list[0];
 
         let explicit_missing = all_missing_dir(&patterns);
-        let found = if compiled.iter().filter_map(|c| c.literal.as_deref()).any(|lit| facts.path_exists(root, lit)) {
+        let found = if compiled.iter().filter_map(|c| c.literal.as_deref()).any(|lit| cached.path_exists(root, lit)) {
             Some(true)
         } else {
             cached.some_file(root, &below(&patterns), &|f| compiled.iter().any(|c| c.matches(f)))
@@ -1374,7 +1373,7 @@ pub(super) fn check_dead_globs(file: &LintFile, cached: &Cached<'_>) -> Vec<Diag
             .map(String::as_str)
             .filter(|p| !p.trim().is_empty() && !p.trim().starts_with('!'))
             .collect();
-        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p, &|dir| facts.path_exists(root, dir))) {
+        if patterns.is_empty() || patterns.iter().any(|p| targets_skipped_dir(p, &|dir| cached.path_exists(root, dir))) {
             continue;
         }
         let includes: Vec<CompiledGlob> = patterns.iter().map(|p| CompiledGlob::new(p, false)).collect();

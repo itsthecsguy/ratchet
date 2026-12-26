@@ -26,6 +26,7 @@ pub mod skills;
 pub mod state;
 pub mod transcript;
 pub mod user_guidance;
+mod waits;
 pub mod watchdog;
 pub mod windsurf;
 

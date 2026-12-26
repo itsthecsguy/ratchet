@@ -15,7 +15,9 @@ use crate::commands::{run_fixtures, FixtureOutcome};
 use crate::detect::Toolchain;
 
 use super::contradictions::stance_clause_before;
-use super::facts::{Cached, Makefile, RepoFacts};
+#[cfg(test)]
+use super::facts::RepoFacts;
+use super::facts::{Cached, Makefile};
 #[cfg(test)]
 use super::rules::{visible_prose, Visible};
 use super::{clip, diag, LintFile, ABSOLUTES};
@@ -853,7 +855,6 @@ fn stale_path(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<Diagn
 /// about is noted there and nothing is reported, so that a file's paths
 /// can be asked about together before they are checked one by one.
 fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Option<&mut StaleAsks>) -> Option<Diagnostic> {
-    let facts = cached.inner;
     let (root, rel) = (file.root.as_deref()?, file.rel.as_deref()?);
     let lead: Vec<&str> = token.trim_end_matches('/').split('/').collect();
     if lead.iter().any(|p| GENERATED_DIRS.contains(p)) {
@@ -864,7 +865,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
         return None;
     }
     let all = bases(rel);
-    if all.iter().any(|base| join_rel(base, token).is_some_and(|p| facts.path_exists(root, &p))) {
+    if all.iter().any(|base| join_rel(base, token).is_some_and(|p| cached.path_exists(root, &p))) {
         return None;
     }
     // The deepest existing prefix, seen from the file's directory or the
@@ -880,7 +881,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
                 break;
             }
             let Some(prefix) = join_rel(base, &lead[..depth].join("/")) else { continue };
-            if !prefix.is_empty() && facts.path_exists(root, &prefix) {
+            if !prefix.is_empty() && cached.path_exists(root, &prefix) {
                 if anchor.as_ref().is_none_or(|(d, _, _)| depth > *d) {
                     anchor = Some((depth, prefix, base));
                 }
@@ -913,7 +914,7 @@ fn stale_path_asking(file: &LintFile, cached: &Cached<'_>, token: &str, asks: Op
     // "the catalog at `other-skill`'s `references/catalog.md`": the path
     // of a neighbouring skill, written the way that skill writes it.
     if let Some(parent) = join_rel(own, "..") {
-        let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| facts.path_exists(root, &p));
+        let neighbour = |name: &String| join_rel(&parent, &format!("{name}/{token}")).is_some_and(|p| cached.path_exists(root, &p));
         // Only a neighbour with an entry of the path's first name can hold
         // it. A path that starts with `./` or `../` is tried at each.
         let dots = |part: &&str| matches!(*part, "." | "..");
@@ -1330,7 +1331,7 @@ fn is_source_file_path(token: &str) -> bool {
     SOURCE_EXTENSIONS.iter().any(|&e| ext.eq_ignore_ascii_case(e))
 }
 
-fn resolve_existing_source_file(file: &LintFile, facts: &dyn RepoFacts, token: &str) -> Option<String> {
+fn resolve_existing_source_file(file: &LintFile, cached: &Cached<'_>, token: &str) -> Option<String> {
     if !is_source_file_path(token) {
         return None;
     }
@@ -1339,7 +1340,7 @@ fn resolve_existing_source_file(file: &LintFile, facts: &dyn RepoFacts, token: &
     let search: &[String] = if describes_repo(rel) { &all } else { &all[..all.len().min(1)] };
     for base in search {
         if let Some(joined) = join_rel(base, token) {
-            if !joined.is_empty() && facts.path_exists(root, &joined) {
+            if !joined.is_empty() && cached.path_exists(root, &joined) {
                 return Some(joined);
             }
         }
@@ -1624,7 +1625,7 @@ fn claims_symbol_in_file(masked: &str, symbol: &std::ops::Range<usize>, source: 
 fn markdown_link_source_files<'a>(
     line: &'a str,
     file: &LintFile,
-    facts: &dyn RepoFacts,
+    cached: &Cached<'_>,
 ) -> Vec<(std::ops::Range<usize>, &'a str, String)> {
     let mut out = Vec::new();
     if !line.contains("](") {
@@ -1642,7 +1643,7 @@ fn markdown_link_source_files<'a>(
                 let clean = raw.trim_matches(['<', '>']);
                 let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
                 if let Some(tok) = path_token(path_part) {
-                    if let Some(resolved) = resolve_existing_source_file(file, facts, tok) {
+                    if let Some(resolved) = resolve_existing_source_file(file, cached, tok) {
                         // The whole `[label](target)`, so the prose around
                         // the link is read without its label.
                         let open = masked[..i].rfind('[').unwrap_or(i);
@@ -1701,7 +1702,6 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
     if file.root.is_none() || is_specimen(rel) {
         return asks;
     }
-    let facts = cached.inner;
     let listed = listed_to_create(prose);
     for line in prose.iter().filter(|line| line.text.as_bytes().contains(&b'`')) {
         let sense = LineSense::of(&line.text);
@@ -1715,7 +1715,7 @@ pub(super) fn stale_reference_asks(file: &LintFile, prose: &[ProseLine], cached:
                     asks.add(file, cached, token);
                 }
             } else if let Some(token) = path_token(without_place(span).unwrap_or(span))
-                .filter(|token| resolve_existing_source_file(file, facts, token).is_none())
+                .filter(|token| resolve_existing_source_file(file, cached, token).is_none())
             {
                 if listed.contains(&line.line) || put.get_or_insert_with(|| PutSense::of(&line.text)).puts_there(at.saturating_sub(1), token) {
                     continue;
@@ -1735,7 +1735,6 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
     let (Some(root), Some(rel)) = (file.root.as_deref(), file.rel.as_deref()) else {
         return Vec::new();
     };
-    let facts = cached.inner;
     if is_specimen(rel) {
         return Vec::new();
     }
@@ -1778,7 +1777,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
                 None => path_token(span).map(|token| (token, false)),
             } {
                 path_span_offsets.insert(at);
-                if let Some(resolved) = resolve_existing_source_file(file, facts, token) {
+                if let Some(resolved) = resolve_existing_source_file(file, cached, token) {
                     // `src/a.rs:42` is a line of the file, not the file a
                     // symbol on the line is said to be in.
                     if !placed {
@@ -1798,7 +1797,7 @@ pub(super) fn stale_references_asked(file: &LintFile, prose: &[ProseLine], asked
         }
 
         // Also associate local source files referenced via markdown links on the same line.
-        source_files.extend(markdown_link_source_files(&line.text, file, facts));
+        source_files.extend(markdown_link_source_files(&line.text, file, cached));
 
         let mut masked_line: Option<String> = None;
         let mut masked_sense: Option<LineSense> = None;
@@ -1934,7 +1933,7 @@ fn missing_link_candidates(file: &LintFile, cached: &Cached<'_>, target: &str) -
         .filter_map(|base| join_rel(&base, clean))
         .filter(|joined| !joined.is_empty())
         .collect();
-    if candidates.iter().any(|joined| cached.inner.path_exists(root, joined)) {
+    if candidates.iter().any(|joined| cached.path_exists(root, joined)) {
         return None;
     }
     Some(candidates)

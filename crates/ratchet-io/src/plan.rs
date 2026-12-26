@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::skills::{self, SkillSet};
 use crate::user_guidance::{self, UserGuidance};
-use crate::{git, paths, state};
+use crate::{git, paths, state, waits};
 
 /// Guidance files larger than this are not searched for quotes.
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
@@ -552,7 +552,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
     // each watched directory is stamped before read_dir, and each discovered
     // file is stamped before load_skill_set reads its contents.
     let checks_stamp = stamp(root, paths::CHECKS_FILE);
-    let (found, mut inputs) = skills::discover_with_stamps(root)?;
+    let (found, mut inputs, threads) = skills::discover_with_stamps(root)?;
     inputs.insert(paths::CHECKS_FILE.to_owned(), checks_stamp);
     // The opt-in list and every file it names, existing or not.
     // The list itself was stamped before it was read (`load_from`).
@@ -567,7 +567,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
         })
         .collect();
     let checks = read_checks(root)?;
-    let (set, hashes) = compile_files(root, &found.files);
+    let (set, hashes) = compile_files(root, &found.files, threads);
     let user_hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let user_set = skills::load_skill_set(&user.files, &|source| {
         let text = user_guidance::read_with(source, user.home.as_deref())?;
@@ -600,8 +600,10 @@ fn thread_count() -> usize {
 /// Reads, hashes and compiles the guidance files `files` of the working
 /// tree. A long list is shared out between threads in runs of consecutive
 /// files that are put together in order, so the result is that of one
-/// thread. A hook compiles the plan inside its deadline.
-fn compile_files(root: &Path, files: &[String]) -> (SkillSet, BTreeMap<String, String>) {
+/// thread. A hook compiles the plan inside its deadline. `threads` is 1 on a
+/// file system that answers at once (`skills::discover_with_stamps`): the
+/// work is then for the processors to do, and there are only so many.
+fn compile_files(root: &Path, files: &[String], threads: usize) -> (SkillSet, BTreeMap<String, String>) {
     let part = |files: &[String]| {
         let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
         let set = skills::load_skill_set(files, &|rel| {
@@ -611,7 +613,7 @@ fn compile_files(root: &Path, files: &[String]) -> (SkillSet, BTreeMap<String, S
         });
         (set, hashes.into_inner())
     };
-    let threads = if files.len() < PARALLEL_FILES { 1 } else { thread_count() };
+    let threads = if threads == 1 && files.len() >= PARALLEL_FILES { thread_count() } else { threads };
     let mut parts = files.chunks(files.len().div_ceil(threads).max(1));
     let first = parts.next().unwrap_or_default();
     std::thread::scope(|scope| {
@@ -1612,25 +1614,21 @@ fn read_cache_with(
     {
         return None;
     }
-    // Most inputs need one `stat` and a comparison, in any order.
-    if !unchanged(root, &cache.inputs) {
-        return None;
-    }
+    // Most inputs need one `stat` and a comparison, in any order, and so
+    // does a `Listing` as long as its directory did not move.
+    let moved = unchanged(root, &cache.inputs)?;
     let mut restamped = false;
     let mut relist_left = skills::MAX_RELISTED_ENTRIES;
-    for input in cache.inputs.iter_mut().filter(|input| !plain(input)) {
+    for input in cache.inputs.iter_mut().filter(|input| input.user || moved.contains(&input.path)) {
         if input.user {
             if user_guidance::stamp_with(&input.path, user_home) != input.stamp {
                 return None;
             }
             continue;
         }
-        if !inside_repo(&input.path) {
-            return None;
-        }
         // The state directory, when it is inside the repository (tests do
         // that), changes with every cache it holds and holds no guidance.
-        if matches!(input.stamp, InputStamp::Listing { .. }) && root.join(&input.path).starts_with(state_dir) {
+        if root.join(&input.path).starts_with(state_dir) {
             continue;
         }
         match repo_input_now(root, &input.path, &input.stamp, &mut relist_left) {
@@ -1650,51 +1648,54 @@ fn read_cache_with(
     Some(cache)
 }
 
-/// A repository input that is as it was exactly when its `stat` says so:
-/// not a personal file, and not a `Listing`, which may be read again.
-fn plain(input: &CacheInput) -> bool {
-    !input.user && !matches!(input.stamp, InputStamp::Listing { .. })
-}
-
 /// Below this many inputs starting threads costs more than it saves.
 const PARALLEL_INPUTS: usize = 512;
 
-/// The first `stat` calls of a list, which tell what the others will take:
-/// when at least half of them are this slow (a local disk takes a few
-/// microseconds), it is not that one was interrupted but that the file system
-/// makes each of them wait, as a network drive may. Many waits can be under
-/// way at once, whatever the number of processors.
-const SLOW_STAT_SAMPLE: usize = 8;
-const SLOW_STAT: Duration = Duration::from_micros(50);
-const SLOW_STAT_THREADS: usize = 16;
+/// The fewest inputs a thread is started for: where a call waits for little
+/// more than it takes to start one, a short list is not worth 32 of them.
+const FEWEST_INPUTS: usize = 3;
 
-/// Whether every `plain` input still has its recorded stamp. A repository
-/// of a thousand skills has over two thousand inputs, and one `stat` after
-/// the other they are most of the time of a warm hook call, so a long list
-/// is shared out between threads. The answer is that of the loop.
-fn unchanged(root: &Path, inputs: &[CacheInput]) -> bool {
-    all_same(inputs, |input| {
-        !plain(input) || (inside_repo(&input.path) && stamp(root, &input.path) == input.stamp)
-    })
+/// Looks at every input of the repository, and not at the user's. `None` when
+/// one no longer has its recorded stamp. A `Listing` that does not is no
+/// answer yet, because its directory may be read again: those are returned.
+///
+/// A repository of a thousand skills has over two thousand inputs, and one
+/// `stat` after the other they are most of the time of a warm hook call, so a
+/// long list is shared out between threads. The answer is that of the loop.
+fn unchanged(root: &Path, inputs: &[CacheInput]) -> Option<BTreeSet<String>> {
+    let moved = Mutex::new(BTreeSet::new());
+    let same = all_same(inputs, |input| {
+        if input.user {
+            return true;
+        }
+        if !inside_repo(&input.path) {
+            return false;
+        }
+        let InputStamp::Listing { mtime_ns: then, .. } = input.stamp else {
+            return stamp(root, &input.path) == input.stamp;
+        };
+        if stamp(root, &input.path) != (InputStamp::Dir { mtime_ns: then }) {
+            moved.lock().unwrap().insert(input.path.clone());
+        }
+        true
+    });
+    same.then(|| moved.into_inner().unwrap())
 }
 
 /// Whether `same` holds for all of `inputs`.
 fn all_same(inputs: &[CacheInput], same: impl Fn(&CacheInput) -> bool + Sync) -> bool {
-    let (first, rest) = inputs.split_at(inputs.len().min(SLOW_STAT_SAMPLE));
-    let mut slow = 0;
+    let (first, rest) = inputs.split_at(inputs.len().min(waits::SAMPLE));
+    let mut sample = waits::Sample::default();
     for input in first {
-        let start = Instant::now();
-        if !same(input) {
+        if !sample.time(|| same(input)) {
             return false;
         }
-        slow += usize::from(start.elapsed() >= SLOW_STAT);
     }
-    let slow = slow >= SLOW_STAT_SAMPLE / 2;
-    if rest.is_empty() || (!slow && inputs.len() < PARALLEL_INPUTS) {
+    if rest.is_empty() || (!sample.waits() && inputs.len() < PARALLEL_INPUTS) {
         return rest.iter().all(same);
     }
     let inputs = rest;
-    let threads = if slow { SLOW_STAT_THREADS } else { thread_count() };
+    let threads = if sample.waits() { waits::THREADS } else { thread_count() };
     let changed = AtomicBool::new(false);
     let look = |part: &[CacheInput]| {
         for input in part {
@@ -1706,7 +1707,7 @@ fn all_same(inputs: &[CacheInput], same: impl Fn(&CacheInput) -> bool + Sync) ->
             }
         }
     };
-    let mut parts = inputs.chunks(inputs.len().div_ceil(threads));
+    let mut parts = inputs.chunks(inputs.len().div_ceil(threads).max(FEWEST_INPUTS));
     let own = parts.next().unwrap_or_default();
     std::thread::scope(|scope| {
         for part in parts {
@@ -2468,8 +2469,11 @@ bad: yarn add ms
             Some(text)
         });
         assert!(files.len() > PARALLEL_FILES);
-        assert_eq!(compile_files(&root, &files), (one, hashes.into_inner()));
-        assert_eq!(compile_files(&root, &[]), (SkillSet::default(), BTreeMap::new()));
+        let one = (one, hashes.into_inner());
+        for threads in [1, waits::THREADS] {
+            assert_eq!(compile_files(&root, &files, threads), one, "{threads}");
+            assert_eq!(compile_files(&root, &[], threads), (SkillSet::default(), BTreeMap::new()));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2644,6 +2648,14 @@ bad: yarn add ms
             assert!(!look(Duration::from_millis(1), Some(changed)).0, "{changed}");
         }
         assert!(all_same(&inputs[..3], |_| true) && all_same(&[], |_| false));
+        // A short list gets a few threads, and not one for each input.
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(all_same(&inputs[..waits::SAMPLE + 2 * FEWEST_INPUTS], |_| {
+            std::thread::sleep(Duration::from_millis(2));
+            threads.lock().unwrap().insert(std::thread::current().id());
+            true
+        }));
+        assert_eq!(threads.into_inner().unwrap().len(), 2);
     }
 
     /// A lock without a living owner costs a short wait at most, and the
@@ -3063,6 +3075,51 @@ bad: yarn add ms
         write(&root, "packages/web/a/b/c/AGENTS.md", &bun("deep-no-bun"));
         assert!(read_cache(&root, &state_dir).is_none(), "a directory that holds guidance is watched at any depth");
         assert!(ids(&ready(&root, &state_dir).0).contains(&"deep-no-bun"));
+    }
+
+    /// The first look at a watched directory settles it, and only the ones
+    /// that moved are looked at again.
+    #[test]
+    fn a_watched_directory_that_moved_is_told_from_the_others() {
+        let root = temp_dir("plan-listing-moved");
+        let state_dir = temp_dir("plan-listing-moved-state");
+        write(&root, "CLAUDE.md", PNPM);
+        for i in 0..20 {
+            write(&root, &format!("packages/p{i:02}/index.ts"), "x");
+        }
+        ready(&root, &state_dir);
+        let recorded = read_cache(&root, &state_dir).expect("warm").inputs;
+        let moved = |inputs: &[CacheInput]| unchanged(&root, inputs).map(|moved| moved.into_iter().collect::<Vec<_>>());
+        assert_eq!(moved(&recorded), Some(Vec::new()));
+        past_the_timestamp_granularity();
+
+        // A source file more: another stamp, and no other answer yet.
+        write(&root, "packages/p07/more.ts", "x");
+        assert_eq!(moved(&recorded), Some(vec!["packages/p07".to_owned()]));
+        let now = read_cache(&root, &state_dir).expect("a source file keeps the plan").inputs;
+        let changed: Vec<&str> = recorded.iter().zip(&now).filter(|(a, b)| a != b).map(|(a, _)| a.path.as_str()).collect();
+        assert_eq!(changed, ["packages/p07"], "only that one has a new stamp");
+
+        // Whatever is in its place, it is not that directory.
+        for file in [false, true] {
+            std::fs::remove_dir_all(root.join("packages/p07")).unwrap();
+            if file {
+                write(&root, "packages/p07", "a file");
+            }
+            assert!(moved(&now).unwrap().contains(&"packages/p07".to_owned()));
+            assert!(read_cache(&root, &state_dir).is_none(), "gone, or a file: {file}");
+            write(&root, "packages/p07x/index.ts", "x");
+            let _ = std::fs::remove_file(root.join("packages/p07"));
+            write(&root, "packages/p07/index.ts", "x");
+            ready(&root, &state_dir);
+        }
+        // An input of another kind that changed is an answer.
+        past_the_timestamp_granularity();
+        write(&root, "CLAUDE.md", "# Other\n");
+        assert_eq!(moved(&recorded), None);
+        // And the user's inputs are left to the caller.
+        let user = CacheInput { path: "/nowhere".into(), user: true, stamp: InputStamp::Listing { mtime_ns: 1, digest: 1 } };
+        assert_eq!(moved(&[user]), Some(Vec::new()));
     }
 
     #[test]
