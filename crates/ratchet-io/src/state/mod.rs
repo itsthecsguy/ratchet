@@ -620,7 +620,7 @@ mod tests {
             (last.rule_id, last.rules.join(" "))
         };
         let one = |id: &str| Some(id.to_owned());
-        assert_eq!(rules(&[blocked(8, "a"), blocked(9, "b"), blocked(10, "z")]), (None, "b z".into()));
+        assert_eq!(rules(&[blocked(8, "a"), blocked(9, "c"), blocked(9, "b"), blocked(10, "z")]), (None, "b c z".into()));
         assert_eq!(rules(&[blocked(8, "a"), blocked(10, "z")]), (one("z"), "z".into()));
         // An event of any kind ends it, and one from a clock ahead does not.
         assert_eq!(rules(&[blocked(10, "a"), warn(8), blocked(10, "z")]), (one("z"), "z".into()));
