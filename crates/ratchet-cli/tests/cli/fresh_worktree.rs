@@ -123,6 +123,12 @@ impl Fresh {
         assert!(!self.held("PostToolUse", shim, run));
     }
 
+    /// The copies in the folder for them, without what is noted beside them.
+    fn kept(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self.repo.state.join("git-index")).unwrap().map(|file| file.unwrap().path());
+        files.filter(|file| !file.to_str().unwrap().ends_with("-noted")).collect()
+    }
+
     /// How often a copy was made and used since the last question.
     fn copies(&self) -> (usize, usize) {
         let log = fs::read_to_string(&self.log).unwrap_or_default();
@@ -146,14 +152,11 @@ fn stop_a_gate_and_a_test_run_use_one_copy_of_the_index() {
     assert!(fresh.push(2) && fresh.stop());
 
     // Each of the three makes it as well.
-    let copy = |repo: &TestRepo| {
-        fs::read_dir(repo.state.join("git-index")).unwrap().next().unwrap().unwrap().path()
-    };
-    fs::remove_file(copy(&fresh.repo)).unwrap();
+    fs::remove_file(&fresh.kept()[0]).unwrap();
     fresh.copies();
     fresh.stop();
     assert_eq!(fresh.copies(), (1, 1));
-    fs::remove_file(copy(&fresh.repo)).unwrap();
+    fs::remove_file(&fresh.kept()[0]).unwrap();
     fresh.tested("");
     assert_eq!(fresh.copies(), (1, 1));
 }
@@ -173,7 +176,7 @@ fn hooks_side_by_side_all_answer_and_leave_one_copy() {
     assert_eq!(held, 8);
     // None waits for another. The first one that is done puts its copy there.
     assert!(fresh.copies().0 >= 1);
-    assert_eq!(fs::read_dir(fresh.repo.state.join("git-index")).unwrap().count(), 1);
+    assert_eq!(fresh.kept().len(), 1);
     assert!(fresh.push(8));
     assert_eq!(fresh.copies(), (0, 1));
 }
