@@ -267,6 +267,7 @@ dependencies = [
 name = "ratchet-rules-core"
 version = "0.8.0"
 dependencies = [
+ "memchr",
  "regex",
  "serde",
  "serde_json",

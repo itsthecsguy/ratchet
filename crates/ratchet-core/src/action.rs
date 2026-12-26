@@ -6,6 +6,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use memchr::memmem;
+
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::pattern::{self, Pattern};
 use crate::render;
@@ -849,9 +851,10 @@ const MAX_PREFILTER_DEPTH: usize = 32;
 const MIN_PREFILTER_LITERAL_LEN: usize = 2;
 
 /// Extracts a 100% sound (zero false negatives) set of lowercase ASCII literal
-/// substrings from `pattern` such that any pure-ASCII string matched by
-/// `pattern` MUST contain at least one returned literal (ASCII
-/// case-insensitively).
+/// substrings from `pattern` such that any string matched by `pattern` MUST
+/// contain at least one returned literal (ASCII case-insensitively) or one of
+/// the two characters that `folds_to_ascii` looks for. `no_literal_in` asks
+/// both.
 ///
 /// Returns `None` whenever any top-level alternation branch has no guaranteed
 /// ASCII literal of length >= 2 (e.g. `.*`, `[a-z]+`, `\d+`, `a?`, `(foo)?`),
@@ -1301,26 +1304,23 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     false
 }
 
+/// True when `text` holds one of the two characters outside ASCII that a
+/// letter of a pattern matches under `(?i)`: U+017F for `s`, U+212A for `k`.
+fn folds_to_ascii(text: &str) -> bool {
+    !text.is_ascii() && ["\u{17F}", "\u{212A}"].iter().any(|c| memmem::find(text.as_bytes(), c.as_bytes()).is_some())
+}
+
+/// True when the pattern that `lits` were extracted from cannot match in
+/// `text`, whatever the characters around: it is not worth a regex.
+pub(crate) fn no_literal_in(lits: &[String], text: &str) -> bool {
+    !lits.iter().any(|lit| contains_ascii_case_insensitive(text, lit)) && !folds_to_ascii(text)
+}
+
 /// Returns `true` if `cmd` could possibly match a pattern with the given
-/// lowercase ASCII `prefilter` literals. Falls back to `true` on any non-ASCII
-/// text so Unicode case-folding (e.g. Kelvin sign / long-s under `(?i)`) can
-/// never cause a false negative.
+/// `prefilter` literals, with or without its leading assignments.
 fn prefilter_matches(prefilter: &[String], cmd: &SimpleCommand) -> bool {
-    if !cmd.text.is_ascii() {
-        return true;
-    }
-    if prefilter.iter().any(|lit| contains_ascii_case_insensitive(&cmd.text, lit)) {
-        return true;
-    }
-    if !cmd.env.is_empty() {
-        let mut full = env_prefix(cmd);
-        full.push_str(&cmd.text);
-        if !full.is_ascii() {
-            return true;
-        }
-        return prefilter.iter().any(|lit| contains_ascii_case_insensitive(&full, lit));
-    }
-    false
+    !no_literal_in(prefilter, &cmd.text)
+        || (!cmd.env.is_empty() && !no_literal_in(prefilter, &format!("{}{}", env_prefix(cmd), cmd.text)))
 }
 
 fn command_matches(
@@ -1592,9 +1592,7 @@ impl<'a> ToolMatcher<'a> {
             return true;
         };
         if let Some(lits) = self.prefilter.as_deref() {
-            if raw_args_json.is_ascii()
-                && !lits.iter().any(|lit| contains_ascii_case_insensitive(raw_args_json, lit))
-            {
+            if no_literal_in(lits, raw_args_json) {
                 return false;
             }
         }
@@ -1767,12 +1765,8 @@ pub fn rule_matches_write_content(rule: &Rule, path: &str, content: &str) -> boo
     if !matcher.matches(path) {
         return false;
     }
-    if content.is_ascii() {
-        if let Some(lits) = extract_required_literals(raw_pat) {
-            if !lits.iter().any(|lit| contains_ascii_case_insensitive(content, lit)) {
-                return false;
-            }
-        }
+    if extract_required_literals(raw_pat).is_some_and(|lits| no_literal_in(&lits, content)) {
+        return false;
     }
     Pattern::new().is_match(raw_pat, content)
 }
@@ -2631,12 +2625,8 @@ pub fn evaluate_write_content(plan: &Plan, tool: &str, rel_path: &str, content: 
         if !matcher.matches(rel_path) {
             continue;
         }
-        if content.is_ascii() {
-            if let Some(lits) = extract_required_literals(raw_pat) {
-                if !lits.iter().any(|lit| contains_ascii_case_insensitive(content, lit)) {
-                    continue;
-                }
-            }
+        if extract_required_literals(raw_pat).is_some_and(|lits| no_literal_in(&lits, content)) {
+            continue;
         }
         let Some(found) = Pattern::new().find(raw_pat, content) else { continue };
         let line_num = u32::try_from(content[..found.start].bytes().filter(|&b| b == b'\n').count() + 1)
@@ -4013,9 +4003,74 @@ mod tests {
         // Program + subcommand match, but literal prefilter misses -> regex stays uncompiled!
         assert!(!matcher.matches(&cmd("git", &["commit", "-m", "fix"])));
         assert!(!matcher.pattern.compiled());
+        // Text outside ASCII is no reason to compile it.
+        let mut with_env = cmd("git", &["commit", "-m", "fix – 設定 é"]);
+        with_env.env = vec![("NAME".into(), "Zoë".into())];
+        assert!(!matcher.matches(&with_env));
+        assert!(!matcher.pattern.compiled());
         // Prefilters pass -> regex compiles once and matches.
         assert!(matcher.matches(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])));
         assert!(matcher.pattern.compiled());
+    }
+
+    #[test]
+    fn a_tool_rule_reads_arguments_outside_ascii_for_the_literal_first() {
+        let m = ActionMatch { tool: strs(&["mcp__db__*"]), pattern: Some(r"(?i)\bdrop table\b".into()), ..ActionMatch::default() };
+        let matcher = ToolMatcher::new(&m).unwrap();
+        assert!(!matcher.matches("mcp__db__query", r#"{"sql":"select 'é – 設定'"}"#));
+        assert!(!matcher.pattern.compiled());
+        assert!(matcher.matches("mcp__db__query", r#"{"sql":"DROP TABLE café"}"#));
+    }
+
+    /// `folds_to_ascii` knows every character outside ASCII that a pattern of
+    /// ASCII letters matches.
+    #[test]
+    fn two_characters_outside_ascii_fold_to_an_ascii_one() {
+        let printable = regex::Regex::new("(?i)^[ -~]$").unwrap();
+        for c in '\u{80}'..=char::MAX {
+            let text = String::from(c);
+            assert_eq!(printable.is_match(&text), folds_to_ascii(&text), "U+{:04X}", u32::from(c));
+        }
+        assert!(folds_to_ascii("\u{17F}") && folds_to_ascii("日本 \u{212A}"));
+        assert!(!folds_to_ascii("Task – é"));
+    }
+
+    /// Every place that asks for the literals first still finds a match whose
+    /// letters are written with those two characters, or that stands next to
+    /// text outside ASCII.
+    #[test]
+    fn a_match_with_folded_letters_is_found_by_every_kind_of_rule() {
+        let raw = r"(?i)\bask_secret\b";
+        for (text, hit) in [
+            ("ask_secret", true),
+            ("AS\u{212A}_SECRET", true),
+            ("a\u{17F}\u{212A}_\u{17F}ecret", true),
+            ("– ask_secret 設定", true),
+            ("é ask_secret", true),
+            // `\b` knows letters outside ASCII and combining marks.
+            ("éask_secret", false),
+            ("ask_secret設定", false),
+            ("ask_secret\u{301}", false),
+            ("ask-secret é", false),
+        ] {
+            let run = ActionMatch { pattern: Some(raw.into()), ..ActionMatch::default() };
+            assert_eq!(CommandMatcher::new(&run).unwrap().matches(&cmd("curl", &[text])), hit, "run: {text}");
+            let mut assigned = cmd("curl", &["é"]);
+            assigned.env = vec![("NAME".into(), text.into())];
+            assert_eq!(CommandMatcher::new(&run).unwrap().matches(&assigned), hit, "assignment: {text}");
+            let tool = ActionMatch { tool: strs(&["mcp__x"]), pattern: Some(raw.into()), ..ActionMatch::default() };
+            assert_eq!(ToolMatcher::new(&tool).unwrap().matches("mcp__x", &format!(r#"{{"a":"{text}"}}"#)), hit, "tool: {text}");
+            let write = rule(
+                "no-ask",
+                Level::Enforce,
+                ActionMatch { content_pattern: Some(raw.into()), ..writes(&["src/**"]) },
+            );
+            let content = format!("één\n{text}\n");
+            assert_eq!(rule_matches_write_content(&write, "src/a.ts", &content), hit, "write: {text}");
+            let lines: Vec<_> =
+                evaluate_write_content(&plan(vec![write]), "Write", "src/a.ts", &content).iter().map(|f| f.line).collect();
+            assert_eq!(lines, if hit { vec![Some(2)] } else { vec![] }, "write: {text}");
+        }
     }
 
     #[test]
@@ -4337,6 +4392,7 @@ mod tests {
             (".", &["x", "{"]), (r"\d", &["7"]), (r"\s+", &[" "]), (r"\S*", &["", "ab"]), (r"\w", &["n"]), (r"\t", &["\t"]),
             ("[ab]", &["a", "b"]), ("[^a]", &["b"]), ("[]a]", &["]", "a"]), ("[[:digit:]x]", &["1", "x"]), (r"[\]b]", &["]", "b"]),
             (r"\x41", &["A"]), (r"\pL", &["q"]), (r"\p{L}", &["q"]),
+            ("é", &["é", "É"]), ("日", &["日"]), ("[ß-ü]", &["é", "ß"]), ("[^k]", &["–", "\u{301}"]), ("ſ", &["ſ", "s"]),
         ];
         const NO_WIDTH: &[&str] =
             &["^", "$", r"\b", r"\B", r"\<", r"\>", r"\b{start}", r"\b{end}", r"\b{start-half}", r"\A", r"\z", "(?i)", "(?s-i)", "(?:)"];
@@ -4401,13 +4457,20 @@ mod tests {
             let regex = Pattern::new();
             let Some(literals) = extract_required_literals(&pattern) else { continue };
             filtered += 1;
-            for text in [text.clone(), format!("git {text} x"), text.to_ascii_uppercase(), format!("a{text}7")] {
+            for text in [
+                text.clone(),
+                format!("git {text} x"),
+                text.to_ascii_uppercase(),
+                format!("a{text}7"),
+                format!("é{text}"),
+                format!("{text}\u{301}"),
+                format!("設定\n– {text} –\n"),
+                text.replace(['k', 'K'], "\u{212A}"),
+                text.replace(['s', 'S'], "\u{17F}"),
+            ] {
                 if regex.is_match(&pattern, &text) {
                     matched += 1;
-                    assert!(
-                        literals.iter().any(|literal| contains_ascii_case_insensitive(&text, literal)),
-                        "`{pattern}` matches `{text}`, and none of {literals:?} is in it"
-                    );
+                    assert!(!no_literal_in(&literals, &text), "`{pattern}` matches `{text}`, and none of {literals:?} is in it");
                 }
             }
         }
