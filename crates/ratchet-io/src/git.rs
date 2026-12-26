@@ -1036,6 +1036,13 @@ impl Stat {
     }
 }
 
+/// When the last of `files` was changed. A device has no settings, and on
+/// macOS `/dev/null` has a new time whenever some program writes to it.
+fn last_change(files: &[PathBuf]) -> Option<IndexTime> {
+    let metas = files.iter().filter_map(|file| std::fs::metadata(file).ok()).filter(|meta| meta.is_file() || meta.is_dir());
+    metas.filter_map(|meta| Stat::of(&meta)).map(|is| is.mtime.max(is.ctime)).max()
+}
+
 struct IndexEntry<'a> {
     stat: Stat,
     mode: u32,
@@ -1293,8 +1300,7 @@ impl Settled {
         if let Some(dir) = xdg.or_else(|| Some(home?.join(".config"))) {
             files.extend([dir.join("git/config"), dir.join("git/attributes")]);
         }
-        let changed = files.iter().filter_map(|file| Stat::of(&std::fs::metadata(file).ok()?)).map(|is| is.mtime.max(is.ctime)).max();
-        index_time(made).is_some_and(|made| changed.is_none_or(|changed| changed < made))
+        index_time(made).is_some_and(|made| last_change(&files).is_none_or(|changed| changed < made))
     }
 
     /// The bytes of the index, if a copy of it is worth making.
@@ -3226,6 +3232,21 @@ index 587be6b..0000000
             touch(&dir.join(".git/index"), then);
             next_second();
         }
+    }
+
+    /// Tests and sandboxes name `/dev/null` as the global configuration, and
+    /// other programs write to it all the time.
+    #[cfg(unix)]
+    #[test]
+    fn a_device_in_place_of_a_configuration_has_not_changed() {
+        let dir = temp_dir("git-settled-device");
+        let (pipe, file) = (dir.join("pipe"), dir.join("config"));
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!(last_change(&["/dev/null".into(), pipe, dir.join("gone")]), None);
+        std::fs::write(&file, "").unwrap();
+        let time_of = |path: &Path| index_time(std::fs::metadata(path).unwrap().modified().unwrap());
+        assert_eq!(last_change(std::slice::from_ref(&file)), time_of(&file));
+        assert_eq!(last_change(&[dir.clone(), "/dev/null".into()]), time_of(&dir));
     }
 
     #[test]
