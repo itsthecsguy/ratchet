@@ -1356,6 +1356,10 @@ pub fn tell_moved_lines(root: &Path, changes: &mut ChangeSet, want_lines: WantLi
     Ok(())
 }
 
+/// The patch of the files that pathspecs name, or of everything without one,
+/// and whether files that were moved and edited are told as such in it.
+type PatchOf<'a> = &'a dyn Fn(&[String], bool) -> Result<Vec<FileChange>>;
+
 /// The changed files of a session that are told by their object ids, in a
 /// clone made with `--filter` that has a sparse checkout: those that are not
 /// checked out, and all deleted ones. After a pull the first are what changed
@@ -1448,7 +1452,7 @@ impl NotCheckedOut {
     /// where the caller wants some, are in the patch of everything only.
     fn with_patch(
         self,
-        patch_of: &dyn Fn(&[String], bool) -> Result<Vec<FileChange>>,
+        patch_of: PatchOf<'_>,
         want_lines: WantLines<'_>,
     ) -> Result<(Vec<FileChange>, usize)> {
         let everything = self.files.iter().any(|raw| raw.has_new_content() && want_lines(&raw.file.path));
