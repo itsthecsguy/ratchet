@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
+    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, Plan, PostToolUseFailureInput,
     PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
     StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
@@ -89,6 +89,29 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
     };
     state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record))?;
     Ok(user_output(ctx, session_id, Vec::new()))
+}
+
+/// The files a finish rule covers. A test run is recorded with the digest of
+/// each rule's files, and a gate and Stop hold it against their own. All of
+/// them read the content of these files, so an untracked one hashes alike in
+/// every call. One that no rule covers is in none of these digests, and is not
+/// read when it is large.
+fn finish_scopes(plan: &Plan) -> Vec<artifact::ScopeMatcher> {
+    plan.rules_of(Kind::Freshness).filter_map(|r| r.freshness()).map(|spec| artifact::ScopeMatcher::new(&spec.changed, &[])).collect()
+}
+
+/// The files whose content decides something at Stop: those of the finish
+/// rules and of the artifact rules. `None` is every file: a `command:` check
+/// may read any of them, whatever its scope, and runs again when one changed.
+fn stop_scopes(plan: &Plan) -> Option<Vec<artifact::ScopeMatcher>> {
+    let mut scopes = finish_scopes(plan);
+    for rule in plan.rules_of(Kind::Artifact) {
+        if matches!(rule.artifact(), Some(ArtifactCheck::Command(_))) {
+            return None;
+        }
+        scopes.push(artifact::ScopeMatcher::from_scope(&rule.scope));
+    }
+    Some(scopes)
 }
 
 /// Full Bash `tool_response`, deserialized ONLY for masked test runs.
@@ -228,7 +251,9 @@ pub(crate) fn record_evidence(
 
     let mut session = state::load_session_for_call(ctx.state_dir, session_id)?;
     let (record, _) = ensure_record(ctx, session_id, &mut session)?;
-    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), ctx.deadline)?;
+    let covered = finish_scopes(ctx.plan);
+    let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
+    let changes = git::session_changes_with(ctx.root, &record.base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), ctx.deadline)?;
     let captured = candidate
         .filter(|(_, digest)| {
             ctx.plan
@@ -381,8 +406,10 @@ pub(crate) fn gated_findings(
     let judged: anyhow::Result<Vec<Finding>> = (|| {
         let mut session = state::load_session(ctx.state_dir, session_id)?;
         let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
+        let covered = finish_scopes(ctx.plan);
+        let want_content = |path: &str| covered.iter().any(|scope| scope.matches(path));
         let judge = |base: &str| -> anyhow::Result<Vec<Finding>> {
-            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &|_| false, Some(ctx.state_dir), deadline)?;
+            let changes = git::session_changes_with(ctx.root, base, Some(record.started_ms()), &want_content, &|_| false, Some(ctx.state_dir), deadline)?;
             Ok(freshness::evaluate_gated(gated, commands, &changes, &session.evidence))
         };
         // The runs so far were recorded against this base, so a run after a
@@ -460,7 +487,9 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         .map(|r| artifact::ScopeMatcher::from_scope(&r.scope))
         .collect();
     let want_lines = |path: &str| line_scopes.iter().any(|scope| scope.matches(path));
-    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_lines, Some(ctx.state_dir), ctx.deadline)?;
+    let covered = stop_scopes(ctx.plan);
+    let want_content = |path: &str| covered.as_ref().is_none_or(|scopes| scopes.iter().any(|scope| scope.matches(path)));
+    let changes = git::session_changes_with(ctx.root, &base, Some(record.started_ms()), &want_content, &want_lines, Some(ctx.state_dir), ctx.deadline)?;
     // Freshness rules need only paths and change hashes, so they are
     // decided over any number of files. Artifact rules read lines and run
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the

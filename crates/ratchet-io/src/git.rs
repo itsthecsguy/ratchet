@@ -38,6 +38,10 @@ const MAX_CHILD_OUTPUT: u64 = 64 * 1024 * 1024;
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 /// Untracked files beyond this many are identified by size and mtime only.
 const MAX_UNTRACKED_READ: usize = 400;
+/// An untracked file up to this size is read whether its content is wanted or
+/// not. That costs little, and its hash stays the same when it is committed or
+/// written again as it was.
+const SMALL_UNTRACKED_BYTES: u64 = 16 * 1024;
 /// Untracked files that one thread reads at a time. Below two such parts one
 /// thread reads them all.
 const UNTRACKED_PART: usize = 16;
@@ -515,13 +519,14 @@ pub(crate) fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// One untracked file as a change, in the same canonical form an added file
-/// has in a diff. `keep_lines`: fill `FileChange::lines` too. `buf` is only
-/// lent, so that a run of files is read into one buffer.
+/// has in a diff. `read_content`: whether a file of that many bytes may be
+/// read. `keep_lines`: fill `FileChange::lines` too. `buf` is only lent, so
+/// that a run of files is read into one buffer.
 fn untracked_change(
     root: &Path,
     rel: &str,
     started: Option<u64>,
-    read_content: bool,
+    read_content: impl Fn(u64) -> bool,
     keep_lines: bool,
     buf: &mut Vec<u8>,
 ) -> Option<FileChange> {
@@ -540,7 +545,7 @@ fn untracked_change(
         pre_session,
         binary: false,
     };
-    let content = if read_content && meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES {
+    let content = if meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES && read_content(meta.len()) {
         buf.clear();
         std::fs::File::open(&abs).and_then(|mut file| file.read_to_end(buf)).ok().map(|_| buf.as_slice())
     } else {
@@ -586,12 +591,16 @@ fn untracked_change(
     Some(change)
 }
 
-/// `untracked_change` of every path, in their order. A long list is shared
-/// out between threads. An error when `deadline` passes first.
+/// `untracked_change` of every path, in their order, without the content of a
+/// larger file `want_content` is false for. Which files are among the first
+/// `MAX_UNTRACKED_READ` does not depend on it: a file that is wanted has the
+/// same hash whatever else is. A long list is shared out between threads. An
+/// error when `deadline` passes first.
 fn untracked_changes(
     root: &Path,
     rels: &[String],
     started: Option<u64>,
+    want_content: WantContent<'_>,
     want_lines: WantLines<'_>,
     deadline: Instant,
 ) -> Result<Vec<FileChange>> {
@@ -614,7 +623,8 @@ fn untracked_changes(
             let changes: Vec<FileChange> = part
                 .filter_map(|(rel, i)| {
                     let read = i < MAX_UNTRACKED_READ;
-                    untracked_change(root, rel, started, read, read && want_lines(rel), &mut buf)
+                    let read_content = |size| read && (size <= SMALL_UNTRACKED_BYTES || want_content(rel));
+                    untracked_change(root, rel, started, read_content, read && want_lines(rel), &mut buf)
                 })
                 .collect();
             done.push((start, changes));
@@ -1208,6 +1218,10 @@ fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> R
 /// Whether `FileChange::lines` of a path will be looked at.
 pub type WantLines<'a> = &'a (dyn Fn(&str) -> bool + Sync);
 
+/// Whether the content of an untracked file decides anything, as its lines
+/// or in its `FileChange::change_hash`.
+pub type WantContent<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+
 /// Session changes: one `git diff -U0 --no-color --no-ext-diff -M <base>`
 /// of the worktree against the session base (committed and uncommitted
 /// session work in one pass), plus untracked files (read from disk, each
@@ -1228,17 +1242,22 @@ pub fn session_changes(
     session_started_at: Option<u64>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    session_changes_with(root, base, session_started_at, &|_| true, None, deadline)
+    session_changes_with(root, base, session_started_at, &|_| true, &|_| true, None, deadline)
 }
 
 /// `session_changes` with `FileChange::lines` left empty for every path
 /// `want_lines` is false for: of all a change holds, the lines cost the most.
-/// Hashes and everything else are the same. With `keep_in`, the state
+/// Hashes and everything else are the same. An untracked file over
+/// `SMALL_UNTRACKED_BYTES` that `want_content` is false for is not read: like
+/// one past the first `MAX_UNTRACKED_READ`, it has `binary` set and a hash of
+/// its size and mtime. Calls whose hashes are compared must therefore want the
+/// same files. With `keep_in`, the state
 /// directory, a copy of the index may be kept there (`Settled`).
 pub fn session_changes_with(
     root: &Path,
     base: &str,
     session_started_at: Option<u64>,
+    want_content: WantContent<'_>,
     want_lines: WantLines<'_>,
     keep_in: Option<&Path>,
     deadline: Instant,
@@ -1281,7 +1300,7 @@ pub fn session_changes_with(
         }
     }
 
-    files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
+    files.extend(untracked_changes(root, &others_res?, session_started_at, want_content, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
@@ -2712,7 +2731,7 @@ index 587be6b..0000000
         let before = std::fs::read(&own).unwrap();
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
         assert_eq!(plain.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>(), [file(3), "new.txt".to_owned()]);
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         assert_eq!(kept(), plain);
         let copy = format!("git-index-{}-{}", then.duration_since(UNIX_EPOCH).unwrap().as_nanos(), before.len());
         // Of the older copies the last one stays: a call may be reading it.
@@ -2750,7 +2769,7 @@ index 587be6b..0000000
         let (dir, keep_in, _) = unsettled_repo("git-settled-many");
         write(&dir, "new.txt", "n\n");
         let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         // Another call is at it.
         let lock = keep_in.join(SETTLED_LOCK_FILE);
         std::fs::write(&lock, "").unwrap();
@@ -2818,7 +2837,7 @@ index 587be6b..0000000
         assert_eq!(unsettled_bytes(&std::fs::read(&own).unwrap(), written), None);
         git(&dir, &["update-index", "--no-split-index"]);
 
-        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, Some(&keep_in), far()).unwrap();
+        let kept = || session_changes_with(&dir, "HEAD", None, &|_| true, &|_| true, Some(&keep_in), far()).unwrap();
         // Written this second: it may change again without a new time.
         touch(&own, std::time::SystemTime::now() + Duration::from_secs(5));
         kept();
@@ -2996,14 +3015,37 @@ index 587be6b..0000000
         assert!(all.files[contents.len()].binary);
 
         for asked in ["", "new/f001.txt", "tracked.txt"] {
-            let some = session_changes_with(&dir, &base, None, &|path| path == asked, None, far()).unwrap();
+            let some = session_changes_with(&dir, &base, None, &|_| true, &|path| path == asked, None, far()).unwrap();
             let mut want = all.clone();
             want.files.iter_mut().filter(|f| f.path != asked).for_each(|f| f.lines.clear());
             assert_eq!(some, want, "lines asked for: {asked:?}");
         }
 
         let rels: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-        let late = untracked_changes(&dir, &rels, None, &|_| true, Instant::now());
+        // A larger file whose content is not wanted is not read. The others
+        // keep their hashes, also on either side of the last one that is read.
+        for i in contents.len()..MAX_UNTRACKED_READ + 5 {
+            let size = SMALL_UNTRACKED_BYTES as usize + i % 2;
+            write(&dir, &format!("new/f{i:03}.txt"), &"y".repeat(size));
+        }
+        let all = session_changes(&dir, &base, None, far()).unwrap();
+        let wanted = |path: &str| path.ends_with("1.txt");
+        let some = session_changes_with(&dir, &base, None, &wanted, &|_| true, None, far()).unwrap();
+        assert_eq!(some.files.len(), all.files.len());
+        let mut unread = 0;
+        for (i, (some, all)) in some.files.iter().zip(&all.files).enumerate() {
+            let small = std::fs::metadata(dir.join(&some.path)).unwrap().len() <= SMALL_UNTRACKED_BYTES;
+            if i >= MAX_UNTRACKED_READ || small || wanted(&some.path) {
+                assert_eq!(some, all);
+            } else {
+                unread += 1;
+                assert!(some.binary && some.lines.is_empty(), "{}", some.path);
+                assert_ne!(some.change_hash, all.change_hash, "{}", some.path);
+            }
+        }
+        assert!(unread > 100, "{unread}");
+
+        let late = untracked_changes(&dir, &rels, None, &|_| true, &|_| true, Instant::now());
         assert!(late.unwrap_err().to_string().contains("deadline exceeded"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
