@@ -26,7 +26,7 @@ pub use breaker::{
     note_replaced_rules, record_fail_open, take_label,
 };
 pub use events::{
-    append_event, last_blocked_call, last_blocked_pre_tool_use, read_events, read_events_back,
+    append_event, append_events, last_blocked_call, last_blocked_pre_tool_use, read_events, read_events_back,
     record_last_blocked, record_slow_hook, BlockedTarget, LastBlocked,
 };
 pub use io::{
@@ -55,8 +55,8 @@ mod tests {
         TestEvidence, Waiver, MAX_APPEND_BYTES, MAX_RECENT_DENIES,
     };
 
-    use super::events::{maybe_rotate_events, EVENTS_FILE};
-    use super::io::{read_lines_back, read_log, session_file, BACK_BLOCK_BYTES, READ_BACK};
+    use super::events::{append_events_rotating, maybe_rotate_events, EVENTS_FILE};
+    use super::io::{read_lines_back, read_log, session_file, APPENDS, BACK_BLOCK_BYTES, READ_BACK};
     use super::overrides::OVERRIDES_FILE;
     use super::*;
     use crate::testutil::temp_dir;
@@ -558,6 +558,81 @@ mod tests {
         assert_eq!(rules(&[blocked(10, "a"), blocked(10, "z"), warn(3)]), (one("z"), String::new()));
     }
 
+    /// Events written together are the bytes of events written one by one.
+    #[test]
+    fn events_written_together_are_the_same_lines_in_fewer_appends() {
+        let (one, all) = (temp_dir("state-one-by-one"), temp_dir("state-together"));
+        let mut next = numbers(3);
+        let mut events: Vec<Event> = (0..2000)
+            .map(|i| event(&format!("src/{i}.ts:{}{}", next(900), "\u{e9}\"".repeat(if next(50) == 0 { next(9000) } else { 0 }))))
+            .collect();
+        // No cut of the detail makes this line fit: it alone is not written.
+        events[1000].session_id = "s".repeat(MAX_APPEND_BYTES);
+        let failed = events.iter().filter(|ev| append_event(&one, ev).is_err()).count();
+        assert_eq!(failed, 1);
+        APPENDS.with(|sizes| sizes.borrow_mut().clear());
+        assert!(append_events(&all, events.iter().cloned()).is_err());
+        let sizes = APPENDS.with(|sizes| sizes.borrow().clone());
+        let bytes = fs::read(all.join(EVENTS_FILE)).unwrap();
+        assert!(bytes == fs::read(one.join(EVENTS_FILE)).unwrap());
+        assert_eq!(read_events(&all).unwrap().len(), 1999);
+        assert!(sizes.iter().all(|size| *size <= MAX_APPEND_BYTES));
+        assert!(sizes.len() < 1999 / 10, "{} appends", sizes.len());
+        // Whole lines in each.
+        let mut end = 0;
+        assert!(sizes.iter().all(|size| {
+            end += size;
+            bytes[end - 1] == b'\n'
+        }));
+
+        append_events(&all.join("none"), []).unwrap();
+        assert!(!all.join("none").exists());
+        append_events(&all.join("new/state"), [event("a"), event("b")]).unwrap();
+        assert_eq!(read_events(&all.join("new/state")).unwrap(), [event("a"), event("b")]);
+    }
+
+    /// More events than the log may hold: it is pruned on the way, and the
+    /// newest are kept.
+    #[test]
+    fn events_written_together_rotate_the_log_on_the_way() {
+        let dir = temp_dir("state-together-rotate");
+        let events = (0..20_000u64).map(|ts| Event { ts, ..event("src/a.ts:1") });
+        append_events_rotating(&dir, events, 100_000).unwrap();
+        assert!(fs::metadata(dir.join(EVENTS_FILE)).unwrap().len() < 100_000);
+        let kept: Vec<u64> = read_events(&dir).unwrap().iter().map(|e| e.ts).collect();
+        assert!(kept.len() > 200, "{}", kept.len());
+        assert_eq!(kept, (20_000 - kept.len() as u64..20_000).collect::<Vec<_>>());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Several writers at once: every line is whole and there, and those of
+    /// one writer are in its order.
+    #[test]
+    fn events_written_together_by_several_at_once_are_all_whole() {
+        let dir = temp_dir("state-together-race");
+        std::thread::scope(|scope| {
+            for writer in 0..6 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let of = |ts: u64| Event { ts, session_id: format!("w{writer}"), ..event(&"x".repeat(ts as usize % 700)) };
+                    for batch in 0..10 {
+                        append_events(dir, (0..200).map(|i| of(batch * 1000 + i))).unwrap();
+                        append_event(dir, &of(batch * 1000 + 200)).unwrap();
+                    }
+                });
+            }
+        });
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 6 * 10 * 201);
+        assert_eq!(fs::read_to_string(dir.join(EVENTS_FILE)).unwrap().lines().count(), events.len());
+        for writer in 0..6 {
+            let id = format!("w{writer}");
+            let own: Vec<u64> = events.iter().filter(|e| e.session_id == id).map(|e| e.ts).collect();
+            assert_eq!(own.len(), 2010);
+            assert!(own.is_sorted());
+        }
+    }
+
     #[test]
     fn unwritable_state_never_panics() {
         // A file where the directory should be.
@@ -566,6 +641,7 @@ mod tests {
         fs::write(&dir, b"x").unwrap();
         record_fail_open(&dir, "s", "Stop", "x", None);
         assert!(append_event(&dir, &event("x")).is_err());
+        assert!(append_events(&dir, [event("x")]).is_err());
         assert!(!breaker_tripped(&dir, "s"));
         assert_eq!(take_label(&dir, "s"), None);
         assert_eq!(load_overrides(&dir), Overrides::default());

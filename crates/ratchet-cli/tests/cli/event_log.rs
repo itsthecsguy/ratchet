@@ -1,4 +1,4 @@
-//! `events.jsonl`: what `log` and `approve` read of it.
+//! `events.jsonl`: what `log` and `approve` read of it, and what a Stop writes.
 
 use std::fs;
 
@@ -95,4 +95,45 @@ fn log_prints_what_a_look_at_every_line_gives() {
             assert_eq!(shown.lines().count(), want.len(), "{args:?}");
         }
     }
+}
+
+/// Stops side by side in one repository, each with hundreds of findings:
+/// every finding is one whole line, in the order of the file, and a second
+/// Stop for the same content records nothing again.
+#[test]
+fn stops_side_by_side_record_every_finding_once() {
+    const FOUND: usize = 400;
+    let sessions = ["s1", "s2", "s3", "s4"];
+    let repo = TestRepo::new("event-log", "stops");
+    repo.write(".ratchet/checks.yaml", NO_DBG);
+    repo.write("a.rs", "fn a() {}\n");
+    repo.commit("init");
+    let payload = |session: &str| json!({ "session_id": session, "cwd": repo.path(), "stop_hook_active": false });
+    for session in sessions {
+        assert_eq!(repo.hook("SessionStart", &[], &payload(session)).code, 0);
+    }
+    repo.write("a.rs", &(1..=FOUND).map(|i| format!("dbg_x({i});\n")).collect::<String>());
+    let stop_all = || {
+        std::thread::scope(|scope| {
+            for session in sessions {
+                let (repo, payload) = (&repo, payload(session));
+                scope.spawn(move || assert_eq!(repo.hook("Stop", &[], &payload).code, 0));
+            }
+        });
+        fs::read_to_string(repo.state_subdir().join("events.jsonl")).unwrap()
+    };
+    let log = stop_all();
+    let events = lines(&log);
+    assert_eq!(events.len(), log.lines().count());
+    let want: Vec<String> = (1..=FOUND).map(|line| format!("a.rs:{line}")).collect();
+    for session in sessions {
+        let own: Vec<&str> = events
+            .iter()
+            .filter(|e| e["session_id"] == session && e["kind"] == "warn" && e["rule_id"] == "no-dbg" && e["surface"] == "Stop")
+            .map(|e| e["detail"].as_str().unwrap())
+            .collect();
+        assert_eq!(own, want, "{session}");
+    }
+    let warned = |log: &str| lines(log).iter().filter(|e| e["kind"] == "warn").count();
+    assert_eq!(warned(&stop_all()), warned(&log));
 }

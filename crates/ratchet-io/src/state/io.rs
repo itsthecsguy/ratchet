@@ -81,6 +81,8 @@ pub(super) fn append_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     file.write_all(bytes)?;
+    #[cfg(test)]
+    APPENDS.with(|sizes| sizes.borrow_mut().push(bytes.len()));
     Ok(())
 }
 
@@ -171,6 +173,8 @@ pub(super) fn read_log(path: &Path) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 thread_local! {
+    /// The size of every append of this thread.
+    pub(super) static APPENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     /// How many bytes this thread has read in `read_lines_back`.
     pub(super) static READ_BACK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How often this thread has waited for the disk in `write_atomic`.

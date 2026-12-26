@@ -58,6 +58,54 @@ pub(super) fn maybe_rotate_events(state_dir: &Path, rotate_at: u64) {
 /// Appends one event to `events.jsonl`, creating the directory if needed.
 /// Rotates or prunes the oldest half when approaching `MAX_LOG_BYTES`.
 pub fn append_event(state_dir: &Path, event: &Event) -> Result<()> {
+    append_lines(state_dir, &event_line(event)?, EVENTS_ROTATE_BYTES)
+}
+
+/// `append_event` for each of `events`, with as many whole lines in one
+/// append as `MAX_APPEND_BYTES` allows. The file is opened for every append and
+/// its size looked at after it, as for a single event, so that no file is held
+/// open while another process replaces it. An append that fails does not keep
+/// the ones after it from being tried; the first error is returned.
+pub fn append_events(state_dir: &Path, events: impl IntoIterator<Item = Event>) -> Result<()> {
+    append_events_rotating(state_dir, events, EVENTS_ROTATE_BYTES)
+}
+
+pub(super) fn append_events_rotating(
+    state_dir: &Path,
+    events: impl IntoIterator<Item = Event>,
+    rotate_at: u64,
+) -> Result<()> {
+    let mut result = Ok(());
+    let mut lines: Vec<u8> = Vec::new();
+    for event in events {
+        let line = match event_line(&event) {
+            Ok(line) => line,
+            Err(e) => {
+                result = result.and(Err(e));
+                continue;
+            }
+        };
+        if !lines.is_empty() && lines.len() + line.len() > MAX_APPEND_BYTES {
+            result = result.and(append_lines(state_dir, &lines, rotate_at));
+            lines.clear();
+        }
+        lines.extend_from_slice(&line);
+    }
+    if !lines.is_empty() {
+        result = result.and(append_lines(state_dir, &lines, rotate_at));
+    }
+    result
+}
+
+/// One append of whole lines, and the check of the size after it.
+fn append_lines(state_dir: &Path, lines: &[u8], rotate_at: u64) -> Result<()> {
+    append_bytes(&state_dir.join(EVENTS_FILE), lines)?;
+    maybe_rotate_events(state_dir, rotate_at);
+    Ok(())
+}
+
+/// The line of `event` with its newline, cut to `MAX_APPEND_BYTES`.
+fn event_line(event: &Event) -> Result<Vec<u8>> {
     let mut line = serde_json::to_vec(event)?;
     if line.len() + 1 > MAX_APPEND_BYTES {
         // Only `detail` is unbounded; cut it until the line fits.
@@ -70,10 +118,7 @@ pub fn append_event(state_dir: &Path, event: &Event) -> Result<()> {
         }
     }
     line.push(b'\n');
-    let path = state_dir.join(EVENTS_FILE);
-    append_bytes(&path, &line)?;
-    maybe_rotate_events(state_dir, EVENTS_ROTATE_BYTES);
-    Ok(())
+    Ok(line)
 }
 
 /// Reads every parseable event, oldest first. A missing file is empty.
