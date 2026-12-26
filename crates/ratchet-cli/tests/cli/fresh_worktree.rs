@@ -56,6 +56,12 @@ fn fresh(tag: &str) -> Fresh {
     }
     repo.git(&["update-index", "-q", "--refresh"]);
     touch(&repo.path().join(".git/index"));
+    // No copy is made in the second the files were written in.
+    let second = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let written = second();
+    while second() == written {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("git")).find(|p| p.is_file()).unwrap();
     let bin = repo.base.join("bin");
@@ -66,7 +72,6 @@ fn fresh(tag: &str) -> Fresh {
          case \"$GIT_INDEX_FILE $*\" in\n\
          /*update-index*) echo made >> '{log}'; [ \"$GIT_SHIM\" = slow ] && exec sleep 60; [ \"$GIT_SHIM\" = old ] && exit 129; sleep 0.3 ;;\n\
          /*' diff '*) echo used >> '{log}'; [ \"$GIT_SHIM\" = gone ] && rm -f \"$GIT_INDEX_FILE\" ;;\n\
-         ' '*' diff '*) [ \"$GIT_SHIM\" = heavy ] && sleep 2 ;;\n\
          esac\n\
          exec '{real}' \"$@\"\n",
         log = log.display(),
@@ -87,11 +92,7 @@ impl Fresh {
     /// Runs one hook; true when it held the agent back.
     fn held(&self, event: &str, shim: &str, rest: Value) -> bool {
         // The `sleep` of 60 s outlasts every hook: no need to wait long for it.
-        let scale = match shim {
-            "slow" => "4",
-            "heavy" => "8",
-            _ => "20",
-        };
+        let scale = if shim == "slow" { "4" } else { "20" };
         let mut payload = json!({ "session_id": SESSIONS[0], "cwd": self.repo.path(), "hook_event_name": event });
         payload.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
         let out = self.repo.hook_raw(event, &[], &payload.to_string(), &[("PATH", Some(&self.path)), ("GIT_SHIM", Some(shim)), ("RATCHET_DEADLINE_SCALE", Some(scale))]);
@@ -135,7 +136,7 @@ impl Fresh {
 fn stop_a_gate_and_a_test_run_use_one_copy_of_the_index() {
     let fresh = fresh("one");
     assert!(fresh.push(0));
-    assert_eq!(fresh.copies(), (1, 0), "made after the diff, for the next call");
+    assert_eq!(fresh.copies(), (1, 1));
     assert!(fresh.stop());
     assert_eq!(fresh.copies(), (0, 1));
     fresh.tested("");
@@ -146,20 +147,19 @@ fn stop_a_gate_and_a_test_run_use_one_copy_of_the_index() {
 
     // Each of the three makes it as well.
     let copy = |repo: &TestRepo| {
-        let state = fs::read_dir(&repo.state).unwrap().next().unwrap().unwrap().path();
-        fs::read_dir(state).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("git-index-")).unwrap()
+        fs::read_dir(repo.state.join("git-index")).unwrap().next().unwrap().unwrap().path()
     };
     fs::remove_file(copy(&fresh.repo)).unwrap();
     fresh.copies();
     fresh.stop();
-    assert_eq!(fresh.copies(), (1, 0));
+    assert_eq!(fresh.copies(), (1, 1));
     fs::remove_file(copy(&fresh.repo)).unwrap();
     fresh.tested("");
-    assert_eq!(fresh.copies(), (1, 0));
+    assert_eq!(fresh.copies(), (1, 1));
 }
 
 #[test]
-fn hooks_side_by_side_make_one_copy_and_all_answer() {
+fn hooks_side_by_side_all_answer_and_leave_one_copy() {
     let fresh = fresh("many");
     let held = std::thread::scope(|scope| {
         let calls: Vec<_> = (0..8)
@@ -171,7 +171,9 @@ fn hooks_side_by_side_make_one_copy_and_all_answer() {
         calls.into_iter().map(|call| call.join().unwrap()).filter(|held| *held).count()
     });
     assert_eq!(held, 8);
-    assert_eq!(fresh.copies().0, 1, "one made it, and it stayed");
+    // None waits for another. The first one that is done puts its copy there.
+    assert!(fresh.copies().0 >= 1);
+    assert_eq!(fs::read_dir(fresh.repo.state.join("git-index")).unwrap().count(), 1);
     assert!(fresh.push(8));
     assert_eq!(fresh.copies(), (0, 1));
 }
@@ -188,25 +190,24 @@ fn a_copy_that_goes_away_does_not_change_what_is_recorded() {
     assert!(!fresh.push(1) && !fresh.stop());
 }
 
-/// The call that makes the copy has its answer first. Where the copy takes too
-/// long, or `git` does not know how to write it, the next calls do not all try
-/// again.
+/// Where `git` does not know how to write the copy, the call has its answer
+/// all the same, and the next ones do not all try again.
 #[test]
-fn a_copy_that_is_not_made_costs_no_answer() {
-    for shim in ["slow", "old"] {
-        let fresh = fresh(shim);
-        assert!(fresh.push_with(0, shim), "{shim}");
-        assert_eq!(fresh.copies(), (1, 0), "{shim}");
-        assert!(fresh.push(1) && fresh.stop(), "{shim}");
-        assert_eq!(fresh.copies(), (0, 0), "{shim}");
-    }
+fn a_copy_that_cannot_be_made_costs_no_answer() {
+    let fresh = fresh("old");
+    assert!(fresh.push_with(0, "old"));
+    assert_eq!(fresh.copies(), (1, 0));
+    assert!(fresh.push(1) && fresh.stop());
+    assert_eq!(fresh.copies(), (0, 0));
 }
 
-/// Where the diff alone takes a good part of the time, there is none to spare
-/// for a copy: 2 s of the 4.8 s `git` has here.
+/// Where making it takes longer than the hook has, only that hook is without
+/// an answer.
 #[test]
-fn a_copy_that_would_not_fit_is_not_begun() {
-    let fresh = fresh("heavy");
-    assert!(fresh.push_with(0, "heavy"));
+fn a_copy_that_takes_too_long_is_not_tried_again_at_once() {
+    let fresh = fresh("slow");
+    assert!(!fresh.push_with(0, "slow"));
+    assert_eq!(fresh.copies(), (1, 0));
+    assert!(fresh.push(1) && fresh.stop());
     assert_eq!(fresh.copies(), (0, 0));
 }
