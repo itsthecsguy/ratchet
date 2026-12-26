@@ -19,7 +19,9 @@
 //! With a word boundary in it, the Unicode build reads text outside ASCII
 //! with an engine that needs hundreds of instructions per byte. In a long
 //! text it therefore starts where the first match can be at the earliest,
-//! which a third build, without the boundaries, finds quickly.
+//! which a third build, without the boundaries, finds quickly. That build is
+//! made only when it is small for the text, so that it cannot cost more than
+//! it saves.
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -51,7 +53,7 @@ const LONG_TEXT: usize = if cfg!(test) { 8 } else { 4096 };
 /// `\>`, `\b{start}` and its kind); `None` when there is none. A boundary
 /// takes no text, so the result matches at least where `pattern` matches.
 /// A `\b` is an error inside a class, so what stands there is not touched.
-fn without_boundaries(pattern: &str) -> Option<String> {
+pub(crate) fn without_boundaries(pattern: &str) -> Option<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut rest = pattern;
     let mut found = false;
@@ -86,6 +88,13 @@ fn unicode_build(pattern: &str) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pattern).size_limit(SIZE_LIMIT).build()
 }
 
+/// `pattern` without its boundaries, for a text of `len` bytes. The time a
+/// build takes follows its size, and the time the slow engine takes follows
+/// the text: with this limit the build is the cheaper of the two.
+fn wider_build(pattern: &str, len: usize) -> Option<Regex> {
+    RegexBuilder::new(&without_boundaries(pattern)?).size_limit(SIZE_LIMIT.min(2 * len)).build().ok()
+}
+
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -117,7 +126,8 @@ pub fn usable(pattern: &str) -> bool {
 pub struct Pattern {
     ascii: OnceLock<Option<AsciiRegex>>,
     unicode: OnceLock<Option<Regex>>,
-    /// The Unicode build of `without_boundaries`.
+    /// The Unicode build of `without_boundaries`; `None` when the pattern has
+    /// no boundary, or when the build is too large for the first long text.
     wider: OnceLock<Option<Regex>>,
 }
 
@@ -162,7 +172,7 @@ impl Pattern {
         if text.len() - from < LONG_TEXT || text.is_ascii() {
             return Some(from);
         }
-        match self.wider.get_or_init(|| unicode_build(&without_boundaries(raw)?).ok()) {
+        match self.wider.get_or_init(|| wider_build(raw, text.len())) {
             Some(wider) => wider.find_at(text, from).map(|m| m.start()),
             None => Some(from),
         }
@@ -327,6 +337,8 @@ mod tests {
             let raw: String = (0..1 + below(6)).map(|_| PARTS[below(PARTS.len())]).collect();
             let Ok(plain) = Regex::new(&raw) else { continue };
             let pattern = Pattern::new();
+            // Made here, as these texts are too short for one.
+            pattern.wider.get_or_init(|| wider_build(&raw, SIZE_LIMIT));
             for _ in 0..6 {
                 let text: String = (0..below(16)).map(|_| PIECES[below(PIECES.len())]).collect();
                 assert_eq!(pattern.is_match(&raw, &text), plain.is_match(&text), "`{raw}` on `{text}`");
@@ -342,6 +354,24 @@ mod tests {
             }
         }
         assert!(later > 200 && none > 1_000 && hits > 1_000, "{later} later, {none} without a match, {hits} matches");
+    }
+
+    #[test]
+    fn the_wider_build_is_made_only_when_it_is_small_for_the_text() {
+        let line = "Docs – with a task-list and nothing else.\n";
+        for (raw, len, made) in [
+            (r"\bas any\b", 5_000, true),
+            // Compiling this costs more than the slow engine on a short text.
+            (r"\bsk-\w{8}\b", 5_000, false),
+            (r"\bsk-\w{8}\b", 400_000, true),
+        ] {
+            let pattern = Pattern::new();
+            let text = line.repeat(len / line.len());
+            assert!(!pattern.is_match(raw, &text), "{raw} on {len} bytes");
+            assert_eq!(pattern.wider.get().unwrap().is_some(), made, "{raw} on {len} bytes");
+            // Made or not, the next text gets its answer.
+            assert!(pattern.is_match(raw, &format!("{text}as any sk-abcdefgh")), "{raw} on {len} bytes");
+        }
     }
 
     #[test]
