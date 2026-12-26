@@ -2,8 +2,8 @@
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
 //! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
-//! most four of them, and once per state of the index up to three more, for the
-//! copy that saves the later calls their reads (`Settled`).
+//! most four of them, and a few short ones more where it makes the copy that
+//! saves the later calls their reads (`Settled`).
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
 //! (rename source, hunk ranges, hunk body lines; for binary files the
