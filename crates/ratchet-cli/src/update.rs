@@ -472,13 +472,13 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
     refuse_prerelease_as_latest(normalize_tag(raw_tag)?)
 }
 
-/// The limits of a download, which install.sh and install.ps1 share: a try
-/// that has no connection after `CONNECT_SECONDS`, or gets less than
-/// `STALL_BYTES_PER_SECOND` for `STALL_SECONDS`, is given up for the next one.
-/// After a try that got no further the next one waits twice as long: a server
-/// or a proxy may need its time before the file comes.
-const CONNECT_SECONDS: u64 = 15;
-const STALL_SECONDS: u64 = 15;
+/// The limits of a download, which install.sh shares: a try that has no
+/// connection after `WAIT_SECONDS`, or gets less than `STALL_BYTES_PER_SECOND`
+/// for that long, is given up for the next one. After each try that got no
+/// further the next one waits `MORE_SECONDS` longer: a server or a proxy may
+/// need its time before the file comes, and the last try gives it 135 seconds.
+const WAIT_SECONDS: u64 = 15;
+const MORE_SECONDS: u64 = 60;
 const STALL_BYTES_PER_SECOND: u64 = 1000;
 /// Tries in a row that got no further before the download fails.
 const IDLE_TRIES: u32 = 3;
@@ -488,13 +488,14 @@ const PROGRESS_BYTES: u64 = 10_000;
 /// How long one file may take, whatever arrives.
 const DOWNLOAD_SECONDS: u64 = 30 * 60;
 
-/// `STALL_SECONDS`, which a debug build lets the tests make shorter.
-fn stall_seconds() -> u64 {
+/// How long a try waits after `idle` tries that got no further. A debug build
+/// lets the tests make both parts of it shorter.
+fn wait_seconds(idle: u32) -> u64 {
     #[cfg(debug_assertions)]
-    if let Some(seconds) = std::env::var("RATCHET_UPDATE_STALL_SECONDS").ok().and_then(|s| s.parse().ok()) {
-        return seconds;
+    if let Some(seconds) = std::env::var("RATCHET_UPDATE_WAIT_SECONDS").ok().and_then(|s| s.parse::<u64>().ok()) {
+        return seconds + seconds * u64::from(idle);
     }
-    STALL_SECONDS
+    WAIT_SECONDS + MORE_SECONDS * u64::from(idle)
 }
 
 /// What a failed try of curl says about the next one.
@@ -541,10 +542,10 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     let (mut best, mut idle, mut resume) = (0, 0, true);
     loop {
         let left = end.saturating_duration_since(Instant::now()).as_secs().max(1);
+        let wait = wait_seconds(idle).to_string();
         let mut curl = Command::new("curl");
-        curl.args(["-fsSL", "--connect-timeout", &CONNECT_SECONDS.to_string()])
-            .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
-            .args(["--speed-time", &(stall_seconds() << idle).to_string()])
+        curl.args(["-fsSL", "--connect-timeout", &wait])
+            .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string(), "--speed-time", &wait])
             .args(["--max-time", &left.to_string(), "-w", "%{http_code}"]);
         if resume && size() > 0 {
             curl.args(["-C", "-"]);

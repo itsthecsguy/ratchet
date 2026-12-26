@@ -32,12 +32,12 @@ need tar
 # fetch URL FILE. A try ends when there is no connection after 15 seconds or
 # when less than 1,000 bytes a second arrive for 15 seconds, and the next one
 # goes on from the bytes that are there. A server that cannot do that sends the
-# file from its start. After a try that got no further the next one waits twice
-# as long, for a server or a proxy that needs its time before the file comes.
-# Three such tries in a row end it (10,000 bytes more are further), and so do
-# 30 minutes. An answer such as 404 is not asked for twice. The checksum is
-# taken of the whole file, whatever tries it came from. `ratchet update` and
-# install.ps1 have the same limits.
+# file from its start. After each try that got no further the next one waits 60
+# seconds longer, for a server or a proxy that needs its time before the file
+# comes. Three such tries in a row end it (10,000 bytes more are further), and
+# so do 30 minutes. An answer such as 404 is not asked for twice. The checksum
+# is taken of the whole file, whatever tries it came from. `ratchet update` has
+# the same limits.
 fetch() {
     url="$1"
     file="$2"
@@ -47,10 +47,11 @@ fetch() {
     resume="-C -"
     while :; do
         code=0
+        limit=$((15 + 60 * idle))
         part=""
         [ ! -s "$file" ] || part="$resume"
         # shellcheck disable=SC2086 # two words, or none
-        answer="$(curl -fsSL --connect-timeout 15 --speed-limit 1000 --speed-time $((15 << idle)) \
+        answer="$(curl -fsSL --connect-timeout "$limit" --speed-limit 1000 --speed-time "$limit" \
             --max-time $((end - $(date +%s))) $part -w '%{http_code}' -o "$file" "$url")" || code=$?
         [ "$code" -ne 0 ] || return 0
         # The status first: curl's code for a 404 is not the same everywhere.
@@ -117,7 +118,7 @@ esac
 if [ -n "${RATCHET_VERSION:-}" ]; then
     VERSION="$RATCHET_VERSION"
 else
-    LATEST_URL="$(curl -fsSLI --connect-timeout 15 --max-time 30 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || {
+    LATEST_URL="$(curl -fsSLI --max-time 120 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")" || {
         echo "ratchet install: could not ask GitHub for the latest release (try again, or set RATCHET_VERSION=v0.1.4)" >&2
         exit 1
     }
