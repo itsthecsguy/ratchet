@@ -7,6 +7,7 @@ use regex::Regex;
 
 use crate::action::{extract_required_literals, no_literal_in};
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
+use crate::pattern::without_boundaries;
 use crate::render::{render_template, sanitize, truncate_bytes};
 use crate::types::{
     sort_findings, ArtifactCheck, ChangeSet, DiffCheck, DiffFixture, FileChange, FileStatus, Finding, Kind,
@@ -160,22 +161,37 @@ pub fn line_rule_matches(rule: &Rule, text: &str) -> bool {
     LineMatcher::new(rule).is_some_and(|m| m.matches(text))
 }
 
+/// With more literals than this, one pass of the regex over an ASCII line is
+/// cheaper than a pass for each literal.
+const FEW_LITERALS: usize = 4;
+
 /// The regex of a line check, with the literals a matching line has to hold:
 /// they rule out most lines at a fraction of the cost, above all lines with
 /// text outside ASCII.
 struct LineRegex {
     re: Regex,
     literals: Option<Vec<String>>,
+    /// The regex reads a line outside ASCII slowly: it has a word boundary.
+    has_boundary: bool,
 }
 
 impl LineRegex {
     /// `None` when `pattern` does not compile.
     fn new(pattern: &str) -> Option<LineRegex> {
-        Some(LineRegex { re: Regex::new(pattern).ok()?, literals: extract_required_literals(pattern) })
+        Some(LineRegex {
+            re: Regex::new(pattern).ok()?,
+            literals: extract_required_literals(pattern),
+            has_boundary: without_boundaries(pattern).is_some(),
+        })
+    }
+
+    /// The literals, when looking for them in `line` costs less than the regex.
+    fn literals_for(&self, line: &str) -> Option<&[String]> {
+        self.literals.as_deref().filter(|lits| if line.is_ascii() { lits.len() <= FEW_LITERALS } else { self.has_boundary })
     }
 
     fn is_match(&self, line: &str) -> bool {
-        !self.literals.as_ref().is_some_and(|lits| no_literal_in(lits, line)) && self.re.is_match(line)
+        !self.literals_for(line).is_some_and(|lits| no_literal_in(lits, line)) && self.re.is_match(line)
     }
 }
 
@@ -472,6 +488,8 @@ mod tests {
             r"(?i)straße", r"\bcafé\b", r"設定.*ok", r"(?i)ключ|key", r"\w+ask\w*$", r"(?-i:Task)s?", r"^\s*as\b.*\bany",
             // No literal, and one over the size limit of an action rule.
             r"\b[A-Z]{4}\b", r"\d*–\d+", r"key-\w{24}", r"(?i)\u{212A}ey",
+            // More literals than an ASCII line is searched for.
+            r"(?i)\b(foo|task|key|cafe|ok|skip)\b",
         ];
         const PIECES: &[&str] = &[
             "console.log(", "CONSOLE.LOG(", "as any", "task", "TASK", "tas\u{212A}", "ta\u{17F}k", "Task", "password =", "pa\u{17F}\u{17F}word=",
@@ -498,6 +516,24 @@ mod tests {
             }
         }
         assert!(hits.iter().all(|&n| n > 0), "each pattern is meant to match some line: {hits:?}");
+    }
+
+    #[test]
+    fn a_line_is_searched_for_literals_only_where_the_regex_is_slower() {
+        let words = r"\b(one|two|three|four|five)\b";
+        for (pattern, ascii, other) in [
+            (r"\bas any\b", true, true),
+            // One pass of the regex reads all the words of an ASCII line.
+            (words, false, true),
+            (&words.replace(r"\b", ""), false, false),
+            // Without a word boundary the regex reads any line fast.
+            (r"console\.log\(", true, false),
+            (r"\b\d+\b", false, false),
+        ] {
+            let check = LineRegex::new(pattern).unwrap();
+            assert_eq!(check.literals_for("plain").is_some(), ascii, "`{pattern}` on an ASCII line");
+            assert_eq!(check.literals_for("plain – é").is_some(), other, "`{pattern}` on another line");
+        }
     }
 
     fn rule(id: &str, level: Level, paths: &[&str], exclude: &[&str], check: ArtifactCheck) -> Rule {
