@@ -270,6 +270,40 @@ fn page(name: &str) -> String {
     (0..30).map(|n| format!("{name} {n}\n")).collect::<String>() + "TODO from before\n"
 }
 
+/// A file that was moved is one change to the limit on changed files, edited
+/// on the way or not: the agent's own edits are judged after it.
+#[test]
+fn a_directory_moved_upstream_does_not_use_up_the_limit() {
+    let paths: Vec<String> = (0..150).map(|n| format!("docs/old/{n}.md")).collect();
+    let pages: Vec<(&str, String)> = paths.iter().map(|path| (path.as_str(), page(path))).collect();
+    let todo = |clone: &Path| std::fs::write(clone.join("src/a.rs"), "fn a() {}\n// TODO\n").unwrap();
+    for (tag, edit) in [("moved", ""), ("moved-edited", "one more\n")] {
+        let upstream = |repo: &TestRepo| {
+            for (path, text) in &pages {
+                std::fs::remove_file(repo.dir.join(path)).unwrap();
+                repo.write(&path.replace("/old/", "/new/"), &format!("{text}{edit}"));
+            }
+        };
+        let (code, out) = stop_after_a_pull(tag, &pages, &upstream, &todo);
+        assert!(code == 2 && out.contains("src/a.rs:2") && !out.contains("skipped"), "{tag}: {code} {out}");
+    }
+}
+
+/// The lines a file had before it was moved into the checkout are not the
+/// session's, and those that are new in it are.
+#[test]
+fn the_old_lines_of_a_file_moved_into_the_checkout_are_not_new() {
+    for (tag, edit, exit) in [("in", "", 0), ("in-edited", "one more\n", 0), ("in-todo", "TODO of today\n", 2)] {
+        let upstream = |repo: &TestRepo| {
+            repo.git(&["mv", "docs/a.md", "src/b.md"]);
+            repo.write("src/b.md", &(page("a") + edit));
+        };
+        let (code, out) = stop_after_a_pull(tag, &[("docs/a.md", page("a"))], &upstream, &|_| {});
+        assert_eq!(code, exit, "{tag}: {out}");
+        assert!(!out.contains("src/b.md:31") && (exit == 0 || out.contains("src/b.md:32")), "{tag}: {out}");
+    }
+}
+
 #[test]
 fn a_file_moved_after_the_sparse_checkout_was_turned_off_has_no_new_lines() {
     let moved = |clone: &Path| {

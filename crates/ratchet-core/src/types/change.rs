@@ -67,4 +67,10 @@ pub struct ChangeSet {
     /// HEAD commit id at the time of the diff.
     pub head: String,
     pub files: Vec<FileChange>,
+    /// How many of `files`, at most, are the second end of a file that was
+    /// moved and edited: a deleted and an added one that git would have made
+    /// one renamed file, had it read files that are not checked out. Until
+    /// then the added one has all its lines. 0 in an ordinary clone.
+    #[serde(default)]
+    pub untold_moves: usize,
 }

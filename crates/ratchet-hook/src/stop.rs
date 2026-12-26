@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
-    PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
-    StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
+    ArtifactCheck, ChangeSet, EventKind, FileStatus, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level,
+    PostToolUseFailureInput, PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState,
+    SimpleCommand, StopInput, StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
 use ratchet_core::{artifact, freshness, render};
 use ratchet_io::{git, state};
@@ -409,6 +409,20 @@ pub(crate) fn gated_findings(
     }
 }
 
+/// The findings of the artifact rules, commands aside. Where a line of an
+/// added file is one and the file may have been moved, git is asked which of
+/// its lines are new. Only then: it may have to fetch files for the answer.
+fn artifact_findings(ctx: &Ctx<'_>, changes: &ChangeSet, want_lines: git::WantLines<'_>) -> anyhow::Result<Vec<Finding>> {
+    let found = artifact::evaluate_artifacts(ctx.plan, changes);
+    let added = |path: &str| changes.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
+    if changes.untold_moves == 0 || !found.iter().any(|f| f.line.is_some() && f.path.as_deref().is_some_and(added)) {
+        return Ok(found);
+    }
+    let mut changes = changes.clone();
+    git::tell_moved_lines(ctx.root, &mut changes, want_lines, ctx.deadline)?;
+    Ok(artifact::evaluate_artifacts(ctx.plan, &changes))
+}
+
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
 /// last Stop's and nothing blocked, evaluates artifact and freshness rules,
@@ -466,17 +480,20 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
     // session's own files (work older than the session only ever warns),
     // and past the cap on those too they are skipped with one line.
+    // A moved file is one change, also where it could not be told.
     let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    let within_cap = |files: usize| files.saturating_sub(changes.untold_moves) <= cap;
     let session_files;
-    let artifact_changes = if changes.files.len() <= cap {
+    let artifact_changes = if within_cap(changes.files.len()) {
         Some(&changes)
     } else {
-        session_files = ratchet_core::types::ChangeSet {
+        session_files = ChangeSet {
             base: changes.base.clone(),
             head: changes.head.clone(),
             files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+            untold_moves: changes.untold_moves,
         };
-        (session_files.files.len() <= cap).then_some(&session_files)
+        within_cap(session_files.files.len()).then_some(&session_files)
     };
     if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
@@ -507,7 +524,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
 
     let mut findings = Vec::new();
     if let Some(artifact_changes) = artifact_changes {
-        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
+        findings.extend(artifact_findings(ctx, artifact_changes, &want_lines)?);
         findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
