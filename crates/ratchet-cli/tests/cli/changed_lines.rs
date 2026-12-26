@@ -104,3 +104,59 @@ fn findings_do_not_depend_on_the_other_changed_lines() {
     };
     assert_eq!(without_status(&staged), without_status(&few));
 }
+
+/// Every line rule has a scope, so most changed files are read by none. They
+/// are changed files all the same, to the rules about files and commands too.
+#[test]
+fn a_file_no_line_rule_reads_is_still_a_changed_file() {
+    let dir = TestRepo::new("changed-lines", "scoped");
+    let (scoped, _) = RULES.split_once("## no-conflict-marker").unwrap();
+    let command = "## data-is-valid
+
+The data is validated.
+
+```rule
+id: data-is-valid
+kind: artifact
+level: warn
+scope: { paths: [\"data/**\"] }
+check: { command: \"exit 7\" }
+message: \"The data does not validate.\"
+```
+";
+    dir.write("AGENTS.md", &format!("{scoped}{command}"));
+    let rows = "1,2,FORBIDDEN\n".repeat(2_000);
+    dir.write("data/tracked.csv", "1\n");
+    dir.write("old/moved.ts", "one\ntwo\nthree\nfour\nfive\nsix\n");
+    dir.commit("base");
+
+    dir.write("data/tracked.csv", &rows);
+    dir.write("data/new.csv", &rows);
+    dir.write("web/yarn.lock", &rows);
+    dir.write("src/new.ts", "fine\nFORBIDDEN\n");
+    // Out of the scope before, in it now.
+    dir.write("src/.keep", "");
+    dir.git(&["mv", "old/moved.ts", "src/moved.ts"]);
+    dir.write("src/moved.ts", "one\ntwo\nthree\nfour\nfive\nsix\nFORBIDDEN\n");
+
+    let out = dir.run(&["check", "--json"]);
+    assert_eq!(out.code, 1, "{}", out.combined());
+    let doc = out.json();
+    assert_eq!(doc["files_changed"], 6);
+    let mut places: Vec<(&str, Option<&str>, Option<u64>)> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["rule_id"].as_str().unwrap(), f["path"].as_str(), f["line"].as_u64()))
+        .collect();
+    places.sort_unstable();
+    assert_eq!(
+        places,
+        [
+            ("data-is-valid", None, None),
+            ("no-forbidden", Some("src/moved.ts"), Some(7)),
+            ("no-forbidden", Some("src/new.ts"), Some(2)),
+            ("no-new-lockfile", Some("web/yarn.lock"), None),
+        ]
+    );
+}

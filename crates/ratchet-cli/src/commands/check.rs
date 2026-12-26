@@ -779,8 +779,10 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
         Some(b) => b.to_string(),
         None => git::head(root, deadline)?.unwrap_or_default(),
     };
-    let changes = git::session_changes(root, &base, None, deadline)?;
-    let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
+    let rules = CompiledArtifactSet::new(&loaded.plan);
+    // The lines of a file no line rule reads would only take up memory.
+    let changes = git::session_changes_with(root, &base, None, &|path| rules.reads_lines_of(path), None, deadline)?;
+    let mut findings = rules.evaluate_changes(&changes);
     findings.extend(evaluate_command_checks(root, &loaded.plan, &changes));
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
