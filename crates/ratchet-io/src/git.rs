@@ -1314,33 +1314,44 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
 /// be without them, and no file has a `change_hash`.
 fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Result<Vec<FileChange>> {
     let mut files = match changes_read_by(root, sides, rules, deadline) {
-        Some(files) => files,
+        Some(files) => files?,
         None => diff_files(root, sides, &[], deadline)?,
     };
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
-/// `git diff -U0 -M <sides> -- <paths>`, without hashes.
+/// The files `print_files` prints, without hashes.
 fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
-    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.extend_from_slice(sides);
-    args.push("--");
-    args.extend(paths.iter().map(String::as_str));
-    let diff = run(root, &args, deadline)?;
+    let diff = print_files(root, sides, paths, deadline)?;
     if !diff.ok() {
         bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
     }
     Ok(parse_diff_without_hash(&diff.stdout))
 }
 
+/// `git diff -U0 -M <sides> -- <paths>`. No rule reads the lines of a deleted
+/// file, so git does not print them, and does not say whether it was `binary`.
+fn print_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Output> {
+    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
+    args.push("--irreversible-delete");
+    args.extend_from_slice(sides);
+    args.push("--");
+    args.extend(paths.iter().map(String::as_str));
+    run(root, &args, deadline)
+}
+
 /// `changes_for` with a patch of only the files a line rule reads. The
-/// others are listed from `git diff --raw`, which opens no file. `None` when
-/// one patch of everything is needed or is as cheap: every file is read, or
-/// too many to name on a command line; `-M` could pair an added file with a
-/// deleted one, which takes both; a submodule or a file that became a link,
-/// which a patch prints in its own way; and anything unexpected.
-fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Vec<FileChange>> {
+/// others are listed from `git diff --raw`, which opens no file. In a change
+/// with both added and deleted files the patch has all of these too: `-M`
+/// pairs them, and given all of them it finds the pairs it finds in a patch
+/// of everything, as a modified file is never one of a pair. `None` when one
+/// patch of everything is needed or is as cheap: every file is wanted, or it
+/// takes too many names to tell git which are; a submodule or a file that
+/// became a link, which a patch prints in its own way; and anything unexpected.
+/// An error when git printed too much or had no time left, as a patch of
+/// everything is no smaller.
+fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Result<Vec<FileChange>>> {
     if rules.reads_every_file() {
         return None;
     }
@@ -1350,28 +1361,45 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
     let listed = run(root, &args, deadline).ok().filter(Output::ok)?;
     let mut files = parse_raw_diff(&listed.stdout)?;
     let has = |status| files.iter().any(|(f, _)| f.status == status);
-    if has(FileStatus::Added) && has(FileStatus::Deleted) {
-        return None;
-    }
+    let pairs = has(FileStatus::Added) && has(FileStatus::Deleted);
 
     let mut asked = std::collections::BTreeMap::new();
-    let mut specs = Vec::new();
-    let mut bytes = 0;
+    let mut rest = Vec::new();
     for (i, (file, new_content)) in files.iter().enumerate() {
-        if *new_content && rules.reads_lines_of(&file.path) {
-            let spec = format!(":(top,literal){}", file.path);
-            bytes += spec.len() + 1;
-            specs.push(spec);
+        let in_pairs = pairs && file.status != FileStatus::Modified;
+        if in_pairs || (*new_content && rules.reads_lines_of(&file.path)) {
             asked.insert(file.path.clone(), i);
+        } else {
+            rest.push(file.path.as_str());
         }
     }
-    if specs.len() > MAX_NAMED_FILES || bytes > MAX_PATHSPEC_BYTES || specs.len() == files.len() {
+    if rest.is_empty() {
         return None;
     }
-    if !specs.is_empty() {
-        for file in diff_files(root, sides, &specs, deadline).ok()? {
+    // Files that are the old side of a pair, and so not changes of their own.
+    let mut moved = std::collections::BTreeSet::new();
+    if !asked.is_empty() {
+        // Without a pair the size of the repository does not count: one patch
+        // of everything can be more than git may print.
+        let most = if pairs { most_names(root) } else { MAX_NAMED_FILES };
+        let specs = pathspecs(&asked, &rest, most)?;
+        let patch = match print_files(root, sides, &specs, deadline) {
+            Ok(patch) if patch.ok() => patch,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        for file in parse_diff_without_hash(&patch.stdout) {
+            let mut listed_as = file.status;
+            if let Some(old) = &file.old_path {
+                listed_as = FileStatus::Added;
+                let from = asked.remove(old)?;
+                if files[from].0.status != FileStatus::Deleted {
+                    return None;
+                }
+                moved.insert(from);
+            }
             let (listed, _) = &mut files[asked.remove(&file.path)?];
-            if listed.status != file.status {
+            if listed.status != listed_as {
                 return None;
             }
             *listed = file;
@@ -1381,7 +1409,26 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
             return None;
         }
     }
-    Some(files.into_iter().map(|(file, _)| file).collect())
+    Some(Ok(files.into_iter().enumerate().filter(|(i, _)| !moved.contains(i)).map(|(_, (file, _))| file).collect()))
+}
+
+/// What tells git to print the files of `asked` and not those of `rest`: the
+/// names of the ones or of the others, whichever are fewer. A few of `asked`
+/// are always named, as git then opens only their folders. `None` when there
+/// are more than `most` or they are too long for a command line.
+fn pathspecs(asked: &std::collections::BTreeMap<String, usize>, rest: &[&str], most: usize) -> Option<Vec<String>> {
+    let named = asked.keys().map(|path| format!(":(top,literal){path}")).collect::<Vec<_>>();
+    let others = rest.iter().map(|path| format!(":(top,exclude,literal){path}"));
+    let without = std::iter::once(":(top)".to_owned()).chain(others).collect::<Vec<_>>();
+    let fits = |specs: &Vec<String>| specs.len() <= most && specs.iter().map(|s| s.len() + 1).sum::<usize>() <= MAX_PATHSPEC_BYTES;
+    [named, without].into_iter().filter(fits).min_by_key(|specs| specs.len().max(FEW_NAMES))
+}
+
+/// How many names git is given in this repository, from the size of its index:
+/// see `NAMES_TIMES_INDEX_BYTES`.
+fn most_names(root: &Path) -> usize {
+    let index = git_dir(root).and_then(|dir| std::fs::metadata(dir.join("index")).ok()).map_or(0, |meta| meta.len());
+    usize::try_from(NAMES_TIMES_INDEX_BYTES / index.max(1)).unwrap_or(MAX_NAMED_FILES).clamp(FEW_NAMES, MAX_NAMED_FILES)
 }
 
 /// Parses `git diff --raw -z --no-abbrev --no-renames` into files without
@@ -2123,10 +2170,15 @@ fn read_cat_file_answer(out: &mut impl BufRead, oid: &str, max: u64) -> Option<B
 /// How many bytes of paths one git child is given as arguments: a command
 /// line on Windows holds 32,767 characters.
 const MAX_PATHSPEC_BYTES: usize = 24 * 1024;
-/// How many files `changes_read_by` names to `git diff`, which holds every
-/// changed file against every name: 300 names cost it about 1 ms more, 1,000
-/// more than 10 ms.
+/// How many names `changes_read_by` gives `git diff` at most.
 const MAX_NAMED_FILES: usize = 300;
+/// The most names times the size of the index in a change with a possible
+/// pair. Git holds every file of the index, or of each folder with a change,
+/// against every name: 290 names cost it 0.2 to 0.5 s in a repository of
+/// 60,000 files. Up to this product they cost it about 10 ms at most.
+const NAMES_TIMES_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+/// So few names cost little next to what git does in any repository.
+const FEW_NAMES: usize = 8;
 
 /// True for a clone made with `--filter`: git fetches what it does not have
 /// when a command asks for it.
@@ -3168,7 +3220,9 @@ index 587be6b..0000000
     /// Asserts that `changes_for` tells `rules` what one patch of everything
     /// tells them. Returns the findings and whether the short way was taken.
     fn assert_same_as_whole_patch(root: &Path, sides: &[&str], rules: &CompiledArtifactSet) -> (usize, bool) {
-        let mut whole = diff_files(root, sides, &[], far()).unwrap();
+        let patch = run(root, &[&DIFF_ARGS[..], sides, &["--"]].concat(), far()).unwrap();
+        assert!(patch.ok());
+        let mut whole = parse_diff_without_hash(&patch.stdout);
         whole.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let got = changes_for(root, sides, rules, far()).unwrap();
         let names = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone())).collect::<Vec<_>>();
@@ -3230,11 +3284,30 @@ index 587be6b..0000000
         assert!(assert_same_as_whole_patch(&dir, &["HEAD", "c1"], &rules).1);
         assert!(range_changes(&dir, "c1", "no-such-rev", &rules, far()).is_err());
 
-        // A file moved out of scope or into it: only the whole patch says so.
+        // A file moved out of scope or into it: `-M` pairs what is added with
+        // what is deleted, and the lockfile is still not read.
         git(&dir, &["mv", "migrations/1.sql", "src/moved.sql"]);
-        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (1, false));
+        git(&dir, &["mv", "src/old.ts", "old.ts"]);
+        git(&dir, &["rm", "-qf", "src/mode.ts"]);
+        write(&dir, "src/new.ts", "TODO new\n");
+        write(&dir, "app.lock", "1\nTODO\n");
+        git(&dir, &["add", "."]);
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.status.as_str(), f.old_path.as_deref(), f.lines.len())).collect();
+        assert_eq!(
+            seen,
+            [
+                ("app.lock", "modified", None, 0),
+                ("old.ts", "renamed", Some("src/old.ts"), 0),
+                ("src/mode.ts", "deleted", None, 0),
+                ("src/moved.sql", "renamed", Some("migrations/1.sql"), 0),
+                ("src/new.ts", "added", None, 1),
+            ]
+        );
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (2, true));
         git(&dir, &["reset", "-q", "--hard"]);
-        // More files than are named one by one.
+        // Up to the most files that are named, and more: the lockfile is
+        // named then, as one to leave out.
         for i in 0..MAX_NAMED_FILES {
             write(&dir, &format!("src/many/{i}.ts"), "TODO\n");
         }
@@ -3243,7 +3316,20 @@ index 587be6b..0000000
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES, true));
         write(&dir, "src/one-more.ts", "TODO\n");
         git(&dir, &["add", "."]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, true));
+        // Too many of both.
+        for i in 0..MAX_NAMED_FILES {
+            write(&dir, &format!("dist/{i}.js"), "TODO\n");
+        }
+        git(&dir, &["add", "."]);
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, false));
+        // A folder that moves, next to one line of a lockfile.
+        git(&dir, &["reset", "-q", "app.lock", "dist"]);
+        git(&dir, &["commit", "-qm", "many"]);
+        git(&dir, &["mv", "src/many", "src/moved"]);
+        git(&dir, &["add", "app.lock"]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (0, true));
+        git(&dir, &["reset", "-q", "--soft", "HEAD~1"]);
         git(&dir, &["reset", "-q", "--hard"]);
         // A submodule.
         git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,src/sub"]);
@@ -3258,6 +3344,70 @@ index 587be6b..0000000
         assert!(!assert_same_as_whole_patch(&dir, &["--cached"], &rules).1);
     }
 
+    /// Git holds every file of a repository against every name it is given.
+    #[test]
+    fn git_is_given_few_names() {
+        let asked: std::collections::BTreeMap<_, _> = (0..290).map(|i| (format!("src/{i}.ts"), i)).collect();
+        assert_eq!(pathspecs(&asked, &["a.lock"], FEW_NAMES).unwrap(), [":(top)", ":(top,exclude,literal)a.lock"]);
+        assert_eq!(pathspecs(&[("a.ts".to_owned(), 0)].into(), &["a.lock", "b.js"], FEW_NAMES).unwrap(), [":(top,literal)a.ts"]);
+        let few: std::collections::BTreeMap<_, _> = asked.clone().into_iter().take(FEW_NAMES).collect();
+        assert_eq!(pathspecs(&few, &["a.lock"], FEW_NAMES).unwrap().len(), FEW_NAMES);
+        let rest: Vec<&str> = asked.keys().map(String::as_str).collect();
+        assert_eq!(pathspecs(&asked, &rest, MAX_NAMED_FILES).unwrap().len(), 290);
+        assert_eq!(pathspecs(&asked, &rest, 289), None);
+        // Fewer names, but too long for a command line.
+        let long = "x".repeat(MAX_PATHSPEC_BYTES);
+        assert_eq!(pathspecs(&asked, &[&long], MAX_NAMED_FILES).unwrap().len(), 290);
+
+        let dir = repo("git-few-names");
+        assert_eq!(most_names(&dir), MAX_NAMED_FILES);
+        let index = std::fs::File::create(dir.join(".git/index")).unwrap();
+        index.set_len(NAMES_TIMES_INDEX_BYTES / 20).unwrap();
+        assert_eq!(most_names(&dir), 20);
+        index.set_len(NAMES_TIMES_INDEX_BYTES).unwrap();
+        assert_eq!(most_names(&dir), FEW_NAMES);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `check` stops where git prints more than `MAX_CHILD_OUTPUT`.
+    #[test]
+    fn a_patch_no_rule_reads_may_be_of_any_size() {
+        let rules = rules(&[("no-todo", "paths: ['src/**']", "TODO")]);
+        let dir = repo("git-large-unread");
+        write(&dir, "bundle.js", "0\n");
+        write(&dir, "gone.ts", "a\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c1"]);
+        let line = "x".repeat(1024 * 1024 - 1) + "\n";
+        write(&dir, "bundle.js", &line.repeat(65));
+        write(&dir, "src/new.ts", "TODO\n");
+        std::fs::remove_file(dir.join("gone.ts")).unwrap();
+        git(&dir, &["add", "-A"]);
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
+        let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.lines.len())).collect();
+        assert_eq!(seen, [("bundle.js", 0), ("gone.ts", 0), ("src/new.ts", 1)]);
+        // The patch of everything is too large. A file that is only
+        // deleted is in the way of neither.
+        assert!(diff_files(&dir, &["--cached"], &[], far()).is_err());
+        git(&dir, &["commit", "-qm", "c2"]);
+        git(&dir, &["rm", "-q", "bundle.js"]);
+        assert_eq!(diff_files(&dir, &["--cached"], &[], far()).unwrap().len(), 1);
+        // A patch that is too large without the unread files ends the check:
+        // the patch of everything is not made after it.
+        write(&dir, "a.lock", "1\n");
+        git(&dir, &["reset", "-q", "--hard"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c3"]);
+        write(&dir, "a.lock", "2\n");
+        git(&dir, &["mv", "bundle.js", "moved.js"]);
+        write(&dir, "moved.js", &line.replace('x', "y").repeat(65));
+        git(&dir, &["add", "."]);
+        let read = changes_read_by(&dir, &["--cached"], &rules, far()).unwrap();
+        assert_eq!(read.unwrap_err().to_string(), "git diff: output too large");
+        assert!(staged_changes(&dir, &rules, far()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_repo_without_commits_has_staged_changes() {
         let dir = repo("git-staged-first");
@@ -3270,7 +3420,8 @@ index 587be6b..0000000
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached", EMPTY_TREE], &rules), (1, true));
     }
 
-    /// Pairs of commits of a history made of every kind of change, under git
+    /// Pairs of commits of a history made of every kind of change (files moved,
+    /// copied and linked, changes of mode, binaries, a submodule), under git
     /// settings that change what a patch looks like.
     #[test]
     fn the_short_way_finds_what_the_whole_patch_finds() {
@@ -3286,22 +3437,37 @@ index 587be6b..0000000
         };
         write(&dir, ".gitattributes", "*.nodiff.ts -diff\n*.forced.md diff\n");
         let mut commits = Vec::new();
+        let (mut submodule, mut written) = (0, Vec::<PathBuf>::new());
         for c in 0..40 {
+            write(&dir, "app.lock", &format!("TODO {c}\n"));
+            let mut chmod = Vec::new();
             for _ in 0..1 + pick(6) {
                 let place = ["src", "src/a b", "lib", "migrations", "src/\u{e9}"][pick(5)];
                 let end = ["ts", "gen.ts", "nodiff.ts", "forced.md", "md"][pick(5)];
-                let rel = format!("{place}/f{}.{end}", pick(4));
+                // Windows allows no `"` and no tab in a name.
+                let odd = if cfg!(windows) { "odd [a]" } else { "odd \"[a]*\t" };
+                let rel = format!("{place}/{}.{end}", ["f0", "f1", "f2", odd][pick(4)]);
                 let path = dir.join(&rel);
-                match pick(8) {
-                    // Now and then, so that some ranges have no deleted file.
-                    0 if c % 4 == 0 => {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    1 if c % 4 == 0 && path.exists() => {
-                        std::fs::rename(&path, dir.join(format!("{place}/moved{}.{end}", pick(4)))).unwrap();
+                let other = dir.join(["src", "lib", "migrations"][pick(3)]).join(format!("other{}.{end}", pick(4)));
+                std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+                // One written before, if it is still there.
+                let from = written.get(pick(written.len().max(1))).filter(|from| from.is_file());
+                match (pick(12), from) {
+                    (0, Some(from)) => std::fs::remove_file(from).unwrap(),
+                    (1 | 2, Some(from)) => std::fs::rename(from, other).unwrap(),
+                    (3, Some(from)) => drop(std::fs::copy(from, other).unwrap()),
+                    (4, _) => chmod.push(rel),
+                    // Rarely, as it is not found the short way.
+                    (5, _) if pick(6) == 0 => submodule = pick(9),
+                    #[cfg(unix)]
+                    (6, _) => {
+                        let link = other.with_extension("link.ts");
+                        let _ = std::fs::remove_file(&link);
+                        std::os::unix::fs::symlink(["TODO", "TODO b"][pick(2)], link).unwrap();
                     }
                     _ => {
-                        let mut body = std::fs::read(&path).unwrap_or_default();
+                        let mut body = std::fs::read(&path)
+                            .unwrap_or_else(|_| (0..8).map(|_| format!("{}\n", pick(5000))).collect::<String>().into_bytes());
                         for _ in 0..1 + pick(4) {
                             let line: &[u8] = [
                                 &b"TODO this\n"[..],
@@ -3325,15 +3491,20 @@ index 587be6b..0000000
                             body.pop();
                         }
                         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                        std::fs::write(path, body).unwrap();
+                        std::fs::write(&path, body).unwrap();
+                        written.push(path);
                     }
                 }
             }
             git(&dir, &["add", "-A"]);
+            for rel in chmod.iter().filter(|rel| dir.join(rel).is_file()) {
+                git(&dir, &["update-index", "--chmod=+x", rel]);
+            }
+            git(&dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{:040x},vendor", submodule + 1)]);
             git(&dir, &["commit", "-q", "--allow-empty", "-m", "c"]);
             commits.push(head(&dir, far()).unwrap().unwrap());
         }
-        let (mut found, mut short) = (0, 0);
+        let (mut found, mut short, mut moved) = (0, 0, 0);
         for round in 0..90 {
             if round % 15 == 0 {
                 let (key, value) = [
@@ -3351,9 +3522,11 @@ index 587be6b..0000000
             let (n, took_it) = assert_same_as_whole_patch(&dir, &[&commits[at], &commits[to]], &rules);
             found += usize::from(took_it && n > 0);
             short += usize::from(took_it);
+            let files = changes_for(&dir, &[&commits[at], &commits[to]], &rules, far()).unwrap();
+            moved += usize::from(took_it && files.iter().any(|f| f.status == FileStatus::Renamed));
         }
         // The comparison says something only where the two ways differ.
-        assert!(short >= 30 && found >= 20, "{short} short, {found} with findings");
+        assert!(short >= 40 && found >= 20 && moved >= 10, "{short} short, {found} with findings, {moved} with a moved file");
     }
 
     #[test]
