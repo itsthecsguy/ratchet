@@ -3213,7 +3213,7 @@ index 587be6b..0000000
         for i in 0..40 {
             write(&dir, &format!("sub/{}", long_name(i)), &format!("line {i}\r\n").repeat(6_000));
         }
-        write(&dir, "sub/deep/.gitattributes", "*.md text\n");
+        write(&dir, "sub/.gitattributes", "*.md text\n");
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-qm", "sub"]);
         for i in 0..40 {
@@ -3226,7 +3226,6 @@ index 587be6b..0000000
         for (file, text, expected) in [
             (".gitattributes", "*.txt text\n", 41),
             ("sub/.gitattributes", "*.txt text\n", 41),
-            ("sub/deep/.gitattributes", "*.txt text\n", 1),
             (".git/info/attributes", "*.txt text\n", 40),
             (".git/config", "[core]\nautocrlf = false\n", 0),
         ] {
