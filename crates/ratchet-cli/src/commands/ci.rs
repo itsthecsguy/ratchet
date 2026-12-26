@@ -32,7 +32,9 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// checkout keeps the job's token out of the workspace's git config
 /// (`persist-credentials: false`), so the step that fetches hands it to git
 /// for that step alone, by the environment: no rule and no file of the pull
-/// request runs in it.
+/// request runs in it. The helper answers for the GitHub server only, and
+/// `proactiveAuth` (git 2.46) sends the login with the first request, as the
+/// checkout does: a public repository never asks for one.
 /// The checkout action is pinned to a commit for the same reason the
 /// installer is pinned to a tag.
 const CI_WORKFLOW_JOB: &str = concat!(
@@ -89,9 +91,11 @@ const CI_WORKFLOW_FETCH: &str = r#"      # The checkout has two levels of commit
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          GIT_CONFIG_COUNT: "1"
-          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: credential.${{ github.server_url }}.helper
           GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          GIT_CONFIG_KEY_1: http.${{ github.server_url }}/.proactiveAuth
+          GIT_CONFIG_VALUE_1: basic
         run: ratchet ci fetch
 
 "#;

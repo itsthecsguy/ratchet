@@ -264,6 +264,23 @@ fn a_base_that_cannot_be_fetched_fails_the_job() {
     assert!(out.code == 3 && out.stderr.contains("no base revision found"), "{}", out.combined());
 }
 
+/// Git's server ends without an answer, twice.
+#[test]
+fn a_connection_that_drops_is_tried_again() {
+    let hub = Hub::new("drops", Some(RULE));
+    let short = hub.checkout("short", "refs/pull/1/merge", MERGE, Some(2));
+    let calls = hub.repo.base.join("calls");
+    let server = format!(
+        "f() {{ echo x >> '{0}'; [ $(wc -l < '{0}') -gt 2 ] && git-upload-pack \"$@\"; }}; f",
+        calls.display()
+    );
+    git(&short, &["config", "remote.origin.uploadpack", &server]);
+    let out = hub.ratchet(&short, &["ci", "fetch"], &PULL);
+    assert!(out.code == 0 && out.stdout.contains("no more history is needed"), "{}", out.combined());
+    assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 3);
+    assert_eq!(hub.ratchet(&short, &["check", "--ci"], &PULL).code, 1);
+}
+
 /// A workflow an older version wrote has `fetch-depth: 0` and no fetch step.
 #[test]
 fn a_full_checkout_works_with_and_without_the_fetch() {
@@ -294,12 +311,24 @@ fn the_workflow_gives_git_the_token_in_the_step_that_fetches_alone() {
         let line = steps[fetch].lines().find_map(|l| l.trim().strip_prefix(name)?.strip_prefix(": ")).unwrap();
         line.trim_matches(if line.starts_with('\'') { '\'' } else { '"' }).to_owned()
     };
-    let mut cmd = std::process::Command::new("git");
-    crate::common::isolate(&mut cmd, &repo.base).args(["credential", "fill"]).current_dir(&repo.dir);
-    for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
-        cmd.env(name, value(name));
-    }
-    cmd.env("GH_TOKEN", "t0ken").env("GIT_TERMINAL_PROMPT", "0");
-    let out = feed(&mut cmd, "protocol=https\nhost=github.com\n\n");
+    let git_in_step = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        crate::common::isolate(&mut cmd, &repo.base).args(args).current_dir(&repo.dir);
+        for name in ["COUNT", "KEY_0", "VALUE_0", "KEY_1", "VALUE_1"] {
+            let name = format!("GIT_CONFIG_{name}");
+            cmd.env(&name, value(&name).replace("${{ github.server_url }}", "https://github.com"));
+        }
+        cmd.env("GH_TOKEN", "t0ken").env("GIT_TERMINAL_PROMPT", "0");
+        cmd
+    };
+    let out = feed(&mut git_in_step(&["credential", "fill"]), "protocol=https\nhost=github.com\n\n");
     assert!(out.stdout.contains("username=x-access-token\n") && out.stdout.contains("password=t0ken\n"), "{}", out.combined());
+    // No other server gets the token.
+    let out = feed(&mut git_in_step(&["credential", "fill"]), "protocol=https\nhost=example.com\n\n");
+    assert!(out.code != 0 && !out.combined().contains("t0ken"), "{}", out.combined());
+    // A public repository does not ask for a login; git sends it all the same.
+    for (url, want) in [("https://github.com/o/r", "basic\n"), ("https://example.com/o/r", "")] {
+        let out = git_in_step(&["config", "--get-urlmatch", "http.proactiveAuth", url]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{url}");
+    }
 }
