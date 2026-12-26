@@ -402,10 +402,10 @@ fn ci_init_install_step_goes_on_with_the_checksum_only_when_skip_replaces_requir
 }
 
 /// The template's permissions are the two that reading and verifying need,
-/// and the token is the Install step's alone: the later steps read files of
-/// the pull request.
+/// and the token goes to the two steps that talk to GitHub, installing and
+/// fetching: the others read or run what is in the pull request.
 #[test]
-fn ci_init_gives_the_token_to_the_install_step_only() {
+fn ci_init_gives_the_token_to_the_install_and_fetch_steps_only() {
     let template = ci_template();
     let before_jobs = template.split("\njobs:\n").next().unwrap();
     assert!(before_jobs.ends_with("permissions:\n  contents: read\n  attestations: read\n"), "{template}");
@@ -413,15 +413,18 @@ fn ci_init_gives_the_token_to_the_install_step_only() {
     let env = step_env(install);
     assert!(env.iter().any(|(k, v)| k == "GH_TOKEN" && v == "fixture-token"), "{install}");
     assert!(env.iter().any(|(k, v)| k == "RATCHET_REQUIRE_ATTESTATION" && v == "1"), "{install}");
-    assert_eq!(template.matches("GH_TOKEN").count(), 1, "{template}");
+    let fetch = step(&template, "Fetch the base of the pull request");
+    assert!(step_env(fetch).iter().any(|(k, v)| k == "GH_TOKEN" && v == "fixture-token"), "{fetch}");
+    assert!(fetch.trim_end().ends_with("        run: ratchet ci fetch"), "{fetch}");
+    assert_eq!(template.matches("GH_TOKEN: ").count(), 2, "{template}");
+    assert_eq!(template.matches("github.token").count(), 2, "{template}");
     assert!(!template.contains("command -v ratchet"), "{template}");
 }
 
 /// The checkout leaves the job's token out of the workspace's git config,
 /// where the later steps, which read the files of the pull request, could
-/// find it. `check --ci` needs the full history and nothing else: it
-/// compares against the base branch the checkout fetched, and never asks
-/// the remote again.
+/// find it. `check --ci` needs the base branch in the clone and nothing
+/// else, whoever fetched it, and never asks the remote itself.
 #[cfg(unix)]
 #[test]
 fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
@@ -429,10 +432,9 @@ fn ci_init_checkout_keeps_no_credentials_and_check_ci_needs_no_fetch() {
     let steps = template.split("    steps:\n").nth(1).unwrap();
     let checkout = steps.split("\n\n").next().unwrap();
     assert!(checkout.starts_with("      - uses: actions/checkout@"), "{checkout}");
-    assert!(checkout.ends_with("        with:\n          fetch-depth: 0\n          persist-credentials: false"), "{checkout}");
+    assert!(checkout.ends_with("        with:\n          fetch-depth: 2\n          persist-credentials: false"), "{checkout}");
 
-    // What a full-history checkout of a pull request leaves: the base
-    // branch as `origin/main`. The remote is then out of reach.
+    // The base branch is there as `origin/main`. The remote is then out of reach.
     use crate::common::git;
 
     let scratch = scratch("ci-no-fetch");

@@ -2,7 +2,7 @@
 //! `ratchet ci fetch`, `ratchet check --ci`. Whatever the history looks like,
 //! the report is that of a checkout with the whole history.
 
-use crate::common::{git, Out, TestRepo};
+use crate::common::{feed, git, Out, TestRepo};
 use std::path::{Path, PathBuf};
 
 const RULE: &str = "# Rules\n\n## no-todo\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nok: done\nbad: TODO\n```\n";
@@ -260,4 +260,31 @@ fn a_full_checkout_works_with_and_without_the_fetch() {
     assert_eq!(hub.ratchet(&full, &["ci", "fetch"], &PULL).code, 0);
     assert_eq!(commits(&full), had);
     assert_eq!(hub.ratchet(&full, &["check", "--ci"], &PULL).stdout, before.stdout);
+}
+
+#[test]
+fn the_workflow_gives_git_the_token_in_the_step_that_fetches_alone() {
+    let repo = TestRepo::new("ci-fetch", "workflow");
+    let printed = repo.ok(&["ci", "init", "--print"]);
+    let steps: Vec<&str> = printed.split("\n      - ").collect();
+    let fetch = steps.iter().position(|s| s.contains("run: ratchet ci fetch")).unwrap();
+    assert!(steps[fetch + 1].contains("run: ratchet check --ci"), "{printed}");
+    assert!(steps[fetch].contains("if: github.event_name == 'pull_request'\n"), "{printed}");
+    for (i, step) in steps.iter().enumerate() {
+        let has_token = step.contains("GH_TOKEN");
+        assert_eq!(has_token, i == fetch || step.contains("install.sh"), "{step}");
+    }
+    // Git asks the helper as the step has it.
+    let value = |name: &str| {
+        let line = steps[fetch].lines().find_map(|l| l.trim().strip_prefix(name)?.strip_prefix(": ")).unwrap();
+        line.trim_matches(if line.starts_with('\'') { '\'' } else { '"' }).to_owned()
+    };
+    let mut cmd = std::process::Command::new("git");
+    crate::common::isolate(&mut cmd, &repo.base).args(["credential", "fill"]).current_dir(&repo.dir);
+    for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
+        cmd.env(name, value(name));
+    }
+    cmd.env("GH_TOKEN", "t0ken").env("GIT_TERMINAL_PROMPT", "0");
+    let out = feed(&mut cmd, "protocol=https\nhost=github.com\n\n");
+    assert!(out.stdout.contains("username=x-access-token\n") && out.stdout.contains("password=t0ken\n"), "{}", out.combined());
 }

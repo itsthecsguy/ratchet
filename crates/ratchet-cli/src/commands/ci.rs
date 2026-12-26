@@ -26,9 +26,13 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// the files of the pull request. The installer is downloaded to a file and
 /// then run, so a failed download fails the step (`bash -e` has no
 /// pipefail). `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests; it reads the history the checkout fetched
-/// (`fetch-depth: 0`) and never fetches, so the checkout keeps the job's
-/// token out of the workspace's git config (`persist-credentials: false`).
+/// runs for pull requests, and it never fetches. The checkout brings the
+/// merge commit of the pull request and its parents (`fetch-depth: 2`), and
+/// `ratchet ci fetch` what the check needs besides: see `ci_fetch`. The
+/// checkout keeps the job's token out of the workspace's git config
+/// (`persist-credentials: false`), so the step that fetches hands it to git
+/// for that step alone, by the environment: no rule and no file of the pull
+/// request runs in it.
 /// The checkout action is pinned to a commit for the same reason the
 /// installer is pinned to a tag.
 const CI_WORKFLOW_YAML: &str = concat!(
@@ -50,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
 
       # A fresh install into this job's temporary directory, whatever
@@ -75,6 +79,17 @@ jobs:
 
       - name: Verify rule examples
         run: ratchet test
+
+      # The checkout has two levels of commits. This adds the tip of the base
+      # branch, and the whole history where the check needs more than that.
+      - name: Fetch the base of the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_CONFIG_COUNT: \"1\"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo \"password=$GH_TOKEN\"; }; f'
+        run: ratchet ci fetch
 
       - name: Check PR diff and no-weaken policy
         if: github.event_name == 'pull_request'
