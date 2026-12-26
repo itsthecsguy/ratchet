@@ -171,7 +171,7 @@ fn run_bounded_command(root: &Path, command: &str, timeout_secs: u32) -> CmdChec
 /// was not run again.
 ///
 /// `shown` holds the rules that were open at the last Stop, on the same
-/// changes, and whose warning the user has seen in this session. For those a
+/// changes and the same HEAD, and whose warning the user has seen in this session. For those a
 /// `warn` or `ask` command has nothing left to tell: its line comes once per
 /// session, and its hit is logged once per state of the tree. That is why it
 /// is left out, not that its answer could not have changed. So an `enforce`

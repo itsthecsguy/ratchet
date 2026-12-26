@@ -118,7 +118,7 @@ mod tests {
         append_session(
             &dir,
             id,
-            &SessionEntry::Stop(StopRecord { ts: 7, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec![], continued: false }),
+            &SessionEntry::Stop(StopRecord { ts: 7, digest: "d".into(), rule_ids: vec![], blocked: true, block_key: Some("k".into()), block_keys: vec![], continued: false, head: String::new() }),
         )
         .unwrap();
         let state = load_session(&dir, id).unwrap();
@@ -162,6 +162,7 @@ mod tests {
             block_key: Some("k".into()),
             block_keys: vec!["k2".into()],
             continued: true,
+            head: "abc".into(),
         };
         let text = |s: &str| s.to_owned();
         let entries = [

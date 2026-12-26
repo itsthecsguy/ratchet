@@ -5445,6 +5445,28 @@ fn a_shown_warning_does_not_run_its_command_again_on_an_unchanged_tree() {
     }
 }
 
+/// A commit moves no file, but a check may ask about it: it runs again, and
+/// when it passes nothing is open any more, so the checks beside it are done
+/// for this state of the tree.
+#[test]
+fn a_commit_runs_the_check_of_a_shown_warning_again() {
+    let uncommitted = ("git diff --quiet HEAD -- src", "git diff --quiet HEAD -- src");
+    let dir = counted_checks(
+        "warn-once-commit",
+        &[("committed", "warn", "", uncommitted), ("strict", "enforce", "", ("exit 0", "exit /b 0"))],
+    );
+    let runs = || (runs_of(&dir, "committed"), runs_of(&dir, "strict"));
+    assert!(system_message(&stop(&dir, "s1")).contains("committed failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (1, 2));
+
+    git(&dir, &["commit", "-qam", "work"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!((runs(), open_at_last_stop(&dir)), ((2, 3), vec![]));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (2, 3), "nothing is open");
+}
+
 /// Only the check whose warning was shown is left out. An enforced check
 /// beside it runs at each Stop, and so does a warn check that passed: what
 /// they find is still to be told.

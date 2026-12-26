@@ -106,6 +106,11 @@ pub struct StopRecord {
     /// most N times.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continued: bool,
+    /// HEAD at the time of the Stop. `digest` does not move with a commit of
+    /// the session's own changes, so this tells that one was made. Empty
+    /// before the first commit, and in records of 0.8.0 and older.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head: String,
 }
 
 /// Normalizes a deny subject (command text or repo-relative path) into a

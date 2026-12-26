@@ -241,7 +241,7 @@ git-index.lock               held by the one hook that makes such a copy; the ot
 sessions/<session-id>.jsonl  SessionEntry lines, tagged by "type":
                                {"type":"base","session_id","base","started_at","started_at_ms","late"}
                                {"type":"evidence","ts","command","family","success","scoped","masked","piped","inferred_from_output","head","digests":{rule:digest}}
-                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?}
+                               {"type":"stop","ts","digest","rule_ids","blocked","block_key","block_keys","continued"?,"head"?}
                                {"type":"warned","key"}      key: rule id | "label" | "deferral:<reason>"
                                {"type":"rebase","base","ts"}
 sessions/<session-id>.warned keys known to be among the "warned" lines, so that a notice already shown costs no read of the session file
