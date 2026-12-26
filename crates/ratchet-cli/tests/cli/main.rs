@@ -12,6 +12,7 @@ mod common;
 mod alias_and_guard;
 mod approve_and_ask;
 mod block_rules;
+mod changed_lines;
 #[cfg(unix)]
 mod check_script;
 mod evals;
