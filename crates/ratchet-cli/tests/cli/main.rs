@@ -19,6 +19,7 @@ mod evals;
 mod fresh_worktree;
 #[cfg(unix)]
 mod history_out_of_time;
+mod ignored_files;
 mod launch_polish;
 mod lint;
 mod lint_gaps;

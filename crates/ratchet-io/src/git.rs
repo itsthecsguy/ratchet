@@ -690,6 +690,26 @@ fn has_ignorecase_config(root: &Path) -> bool {
     false
 }
 
+/// Whether the repository has a sparse checkout now: git leaves its patterns
+/// in place when it is turned off. `git sparse-checkout` writes the setting
+/// to the configuration of the worktree, which goes before the common one.
+fn has_sparse_checkout(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    if !gd.join("info/sparse-checkout").is_file() {
+        return false;
+    }
+    let mut on = false;
+    for config in [common_dir(&gd).join("config"), gd.join("config.worktree")] {
+        let Ok(text) = std::fs::read_to_string(config) else { continue };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim().eq_ignore_ascii_case("sparsecheckout") {
+                on = value.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    on
+}
+
 /// True when the repo is large enough for the parallel index-guided untracked
 /// scan to beat single-threaded `git ls-files --others`.
 fn should_use_fast_untracked(root: &Path) -> bool {
@@ -782,7 +802,7 @@ fn scan_tracked_dir(
 ///    and expands only non-ignored untracked directories with targeted
 ///    `git ls-files --others --exclude-standard -z -- <dirs...>`.
 ///
-/// Produces 100% identical results to `git ls-files --others --exclude-standard -z`.
+/// The answer is that of `untracked_files_git`.
 fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>> {
     let cached = run(root, &["ls-files", "-z"], deadline)?;
     if !cached.ok() {
@@ -911,7 +931,16 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
         stdin_buf.push(b'/');
         stdin_buf.push(0);
     }
-    let check = run_with_stdin(root, &["check-ignore", "--stdin", "-z"], stdin_buf, deadline)?;
+    // No candidate is a file of the index. Without `--no-index` git holds each
+    // of them against every path there all the same, and with thousands of both
+    // that takes seconds. It also reads a `.gitignore` from the index that is
+    // not checked out, so in a sparse checkout it has to see the index.
+    let args: &[&str] = if has_sparse_checkout(root) {
+        &["check-ignore", "--stdin", "-z"]
+    } else {
+        &["check-ignore", "--no-index", "--stdin", "-z"]
+    };
+    let check = run_with_stdin(root, args, stdin_buf, deadline)?;
     if !matches!(check.code, Some(0) | Some(1)) {
         bail!("git check-ignore: exit {:?}", check.code);
     }
@@ -4033,6 +4062,52 @@ index 587be6b..0000000
         assert!(!actual.iter().any(|p| p.contains("drop.log") || p.contains("forced_ignored")));
         assert!(!actual.iter().any(|p| p.contains("embedded_repo")));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An ignored name is not a new file because the index has files beside
+    /// it, or had some below it.
+    #[test]
+    fn an_ignored_name_is_ignored_where_tracked_files_were() {
+        let dir = repo("git-untracked-names");
+        write(&dir, ".gitignore", "out\nlib/pro/\n*.o\n");
+        write(&dir, "out/kept.txt", "added all the same\n");
+        write(&dir, "src/a.c", "int a;\n");
+        write(&dir, "src/kept.o", "added all the same\n");
+        git(&dir, &["add", "-f", "."]);
+        // A submodule that a pattern matches.
+        git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,lib/pro"]);
+        git(&dir, &["commit", "-qm", "base"]);
+        write(&dir, "lib/pro/inside.txt", "in another repository\n");
+        write(&dir, "src/a.o", "built\n");
+        write(&dir, "src/kept.o", "built\n");
+        write(&dir, "src/new.c", "int b;\n");
+        std::fs::remove_dir_all(dir.join("out")).unwrap();
+        write(&dir, "out", "a file where a folder was\n");
+
+        assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["src/new.c"]);
+        assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["src/new.c"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// git takes a `.gitignore` that is not checked out from the index.
+    #[test]
+    fn what_a_gitignore_outside_a_sparse_checkout_ignores_is_not_new() {
+        let dir = repo("git-untracked-sparse");
+        write(&dir, "src/a.ts", "a\n");
+        write(&dir, "app/.gitignore", "dist/\n");
+        write(&dir, "app/b.ts", "b\n");
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+        git(&dir, &["config", "core.sparseCheckout", "true"]);
+        write(&dir, ".git/info/sparse-checkout", "/src/\n");
+        git(&dir, &["read-tree", "-m", "-u", "HEAD"]);
+        assert!(!dir.join("app").exists());
+        write(&dir, "app/dist/b.js", "built\n");
+        write(&dir, "app/new.ts", "n\n");
+
+        assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["app/new.ts"]);
+        assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["app/new.ts"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
