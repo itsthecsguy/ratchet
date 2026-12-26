@@ -2,7 +2,8 @@
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
 //! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
-//! most four of them.
+//! most four of them, and once per state of the index up to three more, for the
+//! copy that saves the later calls their reads (`Settled`).
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
 //! (rename source, hunk ranges, hunk body lines; for binary files the
@@ -1137,10 +1138,8 @@ fn settled_by_clock(root: &Path, index: &[u8], written: IndexTime, deadline: Ins
     if cfg!(not(unix)) {
         return None;
     }
-    // With the first two git compares less, with the third it looks for the
-    // files elsewhere, and SHA-256 ids are longer.
-    let settings = r"^(core\.(trustctime|checkstat|worktree)|extensions\.objectformat)$";
-    if !run(root, &["config", "--get-regexp", settings], deadline).ok()?.stdout.is_empty() {
+    // The files may be elsewhere.
+    if has_setting(root, r"^core\.worktree$", deadline) || !can_have_copy(root, deadline) {
         return None;
     }
     let (mut ids, mut sizes, mut files, mut names) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1183,6 +1182,19 @@ fn settled_by_clock(root: &Path, index: &[u8], written: IndexTime, deadline: Ins
     is_same.then_some(())
 }
 
+/// Whether a setting whose name fits `pattern` is there, or git does not say.
+fn has_setting(root: &Path, pattern: &str, deadline: Instant) -> bool {
+    run(root, &["config", "--get-regexp", pattern], deadline).map_or(true, |found| found.code != Some(1))
+}
+
+/// Whether a copy of the index says what the index does. With the first two
+/// settings git leaves out the ctime, the one thing in which a file edited
+/// with its size and mtime kept differs: it would no longer read that file.
+/// The ids of SHA-256 are longer than `walk_index` reads.
+fn can_have_copy(root: &Path, deadline: Instant) -> bool {
+    !has_setting(root, r"^(core\.(trustctime|checkstat)|extensions\.objectformat)$", deadline)
+}
+
 /// Whether git, under the attributes it finds now, takes `files` as they are.
 /// Where it converts a file, reading it can show a change nobody made, and git
 /// shows that for a file it has to read and for no other. `names` are the same
@@ -1223,7 +1235,6 @@ fn is_as_stored(root: &Path, files: &[PathBuf], names: Vec<u8>, deadline: Instan
 /// was made from and never made again while it is there, so calls side by side
 /// can all read it.
 struct Settled {
-    git_dir: PathBuf,
     own: PathBuf,
     modified: SystemTime,
     secs: u64,
@@ -1235,8 +1246,7 @@ impl Settled {
         if std::env::var_os("GIT_INDEX_FILE").is_some() {
             return None;
         }
-        let git_dir = git_dir(root)?;
-        let own = git_dir.join("index");
+        let own = git_dir(root)?.join("index");
         let meta = std::fs::metadata(&own).ok()?;
         if meta.len() < MIN_SETTLED_INDEX_BYTES {
             return None;
@@ -1246,7 +1256,7 @@ impl Settled {
         let name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
         // git runs in `root`, so the path must not depend on the folder.
         let copy = std::path::absolute(keep_in).ok()?.join(name);
-        Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
+        Some(Settled { own, modified, secs: since.as_secs(), copy })
     }
 
     /// Makes the copy before the diff, where `settled_by_clock` shows that it
@@ -1296,9 +1306,7 @@ impl Settled {
         if unsettled_bytes(&bytes, u32::try_from(self.secs).ok()?)? < MIN_UNSETTLED_BYTES {
             return None;
         }
-        // SHA-256 ids are longer.
-        let config = std::fs::read_to_string(common_dir(&self.git_dir).join("config")).ok()?;
-        if config.to_ascii_lowercase().contains("objectformat") {
+        if !can_have_copy(root, deadline) {
             return None;
         }
         let lock = self.copy.with_file_name(SETTLED_LOCK_FILE);
@@ -1322,6 +1330,8 @@ impl Settled {
         std::fs::remove_file(&lock).ok()
     }
 
+    /// Has git look through an index of `bytes`, by way of `tmp`, and keeps it
+    /// as the copy, unless that has to wait for the next second.
     fn write(&self, root: &Path, bytes: &[u8], tmp: &Path, deadline: Instant) -> Option<()> {
         let mut file = std::fs::File::options().write(true).create_new(true).open(tmp).ok()?;
         file.write_all(bytes).ok()?;
@@ -1329,6 +1339,7 @@ impl Settled {
         // with a later one it would trust the entries it has to look at.
         file.set_modified(self.modified).ok()?;
         drop(file);
+        let now = crate::state::now_secs() as u32;
         // A hook of the repository for a written index is not for this one.
         let args = [
             "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
@@ -1340,7 +1351,20 @@ impl Settled {
         if std::fs::metadata(tmp).and_then(|m| m.modified()).ok()? == self.modified {
             return None;
         }
-        std::fs::rename(tmp, &self.copy).ok()
+        let made = std::fs::read(tmp).ok()?;
+        // Not what git makes of an index that is gone: one without files.
+        if made.get(8..12) != bytes.get(8..12) {
+            return None;
+        }
+        // A file edited in the rest of the second git looked at it in, with its
+        // size kept and its mtime put back, has the same `stat` in what git
+        // compares: on this copy git would not read it.
+        let mut is_new = false;
+        walk_index(&made, |entry| {
+            is_new |= entry.stat.ctime.0 >= now;
+            Some(())
+        })?;
+        if is_new { std::fs::remove_file(tmp) } else { std::fs::rename(tmp, &self.copy) }.ok()
     }
 }
 
@@ -2876,9 +2900,9 @@ index 587be6b..0000000
 -x
 ";
 
-    /// A repository of 40 files of 45 KB whose index was written in the same
-    /// second as they were, some time ago. The names make the index large
-    /// enough, and are no longer: on Windows a whole path has 260 characters.
+    /// A repository of 40 files of 45 KB whose index has the mtime of all of
+    /// them, some time ago. The names make the index large enough, and are no
+    /// longer: on Windows a whole path has 260 characters.
     fn unsettled_repo(name: &str) -> (PathBuf, PathBuf, std::time::SystemTime) {
         let dir = repo(name);
         for i in 0..40 {
@@ -2892,6 +2916,8 @@ index 587be6b..0000000
         }
         git(&dir, &["update-index", "-q", "--refresh"]);
         touch(&dir.join(".git/index"), then);
+        // No copy is kept in the second the files were changed in.
+        next_second();
         let keep_in = temp_dir(&format!("{name}-state"));
         (dir, keep_in, then)
     }
@@ -3054,6 +3080,34 @@ index 587be6b..0000000
         kept();
         let names = names_in(&keep_in);
         assert!(names.len() == 1 && names[0].starts_with(SETTLED_PREFIX), "{names:?}");
+    }
+
+    /// Files whose `stat` would hide a later edit of the same size that has the
+    /// old mtime: those with a change this second, and all of them where git
+    /// is told to leave out the ctime.
+    #[test]
+    fn a_copy_that_could_hide_an_edit_is_not_kept() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-new");
+        for setting in ["core.trustctime", "core.checkStat"] {
+            git(&dir, &["config", setting, if setting == "core.checkStat" { "minimal" } else { "false" }]);
+            assert!(kept(&dir, &keep_in).files.is_empty());
+            assert_eq!(names_in(&keep_in), Vec::<String>::new(), "{setting}");
+            git(&dir, &["config", "--unset", setting]);
+        }
+        // Where the time of change is that of creation, this is not seen.
+        if cfg!(unix) {
+            // The rest of a second is time enough, but for a busy machine.
+            next_second();
+            let started = crate::state::now_secs();
+            touch(&dir.join(long_name(1)), then);
+            git(&dir, &["update-index", "-q", "--refresh"]);
+            touch(&dir.join(".git/index"), then);
+            kept(&dir, &keep_in);
+            assert!(names_in(&keep_in).is_empty() || crate::state::now_secs() > started);
+            next_second();
+        }
+        assert!(kept(&dir, &keep_in).files.is_empty());
+        assert_eq!(names_in(&keep_in).len(), 1);
     }
 
     fn kept(dir: &Path, keep_in: &Path) -> ChangeSet {

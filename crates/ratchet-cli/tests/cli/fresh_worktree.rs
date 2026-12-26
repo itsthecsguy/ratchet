@@ -56,6 +56,12 @@ fn fresh(tag: &str) -> Fresh {
     }
     repo.git(&["update-index", "-q", "--refresh"]);
     touch(&repo.path().join(".git/index"));
+    // No copy is kept in the second the files were changed in.
+    let second = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+    let changed = second();
+    while second() == changed {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|d| d.join("git")).find(|p| p.is_file()).unwrap();
     let bin = repo.base.join("bin");
