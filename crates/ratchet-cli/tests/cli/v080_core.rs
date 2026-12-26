@@ -1,4 +1,4 @@
-//! 0.7.1: rules that missed the command they name, or stopped another one,
+//! 0.8.0: rules that missed the command they name, or stopped another one,
 //! asked through the commands and the hook. The cases of each are in the unit
 //! tests of `ratchet-rules-core`.
 
@@ -11,7 +11,7 @@ fn guide(rule: &str) -> String {
 
 /// On `main`, with one commit and the branch `topic`.
 fn repo(tag: &str, rule: &str) -> TestRepo {
-    let repo = TestRepo::new("v071", tag);
+    let repo = TestRepo::new("v080", tag);
     repo.git(&["checkout", "-q", "-B", "main"]);
     repo.write("AGENTS.md", &guide(rule));
     repo.write("src/a.ts", "a\n");

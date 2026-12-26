@@ -1,4 +1,4 @@
-//! Fixes of 0.7.1 in what Ratchet reads from and writes to a repository,
+//! Fixes of 0.8.0 in what Ratchet reads from and writes to a repository,
 //! each driven through the binary.
 
 #[cfg(unix)]
@@ -16,7 +16,7 @@ fn denies(program: &str) -> String {
 /// Ratchet finds in it.
 #[test]
 fn a_finding_does_not_depend_on_the_users_diff_configuration() {
-    let dir = TestRepo::new("v071", "diff-config");
+    let dir = TestRepo::new("v080", "diff-config");
     let numbered = |changed: bool| {
         (1..=20)
             .map(|n| match n {
@@ -56,7 +56,7 @@ fn a_rule_file_added_during_a_session_applies_to_the_next_command() {
         ("nested", "pkg/.claude/rules/x.md"),
         ("codex", ".codex/skills/x/SKILL.md"),
     ] {
-        let dir = TestRepo::new("v071", &format!("late-{tag}"));
+        let dir = TestRepo::new("v080", &format!("late-{tag}"));
         dir.write("AGENTS.md", &denies("npm"));
         for held in [".windsurf/keep", ".codex/keep", "pkg/.claude/keep"] {
             dir.write(held, "");
@@ -76,7 +76,7 @@ fn a_rule_file_added_during_a_session_applies_to_the_next_command() {
 #[cfg(unix)]
 #[test]
 fn on_a_full_disk_no_plan_lock_is_left_behind() {
-    let dir = TestRepo::new("v071", "full-disk");
+    let dir = TestRepo::new("v080", "full-disk");
     dir.write("AGENTS.md", &denies("npm"));
     dir.ok(&["sync", "--harness", "claude"]);
     let state = dir.state_subdir();
@@ -112,7 +112,7 @@ mod links {
 
     #[test]
     fn a_linked_guidance_file_is_written_where_the_link_leads() {
-        let dir = TestRepo::resolved("v071", "link-guidance");
+        let dir = TestRepo::resolved("v080", "link-guidance");
         dir.write("docs/A.md", "# Rules\n\nNever run `git push --force`.\n");
         symlink("docs/A.md", dir.path().join("AGENTS.md")).unwrap();
         dir.commit("base");
@@ -121,7 +121,7 @@ mod links {
         assert!(dir.read("docs/A.md").contains("```rule"), "{}", dir.read("docs/A.md"));
 
         // `ratchet add --inline` takes CLAUDE.md first, often a link.
-        let dir = TestRepo::resolved("v071", "link-inline");
+        let dir = TestRepo::resolved("v080", "link-inline");
         dir.write("AGENTS.md", "# Rules\n");
         symlink("AGENTS.md", dir.path().join("CLAUDE.md")).unwrap();
         dir.commit("base");
@@ -132,7 +132,7 @@ mod links {
 
     #[test]
     fn a_linked_checks_file_stays_a_link() {
-        let dir = TestRepo::resolved("v071", "link-checks");
+        let dir = TestRepo::resolved("v080", "link-checks");
         dir.ok(&["add", "secrets", "--no-hooks"]);
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::rename(dir.path().join(".ratchet/checks.yaml"), dir.path().join("config/checks.yaml")).unwrap();
@@ -147,7 +147,7 @@ mod links {
     /// as before: what it leads to is not Ratchet's to write.
     #[test]
     fn nothing_is_written_through_a_link_out_of_the_repository() {
-        let dir = TestRepo::resolved("v071", "link-out");
+        let dir = TestRepo::resolved("v080", "link-out");
         let theirs = "# Rules\n\nNever run `git push --force`.\n";
         let outside = dir.base.join("theirs.md");
         std::fs::write(&outside, theirs).unwrap();
@@ -161,7 +161,7 @@ mod links {
 /// A pre-commit hook in another language would be broken by a shell block.
 #[test]
 fn git_hook_install_leaves_a_hook_in_another_language_alone() {
-    let dir = TestRepo::new("v071", "python-hook");
+    let dir = TestRepo::new("v080", "python-hook");
     let hook = "#!/usr/bin/env python3\nprint('mine')\n";
     dir.write(".git/hooks/pre-commit", hook);
     let out = dir.run(&["git-hook", "install"]);

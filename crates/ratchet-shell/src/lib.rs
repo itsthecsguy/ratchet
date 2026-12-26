@@ -6390,7 +6390,7 @@ fn parallel_reading(args: &[Word], more_val_long: &[&str]) -> Unwrap {
     let script: Vec<&str> = args[i..end].iter().map(|w| w.text.as_str()).collect();
     let script = script.join(" ");
     if let Some(plain) = command(false).filter(|plain| *plain < i) {
-        // The reading before 0.7.1 is kept, as `unwrap_command` keeps one.
+        // The reading before 0.8.0 is kept, as `unwrap_command` keeps one.
         return Unwrap::Mixed { script, ranges: vec![Range { maybe: true, ..Range::new(plain, end, Vec::new()) }] };
     }
     Unwrap::Script { script, pipefail: false }
@@ -6739,4 +6739,4 @@ mod tests_r2_lexing;
 #[cfg(test)]
 mod tests_r2_targets;
 #[cfg(test)]
-mod tests_v071;
+mod tests_v080;

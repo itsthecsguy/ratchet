@@ -1,11 +1,11 @@
-//! 0.7.1: what the commands print, and what they leave alone.
+//! 0.8.0: what the commands print, and what they leave alone.
 
 use std::fs;
 
 use crate::common::TestRepo;
 
 fn repo(tag: &str) -> TestRepo {
-    TestRepo::new("v071", tag)
+    TestRepo::new("v080", tag)
 }
 
 /// A checks.yaml of `line` rules: `(id, the pattern, more keys)`.

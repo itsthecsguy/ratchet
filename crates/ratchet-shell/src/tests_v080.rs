@@ -1,4 +1,4 @@
-//! The parser fixes of 0.7.1.
+//! The parser fixes of 0.8.0.
 
 use super::*;
 

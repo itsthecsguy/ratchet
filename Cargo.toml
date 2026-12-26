@@ -31,7 +31,7 @@ path = "src/main.rs"
 ratchet-cli = { path = "crates/ratchet-cli" }
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -42,12 +42,12 @@ publish = true
 [workspace.dependencies]
 # Pinned with `=`: the crates change together, and `cargo install` of an older
 # ratchet-cli must not pick up the newer ones.
-ratchet-core = { package = "ratchet-rules-core", version = "=0.7.1", path = "crates/ratchet-core" }
-ratchet-shell = { version = "=0.7.1", path = "crates/ratchet-shell" }
-ratchet-syntax = { version = "=0.7.1", path = "crates/ratchet-syntax" }
-ratchet-io = { version = "=0.7.1", path = "crates/ratchet-io" }
-ratchet-hook = { version = "=0.7.1", path = "crates/ratchet-hook" }
-ratchet-modeltest = { version = "=0.7.1", path = "crates/ratchet-modeltest" }
+ratchet-core = { package = "ratchet-rules-core", version = "=0.8.0", path = "crates/ratchet-core" }
+ratchet-shell = { version = "=0.8.0", path = "crates/ratchet-shell" }
+ratchet-syntax = { version = "=0.8.0", path = "crates/ratchet-syntax" }
+ratchet-io = { version = "=0.8.0", path = "crates/ratchet-io" }
+ratchet-hook = { version = "=0.8.0", path = "crates/ratchet-hook" }
+ratchet-modeltest = { version = "=0.8.0", path = "crates/ratchet-modeltest" }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

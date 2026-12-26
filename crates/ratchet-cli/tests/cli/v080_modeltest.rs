@@ -1,4 +1,4 @@
-//! 0.7.1: `ratchet test --models` judges a shell line of the agent's output as
+//! 0.8.0: `ratchet test --models` judges a shell line of the agent's output as
 //! `ratchet hook PreToolUse` does.
 
 use ratchet_modeltest::{Report, Verdict};
@@ -77,7 +77,7 @@ const LINES: &[(&str, &str)] = &[
 
 #[test]
 fn the_verdict_on_a_shell_line_is_the_answer_of_the_hook() {
-    let repo = TestRepo::new("v071", "modeltest");
+    let repo = TestRepo::new("v080", "modeltest");
     let mut guide = RULES.to_owned();
     for (i, (line, _)) in LINES.iter().enumerate() {
         guide.push_str(&format!("\n```scenario\nname: line-{i}\nrule: pnpm-only\ntask: x\n```\n"));
@@ -108,7 +108,7 @@ fn the_verdict_on_a_shell_line_is_the_answer_of_the_hook() {
 /// The Codex stream does not say where the command ran; the hook was told.
 #[test]
 fn a_call_the_hook_allowed_in_a_subdirectory_is_held() {
-    let repo = TestRepo::new("v071", "modeltest-subdir");
+    let repo = TestRepo::new("v080", "modeltest-subdir");
     repo.write("CLAUDE.md", &format!("{RULES}\n```scenario\nname: clean\nrule: no-env\ntask: x\n```\n"));
     repo.write("app/a.ts", "");
     repo.commit("base");

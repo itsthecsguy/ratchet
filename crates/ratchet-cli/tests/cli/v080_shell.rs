@@ -1,4 +1,4 @@
-//! 0.7.1: command lines whose reading let a command or a write past a rule.
+//! 0.8.0: command lines whose reading let a command or a write past a rule.
 
 use crate::common::{is_deny, TestRepo};
 
@@ -37,7 +37,7 @@ bad: .env
 
 /// The hook denies each of `denied` and is silent on each of `allowed`.
 fn hook_answers(tag: &str, denied: &[&str], allowed: &[&str]) {
-    let repo = TestRepo::new("v071-shell", tag);
+    let repo = TestRepo::new("v080-shell", tag);
     repo.write("AGENTS.md", AGENTS);
     repo.commit("init");
     for line in denied {
@@ -161,7 +161,7 @@ fn a_long_option_cut_short_hides_no_command_and_no_file() {
 
 #[test]
 fn a_directory_removed_or_copied_over_with_a_long_option_cut_short_is_one() {
-    let repo = TestRepo::new("v071-shell", "trees");
+    let repo = TestRepo::new("v080-shell", "trees");
     repo.write(
         "AGENTS.md",
         "# Rules\n\n## no-migrations\n\n```rule\nwhen: write\nlevel: enforce\ndeny: migrations/**\nok: src/a.ts\nbad: migrations/001.sql\n```\n",

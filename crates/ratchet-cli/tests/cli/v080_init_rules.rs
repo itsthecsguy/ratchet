@@ -1,11 +1,11 @@
-//! 0.7.1: `init` makes no rule against what a sentence asks for, a rule is as
+//! 0.8.0: `init` makes no rule against what a sentence asks for, a rule is as
 //! firm as the firmest sentence behind it, and `add` installs what it says.
 
 use crate::common::TestRepo;
 
 /// A Node repository with a migration and `guide` as its `AGENTS.md`.
 fn node(tag: &str, guide: &[&str]) -> TestRepo {
-    let repo = TestRepo::new("v071", tag);
+    let repo = TestRepo::new("v080", tag);
     repo.write("package.json", "{\"name\":\"x\",\"scripts\":{\"test\":\"vitest\"}}\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write("db/migrations/0001_init.sql", "select 1;\n");
@@ -153,7 +153,7 @@ fn a_name_that_starts_with_a_dollar_sign_is_found() {
 #[test]
 fn the_package_manager_pack_enforces_only_a_detected_manager() {
     for (tag, file, text) in [("go", "go.mod", "module x\n"), ("rust", "Cargo.toml", "[package]\nname = \"x\"\nversion = \"0.1.0\"\n"), ("node", "package.json", "{}\n")] {
-        let repo = TestRepo::new("v071", &format!("pm-{tag}"));
+        let repo = TestRepo::new("v080", &format!("pm-{tag}"));
         repo.write(file, text);
         let out = repo.ok(&["add", "package-manager", "--no-hooks"]);
         assert!(out.contains("Added 1 check from `package-manager`") && out.contains("no-lockfile-edits"), "{out}");
@@ -190,7 +190,7 @@ fn the_hygiene_packs_of_two_languages_stand_side_by_side() {
 
 #[test]
 fn add_stops_at_a_rule_file_that_does_not_load() {
-    let repo = TestRepo::new("v071", "broken");
+    let repo = TestRepo::new("v080", "broken");
     let block = |level: &str| format!("```rule\nwhen: run\nlevel: {level}\ndeny: git commit --no-verify\nok: git status\nbad: git commit --no-verify\n```\n");
     repo.write("CLAUDE.md", &format!("# Guide\n\n## no-verify\n\n{}\n## other\n\n{}", block("enforce"), block("bogus")));
     let out = repo.run(&["add", "git-hygiene"]);
@@ -200,7 +200,7 @@ fn add_stops_at_a_rule_file_that_does_not_load() {
 
 #[test]
 fn an_inline_target_stays_in_the_repository() {
-    let repo = TestRepo::new("v071", "inline-out");
+    let repo = TestRepo::new("v080", "inline-out");
     for target in ["../OUTSIDE.md", "docs/../../OUTSIDE.md"] {
         let out = repo.run(&["add", "rust-hygiene", "--no-hooks", "--inline", target]);
         assert!(out.code == 2 && out.stderr.contains("is outside the repository"), "{}", out.combined());
@@ -213,7 +213,7 @@ fn an_inline_target_stays_in_the_repository() {
 #[cfg(unix)]
 #[test]
 fn an_inline_target_that_links_out_of_the_repository_is_refused() {
-    let repo = TestRepo::new("v071", "inline-link");
+    let repo = TestRepo::new("v080", "inline-link");
     let outside = repo.base.join("linked.md");
     std::fs::write(&outside, "mine\n").unwrap();
     std::os::unix::fs::symlink(&outside, repo.path().join("AGENTS.md")).unwrap();

@@ -1,4 +1,4 @@
-//! 0.7.1: what the parsers of `ratchet-syntax` make of a checks file and a
+//! 0.8.0: what the parsers of `ratchet-syntax` make of a checks file and a
 //! guidance file, what counts as a weakening, and the scripts of `scripts/`.
 
 use crate::common::{is_deny, TestRepo};
@@ -10,7 +10,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn pnpm_repo(tag: &str, guide: &str) -> TestRepo {
-    let repo = TestRepo::new("v071", tag);
+    let repo = TestRepo::new("v080", tag);
     repo.write("package.json", "{\"name\":\"x\",\"packageManager\":\"pnpm@9.0.0\"}\n");
     repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     repo.write("AGENTS.md", guide);
@@ -115,7 +115,7 @@ fn init_inline_writes_no_block_into_a_comment_left_open() {
 #[test]
 fn corpus_update_keeps_the_snapshot_when_a_repository_is_missing() {
     use crate::common::{git, isolate, Out, ScratchDir, BIN};
-    let scratch = ScratchDir::new("v071", "corpus");
+    let scratch = ScratchDir::new("v080", "corpus");
     let script = scratch.write("scripts/corpus.sh", &fs::read_to_string(workspace_root().join("scripts/corpus.sh")).unwrap());
     scratch.write("tests/corpus/manifest.tsv", "# comment\no/one\tabc\no/two\tdef\n");
     let snapshot = scratch.write("tests/corpus/snapshot.tsv", "o/one\tW103\t7\n");
@@ -190,7 +190,7 @@ fn install_ps1_keeps_the_entries_of_the_user_path_a_list() {
 fn timing_takes_a_small_number_of_runs() {
     use crate::common::{isolate, Out, ScratchDir, BIN};
     use std::os::unix::fs::PermissionsExt;
-    let scratch = ScratchDir::new("v071", "timing");
+    let scratch = ScratchDir::new("v080", "timing");
     let hook = scratch.write("hooks/pre-commit", "#!/bin/sh\nexit 1\n");
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     let config = scratch.write("gitconfig", &format!("[core]\n\thooksPath = \"{}\"\n", scratch.path.join("hooks").display()));

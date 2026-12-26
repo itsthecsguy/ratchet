@@ -1,4 +1,4 @@
-//! 0.7.1: what the hook missed, and one thing it blocked for nothing.
+//! 0.8.0: what the hook missed, and one thing it blocked for nothing.
 
 use serde_json::{json, Value};
 
@@ -9,7 +9,7 @@ const NO_DROP: &str =
     "# no-drop\n\n```rule\nwhen: write\nlevel: enforce\ndeny: db/**\npattern: DROP TABLE\nok: SELECT 1;\nbad: DROP TABLE t;\n```\n";
 
 fn repo(tag: &str, agents: &str) -> TestRepo {
-    let repo = TestRepo::resolved("v071-hook", tag);
+    let repo = TestRepo::resolved("v080-hook", tag);
     repo.write("AGENTS.md", agents);
     repo.write("src/a.ts", "export const a = 1;\n");
     repo.commit("init");

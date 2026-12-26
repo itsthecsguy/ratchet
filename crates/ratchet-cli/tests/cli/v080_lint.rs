@@ -1,4 +1,4 @@
-//! Fixes of 0.7.1 in `ratchet lint`: warnings that were not true, a crash,
+//! Fixes of 0.8.0 in `ratchet lint`: warnings that were not true, a crash,
 //! and `--fix` writing into the wrong file.
 
 use crate::common::{ScratchDir, TestRepo};
@@ -9,7 +9,7 @@ fn messages(repo: &TestRepo, code: &str) -> Vec<String> {
 
 /// The W106 messages for `sentence` in CLAUDE.md of a pnpm repository.
 fn w106(sentence: &str) -> Vec<String> {
-    let repo = TestRepo::new("v071-lint", "stance");
+    let repo = TestRepo::new("v080-lint", "stance");
     repo.write("pnpm-lock.yaml", "");
     repo.write("CLAUDE.md", &format!("# Project\n\n{sentence}\n"));
     messages(&repo, "W106")
@@ -84,7 +84,7 @@ fn a_preference_for_one_place_is_not_one_for_the_repository() {
 #[test]
 fn a_ban_is_read_with_a_typographic_apostrophe_and_only_where_it_holds() {
     let w106 = |ban: &str| {
-        let repo = TestRepo::new("v071-lint", "ban");
+        let repo = TestRepo::new("v080-lint", "ban");
         repo.write("AGENTS.md", &format!("{ban}\n"));
         repo.write("CLAUDE.md", "Use npm.\n");
         messages(&repo, "W106")
@@ -110,7 +110,7 @@ fn a_line_with_thousands_of_tools_keeps_its_first_words() {
 /// whichever harness they are for.
 #[test]
 fn a_named_directory_is_walked_as_deep_as_discovery_goes() {
-    let repo = TestRepo::new("v071-lint", "depth");
+    let repo = TestRepo::new("v080-lint", "depth");
     let deep = "1/2/3/4/5/6";
     let files = [
         format!(".claude/rules/{deep}/ts.md"),
@@ -141,7 +141,7 @@ fn a_named_directory_is_walked_as_deep_as_discovery_goes() {
 /// into, and what it does not read is not walked further than before.
 #[test]
 fn a_walk_goes_below_its_general_limit_only_where_discovery_does() {
-    let repo = TestRepo::new("v071-lint", "depth-nested");
+    let repo = TestRepo::new("v080-lint", "depth-nested");
     let read = ["a/b/c/d/e/f/.agents/rules/x/r.md", "a/b/c/d/e/f/.claude/skills/x/1/2/3/4/5/SKILL.md"];
     let not_read = [
         "a/b/c/d/e/f/.claude/other/x/SKILL.md",
@@ -164,7 +164,7 @@ fn a_walk_goes_below_its_general_limit_only_where_discovery_does() {
 
 #[test]
 fn fix_writes_the_file_it_reports_from_a_subdirectory() {
-    let repo = TestRepo::new("v071-lint", "fix");
+    let repo = TestRepo::new("v080-lint", "fix");
     let (root, web) = ("# Root\n\nNever use npm; use pnpm.\n", "# Web\n\nNever push to main.\n");
     repo.write("pnpm-lock.yaml", "");
     repo.write("AGENTS.md", root);
@@ -195,13 +195,13 @@ fn fix_writes_the_file_it_reports_from_a_subdirectory() {
 /// Outside the repository, and outside any, a file is named as it was given.
 #[test]
 fn fix_finds_a_file_that_is_not_of_the_repository_around_it() {
-    let repo = TestRepo::new("v071-lint", "fix-outside");
+    let repo = TestRepo::new("v080-lint", "fix-outside");
     repo.write("docs/guide.md", "x\n");
     repo.write("AGENTS.md", "Read `docs/Guide.md`.\n");
     repo.run_in(&repo.base, &["lint", "--fix", "repo/AGENTS.md"]);
     assert_eq!(repo.read("AGENTS.md"), "Read `docs/guide.md`.\n");
 
-    let plain = ScratchDir::new("v071-lint", "fix-plain");
+    let plain = ScratchDir::new("v080-lint", "fix-plain");
     plain.write("AGENTS.md", "# A\n\nNever push to main.\n");
     let out = repo.run_in(&plain.path, &["lint", "--fix", "--rules", "AGENTS.md"]);
     let text = std::fs::read_to_string(plain.path.join("AGENTS.md")).unwrap();
@@ -211,7 +211,7 @@ fn fix_finds_a_file_that_is_not_of_the_repository_around_it() {
 /// A SKILL.md whose frontmatter has these lines after `name` and before
 /// `description`.
 fn e006(lines: &str) -> Vec<(String, String)> {
-    let repo = TestRepo::new("v071-lint", "frontmatter");
+    let repo = TestRepo::new("v080-lint", "frontmatter");
     repo.write("skills/a/SKILL.md", &format!("---\nname: a\n{lines}description: b\n---\n\nText.\n"));
     repo.found("E006", &[])
 }
@@ -225,7 +225,7 @@ fn a_backslash_before_a_character_that_is_not_ascii_does_not_stop_lint() {
         assert_eq!(e006(fine), [], "{fine}");
     }
 
-    let repo = TestRepo::new("v071-lint", "flow-escape");
+    let repo = TestRepo::new("v080-lint", "flow-escape");
     repo.write("src/\u{e9}.ts", "");
     repo.write(".claude/rules/g.md", "---\nglobs: [\"src/\\\u{e9}.ts\"]\n---\n\nText.\n");
     let out = repo.lint(&[]);
@@ -282,7 +282,7 @@ fn a_key_lint_does_not_take_is_not_called_malformed() {
 /// A repository with one frontmatter glob and one `after:` of a finish rule,
 /// both `glob`, and these files; the W108 of each.
 fn w108(glob: &str, files: &[&str]) -> usize {
-    let repo = TestRepo::new("v071-lint", "globs");
+    let repo = TestRepo::new("v080-lint", "globs");
     repo.write("src/lib.rs", "");
     for file in files {
         repo.write(file, "");
@@ -332,7 +332,7 @@ fn every_alternative_of_a_glob_counts() {
 
 #[test]
 fn what_is_always_loaded_does_not_depend_on_where_lint_runs() {
-    let repo = TestRepo::new("v071-lint", "always");
+    let repo = TestRepo::new("v080-lint", "always");
     let same = "Name every new module after the thing it owns, keep its tests beside it, and say in one line why it is there.\n";
     repo.write("CLAUDE.md", "Hello.\n");
     repo.write(".cursor/rules/a.mdc", same);
@@ -354,7 +354,7 @@ fn what_is_always_loaded_does_not_depend_on_where_lint_runs() {
 
 #[test]
 fn a_path_rule_does_not_conflict_with_a_command() {
-    let repo = TestRepo::new("v071-lint", "conflict");
+    let repo = TestRepo::new("v080-lint", "conflict");
     let run = |id: &str, body: &str| format!("## {id}\n\n```rule\n{body}```\n\n");
     let pem = run("no-pem", "when: read\ndeny: \"**/*.pem\"\nok: src/a.rs\nbad: certs/key.pem\nfix: openssl req -new\n");
     let cert = run(
@@ -387,7 +387,7 @@ fn a_path_rule_does_not_conflict_with_a_command() {
 
 #[test]
 fn the_skill_name_lint_suggests_is_one_it_takes() {
-    let repo = TestRepo::new("v071-lint", "name");
+    let repo = TestRepo::new("v080-lint", "name");
     let skill = |name: &str| repo.write("pkg/SKILL.md", &format!("---\nname: {name}\ndescription: b\n---\n\nText.\n"));
     let letters = "a".repeat(63);
     skill(&format!("{letters} bcd"));
@@ -400,7 +400,7 @@ fn the_skill_name_lint_suggests_is_one_it_takes() {
 /// The hint names what the parser takes, by the parser's own account of it.
 #[test]
 fn the_hint_of_a_rule_block_names_every_key_and_every_when() {
-    let repo = TestRepo::new("v071-lint", "keys");
+    let repo = TestRepo::new("v080-lint", "keys");
     let listed = |message: &str| -> Vec<String> {
         let list = message.split("(valid: ").nth(1).unwrap().trim_end_matches(')');
         list.split(", ").map(str::to_owned).collect()

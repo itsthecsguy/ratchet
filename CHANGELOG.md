@@ -4,19 +4,20 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
-## [0.7.1] - 2026-12-25
+## [0.8.0] - 2026-12-26
 
 A large round of fixes, and speed where Ratchet was slow. About 100 bugs are fixed, most of them found by reading the whole code base for them. Some commands and edits that a rule should have stopped went through before and are stopped now. In a long session a blocked command takes a third to a fifth of the time, and `lint`, `init`, `audit` and `check --ci` in a large repository about half or less.
 
 ### Upgrading
 - **Rules decide more than they did.** A rule that let a command through by mistake may stop it now. `ratchet try <command>` shows the answer.
 - **Run `ratchet git-hook install` once more** if you use the pre-commit hook. The block an older version installed could let a commit through that your own hook had refused.
+- **If you use the `ratchet-*` crates as libraries**: some public functions and types changed. From this version on the crates depend on each other at exactly the same version, so an older `ratchet-cli` never picks up newer ones.
 - The Linux binary is 3.2 MB larger (its download about 1.4 MB), mostly because it is built for speed now.
 
 ### Performance
-Median processor time on one Linux machine, 0.7.0 and 0.7.1 run in turn:
+Median processor time on one Linux machine, 0.7.0 and 0.8.0 run in turn:
 
-| | 0.7.0 | 0.7.1 |
+| | 0.7.0 | 0.8.0 |
 |---|---|---|
 | a blocked command, session file of 1 MB | 9.2 ms | 2.8 ms |
 | a blocked command, session file of 16 MB | 131 ms | 26 ms |
