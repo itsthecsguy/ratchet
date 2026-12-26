@@ -1314,27 +1314,31 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
 /// be without them, and no file has a `change_hash`.
 fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Result<Vec<FileChange>> {
     let mut files = match changes_read_by(root, sides, rules, deadline) {
-        Some(files) => files,
+        Some(files) => files?,
         None => diff_files(root, sides, &[], deadline)?,
     };
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(files)
 }
 
-/// `git diff -U0 -M <sides> -- <paths>`, without hashes. No rule reads the
-/// lines of a deleted file, so git does not print them, and does not say
-/// whether it was `binary`.
+/// The files `print_files` prints, without hashes.
 fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
+    let diff = print_files(root, sides, paths, deadline)?;
+    if !diff.ok() {
+        bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
+    }
+    Ok(parse_diff_without_hash(&diff.stdout))
+}
+
+/// `git diff -U0 -M <sides> -- <paths>`. No rule reads the lines of a deleted
+/// file, so git does not print them, and does not say whether it was `binary`.
+fn print_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Output> {
     let mut args: Vec<&str> = DIFF_ARGS.to_vec();
     args.push("--irreversible-delete");
     args.extend_from_slice(sides);
     args.push("--");
     args.extend(paths.iter().map(String::as_str));
-    let diff = run(root, &args, deadline)?;
-    if !diff.ok() {
-        bail!("git diff {}: exit {:?}", sides.join(" "), diff.code);
-    }
-    Ok(parse_diff_without_hash(&diff.stdout))
+    run(root, &args, deadline)
 }
 
 /// `changes_for` with a patch of only the files a line rule reads. The
@@ -1345,7 +1349,9 @@ fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) 
 /// patch of everything is needed or is as cheap: every file is wanted, or it
 /// takes too many names to tell git which are; a submodule or a file that
 /// became a link, which a patch prints in its own way; and anything unexpected.
-fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Vec<FileChange>> {
+/// An error when git printed too much or had no time left, as a patch of
+/// everything is no smaller.
+fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Result<Vec<FileChange>>> {
     if rules.reads_every_file() {
         return None;
     }
@@ -1377,7 +1383,12 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
         // of everything can be more than git may print.
         let most = if pairs { most_names(root) } else { MAX_NAMED_FILES };
         let specs = pathspecs(&asked, &rest, most)?;
-        for file in diff_files(root, sides, &specs, deadline).ok()? {
+        let patch = match print_files(root, sides, &specs, deadline) {
+            Ok(patch) if patch.ok() => patch,
+            Ok(_) => return None,
+            Err(e) => return Some(Err(e)),
+        };
+        for file in parse_diff_without_hash(&patch.stdout) {
             let mut listed_as = file.status;
             if let Some(old) = &file.old_path {
                 listed_as = FileStatus::Added;
@@ -1398,7 +1409,7 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
             return None;
         }
     }
-    Some(files.into_iter().enumerate().filter(|(i, _)| !moved.contains(i)).map(|(_, (file, _))| file).collect())
+    Some(Ok(files.into_iter().enumerate().filter(|(i, _)| !moved.contains(i)).map(|(_, (file, _))| file).collect()))
 }
 
 /// What tells git to print the files of `asked` and not those of `rest`: the
@@ -3361,6 +3372,7 @@ index 587be6b..0000000
     /// `check` stops where git prints more than `MAX_CHILD_OUTPUT`.
     #[test]
     fn a_patch_no_rule_reads_may_be_of_any_size() {
+        let rules = rules(&[("no-todo", "paths: ['src/**']", "TODO")]);
         let dir = repo("git-large-unread");
         write(&dir, "bundle.js", "0\n");
         write(&dir, "gone.ts", "a\n");
@@ -3371,7 +3383,7 @@ index 587be6b..0000000
         write(&dir, "src/new.ts", "TODO\n");
         std::fs::remove_file(dir.join("gone.ts")).unwrap();
         git(&dir, &["add", "-A"]);
-        let staged = staged_changes(&dir, &rules(&[("no-todo", "paths: ['src/**']", "TODO")]), far()).unwrap();
+        let staged = staged_changes(&dir, &rules, far()).unwrap();
         let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.lines.len())).collect();
         assert_eq!(seen, [("bundle.js", 0), ("gone.ts", 0), ("src/new.ts", 1)]);
         // The patch of everything is too large. A file that is only
@@ -3380,6 +3392,19 @@ index 587be6b..0000000
         git(&dir, &["commit", "-qm", "c2"]);
         git(&dir, &["rm", "-q", "bundle.js"]);
         assert_eq!(diff_files(&dir, &["--cached"], &[], far()).unwrap().len(), 1);
+        // A patch that is too large without the unread files ends the check:
+        // the patch of everything is not made after it.
+        write(&dir, "a.lock", "1\n");
+        git(&dir, &["reset", "-q", "--hard"]);
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "c3"]);
+        write(&dir, "a.lock", "2\n");
+        git(&dir, &["mv", "bundle.js", "moved.js"]);
+        write(&dir, "moved.js", &line.replace('x', "y").repeat(65));
+        git(&dir, &["add", "."]);
+        let read = changes_read_by(&dir, &["--cached"], &rules, far()).unwrap();
+        assert_eq!(read.unwrap_err().to_string(), "git diff: output too large");
+        assert!(staged_changes(&dir, &rules, far()).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
