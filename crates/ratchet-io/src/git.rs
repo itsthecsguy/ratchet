@@ -1321,9 +1321,12 @@ fn changes_for(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadlin
     Ok(files)
 }
 
-/// `git diff -U0 -M <sides> -- <paths>`, without hashes.
+/// `git diff -U0 -M <sides> -- <paths>`, without hashes. No rule reads the
+/// lines of a deleted file, so git does not print them, and does not say
+/// whether it was `binary`.
 fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) -> Result<Vec<FileChange>> {
     let mut args: Vec<&str> = DIFF_ARGS.to_vec();
+    args.push("--irreversible-delete");
     args.extend_from_slice(sides);
     args.push("--");
     args.extend(paths.iter().map(String::as_str));
@@ -3306,7 +3309,12 @@ index 587be6b..0000000
         let staged = staged_changes(&dir, &rules(&[("no-todo", "paths: ['src/**']", "TODO")]), far()).unwrap();
         let seen: Vec<_> = staged.files.iter().map(|f| (f.path.as_str(), f.lines.len())).collect();
         assert_eq!(seen, [("bundle.js", 0), ("gone.ts", 0), ("src/new.ts", 1)]);
-        assert!(diff_files(&dir, &["--cached"], &[], far()).is_err(), "the patch of everything is too large");
+        // The patch of everything is too large. A file that is only
+        // deleted is in the way of neither.
+        assert!(diff_files(&dir, &["--cached"], &[], far()).is_err());
+        git(&dir, &["commit", "-qm", "c2"]);
+        git(&dir, &["rm", "-q", "bundle.js"]);
+        assert_eq!(diff_files(&dir, &["--cached"], &[], far()).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
