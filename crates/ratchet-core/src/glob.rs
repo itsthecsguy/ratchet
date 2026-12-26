@@ -6,7 +6,8 @@
 //! Common patterns (`foo.ts`, `.env*`, `*.ts`, `**/foo.ts`, `**/.env*`, `**/*.ts`,
 //! `services/**`, `**`) take a zero-allocation fast path. General patterns compile to
 //! a linear-time Thompson NFA so pathological globs cannot trigger exponential
-//! backtracking or exponential brace expansion.
+//! backtracking or exponential brace expansion. Matching one allocates only when the
+//! pattern is very long.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -579,7 +580,13 @@ struct GlobNfa {
     /// in which case candidate backslashes are matched literally instead of treated
     /// as Windows path separators.
     has_literal_backslash: bool,
+    /// Text that every matching path contains (see [`needed_text`]). Most paths lack it
+    /// and need no further look.
+    needs: String,
 }
+
+/// Patterns of up to this many ops keep their states in one `u128`, a bit for each op.
+const MAX_BIT_OPS: usize = u128::BITS as usize;
 
 impl GlobNfa {
     fn compile(tokens: &[Token]) -> Self {
@@ -595,17 +602,66 @@ impl GlobNfa {
             emit_tokens(tokens, &mut ops, &mut has_literal_backslash);
         }
         ops.push(Op::Match);
-        Self { ops, has_literal_backslash }
+        Self { ops, has_literal_backslash, needs: needed_text(tokens) }
     }
 
     fn is_match(&self, path: &str) -> bool {
+        // A `\` in the path can stand for a `/` of the needed text, so such a path is
+        // always matched in full.
+        if !path.contains(self.needs.as_str()) && (self.has_literal_backslash || !path.contains('\\')) {
+            return false;
+        }
+        if self.ops.len() <= MAX_BIT_OPS {
+            self.is_match_bits(path)
+        } else {
+            self.is_match_lists(path)
+        }
+    }
+
+    /// Whether the op at `pc` takes the character `c`.
+    fn consumes(&self, pc: usize, c: char) -> bool {
+        match &self.ops[pc] {
+            Op::Char(expected) => c == *expected,
+            Op::AnyNonSep => c != '/',
+            Op::AnyChar => true,
+            Op::Class { negated, ranges } => c != '/' && (ranges.iter().any(|&(a, b)| a <= c && c <= b) != *negated),
+            Op::Split(..) | Op::Jump(..) | Op::Match => false,
+        }
+    }
+
+    /// Without an allocation, for patterns of at most [`MAX_BIT_OPS`] ops.
+    fn is_match_bits(&self, path: &str) -> bool {
+        let mut cur = 0u128;
+        add_epsilon_bits(&self.ops, 0, &mut cur);
+        for raw_c in path.chars() {
+            let c = if !self.has_literal_backslash && raw_c == '\\' { '/' } else { raw_c };
+            let mut next = 0u128;
+            while cur != 0 {
+                let pc = cur.trailing_zeros() as usize;
+                cur &= cur - 1;
+                if self.consumes(pc, c) {
+                    add_epsilon_bits(&self.ops, pc + 1, &mut next);
+                }
+            }
+            if next == 0 {
+                return false;
+            }
+            cur = next;
+        }
+        // `Match` is the last op.
+        cur >> (self.ops.len() - 1) == 1
+    }
+
+    /// The same for patterns of any length.
+    fn is_match_lists(&self, path: &str) -> bool {
         let n = self.ops.len();
         let mut cur = Vec::with_capacity(16);
         let mut next = Vec::with_capacity(16);
+        let mut stack = Vec::with_capacity(16);
         let mut seen = vec![0u32; n];
         let mut gen = 1u32;
 
-        add_epsilon(&self.ops, 0, &mut cur, &mut seen, gen);
+        add_epsilon(&self.ops, 0, &mut cur, &mut stack, &mut seen, gen);
 
         for raw_c in path.chars() {
             if cur.is_empty() {
@@ -619,17 +675,8 @@ impl GlobNfa {
             }
             next.clear();
             for &pc in &cur {
-                let matched = match &self.ops[pc] {
-                    Op::Char(expected) => c == *expected,
-                    Op::AnyNonSep => c != '/',
-                    Op::AnyChar => true,
-                    Op::Class { negated, ranges } => {
-                        c != '/' && (ranges.iter().any(|&(a, b)| a <= c && c <= b) != *negated)
-                    }
-                    Op::Split(..) | Op::Jump(..) | Op::Match => false,
-                };
-                if matched {
-                    add_epsilon(&self.ops, pc + 1, &mut next, &mut seen, gen);
+                if self.consumes(pc, c) {
+                    add_epsilon(&self.ops, pc + 1, &mut next, &mut stack, &mut seen, gen);
                 }
             }
             std::mem::swap(&mut cur, &mut next);
@@ -639,8 +686,46 @@ impl GlobNfa {
     }
 }
 
-fn add_epsilon(ops: &[Op], start: usize, list: &mut Vec<usize>, seen: &mut [u32], gen: u32) {
-    let mut stack = vec![start];
+/// The longest run of characters that no matching path can do without: `dist/` for
+/// `**/dist/**`. An alternate only ends a run; what is in it is not looked at.
+fn needed_text(tokens: &[Token]) -> String {
+    let fixed_char = |tok: &Token| match tok {
+        Token::Literal(c) => Some(*c),
+        // Both begin with a separator, whatever comes after it.
+        Token::RecursiveSuffix | Token::RecursiveZeroOrMore => Some('/'),
+        _ => None,
+    };
+    // Only the last token of a run can be something else than a literal.
+    let runs = tokens.split_inclusive(|tok| !matches!(tok, Token::Literal(_)));
+    let longest = runs.max_by_key(|run| run.iter().filter_map(fixed_char).count());
+    longest.unwrap_or_default().iter().filter_map(fixed_char).collect()
+}
+
+/// Adds the state `start`, and all that follow it without a character, to `seen`.
+fn add_epsilon_bits(ops: &[Op], start: usize, seen: &mut u128) {
+    let mut todo = (1u128 << start) & !*seen;
+    while todo != 0 {
+        let pc = todo.trailing_zeros() as usize;
+        todo &= todo - 1;
+        *seen |= 1 << pc;
+        match ops[pc] {
+            Op::Split(a, b) => todo |= ((1 << a) | (1 << b)) & !*seen,
+            Op::Jump(target) => todo |= (1 << target) & !*seen,
+            Op::Char(_) | Op::AnyNonSep | Op::AnyChar | Op::Class { .. } | Op::Match => {}
+        }
+    }
+}
+
+/// The same with lists. `stack` is only room to work in; it is empty before and after.
+fn add_epsilon(
+    ops: &[Op],
+    start: usize,
+    list: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+    seen: &mut [u32],
+    gen: u32,
+) {
+    stack.push(start);
     while let Some(pc) = stack.pop() {
         if seen[pc] == gen {
             continue;
@@ -991,5 +1076,111 @@ mod tests {
         assert!(lossy.is_match("ok.ts"));
         assert!(!lossy.is_match("bad/["));
         assert!(GlobSet::empty().is_empty());
+    }
+
+    fn nfa(pattern: &str) -> GlobNfa {
+        GlobNfa::compile(&parse_tokens(pattern).unwrap())
+    }
+
+    #[test]
+    fn needed_text_is_the_longest_text_no_match_can_lack() {
+        for (pattern, needs) in [
+            ("**/dist/**", "dist/"),
+            ("src/**/dist/**", "dist/"),
+            ("packages/**/src/*.ts", "packages/"),
+            ("**/*.test.*", ".test."),
+            (r"a\*b", "a*b"),
+            ("ab?cde[xy]f", "cde"),
+            // A text of only one branch must not count, nor may the runs around it join.
+            ("{services,apps}/a", "/a"),
+            ("a{services}bc", "bc"),
+            ("**/", ""),
+            ("*", ""),
+        ] {
+            assert_eq!(nfa(pattern).needs, needs, "{pattern}");
+        }
+    }
+
+    /// The globs that `ratchet init` writes into its own rules.
+    #[test]
+    fn default_excludes_match_whole_folders_and_test_files() {
+        for dir in [
+            "dist", "build", "vendor", "fixtures", "__fixtures__", "examples", "__tests__", "tests", "playground",
+            "testdata",
+        ] {
+            let glob = FastGlob::new(&format!("**/{dir}/**")).unwrap();
+            for path in ["{}/x", "{}/a/b.ts", "a/{}/x", "a/b/{}/c/d.ts", "é/{}/ü.ts", r"a\{}\b", r"{}\b", r"a\{}/b", "a/{}/"] {
+                assert!(glob.is_match(&path.replace("{}", dir)), "{dir}: {path}");
+            }
+            for path in ["{}", "a/{}", "a/{}.ts", "my{}/x", "a/{}s2/x", "a/{}x", r"a\{}", r"a\my{}\b", "", "é.ts"] {
+                assert!(!glob.is_match(&path.replace("{}", dir)), "{dir}: {path}");
+            }
+            assert!(!glob.is_match(&format!("a/{}/x", dir.to_uppercase())), "{dir}");
+        }
+        for kind in ["test", "spec"] {
+            let glob = FastGlob::new(&format!("**/*.{kind}.*")).unwrap();
+            for path in ["a.{}.ts", "src/a.{}.ts", ".{}.", "src/é.{}.é", r"src\a.{}.ts", "a/b.c.{}.d.ts"] {
+                assert!(glob.is_match(&path.replace("{}", kind)), "{kind}: {path}");
+            }
+            for path in ["a.{}", "a.{}/b.ts", "a.{}./b.ts", "a{}.ts", r"a.{}.\b.ts", "a.{}s.ts"] {
+                assert!(!glob.is_match(&path.replace("{}", kind)), "{kind}: {path}");
+            }
+            assert!(!glob.is_match(&format!("a.{}.ts", kind.to_uppercase())), "{kind}");
+        }
+    }
+
+    #[test]
+    fn patterns_around_the_bit_limit_match_alike() {
+        // `**/` is five ops, `?` and each letter one, `Match` the last.
+        for letters in 119..=124 {
+            let glob = nfa(&format!("**/?{}", "a".repeat(letters)));
+            assert_eq!(glob.ops.len(), letters + 7);
+            for (path, want) in [
+                (format!("d/é{}", "a".repeat(letters)), true),
+                (format!(r"d\x{}", "a".repeat(letters)), true),
+                ("a".repeat(letters + 1), true),
+                ("a".repeat(letters), false),
+                (format!("{}b", "a".repeat(letters)), false),
+                (format!("d/{}", "a".repeat(letters + 2)), false),
+            ] {
+                assert_eq!(glob.is_match(&path), want, "{letters}: {path}");
+                assert_eq!(glob.is_match_lists(&path), want, "{letters}: {path}");
+            }
+        }
+    }
+
+    /// The short cuts say what the plain lists say, for random patterns and paths.
+    #[test]
+    fn needed_text_and_bits_agree_with_the_lists() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) as usize % n
+        };
+        let pattern_parts = [
+            "**/", "/**", "/**/", "**", "*", "?", "/", "a", "b", "A", ".", "ab", "dist", ".test.", "é", "{a,b}",
+            "{a/,**/b}", "{,a}", "{dist/**,*.b}", "[ab]", "[!a]", "[a-é]", r"\\", r"\*",
+        ];
+        let path_parts = ["/", "/", "a", "b", "A", ".", "ab", r"\", "dist", ".test.", "é", "*", "c"];
+        let (mut tried, mut matched) = (0, 0);
+        for _ in 0..20_000 {
+            let pattern: String = (0..1 + below(6)).map(|_| pattern_parts[below(pattern_parts.len())]).collect();
+            let glob = FastGlob::new(&pattern).unwrap();
+            let nfa = nfa(&pattern);
+            for _ in 0..10 {
+                let path: String = (0..below(8)).map(|_| path_parts[below(path_parts.len())]).collect();
+                let want = nfa.is_match_lists(&path);
+                assert_eq!(nfa.is_match_bits(&path), want, "{pattern} on {path}");
+                assert_eq!(nfa.is_match(&path), want, "{pattern} on {path}");
+                if matches!(glob.kind, GlobKind::Nfa(_)) {
+                    assert_eq!(glob.is_match(&path), want, "{pattern} on {path}");
+                }
+                tried += 1;
+                matched += usize::from(want);
+            }
+        }
+        assert!(matched > tried / 100, "only {matched} of {tried} pairs match");
     }
 }
