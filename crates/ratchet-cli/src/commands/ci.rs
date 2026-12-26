@@ -22,18 +22,18 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// `gh` verify the archive's build provenance: `gh` needs a token for that,
 /// and `RATCHET_REQUIRE_ATTESTATION` fails the step when the check could not
 /// be made, where the installer would otherwise go on with the checksum
-/// alone. The installer is downloaded to a file and
-/// then run, so a failed download fails the step (`bash -e` has no
-/// pipefail). `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests, and it never fetches. The checkout brings the
-/// merge commit of the pull request and its parents (`fetch-depth: 2`), and
-/// `ratchet ci fetch` what the check needs besides: see `ci_fetch`. The
-/// checkout keeps the job's token out of the workspace's git config
-/// (`persist-credentials: false`), so the step that fetches hands it to git
-/// for that step alone, by the environment: no rule and no file of the pull
-/// request runs in it. No other step has the token. The helper answers for
-/// the GitHub server only. The empty one before it takes away the helpers of
-/// the runner's own configuration, which would keep the token (`store`), and
+/// alone. The installer is downloaded to a file and then run, so a failed
+/// download fails the step (`bash -e` has no pipefail). `check --ci` compares
+/// against a pull request's base, so it only runs for pull requests, and it
+/// never fetches. The checkout brings the merge commit of the pull request
+/// and its parents (`fetch-depth: 2`), and `ratchet ci fetch` what the check
+/// needs besides: see `ci_fetch`. The checkout keeps the job's token out of
+/// the workspace's git config (`persist-credentials: false`), so the step
+/// that fetches hands it to git for that step alone, by the environment: no
+/// rule and no file of the pull request runs in it. Beside it only the
+/// Install step has the token. The helper answers for the GitHub server only.
+/// The empty one before it takes away the helpers of the runner's own
+/// configuration, which may keep a login that worked (`store`), and
 /// `proactiveAuth` (git 2.46) sends the login with the first request, as the
 /// checkout does: a public repository never asks for one.
 /// The checkout action is pinned to a commit for the same reason the
@@ -273,7 +273,7 @@ fn ci_fetch(root: &Path) -> Result<()> {
                 } else if git::is_ancestor(root, &tip, "HEAD", deadline).unwrap_or(false) {
                     outln!("ratchet ci fetch: this change starts at the tip of {branch}; no more history is needed.");
                     return Ok(());
-                } else if shallow && starts_at_first_parent(root, &branch, deadline).unwrap_or(false) {
+                } else if shallow && starts_at_first_parent(root, &branch, &tip, deadline).unwrap_or(false) {
                     outln!(
                         "ratchet ci fetch: {branch} moved on after this merge commit was made; origin/{branch} is set to the commit it was made on, and no more history is needed."
                     );
@@ -306,18 +306,23 @@ fn ci_fetch(root: &Path) -> Result<()> {
 }
 
 /// Whether the first parent of the merge commit in this short checkout is
-/// the merge-base of `branch` and HEAD, as it is when `branch` only moved on. Then `origin/<branch>` is set to it, and `check --ci` finds the
+/// the merge-base of `branch` and HEAD, as it is when `branch` only moved on
+/// to `tip`. Then `origin/<branch>` is set to it, and `check --ci` finds the
 /// base it finds in a full clone, where that name is the tip.
 ///
 /// Git gives the answer from all commits of both sides, without their files:
-/// the one a full clone gives, for a small part of the bytes. It is not asked for where the
-/// check needs more than the two commits: without rules at the base the ones
-/// at the tip count, and a rule that runs a command may read the history
-/// (the caller has asked for the rules at HEAD).
-fn starts_at_first_parent(root: &Path, branch: &str, deadline: Instant) -> Result<bool> {
-    let merge = git::is_ancestor(root, "HEAD^2", "HEAD", deadline)?;
-    if !merge || check::rules_at(root, "HEAD^1", deadline)? != Some(false) {
+/// the one a full clone gives, for a small part of the bytes. It is not asked
+/// for where the check needs more than these commits: a rule that runs a
+/// command may read the history (the caller knows of those at `tip` and at
+/// HEAD), and rules `branch` got since count where its older commit has none.
+fn starts_at_first_parent(root: &Path, branch: &str, tip: &str, deadline: Instant) -> Result<bool> {
+    if !git::is_ancestor(root, "HEAD^2", "HEAD", deadline)? {
         return Ok(false);
+    }
+    match check::rules_at(root, "HEAD^1", deadline)? {
+        Some(false) => {}
+        None if check::rules_at(root, tip, deadline)?.is_none() => {}
+        _ => return Ok(false),
     }
     let parent = git::merge_base(root, "HEAD^1", "HEAD", deadline)?;
     let head = git::head(root, deadline)?.context("the checkout has no commit")?;

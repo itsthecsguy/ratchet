@@ -158,6 +158,14 @@ fn a_base_that_moved_on_needs_no_files_of_the_history() {
     std::fs::remove_dir_all(&short).unwrap();
     std::fs::remove_dir_all(hub.repo.base.join("full")).unwrap();
     assert!(!hub.same_report("refs/pull/1/merge", MERGE, &PULL).1);
+
+    // The pull request brings the first rules, and `main` still has none.
+    let hub = Hub::new("moved-first-rules", None);
+    hub.git(&["config", "uploadpack.allowFilter", "true"]);
+    hub.pull_commits(&[("AGENTS.md", RULE), ("one.txt", "TODO\n")]);
+    hub.main_gets("later.txt", "later\n");
+    let (out, whole) = hub.same_report("refs/pull/1/merge", MERGE, &PULL);
+    assert!(!whole && out.code == 1 && out.stdout.contains("the rules are new in this range"), "{}", out.combined());
 }
 
 #[test]
