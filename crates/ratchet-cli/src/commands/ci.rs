@@ -23,10 +23,13 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// alone. The token is the Install step's alone, since the later steps read
 /// the files of the pull request. The installer is downloaded to a file and
 /// then run, so a failed download fails the step (`bash -e` has no
-/// pipefail). `check --ci` compares against a pull request's base, so it only
-/// runs for pull requests; it reads the history the checkout fetched
-/// (`fetch-depth: 0`) and never fetches, so the checkout keeps the job's
-/// token out of the workspace's git config (`persist-credentials: false`).
+/// pipefail). A connection that stalls is given up: that download and the
+/// ones the installer makes have limits of their own, and `timeout-minutes`
+/// is for the rest of the step (`gh`). `check --ci` compares against a pull
+/// request's base, so it only runs for pull requests; it reads the history
+/// the checkout fetched (`fetch-depth: 0`) and never fetches, so the checkout
+/// keeps the job's token out of the workspace's git config
+/// (`persist-credentials: false`).
 /// The checkout action is pinned to a commit for the same reason the
 /// installer is pinned to a tag.
 const CI_WORKFLOW_YAML: &str = concat!(
@@ -55,6 +58,7 @@ jobs:
       # `ratchet` the runner has. `gh` verifies the build provenance of the
       # archive with the job's token, and the step fails if it cannot.
       - name: Install ratchet
+        timeout-minutes: 10
         env:
           RATCHET_VERSION: v",
     env!("CARGO_PKG_VERSION"),
@@ -63,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           export RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"
-          curl -fsSL \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
+          curl -fsSL --connect-timeout 15 --max-time 30 --retry 3 \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
           sh \"$RUNNER_TEMP/install-ratchet.sh\"
           echo \"$RATCHET_INSTALL_DIR\" >> \"$GITHUB_PATH\"
           \"$RATCHET_INSTALL_DIR/ratchet\" --version
