@@ -5369,3 +5369,190 @@ fn codex_capture_exit_records_the_exit_status_of_a_wrapped_test_run() {
     assert!(run("call-2", "0"));
     assert_eq!(stop(), HookOutput::silent());
 }
+
+/// A repository with one command check (or two) that writes a line to
+/// `out/<id>.runs` each time it runs; `out/` is ignored. `cmd` gives what it
+/// does after that, as `(sh, cmd.exe)`. The session has started and one file
+/// has changed.
+fn counted_checks(name: &str, checks: &[(&str, &str, &str, (&str, &str))]) -> PathBuf {
+    let mut yaml = String::from("ratchet: 1\nchecks:\n");
+    for (id, level, extra, (sh, cmd)) in checks {
+        let run = if cfg!(windows) {
+            format!(r"(echo x)>>out\{id}.runs& {cmd}")
+        } else {
+            format!("echo x >> out/{id}.runs; {sh}")
+        };
+        yaml.push_str(&format!(
+            r#"  - id: {id}
+    kind: artifact
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
+    level: {level}
+{extra}    check: {{ command: {{ run: '{run}', timeout_secs: 5 }} }}
+    message: "{id} failed."
+"#
+        ));
+    }
+    let dir = custom_repo(name, &yaml);
+    write(&dir, ".gitignore", "out/\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "ignore out"]);
+    write(&dir, "out/keep", "");
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    dir
+}
+
+fn runs_of(dir: &Path, id: &str) -> usize {
+    std::fs::read_to_string(dir.join("out").join(format!("{id}.runs"))).unwrap_or_default().lines().count()
+}
+
+fn open_at_last_stop(dir: &Path) -> Vec<String> {
+    state::load_session(&state_of(dir), "s1").unwrap().stops.last().unwrap().rule_ids.clone()
+}
+
+const FAILS: (&str, &str) = ("exit 1", "exit /b 1");
+/// Passes until the ignored file `out/now` exists.
+const FAILS_ON_FLAG: (&str, &str) = ("test ! -e out/now", r"if exist out\now exit /b 1");
+
+/// A warning is shown once per session and logged once per state of the
+/// tree, so its command is not run again while nothing has changed. The next
+/// change runs it, and a new session gets its own warning.
+#[test]
+fn a_shown_warning_does_not_run_its_command_again_on_an_unchanged_tree() {
+    for level in ["warn", "ask"] {
+        let dir = counted_checks(&format!("warn-once-{level}"), &[("slow-lint", level, "", FAILS)]);
+        let hits = || state::read_events(&state_of(&dir)).unwrap().iter().filter(|e| e.rule_id.is_some()).count();
+        let first = stop(&dir, "s1");
+        assert!(system_message(&first).contains("slow-lint failed"), "{level}: {first:?}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (1, 1), "{level}");
+        for _ in 0..3 {
+            assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+            assert_eq!(open_at_last_stop(&dir), ["slow-lint"], "{level}: the rule stays open");
+        }
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (1, 1), "{level}");
+
+        // Tracked or not, a change runs it again, and the hit is logged.
+        write(&dir, "src/a.ts", "export const a = 3;\n");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (2, 2), "{level}");
+        write(&dir, "notes.txt", "new\n");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{level}");
+        assert_eq!((runs_of(&dir, "slow-lint"), hits()), (3, 3), "{level}");
+
+        start(&dir, "s2");
+        write(&dir, "src/a.ts", "export const a = 4;\n");
+        assert!(system_message(&stop(&dir, "s2")).contains("slow-lint failed"), "{level}");
+    }
+}
+
+/// A commit moves no file, but a check may ask about it: it runs again, and
+/// when it passes nothing is open any more, so the checks beside it are done
+/// for this state of the tree.
+#[test]
+fn a_commit_runs_the_check_of_a_shown_warning_again() {
+    let uncommitted = ("git diff --quiet HEAD -- src", "git diff --quiet HEAD -- src");
+    let dir = counted_checks(
+        "warn-once-commit",
+        &[("committed", "warn", "", uncommitted), ("strict", "enforce", "", ("exit 0", "exit /b 0"))],
+    );
+    let runs = || (runs_of(&dir, "committed"), runs_of(&dir, "strict"));
+    assert!(system_message(&stop(&dir, "s1")).contains("committed failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (1, 2));
+
+    git(&dir, &["commit", "-qam", "work"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!((runs(), open_at_last_stop(&dir)), ((2, 3), vec![]));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs(), (2, 3), "nothing is open");
+}
+
+/// A rule can be raised to `enforce` with no change in the repository, as in
+/// a personal rule file. Its warning was shown, but the block was not: the
+/// check runs and blocks.
+#[test]
+fn a_shown_warning_raised_to_enforce_blocks_at_the_next_stop() {
+    let dir = counted_checks("warn-once-raised", &[("slow-lint", "warn", "", FAILS)]);
+    assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs_of(&dir, "slow-lint"), 1);
+
+    let mut cache = ratchet_io::plan::build_cache(&dir).unwrap();
+    let ratchet_io::plan::CachedPlan::Ready { ref mut plan, .. } = cache.result else { panic!("expected Ready cache") };
+    plan.rules.iter_mut().find(|r| r.id == "slow-lint").unwrap().level = ratchet_core::types::Level::Enforce;
+    ratchet_io::plan::write_cache(&state_of(&dir), &cache).unwrap();
+    assert!(block_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(runs_of(&dir, "slow-lint"), 2);
+}
+
+/// Only the check whose warning was shown is left out. An enforced check
+/// beside it runs at each Stop, and so does a warn check that passed: what
+/// they find is still to be told.
+#[test]
+fn checks_beside_a_shown_warning_run_at_each_stop() {
+    for (level, told) in [("enforce", 2), ("warn", 0)] {
+        let dir = counted_checks(
+            &format!("warn-once-beside-{level}"),
+            &[("slow-lint", "warn", "", FAILS), ("other", level, "", FAILS_ON_FLAG)],
+        );
+        assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+        assert_eq!((runs_of(&dir, "slow-lint"), runs_of(&dir, "other")), (1, 2), "{level}");
+
+        write(&dir, "out/now", "");
+        let out = stop(&dir, "s1");
+        assert_eq!(out.exit_code, told, "{level}: {out:?}");
+        assert!(format!("{}{}", out.stdout, out.stderr).contains("other failed"), "{level}: {out:?}");
+        assert_eq!(open_at_last_stop(&dir), ["other", "slow-lint"]);
+        assert_eq!(runs_of(&dir, "other"), 3, "{level}");
+    }
+
+    // An enforced check that fails is asked again each time: the problem may
+    // be gone.
+    let dir = counted_checks("enforce-each-stop", &[("strict", "enforce", "", FAILS)]);
+    assert!(block_message(&stop(&dir, "s1")).contains("strict failed"));
+    for _ in 0..2 {
+        assert!(system_message(&stop(&dir, "s1")).contains("still open (strict)"));
+    }
+    assert_eq!(runs_of(&dir, "strict"), 3);
+}
+
+/// A block does not carry warnings, so a warning held back by one has not
+/// been shown: its check runs again and the line comes with the next Stop.
+#[test]
+fn a_warning_held_back_by_a_block_is_still_shown() {
+    let dir = counted_checks(
+        "warn-once-held-back",
+        &[("slow-lint", "warn", "", FAILS), ("strict", "enforce", "", FAILS)],
+    );
+    let first = stop(&dir, "s1");
+    assert!(!block_message(&first).contains("slow-lint"), "{first:?}");
+    assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(runs_of(&dir, "slow-lint"), 2);
+    assert!(!system_message(&stop(&dir, "s1")).contains("slow-lint"));
+    assert_eq!((runs_of(&dir, "slow-lint"), runs_of(&dir, "strict")), (2, 3));
+}
+
+/// With `fail_closed` a check that cannot finish blocks, at any level above
+/// shadow, on the rule itself or through another rule of the plan. Such a
+/// check runs at each Stop.
+#[test]
+fn a_fail_closed_plan_runs_its_warn_checks_at_each_stop() {
+    let hangs_on_flag = ("test -e out/now && sleep 8; exit 1", r"(if exist out\now ping -n 9 127.0.0.1 >nul)& exit /b 1");
+    let closed = "    fail_closed: true\n";
+    let cases = [
+        ("own", vec![("slow-lint", "warn", closed, hangs_on_flag)]),
+        ("plan", vec![("slow-lint", "warn", "", hangs_on_flag), ("other", "warn", closed, ("exit 0", "exit /b 0"))]),
+    ];
+    for (name, checks) in cases {
+        let dir = counted_checks(&format!("warn-once-closed-{name}"), &checks);
+        let yaml = std::fs::read_to_string(dir.join(".ratchet/checks.yaml")).unwrap();
+        write(&dir, ".ratchet/checks.yaml", &yaml.replace("timeout_secs: 5", "timeout_secs: 4"));
+        assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"), "{name}");
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{name}");
+        assert_eq!(runs_of(&dir, "slow-lint"), 2, "{name}");
+        write(&dir, "out/now", "");
+        let out = stop(&dir, "s1");
+        assert!(block_message(&out).contains("fail-closed: timed out"), "{name}: {out:?}");
+    }
+}

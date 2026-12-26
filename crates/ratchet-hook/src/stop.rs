@@ -411,7 +411,9 @@ pub(crate) fn gated_findings(
 
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
-/// last Stop's and nothing blocked, evaluates artifact and freshness rules,
+/// last Stop's and it left nothing open, evaluates artifact and freshness
+/// rules (a warn command check whose line was shown for these same changes and
+/// this same HEAD is not run again, see `evaluate_artifact_commands`),
 /// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
 /// (plus `Warned` entries), and returns the block (exit 2, stderr), the
 /// user lines (`systemMessage`), or silence. More than
@@ -505,10 +507,22 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
+    // Open at the last Stop on these same changes, and the user has been told.
+    // A commit leaves the digest as it is, but a check may ask about it
+    // (`git diff --quiet HEAD`), so HEAD must be the same too.
+    let shown: BTreeSet<&str> = match session.stops.last() {
+        Some(last) if same_digest && last.head == changes.head => {
+            last.rule_ids.iter().filter(|id| session.warned.contains(*id)).map(String::as_str).collect()
+        }
+        _ => BTreeSet::new(),
+    };
     let mut findings = Vec::new();
+    let mut not_repeated = Vec::new();
     if let Some(artifact_changes) = artifact_changes {
         findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
-        findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
+        let (failed, skipped) = evaluate_artifact_commands(ctx, session_id, artifact_changes, &shown);
+        findings.extend(failed);
+        not_repeated = skipped;
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
     ratchet_core::types::sort_findings(&mut findings);
@@ -620,7 +634,9 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         }
     }
 
-    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).collect();
+    // A check that was not repeated stays open: its last answer stands
+    // until something changes.
+    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).chain(not_repeated).collect();
     // The record carries the block key. If it cannot be written, the same
     // findings could block again, so the error fails open instead.
     state::append_session(
@@ -634,6 +650,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             block_key: decision.block_key.clone(),
             block_keys: decision.block_keys.clone(),
             continued: input.stop_hook_active,
+            head: changes.head.clone(),
         }),
     )?;
     if blocked {
