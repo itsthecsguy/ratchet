@@ -1360,12 +1360,12 @@ impl Settled {
             } else {
                 file.set_modified(time).ok()?;
                 drop(file);
-                refresh(root, &tmp, time, deadline)?;
+                let looked = refresh(root, &tmp, time, deadline)?;
                 // git has the `ctime` of a file in whole seconds. One from this
                 // second stays the same when the file is edited in the rest of
                 // it and its mtime is put back, and from then on git would not
                 // read the file. That is for this call, not for a later one.
-                if walk_index(&std::fs::read(&tmp).ok()?, id, |_, entry| (entry.stat.ctime.0 < now).then_some(())).is_none() {
+                if walk_index(&looked, id, |_, entry| (entry.stat.ctime.0 < now).then_some(())).is_none() {
                     return Some(tmp.clone());
                 }
             }
@@ -1440,8 +1440,8 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Has git look through the index in the file `tmp`, last modified at `time`,
-/// and write it again.
-fn refresh(root: &Path, tmp: &Path, time: SystemTime, deadline: Instant) -> Option<()> {
+/// and write it again: what is in it then.
+fn refresh(root: &Path, tmp: &Path, time: SystemTime, deadline: Instant) -> Option<Vec<u8>> {
     // A hook of the repository for a written index is not for this one.
     let args = [
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
@@ -1450,7 +1450,12 @@ fn refresh(root: &Path, tmp: &Path, time: SystemTime, deadline: Instant) -> Opti
     run_on_index(root, &args, Some(tmp), deadline).ok()?;
     // Not written: this git does not know the option, or gave up. The exit
     // code says only whether some file has changed.
-    (modified(tmp)? != time).then_some(())
+    if modified(tmp)? == time {
+        return None;
+    }
+    let index = std::fs::read(tmp).ok()?;
+    // To git a file that is gone is an empty index, and it writes that one.
+    (index.get(8..12)? != [0; 4]).then_some(index)
 }
 
 /// Removes from `dir` the copies nobody needs: those of this repository,
@@ -3468,6 +3473,17 @@ index 587be6b..0000000
         }
         std::fs::remove_file(&file).unwrap();
         assert!(!converts(&file));
+    }
+
+    /// git takes a file that is gone for an empty index, and writes that.
+    #[test]
+    fn an_empty_index_is_not_kept_as_the_copy() {
+        let (dir, _, then) = unsettled_repo("git-settled-empty");
+        let gone = dir.join(".git/gone");
+        assert_eq!(refresh(&dir, &gone, then, far()), None);
+        std::fs::copy(dir.join(".git/index"), &gone).unwrap();
+        touch(&gone, then);
+        assert!(refresh(&dir, &gone, then, far()).is_some());
     }
 
     #[test]
