@@ -409,18 +409,46 @@ pub(crate) fn gated_findings(
     }
 }
 
-/// The findings of the artifact rules, commands aside. Where a line of an
-/// added file is one and the file may have been moved, git is asked which of
-/// its lines are new. Only then: it may have to fetch files for the answer.
-fn artifact_findings(ctx: &Ctx<'_>, changes: &ChangeSet, want_lines: git::WantLines<'_>) -> anyhow::Result<Vec<Finding>> {
-    let found = artifact::evaluate_artifacts(ctx.plan, changes);
-    let added = |path: &str| changes.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
-    if changes.untold_moves == 0 || !found.iter().any(|f| f.line.is_some() && f.path.as_deref().is_some_and(added)) {
-        return Ok(found);
+/// The findings of the artifact rules in `judged`, commands aside, and why
+/// they are not final, if they are not. `judged` is `changes`, or the files of
+/// the session among them.
+///
+/// git is asked for more lines where a rule reads those of a file that is not
+/// checked out, and where a line of an added file is a finding and the file
+/// may have been moved: then only some of its lines are new. Only then, as it
+/// may have to fetch files for the answer. Without one, all that was found
+/// before stands, except that a line which may be an old one does not block.
+fn artifact_findings(
+    ctx: &Ctx<'_>,
+    changes: &ChangeSet,
+    judged: &ChangeSet,
+    want_lines: git::WantLines<'_>,
+    asked_before: bool,
+) -> anyhow::Result<(Vec<Finding>, Option<String>)> {
+    let mut found = artifact::evaluate_artifacts(ctx.plan, judged);
+    let added = |path: &str| judged.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
+    let may_be_old = |f: &Finding| changes.untold_moves > 0 && f.line.is_some() && f.path.as_deref().is_some_and(added);
+    if !changes.lines_left_out && !found.iter().any(may_be_old) {
+        return Ok((found, None));
     }
-    let mut changes = changes.clone();
-    git::tell_moved_lines(ctx.root, &mut changes, want_lines, ctx.deadline)?;
-    Ok(artifact::evaluate_artifacts(ctx.plan, &changes))
+    let mut told = changes.clone();
+    let deadline = if asked_before { ctx.deadline } else { crate::runtime::fetch_deadline(ctx) };
+    match git::tell_lines(ctx.root, &mut told, want_lines, deadline) {
+        Ok(()) => {
+            if judged.files.len() < changes.files.len() {
+                told.files.retain(|f| !f.pre_session);
+            }
+            Ok((artifact::evaluate_artifacts(ctx.plan, &told), None))
+        }
+        Err(e) if ctx.plan.has_fail_closed() => Err(e),
+        Err(e) => {
+            for f in found.iter_mut().filter(|f| may_be_old(f)) {
+                f.level = f.level.min(Level::Warn);
+                f.heuristic = true;
+            }
+            Ok((found, Some(format!("{e:#}"))))
+        }
+    }
 }
 
 /// The finish check: ensures a session record (writing a late one if
@@ -492,6 +520,7 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
             head: changes.head.clone(),
             files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
             untold_moves: changes.untold_moves,
+            lines_left_out: changes.lines_left_out,
         };
         within_cap(session_files.files.len()).then_some(&session_files)
     };
@@ -523,8 +552,17 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     }
 
     let mut findings = Vec::new();
+    let mut is_final = true;
     if let Some(artifact_changes) = artifact_changes {
-        findings.extend(artifact_findings(ctx, artifact_changes, &want_lines)?);
+        // The long wait for a fetch is for once in a session.
+        let asked_before = session.warned.contains("deferral-logged:lines-to-fetch");
+        let (found, open) = artifact_findings(ctx, &changes, artifact_changes, &want_lines, asked_before)?;
+        findings.extend(found);
+        if let Some(reason) = open {
+            is_final = false;
+            let what = "lines of files that git could not fetch";
+            defer_once(ctx, session_id, &session, "lines-to-fetch", what, &reason, ci_checks, &mut notices);
+        }
         findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
@@ -645,7 +683,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         session_id,
         &SessionEntry::Stop(StopRecord {
             ts: state::now_secs(),
-            digest: digest.clone(),
+            // Without a digest the next Stop looks again, changes or not.
+            digest: if is_final { digest.clone() } else { String::new() },
             rule_ids: rule_ids.into_iter().collect(),
             blocked,
             block_key: decision.block_key.clone(),

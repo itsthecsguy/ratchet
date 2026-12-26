@@ -384,3 +384,120 @@ fn a_moved_file_is_not_taken_for_another_that_is_like_it() {
     let (code, out) = stop_after_a_pull("alike-new", &base, &moved_out, &add);
     assert!(code == 2 && out.contains("src/y.rs:21"), "{code} {out}");
 }
+
+const TESTS_FIRST: &str = "\n## tests-first\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**\n\
+                           ok: edit src/a.rs -> run cargo test -> stop\nbad: edit src/a.rs -> stop\n```\n";
+
+/// From now on the remote takes `seconds` before it answers a fetch.
+#[cfg(unix)]
+fn answers_after(repo: &TestRepo, clone: &Path, seconds: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let slow = repo.base.join("slow-upload-pack");
+    // One that is running is not written to.
+    let _ = std::fs::remove_file(&slow);
+    std::fs::write(&slow, format!("#!/bin/sh\nsleep {seconds}\nexec git upload-pack \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(clone, &["config", "remote.origin.uploadpack", slow.to_str().unwrap()]);
+}
+
+/// A session after a pull that changed and deleted files outside of the
+/// checkout, with a new file by the agent that has a TODO, and a remote that
+/// takes `seconds` before it answers a fetch.
+#[cfg(unix)]
+fn slow_remote(tag: &str, rules: &str, seconds: u32) -> (TestRepo, PathBuf) {
+    let repo = TestRepo::new("partial", tag);
+    repo.write("AGENTS.md", rules);
+    repo.write("src/a.rs", "fn a() {}\n");
+    repo.write("docs/a.md", "one\n");
+    repo.write("docs/gone.md", "gone\n");
+    repo.commit("base");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = blobless(&repo, "sparse", &["--sparse"]);
+    git(&clone, &["sparse-checkout", "set", "src"]);
+    assert_eq!(hook_of(&repo, &clone, "SessionStart", 20).code, 0);
+    repo.write("docs/a.md", "two\n");
+    std::fs::remove_file(repo.dir.join("docs/gone.md")).unwrap();
+    repo.commit("upstream");
+    git(&clone, &["pull", "-q", "--ff-only"]);
+    std::fs::write(clone.join("src/new.rs"), "fn n() {}\n// TODO\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    git(&clone, &["commit", "-qm", "mine"]);
+    answers_after(&repo, &clone, seconds);
+    (repo, clone)
+}
+
+#[cfg(unix)]
+fn hook_of(repo: &TestRepo, clone: &Path, event: &str, scale: u32) -> Out {
+    let payload = json!({ "session_id": "s1", "cwd": clone, "hook_event_name": event, "source": "startup", "stop_hook_active": false });
+    let mut cmd = repo.cmd_in(clone, &["hook", event]);
+    feed(cmd.env("RATCHET_DEADLINE_SCALE", scale.to_string()), &payload.to_string())
+}
+
+/// The remote does not answer in time. What needs nothing of it is judged,
+/// and a line that may be an old one is shown. It is asked for again at the
+/// next finish, though nothing has changed by then.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_cannot_fetch_judges_the_rest() {
+    // A rule for what is checked out, and one that reads every file.
+    for (tag, scope) in [("slow-some", "in: src/**\n"), ("slow-every", "")] {
+        let (repo, clone) = slow_remote(tag, &(rule("no-todo", scope) + TESTS_FIRST), 20);
+        let out = hook_of(&repo, &clone, "Stop", 2);
+        assert!(out.code == 2 && out.stderr.contains("[tests-first]") && !out.stderr.contains("[no-todo]"), "{tag}: {}", out.combined());
+        let log = Out::from_output(repo.cmd_in(&clone, &["log"]).output().unwrap());
+        assert!(!log.stdout.contains("fail-open") && log.stdout.contains("git diff: deadline exceeded"), "{tag}: {}", log.stdout);
+
+        let (repo, clone) = slow_remote(&format!("{tag}-alone"), &rule("no-todo", scope), 20);
+        let out = hook_of(&repo, &clone, "Stop", 2);
+        assert!(out.code == 0 && out.stdout.contains("[no-todo]") && out.stdout.contains("could not fetch"), "{tag}: {}", out.combined());
+        answers_after(&repo, &clone, 0);
+        let out = hook_of(&repo, &clone, "Stop", 20);
+        assert!(out.code == 2 && out.stderr.contains("[no-todo]"), "{tag}: {}", out.combined());
+    }
+}
+
+/// A rule that must not be passed over is not, where git cannot tell.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_cannot_fetch_blocks_where_a_rule_fails_closed() {
+    let rules = rule("no-todo", "in: src/**\nfail_closed: true\n");
+    let (repo, clone) = slow_remote("slow-closed", &rules, 20);
+    let out = hook_of(&repo, &clone, "Stop", 2);
+    assert!(out.code == 2 && out.stderr.contains("fail-closed"), "{}", out.combined());
+}
+
+/// A remote that needs longer than a Stop has for the rest is waited for.
+#[cfg(unix)]
+#[test]
+fn a_stop_waits_for_a_remote_that_takes_a_moment() {
+    let (repo, clone) = slow_remote("moment", &rule("no-todo", "in: src/**\n"), 5);
+    // 4 s for the rest, and 9 s for this.
+    let out = hook_of(&repo, &clone, "Stop", 5);
+    assert!(out.code == 2 && out.stderr.contains("[no-todo]"), "{}", out.combined());
+}
+
+/// Of more changed files than are looked at, those of the session are. Which
+/// one was moved is told among all of them.
+#[test]
+fn a_moved_file_is_told_among_the_files_from_before_the_session_too() {
+    let licence: String = (0..12).map(|n| format!("// line {n} of the licence\n")).collect();
+    let source = |name: &str| licence.clone() + &(0..8).map(|n| format!("fn {name}_{n}() {{}}\n")).collect::<String>() + "// TODO from before\n";
+    let upstream = |repo: &TestRepo| std::fs::remove_file(repo.dir.join("docs/x.rs")).unwrap();
+    let then = |clone: &Path| {
+        // The user's: `docs/x.rs` with an edit, and many more.
+        let mut before = vec![("src/mine.rs".to_owned(), source("x") + "fn more() {}\n")];
+        before.extend((0..210).map(|n| (format!("src/many/{n}.rs"), format!("fn f{n}() {{}}\n"))));
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::create_dir(clone.join("src/many")).unwrap();
+        for (rel, text) in &before {
+            std::fs::write(clone.join(rel), text).unwrap();
+            std::fs::File::options().write(true).open(clone.join(rel)).unwrap().set_modified(long_ago).unwrap();
+        }
+        std::fs::write(clone.join("src/a.rs"), "fn a() { b() }\n").unwrap();
+        std::fs::write(clone.join("src/y.rs"), source("y")).unwrap();
+        git(clone, &["add", "-A"]);
+    };
+    let (code, out) = stop_after_a_pull("among-all", &[("docs/x.rs", source("x"))], &upstream, &then);
+    assert!(code == 2 && out.contains("src/y.rs:21") && !out.contains("mine.rs"), "{code} {out}");
+}

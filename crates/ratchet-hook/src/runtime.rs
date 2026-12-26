@@ -112,6 +112,21 @@ pub(crate) fn settle_gate(ctx: &Ctx<'_>, elapsed: Duration) {
     }
 }
 
+/// How long a Stop may take when it needs lines of files that git may have to
+/// fetch, and how much of that `git` gets. Only a sparse checkout of a clone
+/// made with `--filter` has such files. Most remotes answer in this time, and
+/// the harness gives the hook 10 s. A plan with command checks has 2 s more
+/// than those may take, which this stays under.
+const FETCH_TOTAL: Duration = Duration::from_millis(2000);
+const FETCH_GIT: Duration = Duration::from_millis(1800);
+
+/// Extends the watchdog to `FETCH_TOTAL`, and returns the deadline of the
+/// `git` that may fetch.
+pub(crate) fn fetch_deadline(ctx: &Ctx<'_>) -> Instant {
+    watchdog::extend_to(ctx.started() + FETCH_TOTAL * deadline_scale());
+    ctx.started() + FETCH_GIT * deadline_scale()
+}
+
 /// Optional explicit slow-hook threshold override via `$RATCHET_SLOW_HOOK_MS`:
 /// `0` or `off` disables recording; a positive integer overrides the threshold
 /// in milliseconds (capped at 60 s).

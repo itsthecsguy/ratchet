@@ -1175,7 +1175,7 @@ pub fn trace_fails(
                 binary: false,
             })
             .collect(),
-        untold_moves: 0,
+        ..ChangeSet::default()
     };
     for (ts, step) in fixture.trace.iter().enumerate() {
         match step {
@@ -1359,7 +1359,7 @@ mod tests {
     }
 
     fn changes(files: Vec<FileChange>) -> ChangeSet {
-        ChangeSet { base: "b".into(), head: "h".into(), files, untold_moves: 0 }
+        ChangeSet { base: "b".into(), head: "h".into(), files, ..ChangeSet::default() }
     }
 
     #[test]

@@ -73,4 +73,9 @@ pub struct ChangeSet {
     /// then the added one has all its lines. 0 in an ordinary clone.
     #[serde(default)]
     pub untold_moves: usize,
+    /// Whether some of `files` have new lines the caller asked for that are
+    /// not in `lines`, since git may have to fetch them. False in an ordinary
+    /// clone.
+    #[serde(default)]
+    pub lines_left_out: bool,
 }
