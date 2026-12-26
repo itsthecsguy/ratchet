@@ -16,79 +16,6 @@ $ErrorActionPreference = "Stop"
 # Ensure TLS 1.2 on Windows PowerShell 5.1.
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-# Downloads a file with the limits of install.sh and `ratchet update`: a try
-# ends when there is no answer within 15 seconds or when nothing arrives for
-# 15 seconds, and the next one goes on from the bytes that are there. A server
-# that cannot do that sends the file from its start. After a try that got no
-# further the next one waits twice as long, for a server or a proxy that needs
-# its time before the file comes. Three such tries in a row end it (10,000
-# bytes more are further), and so do 30 minutes. An answer such as 404 is not
-# asked for twice. The checksum is taken of the whole file, whatever tries it
-# came from. (HttpWebRequest is what Windows PowerShell and PowerShell 7 both
-# have, and what can go on inside a file.)
-function Get-RatchetFile([string]$Uri, [string]$OutFile) {
-    $StallMs = 15000
-    $End = [DateTime]::UtcNow.AddMinutes(30)
-    $Best = [long]0
-    $Idle = 0
-    $Resume = $true
-    while ($true) {
-        $Have = [long]0
-        if ($Resume -and (Test-Path -LiteralPath $OutFile)) {
-            $Have = (Get-Item -LiteralPath $OutFile).Length
-        }
-        $Response = $null
-        $File = $null
-        $Request = [System.Net.WebRequest]::Create($Uri)
-        try {
-            $Request.UserAgent = "ratchet-install"
-            $Request.Timeout = $StallMs -shl $Idle
-            $Request.ReadWriteTimeout = $StallMs -shl $Idle
-            if ($Have -gt 0) { $Request.AddRange($Have) }
-            $Response = $Request.GetResponse()
-            if ([int]$Response.StatusCode -ne 206) { $Have = [long]0 }
-            $Mode = if ($Have -gt 0) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }
-            $Source = $Response.GetResponseStream()
-            $File = [System.IO.File]::Open($OutFile, $Mode)
-            $Buffer = New-Object byte[] 65536
-            $Got = [long]0
-            while (($Count = $Source.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
-                $File.Write($Buffer, 0, $Count)
-                $Got += $Count
-                if ([DateTime]::UtcNow -gt $End) { throw "it took more than 30 minutes" }
-            }
-            # Windows PowerShell reports a connection that was cut as the end.
-            if ($Response.ContentLength -ge 0 -and $Got -lt $Response.ContentLength) {
-                throw "the connection was cut"
-            }
-            return
-        } catch {
-            $Failure = $_
-            $Web = $Failure.Exception
-            while ($Web -and -not ($Web -is [System.Net.WebException])) { $Web = $Web.InnerException }
-            $Status = if ($Web -and $Web.Response) { [int]$Web.Response.StatusCode } else { 0 }
-        } finally {
-            if ($File) { $File.Dispose() }
-            $Request.Abort()
-            if ($Response) { $Response.Dispose() }
-        }
-        if ($Status -eq 416) { $Resume = $false }
-        $Again = $Status -in 0, 408, 416, 429 -or $Status -ge 500
-        $Size = if (Test-Path -LiteralPath $OutFile) { (Get-Item -LiteralPath $OutFile).Length } else { 0 }
-        if ($Size -ge $Best + 10000) {
-            $Best = $Size
-            $Idle = 0
-        } else {
-            $Idle++
-        }
-        if (-not $Again -or $Idle -ge 3 -or [DateTime]::UtcNow.AddSeconds(5) -gt $End) {
-            throw "ratchet install: could not download ${Uri}: $($Failure.Exception.Message)"
-        }
-        Write-Host "The download stopped, trying again ($($Failure.Exception.Message))"
-        Start-Sleep -Seconds ($Idle + 1)
-    }
-}
-
 $Repo = "itsthecsguy/ratchet"
 $Target = "x86_64-pc-windows-msvc"
 
@@ -110,7 +37,7 @@ if ($env:RATCHET_VERSION -and $env:RATCHET_VERSION.Trim()) {
     }
 } else {
     $latestUrl = "https://github.com/$Repo/releases/latest"
-    $resp = Invoke-WebRequest -Uri $latestUrl -Method Head -UseBasicParsing -TimeoutSec 30
+    $resp = Invoke-WebRequest -Uri $latestUrl -Method Head -UseBasicParsing
     $finalUri = if ($resp.BaseResponse -and $resp.BaseResponse.RequestMessage -and $resp.BaseResponse.RequestMessage.RequestUri) {
         $resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
     } elseif ($resp.BaseResponse -and $resp.BaseResponse.ResponseUri) {
@@ -145,8 +72,8 @@ try {
     $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
 
     Write-Host "Downloading ratchet $Version ($Target)..."
-    Get-RatchetFile "$BaseUrl/$Archive" $ArchivePath
-    Get-RatchetFile "$BaseUrl/SHA256SUMS.txt" $SumsPath
+    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath -UseBasicParsing
+    Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
 
     $Expected = $null
     foreach ($line in Get-Content -Path $SumsPath) {

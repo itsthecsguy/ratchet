@@ -1,15 +1,15 @@
-//! `ratchet update`, `scripts/install.sh` and `scripts/install.ps1` over a
-//! connection that stalls, drops or is slow, and from a server that cannot
-//! resume a download or has another file on the next try.
+//! `ratchet update` and `scripts/install.sh` over a connection that stalls,
+//! drops or is slow, and from a server that cannot resume a download or has
+//! another file on the next try.
 //!
-//! The server is a thread of the test and the client is the real one (curl,
-//! PowerShell), with a stall counted after two seconds and not fifteen (and
-//! after four and eight in the tries that follow one that got no further).
+//! The server is a thread of the test and the client is the real curl, with a
+//! stall counted after two seconds and not fifteen (and after four and six in
+//! the tries that follow one that got no further).
 
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -429,63 +429,4 @@ fn a_good_line_has_one_request_for_each_file_and_no_other_output() {
             )
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// scripts/install.ps1
-
-/// The download function of install.ps1, run by the PowerShell of the
-/// machine: Windows PowerShell on Windows, `pwsh` elsewhere. `None` on a
-/// machine without one.
-fn get_ratchet_file(name: &str, acts: &[Act]) -> Option<(Out, Server, bool)> {
-    let shell = if cfg!(windows) { "powershell" } else { "pwsh" };
-    Command::new(shell).args(["-NoProfile", "-Command", "exit 0"]).output().ok()?;
-    let mirror = Mirror::new(name);
-    mirror.publish_release("v9.9.9", &release_script(), false);
-    let server = Server::start(&mirror.root, acts);
-    let ps1 = script("install.ps1");
-    let start = ps1.find("function Get-RatchetFile(").expect("the function");
-    let function = &ps1[start..start + ps1[start..].find("\n}\n").unwrap() + 3];
-    let function = replaced(function, "$StallMs = 15000", "$StallMs = 3000");
-    let archive: PathBuf = fs::read_dir(mirror.root.join("releases/download/v9.9.9")).unwrap().map(|e| e.unwrap().path()).find(|p| !p.ends_with("SHA256SUMS.txt")).unwrap();
-    let url = format!("{}/releases/download/v9.9.9/{}", server.url, archive.file_name().unwrap().to_str().unwrap());
-    let got = mirror.scratch.path.join("got");
-    let text = format!("$ErrorActionPreference = \"Stop\"\n{function}\nGet-RatchetFile '{url}' '{}'\n", got.display());
-    let path = mirror.scratch.write("get.ps1", &text);
-    let out = Command::new(shell)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(path)
-        .env("NO_PROXY", "127.0.0.1")
-        .output()
-        .unwrap();
-    let same = fs::read(&got).is_ok_and(|bytes| bytes == fs::read(&archive).unwrap());
-    Some((Out::from_output(out), server, same))
-}
-
-#[test]
-fn install_ps1_resumes_starts_over_and_gives_up_as_install_sh_does() {
-    let part = Some(PART);
-    let cases = [
-        ("ps1-good", &[Act::Whole][..], true, &[None][..]),
-        ("ps1-stall", &[Act::Stall(PART), Act::Drop(PART), Act::Whole], true, &[None, part, Some(2 * PART)]),
-        // The answer has the whole file, so no other request is needed.
-        ("ps1-no-range", &[Act::Drop(PART), Act::WholeForAnyRange], true, &[None, part]),
-        ("ps1-slow", &[Act::Slowly], true, &[None]),
-        // Longer than the first try waits, each time.
-        ("ps1-late", &[Act::Late(4500)], true, &[None, None]),
-        ("ps1-dribble", &[Act::Dribble(3000)], true, &[None]),
-        ("ps1-busy", &[Act::Status(503), Act::Whole], true, &[None, None]),
-        ("ps1-missing", &[Act::Status(404)], false, &[None]),
-        ("ps1-mute", &[Act::Mute], false, &[None, None, None]),
-    ];
-    std::thread::scope(|s| {
-        for (name, acts, whole, asked) in cases {
-            s.spawn(move || {
-                let Some((out, server, same)) = get_ratchet_file(name, acts) else { return };
-                assert_eq!(server.asked(), asked, "{name}: {}", out.combined());
-                assert_eq!((out.code == 0, same), (whole, whole), "{name}: {}", out.combined());
-                assert!(whole || out.combined().contains("could not download"), "{name}: {}", out.combined());
-            });
-        }
-    });
 }
