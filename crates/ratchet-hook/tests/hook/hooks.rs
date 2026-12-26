@@ -5467,6 +5467,24 @@ fn a_commit_runs_the_check_of_a_shown_warning_again() {
     assert_eq!(runs(), (2, 3), "nothing is open");
 }
 
+/// A rule can be raised to `enforce` with no change in the repository, as in
+/// a personal rule file. Its warning was shown, but the block was not: the
+/// check runs and blocks.
+#[test]
+fn a_shown_warning_raised_to_enforce_blocks_at_the_next_stop() {
+    let dir = counted_checks("warn-once-raised", &[("slow-lint", "warn", "", FAILS)]);
+    assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(runs_of(&dir, "slow-lint"), 1);
+
+    let mut cache = ratchet_io::plan::build_cache(&dir).unwrap();
+    let ratchet_io::plan::CachedPlan::Ready { ref mut plan, .. } = cache.result else { panic!("expected Ready cache") };
+    plan.rules.iter_mut().find(|r| r.id == "slow-lint").unwrap().level = ratchet_core::types::Level::Enforce;
+    ratchet_io::plan::write_cache(&state_of(&dir), &cache).unwrap();
+    assert!(block_message(&stop(&dir, "s1")).contains("slow-lint failed"));
+    assert_eq!(runs_of(&dir, "slow-lint"), 2);
+}
+
 /// Only the check whose warning was shown is left out. An enforced check
 /// beside it runs at each Stop, and so does a warn check that passed: what
 /// they find is still to be told.
@@ -5529,7 +5547,7 @@ fn a_fail_closed_plan_runs_its_warn_checks_at_each_stop() {
     for (name, checks) in cases {
         let dir = counted_checks(&format!("warn-once-closed-{name}"), &checks);
         let yaml = std::fs::read_to_string(dir.join(".ratchet/checks.yaml")).unwrap();
-        write(&dir, ".ratchet/checks.yaml", &yaml.replace("timeout_secs: 5", "timeout_secs: 2"));
+        write(&dir, ".ratchet/checks.yaml", &yaml.replace("timeout_secs: 5", "timeout_secs: 4"));
         assert!(system_message(&stop(&dir, "s1")).contains("slow-lint failed"), "{name}");
         assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{name}");
         assert_eq!(runs_of(&dir, "slow-lint"), 2, "{name}");
