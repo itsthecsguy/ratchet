@@ -971,6 +971,9 @@ const SETTLED_TMP_PREFIX: &str = "git-index-tmp-";
 /// A copy still being made after this long was left by a hook that was ended,
 /// and so was the lock.
 const SETTLED_TMP_SECS: u64 = 60;
+/// The copy of another repository goes after this long: a worktree that is
+/// gone does not make a new one, and any other can.
+const SETTLED_UNUSED_SECS: u64 = 14 * 24 * 60 * 60;
 /// Held by the one call that makes a copy. It is left there when git could not
 /// make or read one, so that the next calls do not all try again.
 const SETTLED_LOCK_FILE: &str = "git-index.lock";
@@ -1411,7 +1414,8 @@ fn is_recent(lock: &Path) -> bool {
 
 /// Removes the copies of earlier states of the index from `dir`, except the
 /// newest, which a call that began before the index changed may be reading,
-/// and what a hook that was ended while it made one left there.
+/// and what a hook that was ended while it made one left there. Then the old
+/// copies in the state directories beside it.
 fn remove_settled(dir: &Path, now: u64) {
     let mut copies = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -1430,6 +1434,19 @@ fn remove_settled(dir: &Path, now: u64) {
     copies.pop();
     for (_, copy) in copies {
         let _ = std::fs::remove_file(copy);
+    }
+    let old = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(SETTLED_UNUSED_SECS));
+    let is_id = |name: &std::ffi::OsStr| name.len() == 16 && name.to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_hexdigit()));
+    for state in dir.parent().and_then(|root| std::fs::read_dir(root).ok()).into_iter().flatten().flatten() {
+        if !is_id(&state.file_name()) || Some(state.file_name().as_os_str()) == dir.file_name() {
+            continue;
+        }
+        for file in std::fs::read_dir(state.path()).into_iter().flatten().flatten() {
+            let is_copy = file.file_name().to_str().is_some_and(|name| name.starts_with(SETTLED_PREFIX));
+            if is_copy && file.metadata().and_then(|meta| meta.modified()).is_ok_and(|made| made < old) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
 }
 
@@ -3201,6 +3218,26 @@ index 587be6b..0000000
             touch(&dir.join(".git/index"), then);
             next_second();
         }
+    }
+
+    #[test]
+    fn old_copies_of_other_repositories_are_removed() {
+        let (dir, state_root, _) = unsettled_repo("git-settled-old");
+        let folders = ["0123456789abcdef", "00000000000000aa", "0000000000000-aa"].map(|name| state_root.join(name));
+        let now = SystemTime::now();
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+            for (name, days) in [("git-index-1-2", 15), ("git-index-3-4", 13), ("evidence", 15)] {
+                std::fs::write(folder.join(name), "x").unwrap();
+                touch(&folder.join(name), now - Duration::from_secs(days * 24 * 60 * 60));
+            }
+        }
+        kept(&dir, &folders[0]);
+        // Its own: the newest from before, and the one just made.
+        let own = names_in(&folders[0]);
+        assert!(own.len() == 3 && own.contains(&"git-index-3-4".to_owned()), "{own:?}");
+        assert_eq!(names_in(&folders[1]), ["evidence", "git-index-3-4"]);
+        assert_eq!(names_in(&folders[2]).len(), 3, "not a state directory");
     }
 
     fn kept(dir: &Path, keep_in: &Path) -> ChangeSet {
