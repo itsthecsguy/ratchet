@@ -325,6 +325,21 @@ fn a_connection_that_drops_is_tried_again() {
     assert_eq!(hub.ratchet(&short, &["check", "--ci"], &PULL).code, 1);
 }
 
+/// Run by hand in a clone someone works in, it leaves their tags alone.
+#[test]
+fn a_tag_is_moved_in_a_ci_job_alone() {
+    let hub = Hub::new("tags", Some(RULE));
+    hub.git(&["tag", "v1", "main"]);
+    let clone = hub.checkout("full", "refs/pull/1/merge", MERGE, None);
+    git(&clone, &["tag", "-f", "v1", "HEAD"]);
+    let out = hub.ratchet(&clone, &["ci", "fetch"], &[("CI", "")]);
+    assert!(out.code == 3 && out.stderr.contains("a tag that differs"), "{}", out.combined());
+    assert_eq!(git(&clone, &["rev-parse", "v1"]), git(&clone, &["rev-parse", "HEAD"]));
+    let out = hub.ratchet(&clone, &["ci", "fetch"], &[("CI", "true")]);
+    assert_eq!(out.code, 0, "{}", out.combined());
+    assert_eq!(git(&clone, &["rev-parse", "v1"]), hub.git(&["rev-parse", "main"]));
+}
+
 /// A workflow an older version wrote has `fetch-depth: 0` and no fetch step.
 #[test]
 fn a_full_checkout_works_with_and_without_the_fetch() {

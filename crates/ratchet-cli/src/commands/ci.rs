@@ -286,7 +286,15 @@ fn ci_fetch(root: &Path) -> Result<()> {
         },
     };
     outln!("ratchet ci fetch: fetching the whole history ({why}).");
-    let mut refspecs = vec!["+refs/heads/*:refs/remotes/origin/*".to_owned(), "+refs/tags/*:refs/tags/*".to_owned()];
+    // In a CI job a tag is what `origin` says. In a clone someone works in, a
+    // tag of their own stays: git refuses to move it, and `-q` keeps that to
+    // itself.
+    let (force, note) = if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+        ("+", "")
+    } else {
+        ("", " (a tag that differs from the one at origin is moved only where `CI` is set)")
+    };
+    let mut refspecs = vec!["+refs/heads/*:refs/remotes/origin/*".to_owned(), format!("{force}refs/tags/*:refs/tags/*")];
     if shallow {
         // Only what is asked for gets its history, and the commits of a pull
         // request are on no branch of the repository.
@@ -294,7 +302,7 @@ fn ci_fetch(root: &Path) -> Result<()> {
         refspecs.push(head);
     }
     fetch_with_retries(root, shallow.then_some("--unshallow"), &refspecs)
-        .context("the history `ratchet check --ci` needs could not be fetched")
+        .with_context(|| format!("the history `ratchet check --ci` needs could not be fetched{note}"))
 }
 
 /// Whether the first parent of the merge commit in this short checkout is
