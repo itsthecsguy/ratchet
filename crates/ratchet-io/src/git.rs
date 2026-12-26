@@ -3493,19 +3493,20 @@ index 587be6b..0000000
     }
 
     /// A filter that keeps the size of a file, used for the checkout and gone
-    /// since: git shows every file it wrote through it as changed.
+    /// since: git shows what it wrote through it as changed.
     #[cfg(unix)]
     #[test]
     fn the_clock_does_not_hide_what_a_filter_made() {
         let (dir, keep_in) = (repo("git-clock-filter"), temp_dir("git-clock-filter-state"));
         let attributes = dir.join(".git/info/attributes");
         std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
-        std::fs::write(&attributes, "long-name-* filter=up\n").unwrap();
+        // One file: git starts the filter for each, and all is to be done in a second.
+        std::fs::write(&attributes, "long-name-*-0.txt filter=up\n").unwrap();
         check_out(&dir, " line\n", &["-c", "filter.up.clean=tr l L"]);
         std::fs::remove_file(&attributes).unwrap();
         assert!(!by_clock(&dir, &keep_in));
         for _ in 0..2 {
-            assert_eq!(kept(&dir, &keep_in).files.len(), 40);
+            assert_eq!(kept(&dir, &keep_in).files.len(), 1);
         }
     }
 
