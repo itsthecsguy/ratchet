@@ -1651,6 +1651,10 @@ fn read_cache_with(
 /// Below this many inputs starting threads costs more than it saves.
 const PARALLEL_INPUTS: usize = 512;
 
+/// The fewest inputs a thread is started for: where a call waits for little
+/// more than it takes to start one, a short list is not worth 32 of them.
+const FEWEST_INPUTS: usize = 3;
+
 /// Looks at every input of the repository, and not at the user's. `None` when
 /// one no longer has its recorded stamp. A `Listing` that does not is no
 /// answer yet, because its directory may be read again: those are returned.
@@ -1703,7 +1707,7 @@ fn all_same(inputs: &[CacheInput], same: impl Fn(&CacheInput) -> bool + Sync) ->
             }
         }
     };
-    let mut parts = inputs.chunks(inputs.len().div_ceil(threads));
+    let mut parts = inputs.chunks(inputs.len().div_ceil(threads).max(FEWEST_INPUTS));
     let own = parts.next().unwrap_or_default();
     std::thread::scope(|scope| {
         for part in parts {
@@ -2644,6 +2648,14 @@ bad: yarn add ms
             assert!(!look(Duration::from_millis(1), Some(changed)).0, "{changed}");
         }
         assert!(all_same(&inputs[..3], |_| true) && all_same(&[], |_| false));
+        // A short list gets a few threads, and not one for each input.
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        assert!(all_same(&inputs[..waits::SAMPLE + 2 * FEWEST_INPUTS], |_| {
+            std::thread::sleep(Duration::from_millis(2));
+            threads.lock().unwrap().insert(std::thread::current().id());
+            true
+        }));
+        assert_eq!(threads.into_inner().unwrap().len(), 2);
     }
 
     /// A lock without a living owner costs a short wait at most, and the
