@@ -15,13 +15,6 @@
 //! A pattern is usable when either build fits `SIZE_LIMIT`. When only one
 //! does, it answers for all text: the ASCII build reads other text as bytes,
 //! where a class such as `\w` matches no character outside ASCII.
-//!
-//! With a word boundary in it, the Unicode build reads text outside ASCII
-//! with an engine that needs hundreds of instructions per byte. In a long
-//! text it therefore starts where the first match can be at the earliest,
-//! which a third build, without the boundaries, finds quickly. That build is
-//! made only when it is small for the text, so that it cannot cost more than
-//! it saves.
 
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -46,37 +39,6 @@ fn ascii_eligible(pattern: &str) -> bool {
             .any(|w| w[0] == b'\\' && matches!(w[1], b'x' | b'u' | b'U' | b'p' | b'P'))
 }
 
-/// Text of this many bytes is worth the third build.
-const LONG_TEXT: usize = if cfg!(test) { 8 } else { 4096 };
-
-/// `pattern` with nothing in place of each word boundary (`\b`, `\B`, `\<`,
-/// `\>`, `\b{start}` and its kind); `None` when there is none. A boundary
-/// takes no text, so the result matches at least where `pattern` matches.
-/// A `\b` is an error inside a class, so what stands there is not touched.
-pub(crate) fn without_boundaries(pattern: &str) -> Option<String> {
-    let mut out = String::with_capacity(pattern.len());
-    let mut rest = pattern;
-    let mut found = false;
-    while let Some((before, escape)) = rest.split_once('\\') {
-        out.push_str(before);
-        let c = escape.chars().next()?;
-        rest = &escape[c.len_utf8()..];
-        if matches!(c, 'b' | 'B' | '<' | '>') {
-            found = true;
-            out.push_str("(?:)");
-            if c == 'b' {
-                let names = ["{start}", "{end}", "{start-half}", "{end-half}"];
-                rest = names.iter().find_map(|name| rest.strip_prefix(name)).unwrap_or(rest);
-            }
-        } else {
-            out.push('\\');
-            out.push(c);
-        }
-    }
-    out.push_str(rest);
-    found.then_some(out)
-}
-
 fn ascii_build(pattern: &str) -> Option<AsciiRegex> {
     if !ascii_eligible(pattern) {
         return None;
@@ -86,13 +48,6 @@ fn ascii_build(pattern: &str) -> Option<AsciiRegex> {
 
 fn unicode_build(pattern: &str) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pattern).size_limit(SIZE_LIMIT).build()
-}
-
-/// `pattern` without its boundaries, for a text of `len` bytes. The time a
-/// build takes follows its size, and the time the slow engine takes follows
-/// the text: with this limit the build is the cheaper of the two.
-fn wider_build(pattern: &str, len: usize) -> Option<Regex> {
-    RegexBuilder::new(&without_boundaries(pattern)?).size_limit(SIZE_LIMIT.min(2 * len)).build().ok()
 }
 
 fn one_line(s: &str) -> String {
@@ -126,9 +81,6 @@ pub fn usable(pattern: &str) -> bool {
 pub struct Pattern {
     ascii: OnceLock<Option<AsciiRegex>>,
     unicode: OnceLock<Option<Regex>>,
-    /// The Unicode build of `without_boundaries`; `None` when the pattern has
-    /// no boundary, or when the build is too large for the first long text.
-    wider: OnceLock<Option<Regex>>,
 }
 
 /// The build that answers for one text.
@@ -139,7 +91,7 @@ enum Build<'a> {
 
 impl Pattern {
     pub const fn new() -> Self {
-        Pattern { ascii: OnceLock::new(), unicode: OnceLock::new(), wider: OnceLock::new() }
+        Pattern { ascii: OnceLock::new(), unicode: OnceLock::new() }
     }
 
     /// True once a build has been asked for (the compile is deferred until a
@@ -165,25 +117,12 @@ impl Pattern {
         }
     }
 
-    /// A place at `from` or later that no match in `text` starts before;
-    /// `None` when there is no match. Each match of `raw` is one of the wider
-    /// build too, so none starts before the first match of that one.
-    fn earliest(&self, raw: &str, text: &str, from: usize) -> Option<usize> {
-        if text.len() - from < LONG_TEXT || text.is_ascii() {
-            return Some(from);
-        }
-        match self.wider.get_or_init(|| wider_build(raw, text.len())) {
-            Some(wider) => wider.find_at(text, from).map(|m| m.start()),
-            None => Some(from),
-        }
-    }
-
     /// True when the pattern `raw` matches somewhere in `text`. A pattern
     /// that is not usable matches nothing.
     pub fn is_match(&self, raw: &str, text: &str) -> bool {
         match self.build(raw, text) {
             Some(Build::Ascii(re)) => re.is_match(text.as_bytes()),
-            Some(Build::Unicode(re)) => self.earliest(raw, text, 0).is_some_and(|from| re.is_match_at(text, from)),
+            Some(Build::Unicode(re)) => re.is_match(text),
             None => false,
         }
     }
@@ -198,10 +137,7 @@ impl Pattern {
             Build::Unicode(re) => {
                 // `find_at` panics inside a character; the callers pass the
                 // end of an argument, which is a boundary.
-                if !text.is_char_boundary(from) {
-                    return None;
-                }
-                re.find_at(text, self.earliest(raw, text, from)?).map(|m| m.range())
+                text.is_char_boundary(from).then(|| re.find_at(text, from)).flatten().map(|m| m.range())
             }
         }
     }
@@ -310,85 +246,6 @@ mod tests {
         // The same cells answer ASCII text with the other build.
         assert_eq!(p.find(r"\w+", "- ab"), Some(2..4));
         assert!(Pattern::new().is_match(r"(?i)straSSe", "STRASSE Ä"));
-    }
-
-    /// The long way and the short way to a match in text outside ASCII say
-    /// the same, for patterns and texts put together at random.
-    #[test]
-    fn the_wider_build_changes_no_answer() {
-        const PARTS: &[&str] = &[
-            r"\b", r"\b", r"\b", r"\B", r"\<", r"\>", r"\b{start}", r"\b{end}", r"\b{start-half}", r"\b{end-half}", r"(?-u:\b)", r"\b{2}",
-            r"(?:\b|-)", r"(?:\Bas)?", r"(?:\bas ?)+", "as", "any", "k", "é", "日", " ", "_", r"\w", r"\W", r"\w+", r"\s*", r"\S*?", ".", r"\\",
-            r"\\b", r"[^a\\b]", "^", "$", "(?m)^", "(?m)$", r"\n", "(?i)", "(?s).", "|", r"[a-z]{2,3}", "(?x) # \\b (\n",
-        ];
-        const PIECES: &[&str] = &[
-            "as", "any", "as any", "k", "K", "\u{212A}", "ſ", "AS", "é", "e\u{301}", "日", "本", "–", " ", " ", "_", "-", "b", "\\", "\n", "\r\n",
-            "\u{FFFD}", "7", "\u{200D}", "😀",
-        ];
-        let mut seed = 0x5eed_0026_u64;
-        let mut below = |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 16) as usize % n
-        };
-        let (mut later, mut none, mut hits) = (0, 0, 0);
-        for _ in 0..400 {
-            let raw: String = (0..1 + below(6)).map(|_| PARTS[below(PARTS.len())]).collect();
-            let Ok(plain) = Regex::new(&raw) else { continue };
-            let pattern = Pattern::new();
-            // Made here, as these texts are too short for one.
-            pattern.wider.get_or_init(|| wider_build(&raw, SIZE_LIMIT));
-            for _ in 0..6 {
-                let text: String = (0..below(16)).map(|_| PIECES[below(PIECES.len())]).collect();
-                assert_eq!(pattern.is_match(&raw, &text), plain.is_match(&text), "`{raw}` on `{text}`");
-                for from in (0..=text.len()).filter(|&from| text.is_char_boundary(from)) {
-                    let expected = plain.find_at(&text, from).map(|m| m.range());
-                    assert_eq!(pattern.find_at(&raw, &text, from), expected, "`{raw}` on `{text}` from {from}");
-                    hits += usize::from(expected.is_some());
-                    match pattern.earliest(&raw, &text, from) {
-                        Some(at) => later += usize::from(at > from),
-                        None => none += 1,
-                    }
-                }
-            }
-        }
-        assert!(later > 200 && none > 1_000 && hits > 1_000, "{later} later, {none} without a match, {hits} matches");
-    }
-
-    #[test]
-    fn the_wider_build_is_made_only_when_it_is_small_for_the_text() {
-        let line = "Docs – with a task-list and nothing else.\n";
-        for (raw, len, made) in [
-            (r"\bas any\b", 5_000, true),
-            // Compiling this costs more than the slow engine on a short text.
-            (r"\bsk-\w{8}\b", 5_000, false),
-            (r"\bsk-\w{8}\b", 400_000, true),
-        ] {
-            let pattern = Pattern::new();
-            let text = line.repeat(len / line.len());
-            assert!(!pattern.is_match(raw, &text), "{raw} on {len} bytes");
-            assert_eq!(pattern.wider.get().unwrap().is_some(), made, "{raw} on {len} bytes");
-            // Made or not, the next text gets its answer.
-            assert!(pattern.is_match(raw, &format!("{text}as any sk-abcdefgh")), "{raw} on {len} bytes");
-        }
-    }
-
-    #[test]
-    fn a_pattern_is_read_without_its_boundaries() {
-        for (raw, wider) in [
-            (r"\bas any\b", Some("(?:)as any(?:)")),
-            (r"\<a\>|\Bb", Some("(?:)a(?:)|(?:)b")),
-            (r"\b{start-half}a\b{2}", Some("(?:)a(?:){2}")),
-            (r"\\b\.\x{62}[\]b]", None),
-            (r"\\\bé", Some(r"\\(?:)é")),
-            ("npm", None),
-        ] {
-            assert_eq!(without_boundaries(raw).as_deref(), wider, "{raw}");
-        }
-        for raw in [r"[\b]", r"[\B]", r"[\<]", r"[a\>]"] {
-            assert!(Regex::new(raw).is_err(), "a boundary in a class: {raw}");
-        }
     }
 
     #[test]

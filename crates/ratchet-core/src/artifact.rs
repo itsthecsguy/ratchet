@@ -7,7 +7,6 @@ use regex::Regex;
 
 use crate::action::{extract_required_literals, no_literal_in};
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
-use crate::pattern::without_boundaries;
 use crate::render::{render_template, sanitize, truncate_bytes};
 use crate::types::{
     sort_findings, ArtifactCheck, ChangeSet, DiffCheck, DiffFixture, FileChange, FileStatus, Finding, Kind,
@@ -181,7 +180,8 @@ impl LineRegex {
         Some(LineRegex {
             re: Regex::new(pattern).ok()?,
             literals: extract_required_literals(pattern),
-            has_boundary: without_boundaries(pattern).is_some(),
+            // `\\b` is a backslash and a `b`: taking it for a boundary costs time only.
+            has_boundary: [r"\b", r"\B", r"\<", r"\>"].iter().any(|boundary| pattern.contains(boundary)),
         })
     }
 
