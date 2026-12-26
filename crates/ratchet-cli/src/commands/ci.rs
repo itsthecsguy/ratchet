@@ -246,11 +246,13 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
 /// When the tip of that branch is in the history of HEAD, it is that
 /// merge-base, however much of the history is there: this is the merge
 /// commit GitHub makes for a pull request, whose first parent is the tip.
-/// Then the tip is all there is to fetch. In every other case (the branch
-/// moved on or was rewritten, the job checked out something else, no
-/// variable names a target) the whole history is fetched, as `fetch-depth: 0`
-/// does, and `check --ci` finds the base in it. So it is for a rule that runs
-/// a command: the command may read the history itself (`git log`). In a large
+/// Then the tip is all there is to fetch. When the branch moved on since, the
+/// first parent still is the merge-base, but it takes the history to know:
+/// see `starts_at_first_parent`. In every other case (the branch was
+/// rewritten, the job checked out something else, no variable names a
+/// target) the whole history is fetched, as `fetch-depth: 0` does, and
+/// `check --ci` finds the base in it. So it is for a rule that runs a
+/// command: the command may read the history itself (`git log`). In a large
 /// repository this takes longer than a checkout with `fetch-depth: 0`, so
 /// `ci init` writes that where a rule runs a command already.
 fn ci_fetch(root: &Path) -> Result<()> {
@@ -260,14 +262,21 @@ fn ci_fetch(root: &Path) -> Result<()> {
         Some(branch) => match fetch_tip(root, &branch) {
             Some(tip) => {
                 let deadline = Instant::now() + Duration::from_secs(120);
-                if !git::is_ancestor(root, &tip, "HEAD", deadline).unwrap_or(false) {
-                    format!("this checkout does not start at the tip of {branch}")
-                } else if [tip.as_str(), "HEAD"].iter().any(|rev| check::may_run_commands(root, rev, deadline)) {
+                // Rules that cannot be read may run a command.
+                let commands = |rev| check::rules_at(root, rev, deadline).map_or(true, |runs| runs == Some(true));
+                if commands(tip.as_str()) || commands("HEAD") {
                     let hint = if shallow { "; with `fetch-depth: 0` the checkout brings it in less time" } else { "" };
                     format!("a rule runs a command, which may read it{hint}")
-                } else {
+                } else if git::is_ancestor(root, &tip, "HEAD", deadline).unwrap_or(false) {
                     outln!("ratchet ci fetch: this change starts at the tip of {branch}; no more history is needed.");
                     return Ok(());
+                } else if shallow && starts_at_first_parent(root, &branch, deadline).unwrap_or(false) {
+                    outln!(
+                        "ratchet ci fetch: {branch} moved on after this merge commit was made; origin/{branch} is set to the commit it was made on, and no more history is needed."
+                    );
+                    return Ok(());
+                } else {
+                    format!("this checkout does not start at the tip of {branch}")
                 }
             }
             None => format!("the tip of {branch} could not be fetched by itself"),
@@ -283,6 +292,29 @@ fn ci_fetch(root: &Path) -> Result<()> {
     }
     fetch_with_retries(root, shallow.then_some("--unshallow"), &refspecs)
         .context("the history `ratchet check --ci` needs could not be fetched")
+}
+
+/// Whether the first parent of the merge commit in this short checkout is
+/// the merge-base of `branch` and HEAD, as it is when `branch` only moved on. Then `origin/<branch>` is set to it, and `check --ci` finds the
+/// base it finds in a full clone, where that name is the tip.
+///
+/// Git gives the answer from all commits of both sides, without their files:
+/// the one a full clone gives, for a small part of the bytes. It is not asked for where the
+/// check needs more than the two commits: without rules at the base the ones
+/// at the tip count, and a rule that runs a command may read the history
+/// (the caller has asked for the rules at HEAD).
+fn starts_at_first_parent(root: &Path, branch: &str, deadline: Instant) -> Result<bool> {
+    let merge = git::is_ancestor(root, "HEAD^2", "HEAD", deadline)?;
+    if !merge || check::rules_at(root, "HEAD^1", deadline)? != Some(false) {
+        return Ok(false);
+    }
+    let parent = git::merge_base(root, "HEAD^1", "HEAD", deadline)?;
+    let head = git::head(root, deadline)?.context("the checkout has no commit")?;
+    if git::merge_base_at_origin(root, branch, &head)? != parent {
+        return Ok(false);
+    }
+    git::set_origin_branch(root, branch, &parent)?;
+    Ok(true)
 }
 
 /// Fetches the tip of `branch` and names it: `origin/<branch>`. In a shallow

@@ -138,18 +138,62 @@ fn the_first_rules_of_a_repository_are_read_from_the_pull_request() {
 }
 
 #[test]
-fn a_base_that_is_not_where_the_checkout_starts_brings_the_whole_history() {
-    // `main` moved on after the merge commit was made, with other files and
-    // with its first rules.
+fn a_base_that_moved_on_needs_no_files_of_the_history() {
     let hub = Hub::new("moved", Some(RULE));
-    hub.main_gets("later.txt", "later\n");
+    hub.git(&["config", "uploadpack.allowFilter", "true"]);
+    hub.main_gets("later.txt", "TODO\n");
+    // Other rules at the tip do not count: the base has its own.
+    hub.main_gets("AGENTS.md", &RULE.replace("TODO", "LATER"));
     let (out, whole) = hub.same_report("refs/pull/1/merge", MERGE, &PULL);
-    assert!(whole && out.code == 1, "{}", out.combined());
+    assert!(!whole && out.code == 1 && out.stdout.contains("3 files changed"), "{}", out.combined());
+    // The clone has the three commits it had, the tip, and nothing else.
+    let short = hub.repo.base.join("short");
+    assert_eq!(commits(&short), 3);
+    assert_eq!(git(&short, &["rev-parse", "origin/main"]), git(&short, &["rev-parse", "HEAD^1"]));
+    assert!(!short.join(".git/ratchet-commits").exists());
+    assert_eq!(git(&short, &["config", "--get-regexp", "^remote|^extensions"]).lines().count(), 2);
 
+    // A server that sends files all the same gives the same answer.
+    hub.git(&["config", "uploadpack.allowFilter", "false"]);
+    std::fs::remove_dir_all(&short).unwrap();
+    std::fs::remove_dir_all(hub.repo.base.join("full")).unwrap();
+    assert!(!hub.same_report("refs/pull/1/merge", MERGE, &PULL).1);
+}
+
+#[test]
+fn a_base_that_took_in_the_pull_request_gives_the_report_of_a_full_checkout() {
+    // `main` still has the commit the merge commit was made on, and besides
+    // it commits of the pull request: two merge-bases, and git picks one.
+    for (tag, merged) in [("part", "refs/pull/1/head~1"), ("merged", "refs/pull/1/head")] {
+        let hub = Hub::new(tag, Some(RULE));
+        hub.git(&["config", "uploadpack.allowFilter", "true"]);
+        hub.main_gets("other.txt", "x\n");
+        hub.merge_ref();
+        hub.git(&["merge", "-q", "--no-ff", "-m", tag, merged]);
+        hub.same_report("refs/pull/1/merge", MERGE, &PULL);
+    }
+}
+
+#[test]
+fn a_base_that_is_not_where_the_checkout_starts_brings_the_whole_history() {
+    // `main` got its first rules after the merge commit was made.
     let hub = Hub::new("moved-rules", None);
     hub.main_gets("AGENTS.md", RULE);
     let (out, whole) = hub.same_report("refs/pull/1/merge", MERGE, &PULL);
     assert!(whole && out.code == 1 && out.stdout.contains("from the tip of origin/main"), "{}", out.combined());
+
+    // It moved on, and its rule runs a command, or did when it was made.
+    for removed in [false, true] {
+        let hub = Hub::new("moved-command", None);
+        hub.main_gets(".ratchet/checks.yaml", COMMAND_RULE);
+        hub.merge_ref();
+        if removed {
+            hub.git(&["rm", "-q", ".ratchet/checks.yaml"]);
+        }
+        hub.main_gets("later.txt", "later\n");
+        let (out, whole) = hub.same_report("refs/pull/1/merge", MERGE, &PULL);
+        assert!(whole && out.code == 1 && out.stdout.contains("no-one"), "{}", out.combined());
+    }
 
     // `main` was rewritten: its old tip is no longer on it.
     let hub = Hub::new("rewritten", Some(RULE));

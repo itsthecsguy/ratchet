@@ -55,10 +55,10 @@ pub(crate) fn runs_commands(plan: &Plan) -> bool {
     plan.rules_of(Kind::Artifact).any(|r| matches!(r.artifact(), Some(ArtifactCheck::Command(_))))
 }
 
-/// `runs_commands` for the rules at `rev`. So it is when they cannot be read.
-pub(crate) fn may_run_commands(root: &Path, rev: &str, deadline: Instant) -> bool {
-    let plan = Commit::new(root, rev, deadline).and_then(|commit| commit.load_plan());
-    plan.map_or(true, |loaded| loaded.is_some_and(|l| runs_commands(&l.plan)))
+/// Whether `rev` has rules, and `runs_commands` for them.
+pub(crate) fn rules_at(root: &Path, rev: &str, deadline: Instant) -> Result<Option<bool>> {
+    let loaded = Commit::new(root, rev, deadline)?.load_plan()?;
+    Ok(loaded.map(|l| runs_commands(&l.plan)))
 }
 
 /// Where the rules of the base are read when the merge-base has none: the
