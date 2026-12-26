@@ -96,6 +96,12 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// The git command in `args`, for messages: what comes after the settings.
+fn command_name<'a>(args: &[&'a str]) -> &'a str {
+    let settings = args.chunks(2).take_while(|pair| pair[0] == "-c").count();
+    args.get(2 * settings).copied().unwrap_or("")
+}
+
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     run_on_index(root, args, None, deadline)
@@ -103,11 +109,11 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
 
 /// `run` with `index` in place of the repository's own index.
 fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
     let mut command = git_command(root, args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", paths::for_git(index).as_os_str());
@@ -181,11 +187,11 @@ fn run_reading<T: Send + 'static>(
     deadline: Instant,
     read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
 ) -> Result<(Option<i32>, T)> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
     let mut child = git_command(root, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -4416,6 +4422,14 @@ index 587be6b..0000000
         }
         assert_eq!(changes, before);
         pulled.remove();
+    }
+
+    #[test]
+    fn a_message_names_the_command_after_the_settings() {
+        let late = |args: &[&str]| run(Path::new("."), args, Instant::now()).err().unwrap().to_string();
+        assert_eq!(late(&["-c", "index.sparse=false", "-c", "a.b=c", "diff", "-c"]), "git diff: no time left");
+        assert_eq!(late(&["diff", "-c", "x"]), "git diff: no time left");
+        assert_eq!(late(&[]), "git : no time left");
     }
 
     /// git leaves the patterns of a sparse checkout in place when it is
