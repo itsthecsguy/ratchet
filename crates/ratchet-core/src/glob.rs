@@ -285,7 +285,7 @@ struct Parser<'a> {
 fn parse_tokens(pattern: &str) -> Result<Vec<Token>, GlobError> {
     let mut p = Parser {
         alternates_stack: Vec::new(),
-        branches: vec![Vec::new()],
+        branches: vec![Vec::with_capacity(pattern.len())],
         chars: pattern.chars().peekable(),
         prev: None,
         cur: None,
