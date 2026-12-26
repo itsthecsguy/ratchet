@@ -6,6 +6,15 @@ use crate::common::{feed, git, Out, TestRepo};
 use std::path::{Path, PathBuf};
 
 const RULE: &str = "# Rules\n\n## no-todo\n\n```rule\nwhen: commit\nlevel: enforce\npattern: TODO\nok: done\nbad: TODO\n```\n";
+const COMMAND_RULE: &str = r#"ratchet: 1
+checks:
+  - id: no-one
+    kind: artifact
+    from: { source: a.txt, quote: "a" }
+    level: enforce
+    check: { command: "! git log --format=%s origin/main..HEAD | grep one" }
+    message: a commit is named one
+"#;
 const PULL: [(&str, &str); 2] = [("GITHUB_EVENT_NAME", "pull_request"), ("GITHUB_BASE_REF", "main")];
 
 /// A repository as GitHub has it: `main`, and a pull request from a fork,
@@ -177,21 +186,27 @@ fn a_checkout_of_the_pull_requests_own_head_is_checked_from_where_it_was_cut() {
 #[test]
 fn a_rule_that_runs_a_command_has_the_history_it_may_read() {
     let hub = Hub::new("command", None);
-    hub.main_gets(
-        ".ratchet/checks.yaml",
-        r#"ratchet: 1
-checks:
-  - id: no-one
-    kind: artifact
-    from: { source: a.txt, quote: "a" }
-    level: enforce
-    check: { command: "! git log --format=%s origin/main..HEAD | grep one" }
-    message: a commit is named one
-"#,
-    );
+    hub.main_gets(".ratchet/checks.yaml", COMMAND_RULE);
     hub.merge_ref();
     let (out, whole) = hub.same_report("refs/pull/1/merge", MERGE, &PULL);
     assert!(whole && out.code == 1 && out.stdout.contains("no-one") && out.stdout.contains("one.txt"), "{}", out.combined());
+
+    // `ci init` has the checkout bring it, as the workflow of older versions
+    // did: no second fetch, and the token in the Install step alone.
+    let printed = hub.repo.ok(&["ci", "init", "--print"]);
+    assert!(printed.contains("          fetch-depth: 0 # ") && !printed.contains("fetch-depth: 2"), "{printed}");
+    assert!(!printed.contains("ratchet ci fetch") && printed.matches("github.token").count() == 1, "{printed}");
+    assert!(printed.contains("run: ratchet test\n\n      - name: Check PR diff"), "{printed}");
+    hub.repo.ok(&["ci", "init"]);
+    assert_eq!(hub.repo.read(".github/workflows/ratchet.yml"), printed);
+
+    // So it does when it cannot tell. Without such a rule two levels do.
+    hub.repo.write(".ratchet/checks.yaml", "checks: [");
+    assert_eq!(hub.repo.ok(&["ci", "init", "--print"]), printed);
+    std::fs::remove_file(hub.repo.dir.join(".ratchet/checks.yaml")).unwrap();
+    hub.repo.write("AGENTS.md", RULE);
+    let printed = hub.repo.ok(&["ci", "init", "--print"]);
+    assert!(printed.contains("          fetch-depth: 2\n") && printed.contains("run: ratchet ci fetch"), "{printed}");
 }
 
 #[test]

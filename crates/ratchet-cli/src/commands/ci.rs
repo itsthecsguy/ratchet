@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use ratchet_io::{git, githook, paths, state};
+use ratchet_io::{git, githook, paths, plan as plan_io, state};
 
 use crate::commands::check;
 use crate::commands::harness::Manifest;
@@ -35,7 +35,7 @@ pub(crate) const CI_WORKFLOW_FILE: &str = ".github/workflows/ratchet.yml";
 /// request runs in it.
 /// The checkout action is pinned to a commit for the same reason the
 /// installer is pinned to a tag.
-const CI_WORKFLOW_YAML: &str = concat!(
+const CI_WORKFLOW_JOB: &str = concat!(
     "\
 name: Ratchet
 
@@ -80,22 +80,41 @@ jobs:
       - name: Verify rule examples
         run: ratchet test
 
-      # The checkout has two levels of commits. This adds the tip of the base
+"
+);
+
+const CI_WORKFLOW_FETCH: &str = r#"      # The checkout has two levels of commits. This adds the tip of the base
       # branch, and the whole history where the check needs more than that.
       - name: Fetch the base of the pull request
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-          GIT_CONFIG_COUNT: \"1\"
+          GIT_CONFIG_COUNT: "1"
           GIT_CONFIG_KEY_0: credential.helper
-          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo \"password=$GH_TOKEN\"; }; f'
+          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
         run: ratchet ci fetch
 
-      - name: Check PR diff and no-weaken policy
+"#;
+
+const CI_WORKFLOW_CHECK: &str = r#"      - name: Check PR diff and no-weaken policy
         if: github.event_name == 'pull_request'
         run: ratchet check --ci
-"
-);
+"#;
+
+/// The workflow for the repository at `root`. A rule that runs a command may
+/// read the history, so every pull request would have `ratchet ci fetch`
+/// bring all of it. The checkout does that in less time: git servers take
+/// longer to complete a short clone than to make a full one. Rules that
+/// cannot be read count as such.
+fn ci_workflow(root: Option<&Path>) -> String {
+    let plan = root.map_or(Ok(None), plan_io::load_repo_plan);
+    if plan.map_or(true, |loaded| loaded.is_some_and(|l| check::runs_commands(&l.plan))) {
+        let job = CI_WORKFLOW_JOB
+            .replace("fetch-depth: 2\n", "fetch-depth: 0 # a rule runs a command, which may read the history\n");
+        return job + CI_WORKFLOW_CHECK;
+    }
+    [CI_WORKFLOW_JOB, CI_WORKFLOW_FETCH, CI_WORKFLOW_CHECK].concat()
+}
 
 pub(crate) fn git_hook_install(root: &Path, force: bool) -> Result<i32> {
     let state_dir = paths::state_dir(root);
@@ -178,11 +197,7 @@ pub(crate) fn git_hook_cmd(action: GitHookAction) -> Result<i32> {
     }
 }
 
-pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: bool) -> Result<i32> {
-    if print {
-        out!("{CI_WORKFLOW_YAML}");
-        return Ok(0);
-    }
+pub(crate) fn ci_init_in(root: &Path, force: bool, skip_existing: bool) -> Result<i32> {
     let path = root.join(CI_WORKFLOW_FILE);
     if path.exists() && !force {
         if skip_existing {
@@ -195,7 +210,7 @@ pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: b
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
     }
-    state::write_atomic(&path, CI_WORKFLOW_YAML.as_bytes())
+    state::write_atomic(&path, ci_workflow(Some(root)).as_bytes())
         .with_context(|| format!("cannot write {}", path.display()))?;
     outln!("Wrote {CI_WORKFLOW_FILE}. Commit this file.");
     Ok(0)
@@ -204,12 +219,12 @@ pub(crate) fn ci_init_in(root: &Path, print: bool, force: bool, skip_existing: b
 pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
     match action {
         CiAction::Init { print: true, .. } => {
-            out!("{CI_WORKFLOW_YAML}");
+            out!("{}", ci_workflow(find_root().ok().as_deref()));
             Ok(0)
         }
         CiAction::Init { print: false, force } => {
             let root = find_root()?;
-            ci_init_in(&root, false, force, false)
+            ci_init_in(&root, force, false)
         }
         CiAction::Fetch => match ci_fetch(&find_root()?) {
             Ok(()) => Ok(0),
@@ -231,8 +246,11 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
 /// moved on or was rewritten, the job checked out something else, no
 /// variable names a target) the whole history is fetched, as `fetch-depth: 0`
 /// does, and `check --ci` finds the base in it. So it is for a rule that runs
-/// a command: the command may read the history itself (`git log`).
+/// a command: the command may read the history itself (`git log`). In a large
+/// repository this takes longer than a checkout with `fetch-depth: 0`, so
+/// `ci init` writes that where a rule runs a command already.
 fn ci_fetch(root: &Path) -> Result<()> {
+    let shallow = git::is_shallow_repo(root);
     let why = match check::target_branch() {
         None => "no variable names the target branch of a change".to_owned(),
         Some(branch) => match fetch_tip(root, &branch) {
@@ -241,7 +259,8 @@ fn ci_fetch(root: &Path) -> Result<()> {
                 if !git::is_ancestor(root, &tip, "HEAD", deadline).unwrap_or(false) {
                     format!("this checkout does not start at the tip of {branch}")
                 } else if [tip.as_str(), "HEAD"].iter().any(|rev| check::may_run_commands(root, rev, deadline)) {
-                    "a rule runs a command, which may read it".to_owned()
+                    let hint = if shallow { "; with `fetch-depth: 0` the checkout brings it in less time" } else { "" };
+                    format!("a rule runs a command, which may read it{hint}")
                 } else {
                     outln!("ratchet ci fetch: this change starts at the tip of {branch}; no more history is needed.");
                     return Ok(());
@@ -252,7 +271,6 @@ fn ci_fetch(root: &Path) -> Result<()> {
     };
     outln!("ratchet ci fetch: fetching the whole history ({why}).");
     let mut refspecs = vec!["+refs/heads/*:refs/remotes/origin/*".to_owned(), "+refs/tags/*:refs/tags/*".to_owned()];
-    let shallow = git::is_shallow_repo(root);
     if shallow {
         // Only what is asked for gets its history, and the commits of a pull
         // request are on no branch of the repository.

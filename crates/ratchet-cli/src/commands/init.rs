@@ -408,7 +408,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             git_hook_install(&root, false)?;
         }
         if opts.ci {
-            ci_init_in(&root, false, false, true)?;
+            ci_init_in(&root, false, true)?;
         }
         return Ok(0);
     }
@@ -465,7 +465,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
             git_hook_install(&root, false)?;
         }
         if opts.ci {
-            ci_init_in(&root, false, false, true)?;
+            ci_init_in(&root, false, true)?;
         }
         return Ok(0);
     }
@@ -644,7 +644,7 @@ pub(crate) fn init(opts: InitOptions<'_>) -> Result<i32> {
         git_hook_install(&root, false)?;
     }
     if opts.ci {
-        ci_init_in(&root, false, false, true)?;
+        ci_init_in(&root, false, true)?;
     }
     outln!("{}", style::dim(level_guidance_line(starting_level)));
     Ok(0)

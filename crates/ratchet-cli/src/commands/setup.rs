@@ -273,7 +273,7 @@ pub(crate) fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     // 6. Optional git pre-commit hook and CI workflow.
     let git_hook_done = opts.git_hook && git_hook_install(&root, false)? == 0;
     if opts.ci {
-        ci_init_in(&root, false, false, true)?;
+        ci_init_in(&root, false, true)?;
     }
 
     // 7. Fixture self-test across all installed rules.
