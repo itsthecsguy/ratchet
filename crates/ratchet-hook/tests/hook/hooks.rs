@@ -3766,6 +3766,72 @@ checks:
     );
 }
 
+/// The text of a Stop block is the same in every harness that can hold a
+/// turn: a rule's sentences once, all its places, and the place also when
+/// the rule does not name it.
+#[test]
+fn a_stop_block_names_every_place_in_each_harness() {
+    use ratchet_io::harness::HarnessId;
+    let yaml = r#"ratchet: 1
+checks:
+  - id: no-log
+    kind: artifact
+    from: { source: AGENTS.md, quote: "Never leave a log call." }
+    level: enforce
+    scope: { paths: ["src/**/*.ts"] }
+    check: { line: { pattern: "console\\.log" } }
+    message: "Do not leave console.log. Use the logger instead."
+    tests: { invalid: ["console.log(1)"], valid: ["logger.info(1)"] }
+"#;
+    let dir = custom_repo("stop-block-places", yaml);
+    let hook = |harness: HarnessId, event: HookEventName| {
+        let id = format!("places-{harness:?}");
+        let payload = with(
+            common(&dir, &id, event.as_str()),
+            json!({ "conversationId": id, "conversation_id": id, "sessionId": id, "trajectory_id": id,
+                    "workspacePaths": [dir.to_str().unwrap()], "stop_hook_active": false, "source": "startup" }),
+        );
+        ratchet_hook::handle_with(event, &payload, &ratchet_hook::Options { harness, ..Default::default() })
+    };
+    let harnesses = [
+        (HarnessId::Claude, None),
+        (HarnessId::Antigravity, Some("reason")),
+        (HarnessId::Codex, Some("reason")),
+        (HarnessId::Gemini, Some("reason")),
+        (HarnessId::Cursor, Some("followup_message")),
+        (HarnessId::Copilot, Some("reason")),
+        (HarnessId::Amp, Some("userMessage")),
+        (HarnessId::OpenCode, Some("reason")),
+        // Its hook runs after the turn and cannot hold it.
+        (HarnessId::Windsurf, Some("")),
+    ];
+    for (harness, _) in harnesses {
+        hook(harness, HookEventName::SessionStart);
+    }
+    for i in 0..12 {
+        write(&dir, &format!("src/f{i:02}.ts"), "export const a = 1;\nconsole.log(a);\n");
+    }
+    let places: Vec<String> = (1..12).map(|i| format!("src/f{i:02}.ts:2")).collect();
+    let expected = format!(
+        "ratchet: 12 issues to fix before you finish\n\
+1. [no-log] src/f00.ts:2: Do not leave console.log.\n   AGENTS.md \"Never leave a log call.\" Fix: use the logger instead.\n   \
+also at {}\n\
+wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.",
+        places.join(", ")
+    );
+    for (harness, field) in harnesses {
+        let out = hook(harness, HookEventName::Stop);
+        match field {
+            None => assert_eq!((out.exit_code, out.stderr.as_str()), (2, expected.as_str())),
+            Some("") => assert_eq!(out, HookOutput::silent()),
+            Some(field) => {
+                let v: Value = serde_json::from_str(&out.stdout).unwrap_or_else(|_| panic!("{harness:?}: {out:?}"));
+                assert_eq!(v[field], expected.as_str(), "{harness:?}: {out:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn gap5_read_and_tool_rules_work_across_all_nine_harnesses() {
     let yaml = r#"ratchet: 1
