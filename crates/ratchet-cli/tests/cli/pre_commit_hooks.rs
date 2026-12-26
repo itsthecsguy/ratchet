@@ -67,11 +67,11 @@ fn repo(tag: &str, rev: &str) -> TestRepo {
     repo
 }
 
-/// An installed `ratchet` that prints `line` for `--version` and notes any
-/// other call.
+/// An installed `ratchet` that prints `line` for `--version` and notes the
+/// arguments of any other call, one to a line.
 fn install_fake(repo: &TestRepo, line: &str) {
     let _ = fs::remove_file(repo.base.join("ran"));
-    let text = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{line}'; exit; }}\necho \"$*\" > '{}'\n", repo.base.join("ran").display());
+    let text = format!("#!/bin/sh\n[ \"$1\" = --version ] && {{ echo '{line}'; exit; }}\nprintf '%s\\n' \"$@\" > '{}'\n", repo.base.join("ran").display());
     write_executable(&repo.base.join("bin/ratchet"), &text);
 }
 
@@ -160,6 +160,11 @@ fn an_installed_hook_fails_without_a_ratchet_of_its_version() {
     install_fake(&repo, "ratchet 99999999999999999999999.0.0");
     assert_eq!(run(&repo, "ratchet-check-installed", None).code, 1);
 
+    // An older major version, whatever stands after it.
+    fs::write(repo.base.join("clone/Cargo.toml"), "version = \"1.2.0\"\n").unwrap();
+    install_fake(&repo, "ratchet 0.99.9");
+    refused("is 0.99.9, and the `rev` of this hook needs 1.2.0 or newer");
+
     install_fake(&repo, "ratchet 1.0.0");
     for manifest in [None, Some(""), Some("version = \"new\"\n")] {
         let path = repo.base.join("clone/Cargo.toml");
@@ -178,6 +183,6 @@ fn an_installed_hook_takes_its_version_and_every_newer_one() {
         install_fake(&repo, &format!("ratchet {version}"));
         let out = run(&repo, "ratchet-check-installed", Some(&["--ci", "--base", "a b"]));
         assert_eq!((out.code, out.combined()), (0, String::new()), "{version}");
-        assert_eq!(fs::read_to_string(repo.base.join("ran")).unwrap(), "check --ci --base a b\n", "{version}");
+        assert_eq!(fs::read_to_string(repo.base.join("ran")).unwrap(), "check\n--ci\n--base\na b\n", "{version}");
     }
 }
