@@ -533,6 +533,7 @@ mod tests {
                 file("src/gone.ts", FileStatus::Deleted, &[(1, "TODO")]),
                 binary,
             ],
+            ..ChangeSet::default()
         };
         let found = evaluate_artifacts(&p, &changes);
         let keys: Vec<(&str, &str, u32)> =
@@ -587,6 +588,7 @@ mod tests {
                 renamed,
                 file("web/yarn.lock", FileStatus::Modified, &[(1, "x")]),
             ],
+            ..ChangeSet::default()
         };
         let found = evaluate_artifacts(&plan(vec![append_only.clone(), one_lockfile.clone()]), &changes);
         let keys: Vec<(&str, &str)> = found.iter().map(|f| (f.rule_id.as_str(), f.path.as_deref().unwrap())).collect();

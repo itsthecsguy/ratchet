@@ -2,13 +2,15 @@
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
 //! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
-//! most four of them.
+//! most four of them, and up to four more in a sparse checkout of a clone
+//! made with `--filter`.
 //!
 //! `change_hash` is a SHA-256 over a canonical form of a file's change
 //! (rename source, hunk ranges, hunk body lines; for binary files the
 //! content identity). It deliberately leaves out the `index` line, modes and
 //! the function context after `@@`, so the same content gives the same hash
-//! whether the file is untracked, staged or committed.
+//! whether the file is untracked, staged or committed. Only a file that is not
+//! checked out can have a hash of its object ids instead (`NotCheckedOut`).
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -94,6 +96,12 @@ fn git_command(root: &Path, args: &[&str]) -> Command {
     command
 }
 
+/// The git command in `args`, for messages: what comes after the settings.
+fn command_name<'a>(args: &[&'a str]) -> &'a str {
+    let settings = args.chunks(2).take_while(|pair| pair[0] == "-c").count();
+    args.get(2 * settings).copied().unwrap_or("")
+}
+
 /// Runs one read-only git child, killing it at `deadline`.
 pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Output> {
     run_on_index(root, args, None, deadline)
@@ -101,11 +109,11 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
 
 /// `run` with `index` in place of the repository's own index.
 fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
     let mut command = git_command(root, args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", paths::for_git(index).as_os_str());
@@ -179,11 +187,11 @@ fn run_reading<T: Send + 'static>(
     deadline: Instant,
     read: impl FnOnce(ChildStdout) -> Result<T> + Send + 'static,
 ) -> Result<(Option<i32>, T)> {
+    let name = command_name(args);
     let now = Instant::now();
     if now >= deadline {
-        bail!("git {}: no time left", args.first().copied().unwrap_or(""));
+        bail!("git {name}: no time left");
     }
-    let name = args.first().copied().unwrap_or("");
     let mut child = git_command(root, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -442,6 +450,9 @@ const DIFF_ARGS: [&str; 10] = [
     "--src-prefix=a/",
     "--dst-prefix=b/",
 ];
+/// Lists the changed files without opening any that git has hashed. Read by
+/// `parse_raw_diff`.
+const RAW_ARGS: [&str; 6] = ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"];
 
 fn mtime_secs(meta: &std::fs::Metadata) -> Option<u64> {
     meta.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
@@ -1228,13 +1239,17 @@ pub fn session_changes(
     session_started_at: Option<u64>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
-    session_changes_with(root, base, session_started_at, &|_| true, None, deadline)
+    session_changes_by(root, base, session_started_at, &|_| true, None, false, deadline)
 }
 
 /// `session_changes` with `FileChange::lines` left empty for every path
 /// `want_lines` is false for: of all a change holds, the lines cost the most.
 /// Hashes and everything else are the same. With `keep_in`, the state
 /// directory, a copy of the index may be kept there (`Settled`).
+///
+/// In a clone made with `--filter` that has a sparse checkout, a changed file
+/// that is not checked out is told by its object ids: see `NotCheckedOut`,
+/// `ChangeSet::untold_moves`, `ChangeSet::lines_left_out` and `tell_lines`.
 pub fn session_changes_with(
     root: &Path,
     base: &str,
@@ -1243,31 +1258,54 @@ pub fn session_changes_with(
     keep_in: Option<&Path>,
     deadline: Instant,
 ) -> Result<ChangeSet> {
+    session_changes_by(root, base, session_started_at, want_lines, keep_in, true, deadline)
+}
+
+/// `by_ids` is whether files that are not checked out may be told by their
+/// object ids.
+fn session_changes_by(
+    root: &Path,
+    base: &str,
+    session_started_at: Option<u64>,
+    want_lines: WantLines<'_>,
+    keep_in: Option<&Path>,
+    by_ids: bool,
+    deadline: Instant,
+) -> Result<ChangeSet> {
     let base_rev = if base.is_empty() { empty_tree(root) } else { base };
     check_rev(base_rev)?;
     let head_id = head(root, deadline)?.unwrap_or_default();
 
-    let mut args: Vec<&str> = DIFF_ARGS.to_vec();
-    args.push(base_rev);
-    args.push("--");
     // Run `git diff` and untracked discovery concurrently (both read-only
     // with `GIT_OPTIONAL_LOCKS=0`, sharing the same `deadline`). Parse the diff
     // output while untracked discovery completes so CPU work overlaps with git IO.
     let (diff_res, others_res) = std::thread::scope(|s| {
         let others_handle = s.spawn(|| untracked_files(root, deadline));
-        let parsed_diff = worktree_diff(root, &args, keep_in, deadline).and_then(|diff| {
+        let patch_of = |paths: &[String], moves: bool| {
+            let mut args: Vec<&str> = DIFF_ARGS.to_vec();
+            if !moves {
+                args.push("--no-renames");
+            }
+            args.extend_from_slice(&[base_rev, "--"]);
+            args.extend(paths.iter().map(String::as_str));
+            let diff = worktree_diff(root, &args, keep_in, deadline)?;
             if !diff.ok() {
                 bail!("git diff {base_rev}: exit {:?}", diff.code);
             }
             Ok(parse_diff_impl(&diff.stdout, true, want_lines))
-        });
+        };
+        let out = if by_ids { NotCheckedOut::of(root, base_rev, keep_in, deadline) } else { None };
+        let parsed_diff = match out {
+            Some(out) => out.with_patch(&patch_of, want_lines),
+            None => patch_of(&[], true).map(|files| (files, 0, false)),
+        };
         let others_res = others_handle
             .join()
             .map_err(|_| anyhow!("git untracked scan: worker thread panicked"))
             .and_then(|r| r);
         (parsed_diff, others_res)
     });
-    let mut files = diff_res?;
+    let (mut files, untold_moves, lines_left_out) = diff_res?;
     for f in &mut files {
         if f.status == FileStatus::Deleted {
             continue;
@@ -1281,10 +1319,238 @@ pub fn session_changes_with(
         }
     }
 
+    if untold_moves > 0 {
+        mark_moves_from_before(root, &mut files, deadline);
+    }
+
     files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
+    Ok(ChangeSet { base: base.to_owned(), head: head_id, files, untold_moves, lines_left_out })
+}
+
+/// A deleted file is the user's work from before the session (`pre_session`)
+/// when it is the first end of a file that was moved, edited and not committed
+/// then, as the one renamed file would be. For that git compares the worktree
+/// with HEAD, where all these files are here and none has to be fetched.
+/// Without an answer they stay the session's.
+fn mark_moves_from_before(root: &Path, files: &mut [FileChange], deadline: Instant) {
+    let from_before: HashSet<String> =
+        files.iter().filter(|f| f.status == FileStatus::Added && f.pre_session).map(|f| f.path.clone()).collect();
+    if from_before.is_empty() {
+        return;
+    }
+    let args = [&DIFF_ARGS[..], &["--diff-filter=R", "HEAD", "--"]].concat();
+    let Some(diff) = run(root, &args, deadline).ok().filter(Output::ok) else { return };
+    let moved = parse_diff_impl(&diff.stdout, false, &|_| false).into_iter().filter(|f| from_before.contains(&f.path));
+    let gone: HashSet<String> = moved.filter_map(|f| f.old_path).collect();
+    for f in files.iter_mut().filter(|f| f.status == FileStatus::Deleted && gone.contains(&f.path)) {
+        f.pre_session = true;
+    }
+}
+
+/// Gives the files of `changes`, a `ChangeSet` with `lines_left_out` or
+/// `untold_moves`, the lines they have where git may read all files: those
+/// that were left out, and for a file that was moved the changed ones only.
+/// Files that are not checked out may have to be fetched for it. Everything
+/// else in `changes` stays. `changes` has to be all of them: with some left
+/// out git would take another file for the one that was moved.
+pub fn tell_lines(root: &Path, changes: &mut ChangeSet, want_lines: WantLines<'_>, deadline: Instant) -> Result<()> {
+    let base_rev = if changes.base.is_empty() { empty_tree(root) } else { &changes.base };
+    check_rev(base_rev)?;
+    let (mut ends, mut others) = (Vec::new(), Vec::new());
+    for f in &changes.files {
+        let of = match f.status {
+            FileStatus::Untracked => continue,
+            // Moved as it is: no other file can be the other end.
+            FileStatus::Modified | FileStatus::Renamed => &mut others,
+            FileStatus::Added | FileStatus::Deleted => &mut ends,
+        };
+        of.extend([Some(&f.path), f.old_path.as_ref()].into_iter().flatten().cloned());
+    }
+    let specs = if changes.lines_left_out { None } else { pathspecs(&ends, &others) }.unwrap_or_default();
+    // A sparse index is read as a full one: see `NotCheckedOut::specs`.
+    let mut args = vec!["-c", "index.sparse=false"];
+    args.extend_from_slice(&DIFF_ARGS);
+    args.extend_from_slice(&[base_rev, "--"]);
+    args.extend(specs.iter().map(String::as_str));
+    let diff = run(root, &args, deadline)?;
+    if !diff.ok() {
+        bail!("git diff {base_rev}: exit {:?}", diff.code);
+    }
+    let mut lines: std::collections::BTreeMap<String, Vec<ChangedLine>> =
+        parse_diff_impl(&diff.stdout, false, want_lines).into_iter().map(|f| (f.path, f.lines)).collect();
+    for f in changes.files.iter_mut().filter(|f| matches!(f.status, FileStatus::Added | FileStatus::Modified)) {
+        if let Some(lines) = lines.remove(&f.path) {
+            f.lines = lines;
+        }
+    }
+    changes.lines_left_out = false;
+    Ok(())
+}
+
+/// The patch of the files that pathspecs name, or of everything without one,
+/// and whether files that were moved and edited are told as such in it.
+type PatchOf<'a> = &'a dyn Fn(&[String], bool) -> Result<Vec<FileChange>>;
+
+/// The changed files of a session that are told by their object ids, in a
+/// clone made with `--filter` that has a sparse checkout: those that are not
+/// checked out, and all deleted ones. After a pull the first are what changed
+/// upstream outside of the checkout, and git has the contents of neither side:
+/// a patch of them makes it fetch, in a hook that has a few hundred
+/// milliseconds. So the patch is of the other files only, and the
+/// `change_hash` of these is of their two object ids.
+///
+/// Which files these are and what they hash to depends neither on the lines
+/// the caller wants, nor on what git has fetched so far, nor on the other
+/// changes or the version of git: a test run and the Stop after it have to see
+/// the same change. Every other file has the hash of its patch, which is the
+/// same before and after a commit.
+///
+/// git pairs the two ends of a file that was moved as it is by their object
+/// ids, here as in a patch. For one that was edited too it reads all files that
+/// may be an end, and takes the pair that is most alike. So either it can read
+/// all of them, or no such pair is made (`ChangeSet::untold_moves`): with some
+/// left out it would take the wrong one.
+struct NotCheckedOut {
+    /// The files told by their object ids, and all that were moved as they
+    /// are, with their `change_hash`.
+    files: Vec<RawChange>,
+    /// The paths of all other changed files.
+    others: HashSet<String>,
+    /// Pathspecs for the patch of `others`: empty for a patch of everything,
+    /// where they are too many to name. None is of a file that is not checked
+    /// out: with a sparse index, `git diff` finds nothing for a path in a
+    /// directory that is one entry.
+    specs: Vec<String>,
+    /// At most how many files were moved and edited, when the patch may not
+    /// say so: `ChangeSet::untold_moves`.
+    untold_moves: usize,
+}
+
+impl NotCheckedOut {
+    /// `None` when only a patch of everything will do: in any other clone, and
+    /// when `git diff --raw` lists something `parse_raw_diff` does not know.
+    fn of(root: &Path, base_rev: &str, keep_in: Option<&Path>, deadline: Instant) -> Option<NotCheckedOut> {
+        if !has_sparse_checkout(root) || !is_partial_clone(root) {
+            return None;
+        }
+        // With 100% git opens no file to find a move, except a changed one of
+        // the worktree. It pairs the same files as with a lower share, which
+        // looks for others only after these.
+        let args = [&RAW_ARGS[..], &["-M100%", base_rev, "--"]].concat();
+        let listed = worktree_diff(root, &args, keep_in, deadline).ok().filter(Output::ok)?;
+        // Changed in the worktree, a file has an id of zeros here. One that is
+        // not checked out has the id in the index.
+        let is_out = |raw: &RawChange| raw.new.bytes().any(|b| b != b'0') && is_absent(&root.join(&raw.file.path));
+
+        let (mut files, mut others) = (Vec::new(), HashSet::new());
+        let (mut deleted, mut added, mut added_outside) = (Vec::new(), 0, false);
+        for mut raw in parse_raw_diff(&listed.stdout)? {
+            let (status, out) = (raw.file.status, is_out(&raw));
+            match status {
+                FileStatus::Deleted => deleted.push(raw.file.path.clone()),
+                FileStatus::Added => {
+                    added += 1;
+                    added_outside |= out;
+                }
+                _ => {}
+            }
+            if out || status == FileStatus::Deleted {
+                raw.file.change_hash = raw.hash_of_ids();
+            } else if status == FileStatus::Renamed {
+                raw.file.change_hash = hash_of_a_plain_move(&raw.file);
+            } else {
+                others.insert(raw.file.path);
+                continue;
+            }
+            files.push(raw);
+        }
+
+        let mut untold_moves = deleted.len().min(added);
+        let mut named: Vec<String> = others.iter().cloned().collect();
+        if untold_moves > 0 && !added_outside && are_checked_out(root, &deleted, deadline) {
+            untold_moves = 0;
+            named.append(&mut deleted);
+        }
+        let ends = |raw: &RawChange| [Some(raw.file.path.clone()), raw.file.old_path.clone()];
+        let named_already: HashSet<&str> = named.iter().map(String::as_str).collect();
+        let not: Vec<String> = files.iter().flat_map(ends).flatten().filter(|path| !named_already.contains(path.as_str())).collect();
+        let specs = pathspecs(&named, &not).unwrap_or_default();
+        Some(NotCheckedOut { files, others, specs, untold_moves })
+    }
+
+    /// These files and those of the patch of the others, with the
+    /// `untold_moves` and the `lines_left_out` among them.
+    fn with_patch(self, patch_of: PatchOf<'_>, want_lines: WantLines<'_>) -> Result<(Vec<FileChange>, usize, bool)> {
+        let lines_left_out = self.files.iter().any(|raw| raw.has_new_content() && want_lines(&raw.file.path));
+        let mut files: std::collections::BTreeMap<String, FileChange> =
+            self.files.into_iter().map(|raw| (raw.file.path.clone(), raw.file)).collect();
+        let mut patched = Vec::new();
+        if !self.others.is_empty() {
+            patched = patch_of(&self.specs, self.untold_moves == 0)?;
+        }
+        patched.retain(|file| self.others.contains(&file.path));
+        for old in patched.iter().filter_map(|file| file.old_path.as_ref()) {
+            // Moved and edited: its old path is no deleted file.
+            files.remove(old);
+        }
+        patched.extend(files.into_values());
+        Ok((patched, self.untold_moves, lines_left_out))
+    }
+}
+
+/// Whether the repository has a sparse checkout now: git leaves its patterns
+/// in place when it is turned off. `git sparse-checkout` writes the setting
+/// to the configuration of the worktree, which goes before the common one.
+fn has_sparse_checkout(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    if !gd.join("info/sparse-checkout").is_file() {
+        return false;
+    }
+    let mut on = false;
+    for config in [common_dir(&gd).join("config"), gd.join("config.worktree")] {
+        let Ok(text) = std::fs::read_to_string(config) else { continue };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim().eq_ignore_ascii_case("sparsecheckout") {
+                on = value.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    on
+}
+
+/// True when there is nothing at `path`; false when that cannot be told.
+fn is_absent(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    std::fs::symlink_metadata(path).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+}
+
+/// Whether the sparse checkout has all of `paths`. False when git cannot say:
+/// `check-rules` came with git 2.41.
+fn are_checked_out(root: &Path, paths: &[String], deadline: Instant) -> bool {
+    let input = paths.iter().flat_map(|path| [path.as_bytes(), b"\0"].concat()).collect();
+    let Ok(inside) = run_with_stdin(root, &["sparse-checkout", "check-rules", "-z"], input, deadline) else { return false };
+    let inside: HashSet<&[u8]> = inside.stdout.split(|b| *b == 0).collect();
+    paths.iter().all(|path| inside.contains(path.as_bytes()))
+}
+
+/// Pathspecs that match all of `paths` and none of `not`, each the highest
+/// directory for which that holds: git holds every changed file against every
+/// name. `None` when there is no such name, or that is too much to name.
+fn pathspecs(paths: &[String], not: &[String]) -> Option<Vec<String>> {
+    // `a`, `a/b` and `a/b/c` of `a/b/c`.
+    fn upwards(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(i, _)| i).chain([path.len()]).map(|end| &path[..end])
+    }
+    let not: HashSet<&str> = not.iter().flat_map(|path| upwards(path)).collect();
+    let mut names = std::collections::BTreeSet::new();
+    for path in paths {
+        names.insert(upwards(path).find(|name| !not.contains(name))?);
+    }
+    let specs: Vec<String> = names.iter().map(|name| format!(":(top,literal){name}")).collect();
+    let bytes: usize = specs.iter().map(|spec| spec.len() + 1).sum();
+    (specs.len() <= MAX_NAMED_FILES && bytes <= MAX_PATHSPEC_BYTES).then_some(specs)
 }
 
 /// CI changes: `git diff -U0 -M <base> <head>` (no worktree, no untracked
@@ -1294,7 +1560,7 @@ pub fn range_changes(root: &Path, base: &str, head: &str, rules: &CompiledArtifa
     check_rev(base)?;
     check_rev(head)?;
     let files = changes_for(root, &[base, head], rules, deadline)?;
-    Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files })
+    Ok(ChangeSet { base: base.to_owned(), head: head.to_owned(), files, ..ChangeSet::default() })
 }
 
 /// Staged changes: `git diff --cached -U0 -M` (index against HEAD, or against
@@ -1304,7 +1570,7 @@ pub fn staged_changes(root: &Path, rules: &CompiledArtifactSet, deadline: Instan
     let head_id = head(root, deadline)?.unwrap_or_default();
     let sides: &[&str] = if head_id.is_empty() { &["--cached", empty_tree(root)] } else { &["--cached"] };
     let files = changes_for(root, sides, rules, deadline)?;
-    Ok(ChangeSet { base: head_id.clone(), head: head_id, files })
+    Ok(ChangeSet { base: head_id.clone(), head: head_id, files, ..ChangeSet::default() })
 }
 
 /// The files changed between `sides` (the arguments of `git diff` that name
@@ -1344,12 +1610,15 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
     if rules.reads_every_file() {
         return None;
     }
-    let mut args = vec!["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff"];
+    let mut args = RAW_ARGS.to_vec();
     args.extend_from_slice(sides);
     args.push("--");
     let listed = run(root, &args, deadline).ok().filter(Output::ok)?;
     let mut files = parse_raw_diff(&listed.stdout)?;
-    let has = |status| files.iter().any(|(f, _)| f.status == status);
+    if files.iter().any(|raw| raw.only_in_patch) {
+        return None;
+    }
+    let has = |status| files.iter().any(|raw| raw.file.status == status);
     if has(FileStatus::Added) && has(FileStatus::Deleted) {
         return None;
     }
@@ -1357,8 +1626,9 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
     let mut asked = std::collections::BTreeMap::new();
     let mut specs = Vec::new();
     let mut bytes = 0;
-    for (i, (file, new_content)) in files.iter().enumerate() {
-        if *new_content && rules.reads_lines_of(&file.path) {
+    for (i, raw) in files.iter().enumerate() {
+        let file = &raw.file;
+        if raw.has_new_content() && rules.reads_lines_of(&file.path) {
             let spec = format!(":(top,literal){}", file.path);
             bytes += spec.len() + 1;
             specs.push(spec);
@@ -1370,7 +1640,7 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
     }
     if !specs.is_empty() {
         for file in diff_files(root, sides, &specs, deadline).ok()? {
-            let (listed, _) = &mut files[asked.remove(&file.path)?];
+            let listed = &mut files[asked.remove(&file.path)?].file;
             if listed.status != file.status {
                 return None;
             }
@@ -1381,45 +1651,85 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
             return None;
         }
     }
-    Some(files.into_iter().map(|(file, _)| file).collect())
+    Some(files.into_iter().map(|raw| raw.file).collect())
 }
 
-/// Parses `git diff --raw -z --no-abbrev --no-renames` into files without
-/// lines, each with whether it has content the old side has not (false for
-/// a deleted file and for a change of mode alone). `None` for a status other
-/// than added, modified and deleted, for a submodule, for a path that is not
-/// UTF-8, and for output of another form.
-fn parse_raw_diff(raw: &[u8]) -> Option<Vec<(FileChange, bool)>> {
+/// A file of `git diff --raw`, without lines and hash.
+struct RawChange {
+    file: FileChange,
+    /// The object ids of the two sides, as git gave them.
+    old: String,
+    new: String,
+    /// A patch prints it in its own way: a submodule, a file that became a
+    /// link or was one, and one with a conflict. `status` does not say which.
+    only_in_patch: bool,
+}
+
+impl RawChange {
+    /// Whether it has content the old side has not: false for a deleted file,
+    /// for a change of mode alone and for a file that was moved as it is. All
+    /// lines are new of a file that became a link.
+    fn has_new_content(&self) -> bool {
+        !matches!(self.file.status, FileStatus::Deleted | FileStatus::Renamed) && (self.old != self.new || self.only_in_patch)
+    }
+
+    /// A `change_hash` of its two object ids.
+    fn hash_of_ids(&self) -> String {
+        hex(&Sha256::digest(format!("objects\0{}\0{}\n", self.old, self.new)))
+    }
+}
+
+/// The `change_hash` that the patch of a file that was moved as it is has.
+fn hash_of_a_plain_move(file: &FileChange) -> String {
+    let section = Section { status: file.status, old_path: file.old_path.clone(), ..Section::new(Some(file.path.clone()), true) };
+    section.finish().map(|file| file.change_hash).unwrap_or_default()
+}
+
+/// Parses the output of `RAW_ARGS`, and of the same with `-M100%`. `None` for
+/// a status git does not document, for a path that is not UTF-8, and for
+/// output of another form.
+fn parse_raw_diff(raw: &[u8]) -> Option<Vec<RawChange>> {
     const SUBMODULE: &str = "160000";
     let mut files = Vec::new();
-    // `:<old mode> SP <new mode> SP <old object> SP <new object> SP <status> NUL <path> NUL`
+    // `:<old mode> SP <new mode> SP <old object> SP <new object> SP <status> NUL <path> NUL`,
+    // and with the status `R100` the old path before the new one.
     let mut rest = raw;
     while !rest.is_empty() {
         let mut fields = rest.splitn(3, |b| *b == 0);
-        let (meta, path) = (fields.next()?, fields.next()?);
+        let (meta, mut path) = (fields.next()?, fields.next()?);
         rest = fields.next()?;
         let mut meta = std::str::from_utf8(meta).ok()?.strip_prefix(':')?.split(' ');
         let (old_mode, new_mode) = (meta.next()?, meta.next()?);
         let (old, new) = (meta.next()?, meta.next()?);
-        let status = match meta.next()? {
+        let letter = meta.next()?;
+        let status = match letter {
             "A" => FileStatus::Added,
-            "M" => FileStatus::Modified,
+            "M" | "T" | "U" => FileStatus::Modified,
             "D" => FileStatus::Deleted,
+            "R100" => FileStatus::Renamed,
             _ => return None,
         };
-        if meta.next().is_some() || old_mode == SUBMODULE || new_mode == SUBMODULE || !is_hex_id(old) || !is_hex_id(new) {
+        if meta.next().is_some() || !is_hex_id(old) || !is_hex_id(new) {
             return None;
         }
+        let only_in_patch = matches!(letter, "T" | "U") || old_mode == SUBMODULE || new_mode == SUBMODULE;
+        let read = |path| std::str::from_utf8(path).ok().filter(|p| !p.is_empty()).map(str::to_owned);
+        let mut old_path = None;
+        if status == FileStatus::Renamed {
+            old_path = Some(read(path)?);
+            let mut fields = rest.splitn(2, |b| *b == 0);
+            (path, rest) = (fields.next()?, fields.next()?);
+        }
         let file = FileChange {
-            path: std::str::from_utf8(path).ok().filter(|p| !p.is_empty())?.to_owned(),
+            path: read(path)?,
             status,
-            old_path: None,
+            old_path,
             lines: Vec::new(),
             change_hash: String::new(),
             pre_session: false,
             binary: false,
         };
-        files.push((file, status != FileStatus::Deleted && old != new));
+        files.push(RawChange { file, old: old.to_owned(), new: new.to_owned(), only_in_patch });
     }
     Some(files)
 }
@@ -3361,7 +3671,7 @@ index 587be6b..0000000
         let (none, a, b) = ("0".repeat(40), "a".repeat(40), "b".repeat(40));
         let read = |raw: &str| {
             let files = parse_raw_diff(raw.as_bytes())?;
-            Some(files.into_iter().map(|(f, new)| (f.path, f.status, new)).collect::<Vec<_>>())
+            Some(files.into_iter().map(|raw| (raw.file.path.clone(), raw.file.status, raw.has_new_content())).collect::<Vec<_>>())
         };
         let added = format!(":000000 100644 {none} {a} A\0src/a\nb.ts\0");
         let mode = format!(":100644 100755 {a} {a} M\0m\0");
@@ -3375,12 +3685,22 @@ index 587be6b..0000000
             ]
         );
         assert_eq!(read(""), Some(vec![]));
-        for odd in [
+        for own_form in [
             format!(":100644 120000 {a} {b} T\0x\0"),
-            format!(":100644 100644 {a} {b} R100\0x\0y\0"),
             format!(":000000 100644 {none} {none} U\0x\0"),
-            format!(":160000 160000 {a} {b} M\0sub\0"),
-            format!(":000000 160000 {none} {b} A\0sub\0"),
+            format!(":160000 160000 {a} {b} M\0x\0"),
+            format!(":000000 160000 {none} {b} A\0x\0"),
+        ] {
+            let files = parse_raw_diff(format!("{own_form}{mode}").as_bytes()).unwrap();
+            assert_eq!(files.iter().map(|raw| (raw.file.path.as_str(), raw.only_in_patch)).collect::<Vec<_>>(), [("x", true), ("m", false)]);
+        }
+        let moved = parse_raw_diff(format!(":100644 100644 {a} {a} R100\0x\0y\0{mode}").as_bytes()).unwrap();
+        assert_eq!((moved.len(), moved[0].file.path.as_str(), moved[0].file.old_path.as_deref()), (2, "y", Some("x")));
+        assert!(moved[0].file.status == FileStatus::Renamed && !moved[0].has_new_content());
+        for odd in [
+            format!(":100644 100644 {a} {b} R090\0x\0y\0"),
+            format!(":100644 100644 {a} {a} R100\0x\0"),
+            format!(":100644 100644 {a} {a} X\0x\0"),
             format!(":100644 100644 {} {} M\0x\0", &a[..7], &b[..7]),
             format!("::100644 100644 100644 {a} {b} {b} MM\0x\0"),
             format!("{mode}{}", gone.trim_end_matches('\0')),
@@ -3577,6 +3897,11 @@ index 587be6b..0000000
     /// `git fast-import`: files added, edited, removed, moved, copied and
     /// swapped for links, submodules, binaries, awkward names, a merge.
     fn random_history(dir: &Path, seed: u64, commits: usize) {
+        random_history_of(dir, seed, commits, "");
+    }
+
+    /// `start` is how every file starts.
+    fn random_history_of(dir: &Path, seed: u64, commits: usize, start: &str) {
         const DIRS: &[&str] = &["", "src/", "src/ok/", "db/migrations/", "a b/", "\u{e9}/", "test/"];
         const NAMES: &[&str] = &[
             "a.test.ts", "b.test.ts", "c.ts", "x.lock", "0001.sql", "sp ace.test.ts",
@@ -3587,7 +3912,7 @@ index 587be6b..0000000
         const LINES: &[&str] = &["it.skip(\"a\")", "const a = 1;", "// it.skip", "foo()", "}", "", "--- a/x", "+++ b/x"];
         let mut n = Numbers(seed * 7919 + 1);
         let body = |n: &mut Numbers, max: usize| -> Vec<u8> {
-            let mut text = if n.below(12) == 0 { "\0".to_owned() } else { String::new() };
+            let mut text = if n.below(12) == 0 { format!("\0{start}") } else { start.to_owned() };
             for _ in 0..n.below(max) {
                 text += &format!("{} {}\n", n.one_of(LINES), n.below(9));
             }
@@ -3869,6 +4194,496 @@ index 587be6b..0000000
             std::fs::remove_dir_all(&dir).unwrap();
             std::fs::remove_dir_all(&origin).unwrap();
         }
+    }
+
+    /// A clone without a filter and one with a filter and a sparse checkout
+    /// of `src`, after the pull of one commit: what it changes in `src`, in
+    /// `libs`, which has a part that is checked out, and in `docs`. The
+    /// remote is gone from then on. The commit before the pull comes with it.
+    struct Pulled {
+        full: PathBuf,
+        sparse: PathBuf,
+        base: String,
+    }
+
+    fn pulled(tag: &str) -> Pulled {
+        let origin = repo(&format!("git-{tag}-origin"));
+        let text = |name: &str| (0..30).map(|n| format!("{name} {n}\n")).collect::<String>();
+        for path in ["src/a.txt", "src/b.txt", "src/old.txt", "src/moved-out.txt", "docs/a.md", "docs/gone.md", "docs/deep/moved-in.md", "docs/moved.md", "libs/in/x.txt", "libs/out/y.txt"] {
+            write(&origin, path, &text(path));
+        }
+        // Moved as they are, into what is checked out and out of it.
+        const AS_THEY_ARE: [(&str, &str); 2] = [("docs/deep/in.txt", "src/in.txt"), ("src/left.txt", "docs/left.txt")];
+        for (from, _) in AS_THEY_ARE {
+            write(&origin, from, &text(from));
+        }
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "one"]);
+        git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let url = format!("file://{}", paths::for_git(&origin).display()).replace('\\', "/");
+        let clones = [("full", &[][..]), ("sparse", &["--filter=blob:none", "--sparse"][..])].map(|(name, more)| {
+            let dir = temp_dir(&format!("git-{tag}-{name}"));
+            git(&dir, &[&["clone", "-q"][..], more, &[&url, "."]].concat());
+            if name == "sparse" {
+                git(&dir, &["sparse-checkout", "set", "src", "libs/in"]);
+            }
+            dir
+        });
+        let base = head(&origin, far()).unwrap().unwrap();
+
+        write(&origin, "src/a.txt", &(text("src/a.txt") + "TODO upstream\n"));
+        write(&origin, "src/new.txt", &(text("src/old.txt") + "one more\n"));
+        write(&origin, "docs/moved-out.txt", &(text("src/moved-out.txt") + "one more\n"));
+        write(&origin, "src/moved-in.txt", &(text("docs/deep/moved-in.md") + "one more\n"));
+        write(&origin, "docs/there.md", &text("docs/moved.md"));
+        for path in ["docs/a.md", "docs/new.md", "libs/in/x.txt", "libs/out/y.txt"] {
+            write(&origin, path, "TODO upstream\n");
+        }
+        for (from, to) in AS_THEY_ARE {
+            std::fs::rename(origin.join(from), origin.join(to)).unwrap();
+        }
+        for path in ["src/old.txt", "src/moved-out.txt", "docs/deep/moved-in.md", "docs/moved.md", "docs/gone.md"] {
+            std::fs::remove_file(origin.join(path)).unwrap();
+        }
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-qm", "two"]);
+        for dir in &clones {
+            git(dir, &["pull", "-q", "--ff-only"]);
+            git(dir, &["remote", "set-url", "origin", "file:///no/such/repository"]);
+            write(dir, "src/b.txt", "by the agent\n");
+            write(dir, "src/untracked.txt", "by the agent\n");
+        }
+        std::fs::remove_dir_all(&origin).unwrap();
+        let [full, sparse] = clones;
+        assert!(sparse.join("src/new.txt").exists() && !sparse.join("docs").exists() && !sparse.join("libs/out").exists());
+        Pulled { full, sparse, base }
+    }
+
+    impl Pulled {
+        fn change_set(&self, dir: &Path, want_lines: WantLines<'_>) -> Result<ChangeSet> {
+            session_changes_with(dir, &self.base, None, want_lines, None, far())
+        }
+
+        fn changes(&self, dir: &Path, want_lines: WantLines<'_>) -> Result<Vec<FileChange>> {
+            Ok(self.change_set(dir, want_lines)?.files)
+        }
+
+        /// As if git had fetched all there is.
+        fn bring_the_objects(&self) {
+            let objects = self.full.join(".git/objects");
+            let line = format!("{}\n", paths::for_git(&objects).display()).replace('\\', "/");
+            write(&self.sparse, ".git/objects/info/alternates", &line);
+        }
+
+        fn remove(self) {
+            for dir in [&self.full, &self.sparse] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    fn told_by_git_2_41() -> bool {
+        let dir = repo("git-check-rules");
+        write(&dir, ".git/info/sparse-checkout", "/*\n");
+        are_checked_out(&dir, &["a".to_owned()], far())
+    }
+
+    #[test]
+    fn what_is_not_checked_out_is_not_fetched_to_tell_the_changes() {
+        let pulled = pulled("absent");
+        let lines_of_src = |path: &str| path.starts_with("src/");
+        let full = pulled.changes(&pulled.full, &lines_of_src).unwrap();
+        let sparse = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+
+        // What is checked out is as in the full clone, also a file that was
+        // moved here as it is.
+        let edited_and_moved = |f: &FileChange| f.path.contains("moved") || f.path == "src/new.txt" || f.path == "src/old.txt";
+        let is_checked_out = |f: &FileChange| (f.path.starts_with("src/") || f.path.starts_with("libs/in/")) && !edited_and_moved(f);
+        let checked_out = |files: &[FileChange]| files.iter().filter(|f| is_checked_out(f)).cloned().collect::<Vec<_>>();
+        assert_eq!(checked_out(&sparse), checked_out(&full));
+        let paths = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.status)).collect::<Vec<_>>();
+        use FileStatus::{Added, Deleted, Modified, Renamed, Untracked};
+        assert_eq!(
+            paths(&checked_out(&full)),
+            [
+                ("libs/in/x.txt", Modified),
+                ("src/a.txt", Modified),
+                ("src/b.txt", Modified),
+                ("src/in.txt", Renamed),
+                ("src/untracked.txt", Untracked),
+            ]
+            .map(|(path, status)| (path.to_owned(), status))
+        );
+        // The rest is all there. To see that a file was moved and edited git
+        // needs both contents.
+        let rest: Vec<FileChange> = sparse.iter().filter(|f| !is_checked_out(f)).cloned().collect();
+        assert_eq!(
+            paths(&rest),
+            [
+                ("docs/a.md", Modified),
+                ("docs/deep/moved-in.md", Deleted),
+                ("docs/gone.md", Deleted),
+                ("docs/left.txt", Renamed),
+                ("docs/moved-out.txt", Added),
+                ("docs/new.md", Added),
+                ("docs/there.md", Renamed),
+                ("libs/out/y.txt", Modified),
+                ("src/moved-in.txt", Added),
+                ("src/moved-out.txt", Deleted),
+                ("src/new.txt", Added),
+                ("src/old.txt", Deleted),
+            ]
+            .map(|(path, status)| (path.to_owned(), status))
+        );
+        let hashes: HashSet<&str> = rest.iter().map(|f| f.change_hash.as_str()).collect();
+        assert!(hashes.len() == rest.len() && !hashes.contains(""), "{rest:?}");
+        let moved = |files: &[FileChange]| {
+            files.iter().filter(|f| f.status == Renamed).map(|f| (f.path.clone(), f.old_path.clone())).collect::<HashSet<_>>()
+        };
+        let pairs = moved(&full);
+        assert!(moved(&sparse).is_subset(&pairs) && pairs.len() == moved(&sparse).len() + 3, "{pairs:?}");
+        // Those three, and `docs/gone.md` with `docs/new.md` for all git knows.
+        assert_eq!(pulled.change_set(&pulled.sparse, &lines_of_src).unwrap().untold_moves, 4);
+        assert_eq!(pulled.change_set(&pulled.full, &lines_of_src).unwrap().untold_moves, 0);
+
+        // An index in which a directory that is not checked out is one entry
+        // changes nothing.
+        git(&pulled.sparse, &["sparse-checkout", "reapply", "--sparse-index"]);
+        assert_eq!(pulled.changes(&pulled.sparse, &lines_of_src).unwrap(), sparse);
+
+        // A commit of what is checked out changes no hash.
+        git(&pulled.sparse, &["add", "-A"]);
+        git(&pulled.sparse, &["commit", "-qm", "three"]);
+        let committed = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+        let hashes = |files: &[FileChange]| files.iter().map(|f| (f.path.clone(), f.change_hash.clone())).collect::<Vec<_>>();
+        assert_eq!(hashes(&committed), hashes(&sparse));
+
+        // A link in the place of a file is told by its patch, and no other
+        // file in another way for it.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(pulled.sparse.join("src/b.txt")).unwrap();
+            std::os::unix::fs::symlink("a.txt", pulled.sparse.join("src/b.txt")).unwrap();
+            let linked = pulled.changes(&pulled.sparse, &lines_of_src).unwrap();
+            let others = |files: &[FileChange]| hashes(files).into_iter().filter(|(path, _)| path != "src/b.txt").collect::<Vec<_>>();
+            assert_eq!(others(&linked), others(&sparse));
+            assert_ne!(hashes(&linked), hashes(&sparse));
+        }
+        pulled.remove();
+    }
+
+    /// The lines of a file that is not checked out are left out, whether its
+    /// blobs are here or not, and told on request: an error where the remote
+    /// is gone. Nothing else is told in another way for it.
+    #[test]
+    fn the_lines_of_a_file_that_is_not_checked_out_change_nothing_else() {
+        let pulled = pulled("lines");
+        let without_lines = pulled.change_set(&pulled.sparse, &|_| false).unwrap();
+        let all = &|_: &str| true;
+        let mut left_out = pulled.change_set(&pulled.sparse, all).unwrap();
+        assert!(left_out.lines_left_out && !without_lines.lines_left_out);
+        assert!(!pulled.change_set(&pulled.sparse, &|path| path == "src/a.txt" || path == "docs/gone.md").unwrap().lines_left_out);
+        let before = left_out.clone();
+        assert!(tell_lines(&pulled.sparse, &mut left_out, all, far()).is_err());
+        assert_eq!(left_out, before);
+        pulled.bring_the_objects();
+        assert_eq!(pulled.change_set(&pulled.sparse, all).unwrap(), before);
+
+        tell_lines(&pulled.sparse, &mut left_out, all, far()).unwrap();
+        assert!(!left_out.lines_left_out);
+        let mut with_lines = left_out.files;
+        let full = pulled.changes(&pulled.full, all).unwrap();
+        for path in ["docs/a.md", "docs/new.md", "libs/out/y.txt", "src/a.txt"] {
+            let lines = |files: &[FileChange]| files.iter().find(|f| f.path == path).unwrap().lines.clone();
+            assert_eq!(lines(&with_lines), lines(&full), "{path}");
+            assert!(lines(&full).iter().any(|l| l.text == "TODO upstream"), "{path}");
+        }
+        for file in &mut with_lines {
+            file.lines.clear();
+        }
+        assert_eq!(with_lines, without_lines.files);
+        assert_eq!(pulled.change_set(&pulled.sparse, &|_| false).unwrap(), without_lines);
+        // Who wants everything of every file has it as in a full clone.
+        let everything = |dir: &Path| session_changes(dir, &pulled.base, None, far()).unwrap();
+        assert_eq!(everything(&pulled.sparse), everything(&pulled.full));
+        pulled.remove();
+    }
+
+    /// Of a file that was moved here and edited, the lines it had before are
+    /// no new ones. Its hash stays: a test run does not ask for lines.
+    #[test]
+    fn the_new_lines_of_a_file_that_was_moved_here_are_told_on_request() {
+        let pulled = pulled("moved-here");
+        let lines_of_src = |path: &str| path.starts_with("src/");
+        let mut changes = pulled.change_set(&pulled.sparse, &lines_of_src).unwrap();
+        let before = changes.clone();
+        let of = |changes: &ChangeSet, path: &str| changes.files.iter().find(|f| f.path == path).unwrap().clone();
+        assert_eq!(of(&changes, "src/moved-in.txt").lines.len(), 31);
+        // The remote is gone: an error, not a guess.
+        assert!(tell_lines(&pulled.sparse, &mut changes, &lines_of_src, far()).is_err());
+        assert_eq!(changes, before);
+
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "reapply", "--sparse-index"]);
+        tell_lines(&pulled.sparse, &mut changes, &lines_of_src, far()).unwrap();
+        let full = pulled.change_set(&pulled.full, &lines_of_src).unwrap();
+        let moved = of(&changes, "src/moved-in.txt");
+        assert_eq!(moved.lines, of(&full, "src/moved-in.txt").lines);
+        assert_eq!(moved.lines, [ChangedLine { line: 31, text: "one more".to_owned() }]);
+        for f in changes.files.iter_mut().filter(|f| f.path == moved.path) {
+            f.lines = of(&before, "src/moved-in.txt").lines;
+        }
+        // Nor the lines of one that was moved within the checkout.
+        assert_eq!(of(&changes, "src/new.txt").lines, of(&full, "src/new.txt").lines);
+        for f in changes.files.iter_mut().filter(|f| f.path == "src/new.txt") {
+            f.lines = of(&before, "src/new.txt").lines;
+        }
+        assert_eq!(changes, before);
+        pulled.remove();
+    }
+
+    /// A file that was moved and edited before the session, and not committed,
+    /// is the user's work at both ends, also after a pull. One that was deleted
+    /// upstream or in the session is not.
+    #[test]
+    fn both_ends_of_a_file_moved_before_the_session_are_from_before_it() {
+        let pulled = pulled("moved-before");
+        for (from, to) in [("src/b.txt", "src/c.txt"), ("libs/in/x.txt", "libs/in/z.txt")] {
+            git(&pulled.sparse, &["mv", from, to]);
+        }
+        let text = std::fs::read_to_string(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/c.txt", &(0..31).map(|n| format!("src/b.txt {n}\n")).collect::<String>());
+        std::fs::remove_file(pulled.sparse.join("src/a.txt")).unwrap();
+        write(&pulled.sparse, "src/aa.txt", &(text + "in the session\n"));
+        git(&pulled.sparse, &["add", "-A"]);
+        let in_an_hour = SystemTime::now() + Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(pulled.sparse.join("src/aa.txt")).unwrap().set_modified(in_an_hour).unwrap();
+        let started = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+
+        let changes = session_changes_with(&pulled.sparse, &pulled.base, Some(started), &|_| false, None, far()).unwrap();
+        assert!(changes.untold_moves > 0);
+        let gone = changes.files.iter().filter(|f| f.status == FileStatus::Deleted && !f.path.starts_with("docs/"));
+        let gone: Vec<(&str, bool)> = gone.map(|f| (f.path.as_str(), f.pre_session)).collect();
+        assert_eq!(
+            gone,
+            [("libs/in/x.txt", true), ("src/a.txt", false), ("src/b.txt", true), ("src/moved-out.txt", false), ("src/old.txt", false)]
+        );
+        pulled.remove();
+    }
+
+    #[test]
+    fn a_message_names_the_command_after_the_settings() {
+        let late = |args: &[&str]| run(Path::new("."), args, Instant::now()).err().unwrap().to_string();
+        assert_eq!(late(&["-c", "index.sparse=false", "-c", "a.b=c", "diff", "-c"]), "git diff: no time left");
+        assert_eq!(late(&["diff", "-c", "x"]), "git diff: no time left");
+        assert_eq!(late(&[]), "git : no time left");
+    }
+
+    /// git leaves the patterns of a sparse checkout in place when it is
+    /// turned off. All files are checked out then.
+    #[test]
+    fn a_sparse_checkout_that_was_turned_off_is_none() {
+        let pulled = pulled("off");
+        assert!(has_sparse_checkout(&pulled.sparse) && !has_sparse_checkout(&pulled.full));
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "disable"]);
+        assert!(pulled.sparse.join(".git/info/sparse-checkout").is_file());
+        assert!(!has_sparse_checkout(&pulled.sparse));
+        for dir in [&pulled.full, &pulled.sparse] {
+            write(dir, "docs/there.md", "moved by the agent, with an edit\n");
+            git(dir, &["mv", "docs/there.md", "docs/elsewhere.md"]);
+            git(dir, &["mv", "libs/out/y.txt", "libs/out/z.txt"]);
+        }
+        let all = &|_: &str| true;
+        assert_eq!(pulled.change_set(&pulled.sparse, all).unwrap(), pulled.change_set(&pulled.full, all).unwrap());
+        git(&pulled.sparse, &["sparse-checkout", "set", "src"]);
+        assert!(has_sparse_checkout(&pulled.sparse));
+        pulled.remove();
+    }
+
+    /// While nothing was added or deleted outside of the checkout, a file the
+    /// session moves and edits is told as in a full clone, before and after
+    /// the commit. A deleted file has a hash of its own, and changes no other.
+    #[test]
+    fn a_file_moved_in_a_sparse_checkout_is_told_as_in_a_full_clone() {
+        if !told_by_git_2_41() {
+            return;
+        }
+        let mut pulled = pulled("moved-here-by-hand");
+        pulled.base = head(&pulled.full, far()).unwrap().unwrap();
+        let read = |dir: &Path| {
+            let mut changes = pulled.change_set(dir, &|path| path.starts_with("src/")).unwrap();
+            for f in changes.files.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                f.change_hash.clear();
+            }
+            changes.files
+        };
+        for dir in [&pulled.full, &pulled.sparse] {
+            std::fs::remove_file(dir.join("libs/in/x.txt")).unwrap();
+            git(dir, &["mv", "src/new.txt", "src/newer.txt"]);
+            write(dir, "src/newer.txt", &(std::fs::read_to_string(dir.join("src/newer.txt")).unwrap() + "TODO by the agent\n"));
+        }
+        let moved = read(&pulled.sparse);
+        assert_eq!(moved, read(&pulled.full));
+        assert!(moved.iter().any(|f| f.path == "src/newer.txt" && f.status == FileStatus::Renamed && f.lines.len() == 1), "{moved:?}");
+        for dir in [&pulled.full, &pulled.sparse] {
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "moved"]);
+        }
+        let committed = read(&pulled.sparse);
+        assert_eq!(committed, read(&pulled.full));
+        assert!(moved.iter().all(|f| f.status == FileStatus::Untracked || committed.contains(f)), "{committed:?}");
+        pulled.remove();
+    }
+
+    /// More changed files than git is given names for: the patch is of
+    /// everything then, and the files that are not checked out are told as
+    /// before.
+    #[test]
+    fn too_many_files_to_name_change_no_other() {
+        let pulled = pulled("many");
+        pulled.bring_the_objects();
+        let before = pulled.changes(&pulled.sparse, &|_| false).unwrap();
+        for n in 0..=MAX_NAMED_FILES {
+            write(&pulled.sparse, &format!("{n}.txt"), "one\n");
+        }
+        git(&pulled.sparse, &["add", "-A"]);
+        let after = pulled.changes(&pulled.sparse, &|_| false).unwrap();
+        assert_eq!(after.len(), before.len() + MAX_NAMED_FILES + 1);
+        assert!(before.iter().all(|f| f.status == FileStatus::Untracked || after.contains(f)));
+        pulled.remove();
+    }
+
+    /// Checked out later, a file has the hash a full clone gives it.
+    #[test]
+    fn a_file_that_is_checked_out_later_is_told_by_its_patch() {
+        let pulled = pulled("later");
+        pulled.bring_the_objects();
+        git(&pulled.sparse, &["sparse-checkout", "add", "docs", "libs"]);
+        let read = |dir: &Path| {
+            let mut changes = pulled.changes(dir, &|_| true).unwrap();
+            for f in changes.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                f.change_hash.clear();
+            }
+            changes
+        };
+        if told_by_git_2_41() {
+            assert_eq!(read(&pulled.sparse), read(&pulled.full));
+        }
+        pulled.remove();
+    }
+
+    /// Steps through random histories in a full clone and in one with a filter
+    /// and a sparse checkout. What is checked out has the same change in both,
+    /// except where git may pair it with a file that is not: then it has the
+    /// same lines on request. The lines asked for change nothing else, no more
+    /// files are counted than in the full clone, and unless there is something
+    /// `parse_raw_diff` does not know, nothing is fetched. The second history
+    /// is read with a sparse index. In the third all files are alike, so that
+    /// git finds a pair for almost every one.
+    #[cfg(unix)]
+    #[test]
+    fn a_sparse_checkout_has_the_changes_of_a_full_clone() {
+        let licence: String = (0..12).map(|n| format!("// line {n} of the licence\n")).collect();
+        let (mut compared, mut left_out, mut renames, mut untold) = (0, 0, 0, 0);
+        for (seed, start) in [(0, ""), (1, ""), (2, licence.as_str())] {
+            let origin = repo("git-sparse-random");
+            random_history_of(&origin, seed, 60, start);
+            git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+            git(&origin, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+            let url = format!("file://{}", origin.display());
+            let full = temp_dir("git-sparse-random-full");
+            // Not every link of the history can be made on disk.
+            git(&full, &["clone", "-q", "-c", "core.symlinks=false", &url, "."]);
+            let sparse = temp_dir("git-sparse-random-sparse");
+            git(&sparse, &["clone", "-q", "-c", "core.symlinks=false", "--filter=blob:none", "--sparse", &url, "."]);
+            git(&sparse, &["sparse-checkout", "set", if seed % 2 == 0 { "--no-sparse-index" } else { "--sparse-index" }, "src"]);
+            let is_outside = |path: &str| path.contains('/') && !path.starts_with("src/");
+            let missing = || {
+                let out = run(&sparse, &["rev-list", "--objects", "--missing=print", "--all"], far()).unwrap().text();
+                out.lines().filter(|line| line.starts_with('?')).count()
+            };
+            for n in 1..58 {
+                let (from, to) = (format!("origin/main~{n}"), format!("origin/main~{}", n - 1));
+                let step = format!("{seed} {from} {to}");
+                let base = run(&full, &["rev-parse", &from], far()).unwrap().text();
+                for dir in [&full, &sparse] {
+                    git(dir, &["checkout", "-q", "-f", "--detach", &from]);
+                    git(dir, &["checkout", "-q", "-f", "--detach", &to]);
+                    write(dir, "src/by-hand.ts", "one\n");
+                }
+                let raw = run(&full, &[&RAW_ARGS[..], &[&base, "--"]].concat(), far()).unwrap();
+                let known = parse_raw_diff(&raw.stdout).is_some();
+                let change_set = |dir: &Path, want: bool| session_changes_with(dir, &base, None, &|_| want, None, far()).unwrap();
+
+                let before = missing();
+                let without_lines = change_set(&sparse, false);
+                assert!(!known || missing() == before, "{step}: fetched");
+                let mut in_sparse = change_set(&sparse, true);
+                let told = |changes: &ChangeSet| {
+                    changes.files.iter().map(|f| (f.path.clone(), f.status, f.old_path.clone(), f.change_hash.clone())).collect::<Vec<_>>()
+                };
+                assert_eq!(told(&without_lines), told(&in_sparse), "{step}");
+
+                let in_full = change_set(&full, true);
+                let may_be_moved = |f: &FileChange| in_sparse.untold_moves > 0 && matches!(f.status, FileStatus::Added | FileStatus::Renamed);
+                let checked_out = |changes: &ChangeSet| {
+                    let mut files = changes.files.clone();
+                    files.retain(|f| !is_outside(&f.path) && (f.status != FileStatus::Deleted || in_sparse.untold_moves == 0));
+                    files.retain(|f| !may_be_moved(f));
+                    // Nothing looks at the content of a deleted file.
+                    for f in files.iter_mut().filter(|f| f.status == FileStatus::Deleted) {
+                        f.change_hash.clear();
+                        f.binary = false;
+                    }
+                    files
+                };
+                assert_eq!(checked_out(&in_sparse), checked_out(&in_full), "{step}");
+                assert!(in_sparse.files.len() - in_sparse.untold_moves <= in_full.files.len(), "{step}");
+                compared += 1;
+                left_out += usize::from(known && in_sparse.files.iter().any(|f| is_outside(&f.path)));
+                untold += usize::from(in_sparse.untold_moves > 0);
+                renames += checked_out(&in_full).iter().filter(|f| f.old_path.is_some()).count();
+
+                if in_sparse.untold_moves > 0 || in_sparse.lines_left_out {
+                    tell_lines(&sparse, &mut in_sparse, &|_| true, far()).unwrap();
+                }
+                let lines = |changes: &ChangeSet| {
+                    let files = changes.files.iter().filter(|f| !f.lines.is_empty());
+                    files.map(|f| (f.path.clone(), f.lines.clone())).collect::<Vec<_>>()
+                };
+                assert_eq!(lines(&in_sparse), lines(&in_full), "{step}");
+            }
+            for dir in [&origin, &full, &sparse] {
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        // It says something only where files were left out of the patch.
+        let counts = format!("{compared} compared, {left_out} left out, {untold} with untold moves, {renames} renames");
+        assert!(compared == 171 && left_out >= 90 && untold >= 30 && (renames >= 3 || !told_by_git_2_41()), "{counts}");
+    }
+
+    #[test]
+    fn a_pathspec_names_the_highest_directory_without_the_others() {
+        let of = |paths: &[&str], not: &[&str]| {
+            let owned = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+            let specs = pathspecs(&owned(paths), &owned(not))?;
+            Some(specs.iter().map(|s| s.strip_prefix(":(top,literal)").unwrap().to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(of(&["src/a/x", "src/b", "libs/a/x", "libs/a/y"], &["docs/a", "libs/b/x"]).unwrap(), ["libs/a", "src"]);
+        assert_eq!(of(&["src/a", "src/b/c", "x"], &["src/d"]).unwrap(), ["src/a", "src/b", "x"]);
+        assert_eq!(of(&["src/a"], &["src-gen/a"]).unwrap(), ["src"]);
+        assert_eq!(of(&[], &["a"]).unwrap(), [""; 0]);
+        // `a/b` was a directory with one of the others and is a file now.
+        assert_eq!(of(&["a/b"], &["a/b/c"]), None);
+        assert_eq!(of(&["a/b/c"], &["a/b"]).unwrap(), ["a/b/c"]);
+        let many: Vec<String> = (0..=MAX_NAMED_FILES).map(|n| format!("a/{n}/x")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(of(&many, &["a/y"]), None);
+        assert_eq!(of(&many, &["b"]).unwrap(), ["a"]);
+        let long = "x".repeat(MAX_PATHSPEC_BYTES);
+        assert_eq!(of(&[&long], &["b"]), None);
     }
 
     /// The list of the changed files is enough where no rule reads a line:

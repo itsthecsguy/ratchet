@@ -285,6 +285,7 @@ fn pipe_propagates_through_script_wrappers() {
             pre_session: false,
             binary: false,
         }],
+        ..ChangeSet::default()
     };
     let summary = "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
     let ev = freshness::evidence_with_output(&plan, &parse("sh -c 'cargo test' | tail -3"), true, &[summary], &changes, 1)

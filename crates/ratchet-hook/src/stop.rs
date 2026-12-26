@@ -6,9 +6,9 @@ use std::time::Instant;
 
 use ratchet_core::stop::{decide_stop_with_retries, StopContext};
 use ratchet_core::types::{
-    ArtifactCheck, EventKind, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level, PostToolUseFailureInput,
-    PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand, StopInput,
-    StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
+    ArtifactCheck, ChangeSet, EventKind, FileStatus, Finding, HookEventName, HookOutput, HookToolInput, Kind, Level,
+    PostToolUseFailureInput, PostToolUseInput, Rule, SessionEntry, SessionRecord, SessionStartInput, SessionState,
+    SimpleCommand, StopInput, StopOutcome, StopRecord, ToolCall, STOP_MAX_BYTES,
 };
 use ratchet_core::{artifact, freshness, render};
 use ratchet_io::{git, state};
@@ -409,6 +409,48 @@ pub(crate) fn gated_findings(
     }
 }
 
+/// The findings of the artifact rules in `judged`, commands aside, and why
+/// they are not final, if they are not. `judged` is `changes`, or the files of
+/// the session among them.
+///
+/// git is asked for more lines where a rule reads those of a file that is not
+/// checked out, and where a line of an added file is a finding and the file
+/// may have been moved: then only some of its lines are new. Only then, as it
+/// may have to fetch files for the answer. Without one, all that was found
+/// before stands, except that a line which may be an old one does not block.
+fn artifact_findings(
+    ctx: &Ctx<'_>,
+    changes: &ChangeSet,
+    judged: &ChangeSet,
+    want_lines: git::WantLines<'_>,
+    asked_before: bool,
+) -> anyhow::Result<(Vec<Finding>, Option<String>)> {
+    let mut found = artifact::evaluate_artifacts(ctx.plan, judged);
+    let added = |path: &str| judged.files.iter().any(|f| f.status == FileStatus::Added && f.path == path);
+    let may_be_old = |f: &Finding| changes.untold_moves > 0 && f.line.is_some() && f.path.as_deref().is_some_and(added);
+    if !changes.lines_left_out && !found.iter().any(may_be_old) {
+        return Ok((found, None));
+    }
+    let mut told = changes.clone();
+    let deadline = if asked_before { ctx.deadline } else { crate::runtime::fetch_deadline(ctx) };
+    match git::tell_lines(ctx.root, &mut told, want_lines, deadline) {
+        Ok(()) => {
+            if judged.files.len() < changes.files.len() {
+                told.files.retain(|f| !f.pre_session);
+            }
+            Ok((artifact::evaluate_artifacts(ctx.plan, &told), None))
+        }
+        Err(e) if ctx.plan.has_fail_closed() => Err(e),
+        Err(e) => {
+            for f in found.iter_mut().filter(|f| may_be_old(f)) {
+                f.level = f.level.min(Level::Warn);
+                f.heuristic = true;
+            }
+            Ok((found, Some(format!("{e:#}"))))
+        }
+    }
+}
+
 /// The finish check: ensures a session record (writing a late one if
 /// missing), computes the session changes, skips when the digest equals the
 /// last Stop's and nothing blocked, evaluates artifact and freshness rules,
@@ -466,17 +508,21 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     // commands: over `MAX_CHANGED_FILES_AT_STOP` files they look at the
     // session's own files (work older than the session only ever warns),
     // and past the cap on those too they are skipped with one line.
+    // A moved file is one change, also where it could not be told.
     let cap = ratchet_core::types::MAX_CHANGED_FILES_AT_STOP;
+    let within_cap = |files: usize| files.saturating_sub(changes.untold_moves) <= cap;
     let session_files;
-    let artifact_changes = if changes.files.len() <= cap {
+    let artifact_changes = if within_cap(changes.files.len()) {
         Some(&changes)
     } else {
-        session_files = ratchet_core::types::ChangeSet {
+        session_files = ChangeSet {
             base: changes.base.clone(),
             head: changes.head.clone(),
             files: changes.files.iter().filter(|f| !f.pre_session).cloned().collect(),
+            untold_moves: changes.untold_moves,
+            lines_left_out: changes.lines_left_out,
         };
-        (session_files.files.len() <= cap).then_some(&session_files)
+        within_cap(session_files.files.len()).then_some(&session_files)
     };
     if artifact_changes.is_none() && ctx.plan.rules_of(Kind::Artifact).next().is_some() {
         defer_once(
@@ -506,8 +552,17 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     }
 
     let mut findings = Vec::new();
+    let mut is_final = true;
     if let Some(artifact_changes) = artifact_changes {
-        findings.extend(artifact::evaluate_artifacts(ctx.plan, artifact_changes));
+        // The long wait for a fetch is for once in a session.
+        let asked_before = session.warned.contains("deferral-logged:lines-to-fetch");
+        let (found, open) = artifact_findings(ctx, &changes, artifact_changes, &want_lines, asked_before)?;
+        findings.extend(found);
+        if let Some(reason) = open {
+            is_final = false;
+            let what = "lines of files that git could not fetch";
+            defer_once(ctx, session_id, &session, "lines-to-fetch", what, &reason, ci_checks, &mut notices);
+        }
         findings.extend(evaluate_artifact_commands(ctx, session_id, artifact_changes));
     }
     findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
@@ -628,7 +683,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
         session_id,
         &SessionEntry::Stop(StopRecord {
             ts: state::now_secs(),
-            digest: digest.clone(),
+            // Without a digest the next Stop looks again, changes or not.
+            digest: if is_final { digest.clone() } else { String::new() },
             rule_ids: rule_ids.into_iter().collect(),
             blocked,
             block_key: decision.block_key.clone(),
