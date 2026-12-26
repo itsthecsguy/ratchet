@@ -91,12 +91,14 @@ pub fn extract_stamp_from_command(cmd: &str) -> Option<String> {
 }
 
 /// Extracts the unquoted binary path from a local hook command string (supports
-/// both POSIX single-quoted and Windows double-quoted binaries). Returns `None`
-/// for team-shared `PATH`-resolved wrapper commands.
+/// both POSIX single-quoted and Windows double-quoted binaries, and the `exec`
+/// before Cursor's). Returns `None` for team-shared `PATH`-resolved wrapper
+/// commands.
 pub fn extract_binary_from_command(cmd: &str) -> Option<String> {
     if settings::is_shared_hook_command(cmd) {
         return None;
     }
+    let cmd = cmd.strip_prefix("exec ").unwrap_or(cmd);
     if let Some(rest) = cmd.strip_prefix('\'') {
         return rest.split_once("' hook ").map(|(bin, _)| bin.replace("'\\''", "'"));
     }
@@ -521,6 +523,7 @@ mod tests {
         assert!(is_ratchet_command(&posix_cmd, "codex"));
         assert_eq!(extract_stamp_from_command(&posix_cmd).as_deref(), Some("0123456789abcdef"));
         assert_eq!(extract_binary_from_command(&posix_cmd).as_deref(), Some(posix_path));
+        assert_eq!(extract_binary_from_command(&format!("exec {posix_cmd}")).as_deref(), Some(posix_path));
 
         let win_path = r"C:\Program Files\Ratchet\ratchet.exe";
         let win_cmd = format!("{} hook PreToolUse --harness codex --stamp deadbeefcafebabe", cmd_quote(win_path));
