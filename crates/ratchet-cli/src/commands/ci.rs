@@ -67,7 +67,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           export RATCHET_INSTALL_DIR=\"$RUNNER_TEMP/ratchet-bin\"
-          curl -fsSL --connect-timeout 15 --max-time 30 --retry 3 \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
+          curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 \"https://raw.githubusercontent.com/itsthecsguy/ratchet/$RATCHET_VERSION/scripts/install.sh\" -o \"$RUNNER_TEMP/install-ratchet.sh\"
           sh \"$RUNNER_TEMP/install-ratchet.sh\"
           echo \"$RATCHET_INSTALL_DIR\" >> \"$GITHUB_PATH\"
           \"$RATCHET_INSTALL_DIR/ratchet\" --version
