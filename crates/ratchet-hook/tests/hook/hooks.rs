@@ -867,6 +867,187 @@ fn an_out_of_scope_change_after_a_block_does_not_block_again() {
     assert_eq!(stop(&dir, "s1").exit_code, 0);
 }
 
+/// A finish rule for `pnpm test` over `changed`, which holds `git push` back
+/// too, one for `pnpm lint` over `docs/`, and the `extra` rules.
+fn finish_rules(changed: &str, extra: &str) -> String {
+    let rule = |id: &str, changed: &str, file: &str, command: &str, more: &str| {
+        format!(
+            r#"  - id: {id}
+    kind: freshness
+    from: {{ source: AGENTS.md, quote: "After your last change, `pnpm test` must pass." }}
+    level: enforce
+    when: {{ changed: {changed} }}
+    require: {{ commands: ["{command}"]{more} }}
+    message: "Run `{command}`."
+    tests:
+      - {{ trace: [{{ edit: {file} }}, {{ run: "{command}", exit: 0 }}, {{ stop: {{}} }}], expect: pass }}
+      - {{ trace: [{{ edit: {file} }}, {{ stop: {{}} }}], expect: fail }}
+"#
+        )
+    };
+    let file = if changed.contains("data") { "data/a" } else { "src/new/a" };
+    format!(
+        "ratchet: 1\nchecks:\n{}{}{extra}",
+        rule("tests", changed, file, "pnpm test", ", before: [git push]"),
+        rule("lint", r#"["docs/**"]"#, "docs/a.md", "pnpm lint", "")
+    )
+}
+
+const LINE_CHECK: &str = r#"check: { line: { pattern: "vi\\.mock" } }"#;
+const DIFF_CHECK: &str = "check: { diff: { modified_or_deleted: true } }";
+
+/// An artifact rule with this `check:`, after its `scope:` if it has one.
+fn artifact_rule(check: &str) -> String {
+    format!(
+        r#"  - id: artifact
+    kind: artifact
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
+    level: shadow
+    {check}
+    message: "No."
+"#
+    )
+}
+
+fn last_evidence(dir: &Path, session: &str, rule: &str) -> String {
+    let session = state::load_session(&state_of(dir), session).unwrap();
+    session.evidence.last().unwrap().digests[rule].clone()
+}
+
+/// The digests of a finish rule's untracked files are those of 0.8.0, so a
+/// run recorded before an update counts after it. A large file no rule covers,
+/// which is not read, is in none of them.
+#[test]
+fn the_digest_of_untracked_files_is_that_of_earlier_versions() {
+    // Recorded by `ratchet` 0.8.0 for the same files.
+    const DIGEST_080: &str = "58a2e704586536664169a5ce54450723417179bf267b79ec61da3390202c8d46";
+    for changed in [r#"["data/**"]"#, r#"["data/**", "src/**"]"#] {
+        let dir = custom_repo("untracked-digest", &finish_rules(changed, ""));
+        start(&dir, "s1");
+        write(&dir, "data/a.csv", "a,b\n1,2\n");
+        write(&dir, "data/crlf.txt", "a\r\nb\r\n");
+        write(&dir, "data/deep/er/no-newline.txt", "tail");
+        write(&dir, "data/empty", "");
+        std::fs::write(dir.join("data/nul.bin"), b"a\0b\n").unwrap();
+        // Over the size that is read: known by its size and its time.
+        write(&dir, "data/large.txt", &"line\n".repeat(300_000));
+        let large = std::fs::File::options().write(true).open(dir.join("data/large.txt")).unwrap();
+        large.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        write(&dir, "other/a.csv", &"a,b\n".repeat(9000));
+        ran(&dir, "s1", "pnpm test", true);
+        assert_eq!(last_evidence(&dir, "s1", "tests"), DIGEST_080, "{changed}");
+        write(&dir, "other/a.csv", &"c,d\n".repeat(9001));
+        ran(&dir, "s1", "pnpm test", true);
+        assert_eq!(last_evidence(&dir, "s1", "tests"), DIGEST_080, "{changed}");
+    }
+}
+
+/// A recorded test run, a `before:` command and Stop agree on the untracked
+/// files a finish rule covers, whatever other rules the plan has: tests that
+/// ran are not asked for again, and are after an edit.
+#[test]
+fn a_test_run_beside_untracked_files_is_found_by_the_gate_and_by_stop() {
+    let any = if cfg!(windows) { "exit /b 0" } else { "true" };
+    let artifacts = [
+        String::new(),
+        artifact_rule(LINE_CHECK),
+        artifact_rule(&format!("scope: {{ paths: [\"src/**\"], exclude: [\"src/new/**\"] }}\n    {DIFF_CHECK}")),
+        artifact_rule(&format!(r#"check: {{ command: "{any}" }}"#)),
+        artifact_rule(&format!(r#"scope: {{ paths: ["src/**"] }}
+    check: {{ command: "{any}" }}"#)),
+    ];
+    for changed in [r#"["**"]"#, r#"["src/**"]"#, r#"["src/new/**", "nowhere/**"]"#] {
+        for artifact in &artifacts {
+            let dir = custom_repo("untracked-calls", &finish_rules(changed, artifact));
+            start(&dir, "s1");
+            for i in 0..5 {
+                write(&dir, &format!("data/{i}.csv"), &format!("{i},b\n").repeat(5000));
+            }
+            write(&dir, "src/new/b.ts", "export const b = 1;\n");
+            let assert_held = |what: &str| {
+                let reason = deny_reason(&bash(&dir, "s1", "git push"));
+                assert!(reason.contains("rule   tests "), "{what}, {changed} {artifact}: {reason}");
+            };
+            assert_held("nothing ran yet");
+            ran(&dir, "s1", "pnpm test", true);
+            assert_eq!(bash(&dir, "s1", "git push"), HookOutput::silent(), "{changed} {artifact}");
+            assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{changed} {artifact}");
+
+            // What the other finish rule covers is its own business.
+            write(&dir, "docs/a.md", "a\n");
+            ran(&dir, "s1", "pnpm lint", true);
+            if changed != r#"["**"]"# {
+                write(&dir, "data/0.csv", "edited, and longer\n");
+                assert_eq!(bash(&dir, "s1", "git push"), HookOutput::silent(), "{changed} {artifact}");
+                assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "{changed} {artifact}");
+            }
+            write(&dir, "src/new/b.ts", "export const b = 2;\n");
+            assert_held("the tests ran before the edit");
+            let blocked = stop(&dir, "s1");
+            assert!(block_message(&blocked).contains("[tests]"), "{changed} {artifact}");
+            assert!(!block_message(&blocked).contains("[lint]"), "{changed} {artifact}");
+        }
+    }
+}
+
+/// Which large untracked files Stop reads: those a finish or an artifact rule
+/// covers, at any level, and every file when a rule runs a command, since that
+/// may read any. The content changes here and the size and time do not, so that
+/// only a file that is read shows in the digest.
+#[test]
+fn stop_reads_the_untracked_files_that_a_rule_covers() {
+    let in_data = r#"scope: { paths: ["data/**"] }"#;
+    let in_src = r#"scope: { paths: ["src/**"] }"#;
+    let command = format!(r#"check: {{ command: "{}" }}"#, if cfg!(windows) { "exit /b 0" } else { "true" });
+    let artifact = |scope: &str, check: &str| artifact_rule(&format!("{scope}\n    {check}"));
+    let src = r#"["src/**"]"#;
+    let cases = [
+        ("no rule", src, String::new(), false),
+        ("a finish rule", r#"["data/**"]"#, String::new(), true),
+        ("a finish rule for every file", r#"["**"]"#, String::new(), true),
+        ("a line rule", src, artifact(in_data, LINE_CHECK), true),
+        ("a line rule for every file", src, artifact_rule(LINE_CHECK), true),
+        ("a line rule for other files", src, artifact(in_src, LINE_CHECK), false),
+        ("a diff rule", src, artifact(in_data, DIFF_CHECK), true),
+        ("a diff rule for other files", src, artifact(in_src, DIFF_CHECK), false),
+        ("a command", src, artifact_rule(&command), true),
+        ("a command for other files", src, artifact(in_src, &command), true),
+    ];
+    for (what, changed, artifact, read) in cases {
+        let dir = custom_repo("untracked-read", &finish_rules(changed, &artifact));
+        start(&dir, "s1");
+        let digest = |line: &str, lines: usize| {
+            write(&dir, "data/a.csv", &line.repeat(lines));
+            let file = std::fs::File::options().write(true).open(dir.join("data/a.csv")).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+            stop(&dir, "s1");
+            state::load_session(&state_of(&dir), "s1").unwrap().stops.last().unwrap().digest.clone()
+        };
+        assert_eq!(digest("a,b\n", 9000) != digest("c,d\n", 9000), read, "{what}");
+        assert_ne!(digest("c,d\n", 9000), digest("c,d\n", 9001), "{what}: a new size always shows");
+        assert_ne!(digest("a,b\n", 9), digest("c,d\n", 9), "{what}: a small file is read");
+    }
+}
+
+/// A note no rule covers is written and then committed: nothing changed for
+/// the rules, so a hit is not in the log a second time.
+#[test]
+fn a_commit_of_a_new_file_no_rule_covers_logs_no_second_hit() {
+    let levels = Levels { npm: "enforce", yarn: "warn", mock: "warn", fresh: "shadow" };
+    let dir = repo("untracked-commit", &levels);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "notes.md", "a note\n");
+    let hits = || {
+        assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+        state::read_events(&state_of(&dir)).unwrap().iter().filter(|e| e.kind == EventKind::ShadowHit).count()
+    };
+    assert_eq!(hits(), 1);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "a note"]);
+    assert_eq!(hits(), 1);
+}
+
 /// Review finding: `pnpm test 2>&1 | tail -5` blocked with "files changed
 /// after the last passing run" right after the agent had run the tests.
 #[test]
