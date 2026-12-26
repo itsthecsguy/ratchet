@@ -1,10 +1,12 @@
 //! Artifact rules: line patterns and diff predicates over changed lines.
 //! Pure: the change set is provided by `ratchet-io`.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use regex::Regex;
 
+use crate::action::{extract_required_literals, no_literal_in};
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::render::{render_template, sanitize, truncate_bytes};
 use crate::types::{
@@ -159,9 +161,47 @@ pub fn line_rule_matches(rule: &Rule, text: &str) -> bool {
     LineMatcher::new(rule).is_some_and(|m| m.matches(text))
 }
 
+/// The regex of a line check. With a word boundary in it, it reads a line
+/// outside ASCII slowly; the literals that a matching line has to hold then
+/// rule out most lines at a fraction of the cost.
+struct LineRegex {
+    re: Regex,
+    /// `None` when the pattern has no such literal, or no word boundary.
+    literals: Option<Vec<String>>,
+}
+
+impl LineRegex {
+    /// `None` when `pattern` does not compile.
+    fn new(pattern: &str) -> Option<LineRegex> {
+        let re = Regex::new(pattern).ok()?;
+        // `\\b` is no boundary; taking it for one changes the speed only.
+        let has_boundary = [r"\b", r"\B", r"\<", r"\>"].iter().any(|boundary| pattern.contains(boundary));
+        // A longer pattern is a list of more words than are ever kept.
+        let worth_it = has_boundary && pattern.len() <= 1024;
+        Some(LineRegex { re, literals: if worth_it { extract_required_literals(pattern) } else { None } })
+    }
+
+    /// The literals to look for in `line` before the regex runs. Several of
+    /// them take a pass each, and one pass of the regex over an ASCII line is
+    /// cheaper. `all_ascii` may know that the line is one.
+    fn literals_for(&self, line: &str, all_ascii: impl Fn() -> bool) -> Option<&[String]> {
+        self.literals.as_deref().filter(|lits| lits.len() == 1 || !(all_ascii() || line.is_ascii()))
+    }
+
+    fn is_match(&self, line: &str, all_ascii: impl Fn() -> bool) -> bool {
+        !self.literals_for(line, all_ascii).is_some_and(|lits| no_literal_in(lits, line)) && self.re.is_match(line)
+    }
+}
+
+/// True when every added line of `files` is ASCII: asked once for a change,
+/// not once for each rule and line.
+fn all_lines_ascii(files: &[FileChange]) -> bool {
+    files.iter().flat_map(|file| &file.lines).all(|line| line.text.is_ascii())
+}
+
 /// `line_rule_matches` for many texts: the pattern is compiled once.
 pub struct LineMatcher {
-    re: Regex,
+    re: LineRegex,
     skip_comments: bool,
     /// `#` starts a comment in the files of the rule.
     hash: bool,
@@ -172,7 +212,7 @@ impl LineMatcher {
     /// pattern does not compile: it matches nothing.
     pub fn new(rule: &Rule) -> Option<LineMatcher> {
         let Some(ArtifactCheck::Line(check)) = rule.artifact() else { return None };
-        let re = Regex::new(&check.pattern).ok()?;
+        let re = LineRegex::new(&check.pattern)?;
         Some(LineMatcher { re, skip_comments: !pattern_targets_comments(&check.pattern), hash: hash_comments_in(&rule.scope) })
     }
 
@@ -180,7 +220,7 @@ impl LineMatcher {
     pub fn matches(&self, text: &str) -> bool {
         text.lines().any(|line| {
             let line = line.trim_end_matches('\r');
-            (!self.skip_comments || !is_comment_line(line, self.hash)) && self.re.is_match(line)
+            (!self.skip_comments || !is_comment_line(line, self.hash)) && self.re.is_match(line, || false)
         })
     }
 }
@@ -261,7 +301,7 @@ fn finding(rule: &Rule, path: &str, line: Option<u32>, observed: Option<String>,
 }
 
 enum CompiledCheck {
-    Line { re: Regex, skip_comments: bool },
+    Line { re: LineRegex, skip_comments: bool },
     Diff(DiffCheck),
 }
 
@@ -285,7 +325,7 @@ impl CompiledArtifactSet {
             let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
             match rule.artifact() {
                 Some(ArtifactCheck::Line(check)) => {
-                    let Ok(re) = Regex::new(&check.pattern) else { continue };
+                    let Some(re) = LineRegex::new(&check.pattern) else { continue };
                     let skip_comments = !pattern_targets_comments(&check.pattern);
                     rules.push(CompiledArtifactRule {
                         rule: rule.clone(),
@@ -344,6 +384,8 @@ impl CompiledArtifactSet {
         if files.is_empty() || self.rules.is_empty() {
             return out;
         }
+        let ascii = OnceCell::new();
+        let all_ascii = || *ascii.get_or_init(|| all_lines_ascii(files));
         for entry in &self.rules {
             match &entry.check {
                 CompiledCheck::Line { re, skip_comments } => {
@@ -355,7 +397,7 @@ impl CompiledArtifactSet {
                         for line in file
                             .lines
                             .iter()
-                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text))
+                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text, all_ascii))
                         {
                             let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                             out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
@@ -402,11 +444,13 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
     if changes.files.is_empty() {
         return out;
     }
+    let ascii = OnceCell::new();
+    let all_ascii = || *ascii.get_or_init(|| all_lines_ascii(&changes.files));
     for rule in plan.rules_of(Kind::Artifact) {
         let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
         match rule.artifact() {
             Some(ArtifactCheck::Line(check)) => {
-                let Ok(re) = Regex::new(&check.pattern) else { continue };
+                let Some(re) = LineRegex::new(&check.pattern) else { continue };
                 let skip_comments = !pattern_targets_comments(&check.pattern);
                 for file in &changes.files {
                     if file.binary || file.status == FileStatus::Deleted || !scope.matches(&file.path) {
@@ -416,7 +460,7 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
                     for line in file
                         .lines
                         .iter()
-                        .filter(|l| (!skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text))
+                        .filter(|l| (!skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text, all_ascii))
                     {
                         let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                         out.push(finding(rule, &file.path, Some(line.line), Some(observed), file.pre_session));
@@ -442,6 +486,64 @@ pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
 mod tests {
     use super::*;
     use crate::types::{ChangedLine, Expect, Fixtures, LineCheck, Provenance, RuleSpec};
+
+    /// Lines put together at random from pieces the patterns take, miss by a
+    /// character, or fold to: the literals change no answer.
+    #[test]
+    fn a_line_check_answers_as_its_regex_alone() {
+        const PATTERNS: &[&str] = &[
+            r"\bconsole\.log\(", r"\bas any\b", r"(?i)\btask\b", r"(?i:\bpassword)\s*=", r"\bTODO\b|\bFIXME\b", r"(?i)É?skip\b",
+            r"(?i)straße", r"\bcafé\b", r"設定.*\bok", r"(?i)ключ|key", r"\w+ask\b$", r"(?-i:Task)s?", r"^\s*as\b.*\bany",
+            // No literal, and one over the size limit of an action rule.
+            r"\b[A-Z]{4}\b", r"\d*–\d+", r"\bkey-\w{24}", r"(?i)\u{212A}ey",
+            // Several literals: an ASCII line is not searched for them.
+            r"(?i)\b(foo|task|key|cafe|ok|skip)\b",
+        ];
+        const PIECES: &[&str] = &[
+            "console.log(", "CONSOLE.LOG(", "as any", "task", "TASK", "tas\u{212A}", "ta\u{17F}k", "Task", "password =", "pa\u{17F}\u{17F}word=",
+            "TODO", "FIXME", "Éskip", "éSKIP", "s\u{212A}ip", "straße", "STRAẞE", "strasse", "café", "cafe\u{301}", "設定", "ok", "ключ",
+            "КЛЮЧ", "key", "\u{212A}ey", "key-abcdefghijklmnopqrstuvwx", "é", "\u{301}", "–", "日本", " ", " ", "x", "_", "7", "\u{FFFD}", "\t",
+        ];
+        let mut seed = 0x5eed_0027_u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % n
+        };
+        let checks: Vec<(LineRegex, Regex)> =
+            PATTERNS.iter().map(|p| (LineRegex::new(p).unwrap(), Regex::new(p).unwrap())).collect();
+        assert!(checks.iter().filter(|(check, _)| check.literals.is_some()).count() >= 10);
+        let mut hits = vec![0; PATTERNS.len()];
+        for _ in 0..4_000 {
+            let line: String = (0..1 + below(6)).map(|_| PIECES[below(PIECES.len())]).collect();
+            for (at, (check, regex)) in checks.iter().enumerate() {
+                let matches = regex.is_match(&line);
+                assert_eq!(check.is_match(&line, || line.is_ascii()), matches, "`{}` on `{line}`", PATTERNS[at]);
+                hits[at] += usize::from(matches);
+            }
+        }
+        assert!(hits.iter().all(|&n| n > 0), "each pattern is meant to match some line: {hits:?}");
+    }
+
+    #[test]
+    fn a_line_is_searched_for_literals_only_where_the_regex_is_slower() {
+        let long_list = format!(r"\b({})\b", ["word"; 300].join("|"));
+        for (pattern, ascii, other) in [
+            (r"\bas any\b", true, true),
+            // One pass of the regex reads both words of an ASCII line.
+            (r"\b(one|two)\b", false, true),
+            // Without a word boundary the regex reads any line fast.
+            ("one|two", false, false),
+            (r"console\.log\(", false, false),
+            (r"\b\d+\b", false, false),
+            (&long_list, false, false),
+        ] {
+            let check = LineRegex::new(pattern).unwrap();
+            assert_eq!(check.literals_for("plain", || false).is_some(), ascii, "`{pattern}` on an ASCII line");
+            assert_eq!(check.literals_for("plain – é", || false).is_some(), other, "`{pattern}` on another line");
+        }
+    }
 
     fn rule(id: &str, level: Level, paths: &[&str], exclude: &[&str], check: ArtifactCheck) -> Rule {
         Rule {
