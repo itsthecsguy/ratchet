@@ -1235,6 +1235,7 @@ fn is_as_stored(root: &Path, files: &[PathBuf], names: Vec<u8>, deadline: Instan
 /// was made from and never made again while it is there, so calls side by side
 /// can all read it.
 struct Settled {
+    git_dir: PathBuf,
     own: PathBuf,
     modified: SystemTime,
     secs: u64,
@@ -1246,7 +1247,8 @@ impl Settled {
         if std::env::var_os("GIT_INDEX_FILE").is_some() {
             return None;
         }
-        let own = git_dir(root)?.join("index");
+        let git_dir = git_dir(root)?;
+        let own = git_dir.join("index");
         let meta = std::fs::metadata(&own).ok()?;
         if meta.len() < MIN_SETTLED_INDEX_BYTES {
             return None;
@@ -1256,7 +1258,28 @@ impl Settled {
         let name = format!("{SETTLED_PREFIX}{}-{}", since.as_nanos(), meta.len());
         // git runs in `root`, so the path must not depend on the folder.
         let copy = std::path::absolute(keep_in).ok()?.join(name);
-        Some(Settled { own, modified, secs: since.as_secs(), copy })
+        Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
+    }
+
+    /// Whether there is a copy, no older than any of the files with settings
+    /// and attributes for the whole repository. By a change there git can say
+    /// something else about a file it reads, and on a copy it reads fewer.
+    fn has_copy(&self) -> bool {
+        let Ok(made) = std::fs::metadata(&self.copy).and_then(|meta| meta.modified()) else { return false };
+        let common = common_dir(&self.git_dir);
+        let mut files = vec![common.join("config"), self.git_dir.join("config.worktree")];
+        // The folder has a new time when the file is removed.
+        files.extend([common.join("info"), common.join("info/attributes")]);
+        files.extend(["/etc/gitconfig", "/etc/gitattributes"].map(PathBuf::from));
+        files.extend(std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from));
+        let home = paths::home_dir();
+        files.extend(home.iter().map(|home| home.join(".gitconfig")));
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        for dir in xdg.or_else(|| Some(home?.join(".config"))) {
+            files.extend([dir.join("git/config"), dir.join("git/attributes")]);
+        }
+        let changed = files.iter().filter_map(|file| Stat::of(&std::fs::metadata(file).ok()?)).map(|is| is.mtime.max(is.ctime)).max();
+        index_time(made).is_some_and(|made| changed.is_none_or(|changed| changed < made))
     }
 
     /// Makes the copy before the diff, where `settled_by_clock` shows that it
@@ -1416,14 +1439,20 @@ fn remove_settled(dir: &Path, now: u64) {
 /// as long as the diff did. It has its own diff by then, and gives the copy
 /// half of the time it has left, if that looks enough: a copy costs no call
 /// its answer, even one that needs a second diff.
-fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: Instant) -> Result<Output> {
+///
+/// With the diff, the copy it was made on.
+fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: Instant) -> Result<(Output, Option<PathBuf>)> {
     let Some(settled) = keep_in.and_then(|dir| Settled::of(root, dir)) else {
-        return run(root, args, deadline);
+        return Ok((run(root, args, deadline)?, None));
     };
+    let has_copy = settled.has_copy();
+    if !has_copy {
+        let _ = std::fs::remove_file(&settled.copy);
+    }
     let started = Instant::now();
     let by_clock = started + deadline.saturating_duration_since(started) / 2;
-    if settled.copy.is_file() || settled.make_by_clock(root, by_clock).is_some() {
-        return diff_on_copy(root, args, &settled.copy, deadline);
+    if has_copy || settled.make_by_clock(root, by_clock).is_some() {
+        return Ok((diff_on_copy(root, args, &settled.copy, deadline)?, Some(settled.copy)));
     }
     let started = Instant::now();
     let diff = run(root, args, deadline)?;
@@ -1432,7 +1461,7 @@ fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: I
     if diff.ok() && half > (now - started) * 6 / 5 {
         settled.make(root, now + half);
     }
-    Ok(diff)
+    Ok((diff, None))
 }
 
 /// `git diff` with `args` on `copy`, or on the repository's own index when git
@@ -1447,13 +1476,23 @@ fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> R
         return diff;
     }
     let own = run(root, args, deadline)?;
-    // Only the copy was at fault. Without the lock the next call would make
-    // it again at once, and may fail on it in the same way.
+    // Only the copy was at fault.
     if stayed && own.ok() {
-        let _ = std::fs::write(copy.with_file_name(SETTLED_LOCK_FILE), "");
-        let _ = std::fs::remove_file(copy);
+        give_up(copy);
     }
     Ok(own)
+}
+
+/// Removes a copy that is of no use. Without the lock the next call would make
+/// it again at once, and may find the same.
+fn give_up(copy: &Path) {
+    let _ = std::fs::write(copy.with_file_name(SETTLED_LOCK_FILE), "");
+    let _ = std::fs::remove_file(copy);
+}
+
+/// Whether git takes attributes from the file `path` of a checkout.
+fn has_attributes(path: &str) -> bool {
+    path.rsplit('/').next() == Some(".gitattributes")
 }
 
 /// Whether `FileChange::lines` of a path will be looked at.
@@ -1504,21 +1543,29 @@ pub fn session_changes_with(
     // Run `git diff` and untracked discovery concurrently (both read-only
     // with `GIT_OPTIONAL_LOCKS=0`, sharing the same `deadline`). Parse the diff
     // output while untracked discovery completes so CPU work overlaps with git IO.
+    let parsed = |diff: Output| {
+        if !diff.ok() {
+            bail!("git diff {base_rev}: exit {:?}", diff.code);
+        }
+        Ok(parse_diff_impl(&diff.stdout, true, want_lines))
+    };
     let (diff_res, others_res) = std::thread::scope(|s| {
         let others_handle = s.spawn(|| untracked_files(root, deadline));
-        let parsed_diff = worktree_diff(root, &args, keep_in, deadline).and_then(|diff| {
-            if !diff.ok() {
-                bail!("git diff {base_rev}: exit {:?}", diff.code);
-            }
-            Ok(parse_diff_impl(&diff.stdout, true, want_lines))
-        });
+        let parsed_diff = worktree_diff(root, &args, keep_in, deadline).and_then(|(diff, copy)| Ok((parsed(diff)?, copy)));
         let others_res = others_handle
             .join()
             .map_err(|_| anyhow!("git untracked scan: worker thread panicked"))
             .and_then(|r| r);
         (parsed_diff, others_res)
     });
-    let mut files = diff_res?;
+    let ((mut files, copy), others) = (diff_res?, others_res?);
+    // What `has_copy` is for, in the checkout itself. On a copy git reads too
+    // few files to show what other attributes make of them.
+    let is_changed = |f: &FileChange| has_attributes(&f.path) || f.old_path.as_deref().is_some_and(has_attributes);
+    if let Some(copy) = copy.filter(|_| files.iter().any(is_changed) || others.iter().any(|path| has_attributes(path))) {
+        give_up(&copy);
+        files = parsed(run(root, &args, deadline)?)?;
+    }
     for f in &mut files {
         if f.status == FileStatus::Deleted {
             continue;
@@ -1532,7 +1579,7 @@ pub fn session_changes_with(
         }
     }
 
-    files.extend(untracked_changes(root, &others_res?, session_started_at, want_lines, deadline)?);
+    files.extend(untracked_changes(root, &others, session_started_at, want_lines, deadline)?);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(ChangeSet { base: base.to_owned(), head: head_id, files })
@@ -3108,6 +3155,52 @@ index 587be6b..0000000
         }
         assert!(kept(&dir, &keep_in).files.is_empty());
         assert_eq!(names_in(&keep_in).len(), 1);
+    }
+
+    /// Files with CRLF, which git shows as changed when it reads them under
+    /// attributes that came later. On a copy it would not read them.
+    #[test]
+    fn a_copy_is_not_used_after_the_attributes_changed() {
+        let (dir, keep_in, then) = unsettled_repo("git-settled-attributes");
+        for i in 0..40 {
+            write(&dir, &format!("sub/{}", long_name(i)), &format!("line {i}\r\n").repeat(6_000));
+        }
+        write(&dir, "sub/deep/.gitattributes", "*.md text\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "sub"]);
+        for i in 0..40 {
+            touch(&dir.join("sub").join(long_name(i)), then);
+        }
+        git(&dir, &["update-index", "-q", "--refresh"]);
+        touch(&dir.join(".git/index"), then);
+        next_second();
+        let copies = || names_in(&keep_in).into_iter().filter(|name| name != SETTLED_LOCK_FILE).count();
+        for (file, text, expected) in [
+            (".gitattributes", "*.txt text\n", 41),
+            ("sub/.gitattributes", "*.txt text\n", 41),
+            ("sub/deep/.gitattributes", "*.txt text\n", 1),
+            (".git/info/attributes", "*.txt text\n", 40),
+            (".git/config", "[core]\nautocrlf = false\n", 0),
+        ] {
+            let _ = std::fs::remove_file(keep_in.join(SETTLED_LOCK_FILE));
+            assert!(kept(&dir, &keep_in).files.is_empty(), "{file}");
+            assert_eq!(copies(), 1, "{file}");
+            let path = dir.join(file);
+            let before = std::fs::read(&path).ok();
+            std::fs::write(&path, [before.clone().unwrap_or_default().as_slice(), text.as_bytes()].concat()).unwrap();
+            for _ in 0..2 {
+                let changes = kept(&dir, &keep_in);
+                assert_eq!(changes, session_changes(&dir, "HEAD", None, far()).unwrap(), "{file}");
+                assert_eq!(changes.files.len(), expected, "{file}");
+            }
+            match before {
+                Some(before) => std::fs::write(&path, before).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            git(&dir, &["update-index", "-q", "--refresh"]);
+            touch(&dir.join(".git/index"), then);
+            next_second();
+        }
     }
 
     fn kept(dir: &Path, keep_in: &Path) -> ChangeSet {
