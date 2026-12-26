@@ -812,11 +812,15 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     let est_files = (cached.stdout.len() / 64).max(64);
     let mut tracked_files: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files, FastBuildHasher);
     let mut tracked_dirs: FastSet<&[u8]> = HashSet::with_capacity_and_hasher(est_files / 4, FastBuildHasher);
+    let mut gitignores: Vec<&[u8]> = Vec::new();
     for path in cached.stdout.split(|b| *b == 0) {
         if path.is_empty() {
             continue;
         }
         tracked_files.insert(path);
+        if path.ends_with(b".gitignore") {
+            gitignores.push(path);
+        }
         let mut slice = path;
         while let Some(pos) = slice.iter().rposition(|&b| b == b'/') {
             slice = &slice[..pos];
@@ -934,8 +938,12 @@ fn untracked_files_indexed(root: &Path, deadline: Instant) -> Result<Vec<String>
     // No candidate is a file of the index. Without `--no-index` git holds each
     // of them against every path there all the same, and with thousands of both
     // that takes seconds. It also reads a `.gitignore` from the index that is
-    // not checked out, so in a sparse checkout it has to see the index.
-    let args: &[&str] = if has_sparse_checkout(root) {
+    // not checked out, so in a sparse checkout it has to see the index, and so
+    // it does where such a file is missing for another reason.
+    let is_file = |path: &&[u8]| {
+        std::str::from_utf8(path).is_ok_and(|path| std::fs::symlink_metadata(root.join(path)).is_ok_and(|meta| meta.is_file()))
+    };
+    let args: &[&str] = if has_sparse_checkout(root) || !gitignores.iter().all(is_file) {
         &["check-ignore", "--stdin", "-z"]
     } else {
         &["check-ignore", "--no-index", "--stdin", "-z"]
@@ -4090,7 +4098,8 @@ index 587be6b..0000000
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// git takes a `.gitignore` that is not checked out from the index.
+    /// git takes a `.gitignore` that is not checked out from the index, also
+    /// when the sparse checkout was turned off by its setting alone.
     #[test]
     fn what_a_gitignore_outside_a_sparse_checkout_ignores_is_not_new() {
         let dir = repo("git-untracked-sparse");
@@ -4106,8 +4115,11 @@ index 587be6b..0000000
         write(&dir, "app/dist/b.js", "built\n");
         write(&dir, "app/new.ts", "n\n");
 
-        assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["app/new.ts"]);
-        assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["app/new.ts"]);
+        for setting in ["true", "1", "false"] {
+            git(&dir, &["config", "core.sparseCheckout", setting]);
+            assert_eq!(untracked_files_git(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
+            assert_eq!(untracked_files_indexed(&dir, far()).unwrap(), ["app/new.ts"], "{setting}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
