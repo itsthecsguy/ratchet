@@ -29,7 +29,8 @@ pub const MAX_CHECKS_BYTES: usize = 256 * 1024;
 pub const DENY_MAX_BYTES: usize = 600;
 /// A Stop block message is at most this many bytes.
 pub const STOP_MAX_BYTES: usize = 1500;
-/// A block message carries at most this many findings, then "and N more".
+/// A block message has at most this many entries (the places of one rule
+/// share an entry), then "and N more".
 pub const MAX_FINDINGS_PER_MESSAGE: usize = 5;
 /// Internal errors or overruns in one session that trip the circuit breaker.
 pub const BREAKER_THRESHOLD: u32 = 3;

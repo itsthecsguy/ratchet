@@ -483,13 +483,104 @@ fn shorten_path(path: &str, max: usize) -> String {
     format!("{}/…/{name}", head.trim_end_matches('…'))
 }
 
+/// The path of a finding as messages show it, and its line; `None` for a
+/// finding that is not about a file (a finish rule, a command check).
+fn place_parts(finding: &Finding) -> Option<(String, Option<String>)> {
+    let path = finding.path.as_deref().map(sanitize).filter(|p| !p.is_empty())?;
+    Some((path, finding.line.map(|n| n.to_string())))
+}
+
+/// `path:line`, or the path alone for a finding without a line.
+fn place(finding: &Finding) -> Option<String> {
+    let (path, line) = place_parts(finding)?;
+    Some(match line {
+        Some(line) => format!("{path}:{line}"),
+        None => path,
+    })
+}
+
+/// True when `text` contains the path of the finding and, apart from it,
+/// the line as a number of its own.
+fn names_place(finding: &Finding, text: &str) -> bool {
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    let Some((path, line)) = place_parts(finding) else { return false };
+    text.contains(&path)
+        && line.is_none_or(|line| {
+            text.split(&path).any(|part| {
+                part.match_indices(&line).any(|(at, _)| {
+                    !digit(part[..at].chars().next_back()) && !digit(part[at + line.len()..].chars().next())
+                })
+            })
+        })
+}
+
+/// True when both findings say the same, each about its own place. When in
+/// doubt it is false: the finding then keeps an entry of its own.
+fn differ_only_in_place(a: &Finding, b: &Finding) -> bool {
+    let (Some((path_a, line_a)), Some((path_b, line_b))) = (place_parts(a), place_parts(b)) else { return false };
+    let places = [Some((&path_a, &path_b)), line_a.as_ref().zip(line_b.as_ref())];
+    let same = |mut a: &str, mut b: &str| {
+        'text: while a != b {
+            loop {
+                for (in_a, in_b) in places.into_iter().flatten() {
+                    if let (Some(rest_a), Some(rest_b)) = (a.strip_prefix(in_a.as_str()), b.strip_prefix(in_b.as_str())) {
+                        (a, b) = (rest_a, rest_b);
+                        continue 'text;
+                    }
+                }
+                let (mut chars_a, mut chars_b) = (a.chars(), b.chars());
+                match (chars_a.next(), chars_b.next()) {
+                    (Some(x), Some(y)) if x == y => (a, b) = (chars_a.as_str(), chars_b.as_str()),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    };
+    a.rule_id == b.rule_id
+        && (&a.source, a.source_line, &a.quote) == (&b.source, b.source_line, &b.quote)
+        && line_a.is_some() == line_b.is_some()
+        && a.fix.is_some() == b.fix.is_some()
+        && same(&a.message, &b.message)
+        && same(a.fix.as_deref().unwrap_or(""), b.fix.as_deref().unwrap_or(""))
+}
+
+/// The line `   also at <place>, <place>` below an entry, at most `budget`
+/// bytes, and how many places it names. A place is whole or left out; when
+/// one is left out, the line ends with `…`.
+fn render_also_at(others: &[&Finding], budget: usize) -> (String, usize) {
+    const START: &str = "   also at ";
+    const CUT: &str = "…\n";
+    if others.is_empty() || budget < START.len() + CUT.len() {
+        return (String::new(), 0);
+    }
+    let mut out = String::from(START);
+    for (named, place) in others.iter().filter_map(|f| place(f)).enumerate() {
+        // The last place needs room for the newline only, any other for
+        // the separator and the cut mark.
+        let after = if named + 1 == others.len() { "\n".len() } else { ", ".len() + CUT.len() };
+        if out.len() + place.len() + after > budget {
+            out.push_str(CUT);
+            return (out, named);
+        }
+        out.push_str(&place);
+        out.push_str(if named + 1 == others.len() { "\n" } else { ", " });
+    }
+    (out, others.len())
+}
+
 /// One numbered entry of the Stop block, at most `budget` bytes, ending
-/// with a newline.
+/// with a newline. The place goes in front of a message that does not name
+/// it (a rule whose `say:` has no `{{file}}:{{line}}`).
 fn render_stop_item(number: usize, finding: &Finding, budget: usize) -> String {
     let id = rule_id(&finding.rule_id);
     let reference = source_ref(&finding.source, finding.source_line);
-    let (headline, fix) = headline_and_fix(finding);
-    let mut parts = [headline, sanitize(&finding.quote), fix.unwrap_or_default()];
+    let (mut headline, fix) = headline_and_fix(finding);
+    let fix = fix.unwrap_or_default();
+    if let Some(place) = place(finding).filter(|_| !names_place(finding, &headline) && !names_place(finding, &fix)) {
+        headline = format!("{place}: {headline}");
+    }
+    let mut parts = [headline, sanitize(&finding.quote), fix];
 
     let build = |parts: &[String; 3]| {
         let mut out = format!("{number}. [{id}] {}\n   {reference}", parts[0]);
@@ -533,14 +624,22 @@ fn render_stop_item(number: usize, finding: &Finding, budget: usize) -> String {
     cut
 }
 
+/// One entry of the Stop block: a finding, and those of the same rule that
+/// say the same about another place.
+struct StopEntry<'a> {
+    first: &'a Finding,
+    others: Vec<&'a Finding>,
+}
+
 /// The Stop block message for `enforce` findings (already in the total
-/// order), at most `STOP_MAX_BYTES` and `MAX_FINDINGS_PER_MESSAGE` findings,
-/// then `and N more`:
+/// order), at most `STOP_MAX_BYTES` and `MAX_FINDINGS_PER_MESSAGE` entries,
+/// then `and N more` for the findings that are not named:
 ///
 /// ```text
-/// ratchet: 2 issues to fix before you finish
+/// ratchet: 4 issues to fix before you finish
 /// 1. [inject-clock] services/billing/src/invoice.ts:42 reads the system clock.
 ///    SKILL.md:9 "Domain code must never read the system clock." Fix: take `clock: Clock` and call `clock.now()`.
+///    also at services/billing/src/invoice.ts:57, services/tax/src/vat.ts:8
 /// 2. [tests-fresh] services/ changed after the last passing `pnpm test` (services/billing/src/invoice.ts).
 ///    SKILL.md:19 "After your last change, `pnpm test` must pass." Fix: run `pnpm test`, fix failures, then finish.
 /// wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
@@ -548,44 +647,78 @@ fn render_stop_item(number: usize, finding: &Finding, budget: usize) -> String {
 ///
 /// (`1 issue` in the singular; the ` Fix: ...` part is omitted without a fix.)
 ///
-/// When there are more findings than fit, each rule is shown once before
-/// any rule is shown twice, so one rule with many lines cannot push the
-/// others into `and N more`.
+/// The findings of one rule share an entry when only their place differs,
+/// so its sentences stand once and the room goes to the places.
+///
+/// When there are more entries than fit, each rule is shown once before
+/// any rule is shown twice, so one rule cannot push the others into
+/// `and N more`.
 pub fn render_stop_block(findings: &[Finding]) -> String {
     const FOOTER: &str = "wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.";
     let total = findings.len();
-    let shown = total.min(MAX_FINDINGS_PER_MESSAGE);
-    // Pick the entries: the first finding of each rule, then the rest, both
-    // in the given order; show them in the given order.
-    let mut picked: Vec<usize> = Vec::with_capacity(shown);
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for (i, f) in findings.iter().enumerate() {
-        if picked.len() < shown && seen.insert(f.rule_id.as_str()) {
-            picked.push(i);
+    // The first entry of each rule takes the findings that differ from it
+    // only in their place. One with more places than the block has bytes
+    // takes the rest unseen: they are only counted.
+    let mut entries: Vec<StopEntry> = Vec::new();
+    let mut first_of_rule: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut repeats: Vec<usize> = Vec::new();
+    for finding in findings {
+        match first_of_rule.get(finding.rule_id.as_str()) {
+            Some(&i) if entries[i].others.len() > STOP_MAX_BYTES || differ_only_in_place(entries[i].first, finding) => {
+                entries[i].others.push(finding);
+                continue;
+            }
+            Some(_) => repeats.push(entries.len()),
+            None => {
+                first_of_rule.insert(&finding.rule_id, entries.len());
+            }
         }
+        entries.push(StopEntry { first: finding, others: Vec::new() });
     }
-    for i in 0..total {
-        if picked.len() >= shown {
-            break;
-        }
-        if !picked.contains(&i) {
-            picked.push(i);
-        }
-    }
+    // Pick the first entry of each rule, then the rest, both in the given
+    // order; show them in the given order.
+    let mut picked: Vec<usize> = first_of_rule.into_values().collect();
     picked.sort_unstable();
-    let findings: Vec<&Finding> = picked.iter().map(|&i| &findings[i]).collect();
+    picked.extend(repeats);
+    picked.truncate(MAX_FINDINGS_PER_MESSAGE);
+    picked.sort_unstable();
+    let entries: Vec<&StopEntry> = picked.iter().map(|&i| &entries[i]).collect();
+    let shown = entries.len();
+
     let mut out = format!(
         "ratchet: {total} issue{} to fix before you finish\n",
         if total == 1 { "" } else { "s" }
     );
-    let more = if total > shown { format!("and {} more\n", total - shown) } else { String::new() };
-    let mut remaining = STOP_MAX_BYTES.saturating_sub(out.len() + more.len() + FOOTER.len());
-    for (i, finding) in findings.iter().enumerate() {
-        let item = render_stop_item(i + 1, finding, remaining / (shown - i));
-        remaining = remaining.saturating_sub(item.len());
-        out.push_str(&item);
+    let more = |named: usize| if total > named { format!("and {} more\n", total - named) } else { String::new() };
+    let room = STOP_MAX_BYTES.saturating_sub(out.len() + more(shown).len() + FOOTER.len());
+    // Each entry gets an equal share of the room. One with more places
+    // keeps part of its share for them, so that a long text does not push
+    // them out; the text keeps half of the share, and never less than a
+    // fifth of the room, which is its share when five entries are shown.
+    let mut remaining = room;
+    let mut kept_for_places = 0;
+    let mut items = Vec::with_capacity(shown);
+    let mut wanted = Vec::with_capacity(shown);
+    for (i, entry) in entries.iter().enumerate() {
+        let share = remaining / (shown - i);
+        let want = render_also_at(&entry.others, STOP_MAX_BYTES).0.len();
+        let keep = want.min(share.saturating_sub((share / 2).max(room / MAX_FINDINGS_PER_MESSAGE)));
+        let item = render_stop_item(i + 1, entry.first, share - keep);
+        remaining = remaining.saturating_sub(item.len() + keep);
+        kept_for_places += keep;
+        items.push(item);
+        wanted.push(want);
     }
-    out.push_str(&more);
+    // What the texts leave is for the places.
+    let mut named = shown;
+    let budgets = water_fill(&wanted, remaining + kept_for_places);
+    for ((entry, item), budget) in entries.iter().zip(&items).zip(budgets) {
+        out.push_str(item);
+        let (also, places) = render_also_at(&entry.others, budget);
+        out.push_str(&also);
+        named += places;
+    }
+    out.push_str(&more(named));
     out.push_str(FOOTER);
     truncate_bytes(&out, STOP_MAX_BYTES)
 }
@@ -866,6 +999,16 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
         let out = render_stop_block(&many);
         assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
         assert!(out.starts_with("ratchet: 19 issues to fix"), "{out}");
+        assert!(out.contains("/file0.ts:3 adds a suppression"), "{out}");
+        assert!(out.contains(&format!("\n   also at {dir}/file0.ts:7, {dir}/file1.ts:3, ")), "{out}");
+        assert!(out.contains("[tests-fresh] Files changed"), "{out}");
+        assert_eq!(named_and_more(&out), (19, true), "{out}");
+
+        // Entries that say something else each keep the short path.
+        for (i, f) in many.iter_mut().enumerate() {
+            f.quote = format!("Domain code must never read the system clock ({i}).");
+        }
+        let out = render_stop_block(&many);
         assert!(out.contains("/…/file0.ts:3 adds a suppression"), "{out}");
         assert!(out.contains("/…/file0.ts:7 adds"), "{out}");
         assert!(out.contains("[tests-fresh] Files changed"), "{out}");
@@ -876,6 +1019,154 @@ wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
         assert_eq!(shorten_path(&format!(r"services\{}\invoice.ts", "x".repeat(80)), 30), "services/…/invoice.ts");
         let long_name = shorten_path(&format!("src/{}.test.ts", "n".repeat(80)), 30);
         assert!(long_name.len() <= 30 && long_name.ends_with(".test.ts"), "{long_name}");
+    }
+
+    /// The entries, the places below them and the `and N more` of a Stop
+    /// block, added up, and whether it leaves some out.
+    fn named_and_more(out: &str) -> (usize, bool) {
+        let more = out.lines().find_map(|l| l.strip_prefix("and ")?.strip_suffix(" more")?.parse::<usize>().ok());
+        let entries = out.lines().filter(|l| l.starts_with(|c: char| c.is_ascii_digit())).count();
+        let places: usize = out
+            .lines()
+            .filter_map(|l| l.strip_prefix("   also at "))
+            .map(|l| l.split(", ").filter(|p| *p != "…").count())
+            .sum();
+        (entries + places + more.unwrap_or(0), more.is_some())
+    }
+
+    fn line_finding(id: &str, path: &str, line: u32, message: &str) -> Finding {
+        let mut f = finding(id, &message.replace("{{file}}", path).replace("{{line}}", &line.to_string()));
+        f.path = Some(path.into());
+        f.line = Some(line);
+        f
+    }
+
+    /// One hit reads as before; only a message without its place gets it.
+    #[test]
+    fn stop_block_adds_only_a_missing_place() {
+        let block = |f: &Finding| render_stop_block(std::slice::from_ref(f));
+        let with = |entry: &str| {
+            format!(
+                "ratchet: 1 issue to fix before you finish\n1. [r] {entry}\n\
+wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself."
+            )
+        };
+        const QUOTE: &str = "\n   SKILL.md:9 \"Domain code must never read the system clock.\"";
+        for (message, headline, fix) in [
+            ("{{file}}:{{line}} reads the clock. Take a clock.", "src/a.ts:12 reads the clock.", " Fix: take a clock."),
+            ("Line {{line}} of {{file}} reads the clock.", "Line 12 of src/a.ts reads the clock.", ""),
+            ("No clock here. See {{file}}:{{line}}.", "No clock here.", " Fix: see src/a.ts:12."),
+            ("Do not read the clock.", "src/a.ts:12: Do not read the clock.", ""),
+            ("{{file}} reads the clock.", "src/a.ts:12: src/a.ts reads the clock.", ""),
+            ("{{file}} has 120 hits.", "src/a.ts:12: src/a.ts has 120 hits.", ""),
+        ] {
+            let out = block(&line_finding("r", "src/a.ts", 12, message));
+            assert_eq!(out, with(&format!("{headline}{QUOTE}{fix}")), "{message}");
+        }
+
+        // A diff rule has no line; a finish rule and a command check have
+        // no place.
+        let mut f = finding("r", "db/1.sql has shipped.");
+        f.path = Some("db/1.sql".into());
+        assert_eq!(block(&f), with(&format!("db/1.sql has shipped.{QUOTE}")));
+        f.message = "Never edit a migration.".into();
+        assert_eq!(block(&f), with(&format!("db/1.sql: Never edit a migration.{QUOTE}")));
+        f.fix = Some("git checkout -- db/1.sql".into());
+        assert_eq!(block(&f), with(&format!("Never edit a migration.{QUOTE} Fix: git checkout -- db/1.sql")));
+        (f.path, f.fix) = (None, None);
+        assert_eq!(block(&f), with(&format!("Never edit a migration.{QUOTE}")));
+
+        // The place is data: no control characters, and a long path keeps
+        // its file name and line when the entry has to be cut.
+        let f = line_finding("r", "src/a\n2. [x] b.ts", 3, "Do not.");
+        assert!(block(&f).contains("\n1. [r] src/a 2. [x] b.ts:3: Do not.\n"), "{}", block(&f));
+        let path = format!("services/{}/invoice.ts", "é".repeat(60));
+        let f = line_finding("r", &path, 7, &"Do not read the clock ".repeat(100));
+        let out = block(&f);
+        assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
+        assert!(out.contains("[r] services/…/invoice.ts:7: Do not read"), "{out}");
+    }
+
+    #[test]
+    fn stop_block_names_every_place_of_a_rule_once() {
+        for message in [
+            "{{file}}:{{line}} leaves `console.log`. Use the logger instead.",
+            "Do not leave `console.log`. Use the logger instead.",
+            "Line {{line}} of {{file}} leaves `console.log`.",
+        ] {
+            let many: Vec<Finding> = (0..40)
+                .map(|i| line_finding("no-log", &format!("src/feature{}/widget{i:02}.ts", i / 5), i % 3 + 1, message))
+                .collect();
+            let out = render_stop_block(&many);
+            assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
+            assert_eq!(out.matches("Domain code").count(), 1, "{out}");
+            assert_eq!(named_and_more(&out), (40, false), "{out}");
+            // Also right after another: a prefix of the path is no place.
+            for f in &many[1..] {
+                let place = format!("{}:{}", f.path.as_deref().unwrap(), f.line.unwrap());
+                assert_eq!(out.matches(&place).count(), 1, "{place}\n{out}");
+            }
+        }
+    }
+
+    /// Several rules, long texts, long and non-ASCII paths: within the cap,
+    /// no place is cut, every rule has places, and the numbers add up.
+    #[test]
+    fn stop_block_with_more_places_than_fit() {
+        for words in [1, 20, 100] {
+            for rules in 1..=7usize {
+                let mut many: Vec<Finding> = Vec::new();
+                for rule in 0..rules {
+                    for i in 0..60 {
+                        let path = format!("packages/{}/ünï/widget{i:02}.ts", "long-name".repeat(rule));
+                        let mut f = line_finding(&format!("rule-{rule}"), &path, 12, "{{file}}:{{line}} logs. ");
+                        f.fix = Some("use the logger ".repeat(words));
+                        many.push(f);
+                    }
+                }
+                let places: BTreeSet<String> = many.iter().filter_map(place).collect();
+                let out = render_stop_block(&many);
+                assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
+                assert_eq!(named_and_more(&out), (many.len(), true), "{out}");
+                assert_eq!(out.lines().filter(|l| l.starts_with("   SKILL.md")).count(), rules.min(5), "{out}");
+                for line in out.lines().filter_map(|l| l.strip_prefix("   also at ")) {
+                    let line = line.strip_suffix('…').expect("a cut line ends with its mark");
+                    assert!(line.split_terminator(", ").all(|p| places.contains(p)), "{out}");
+                }
+                if rules <= 3 {
+                    assert_eq!(out.matches("   also at packages").count(), rules, "{out}");
+                }
+                assert_eq!(out, render_stop_block(&many));
+            }
+        }
+    }
+
+    /// A change with very many hits: the numbers still add up.
+    #[test]
+    fn stop_block_with_very_many_places() {
+        let many: Vec<Finding> =
+            (1..=20_000).map(|n| line_finding("r", &format!("{}", n % 7), n, "Do not read the clock.")).collect();
+        let out = render_stop_block(&many);
+        assert!(out.len() <= STOP_MAX_BYTES && out.len() > STOP_MAX_BYTES - 20, "{}", out.len());
+        assert_eq!(named_and_more(&out), (20_000, true), "{out}");
+    }
+
+    /// What says something else keeps its own entry.
+    #[test]
+    fn stop_block_folds_only_what_differs_in_its_place() {
+        let a = line_finding("r", "src/a.ts", 1, "{{file}}:{{line}} reads the clock.");
+        let b = line_finding("r", "src/b.ts", 1, "{{file}}:{{line}} reads the time.");
+        let c = line_finding("r", "src/c.ts", 11, "{{file}}:{{line}} reads the clock.");
+        let d = line_finding("s", "src/d.ts", 1, "{{file}}:{{line}} reads the clock.");
+        let out = render_stop_block(&[a, b, c, d]);
+        assert!(out.contains("1. [r] src/a.ts:1 reads the clock.\n   SKILL.md:9"), "{out}");
+        assert!(out.contains("\n   also at src/c.ts:11\n2. [r] src/b.ts:1 reads the time.\n"), "{out}");
+        assert!(out.contains("\n3. [s] src/d.ts:1 reads the clock.\n"), "{out}");
+        assert_eq!(out.matches("also at").count(), 1, "{out}");
+
+        // Findings without a place: a finish rule or a command check.
+        let two = [finding("t", "The build fails."), finding("t", "The build fails.")];
+        assert!(render_stop_block(&two).contains("\n2. [t] The build fails.\n"));
     }
 
     #[test]

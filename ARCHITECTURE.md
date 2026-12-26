@@ -106,7 +106,7 @@ pub fn sanitize(s: &str) -> String;
 pub fn truncate_bytes(s: &str, max: usize) -> String;
 pub fn source_ref(source: &str, line: Option<u32>) -> String;
 pub fn render_deny(finding: &Finding) -> String;            // <= 600 bytes
-pub fn render_stop_block(findings: &[Finding]) -> String;   // <= 1500 bytes, <= 5 findings
+pub fn render_stop_block(findings: &[Finding]) -> String;   // <= 1500 bytes, <= 5 entries; one rule's places share an entry
 pub fn render_warn_line(finding: &Finding) -> String;
 pub fn render_question_line(rule_id: &str) -> String;
 pub fn render_still_open_line(findings: &[Finding]) -> String;
