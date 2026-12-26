@@ -934,12 +934,12 @@ fn place(root: &Path, rel: &str) -> Place {
     }
 }
 
-/// `threads`: how many look at a time; `None` for what the file system asks
-/// for, told by the first looks: `waits::THREADS` or 1. What is found is the
-/// same. Returned with it: the number used.
+/// `sample` times the first looks. They tell how many the others may be at a
+/// time: `waits::THREADS` or 1. What is found is the same. Returned with it:
+/// that number.
 fn discover_inner(
     root: &Path,
-    threads: Option<usize>,
+    mut sample: waits::Sample,
     mut stamps: Option<&mut BTreeMap<String, InputStamp>>,
 ) -> Result<(Discovery, usize)> {
     let mut out = Discovery::default();
@@ -947,11 +947,10 @@ fn discover_inner(
     // changing or going away is a different set of rules.
     record_stamp(&mut stamps, IGNORE_FILE, plan::stamp(root, IGNORE_FILE));
     let ignore = Ignore::load(root);
-    let mut sample = waits::Sample::default();
     for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
         sample.time(|| record_direct_file(root, name, &mut out, &mut stamps));
     }
-    let threads = threads.unwrap_or(if sample.waits() { waits::THREADS } else { 1 });
+    let threads = if sample.waits() { waits::THREADS } else { 1 };
     let dirs: Vec<&str> = ALL_SKILL_DIRS.into_iter().chain(RULES_DIRS.map(|(dir, _)| dir)).collect();
     let mut places = waits::side_by_side(threads, &dirs, |dir| place(root, dir)).into_iter();
     for (dir, place) in ALL_SKILL_DIRS.into_iter().zip(&mut places) {
@@ -1007,7 +1006,7 @@ fn discover_inner(
 /// Lists the guidance files of the working tree at `root`. Missing
 /// directories are not an error.
 pub fn discover(root: &Path) -> Result<Discovery> {
-    Ok(discover_inner(root, None, None)?.0)
+    Ok(discover_inner(root, waits::Sample::default(), None)?.0)
 }
 
 /// Single-pass race-safe discovery that also records `InputStamp`s for every
@@ -1015,7 +1014,7 @@ pub fn discover(root: &Path) -> Result<Discovery> {
 /// number is how many files to read at a time (`discover_inner`).
 pub(crate) fn discover_with_stamps(root: &Path) -> Result<(Discovery, BTreeMap<String, InputStamp>, usize)> {
     let mut stamps = BTreeMap::new();
-    let (found, threads) = discover_inner(root, None, Some(&mut stamps))?;
+    let (found, threads) = discover_inner(root, waits::Sample::default(), Some(&mut stamps))?;
     Ok((found, stamps, threads))
 }
 
@@ -1496,10 +1495,11 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, root.join(".gemini")).unwrap();
             std::os::unix::fs::symlink(root.join("skills/group/s01"), root.join("skills/linked")).unwrap();
         }
+        let sample = |waits: bool| waits::Sample::slow_from(if waits { Duration::ZERO } else { Duration::MAX });
         let look = |threads: usize| {
             let mut stamps = BTreeMap::new();
-            let (found, used) = discover_inner(&root, Some(threads), Some(&mut stamps)).unwrap();
-            assert_eq!(used, threads);
+            let (found, used) = discover_inner(&root, sample(threads > 1), Some(&mut stamps)).unwrap();
+            assert_eq!(used, threads, "the first looks decide");
             (found, stamps)
         };
         let one = look(1);
@@ -1510,7 +1510,7 @@ mod tests {
             assert_eq!(look(waits::THREADS), one);
         }
         // The lists alone, as `discover` asks for them.
-        assert_eq!(discover_inner(&root, Some(waits::THREADS), None).unwrap().0, one.0);
+        assert_eq!(discover_inner(&root, sample(true), None).unwrap().0, one.0);
 
         // And a tree of too many entries is said to be one, wherever the
         // count ends: in the root, a level down, further down.

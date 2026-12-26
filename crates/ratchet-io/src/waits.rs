@@ -18,18 +18,29 @@ pub(crate) const SAMPLE: usize = 8;
 pub(crate) const THREADS: usize = 32;
 
 /// Times looks that are made anyway, to tell what the next ones will take.
-#[derive(Default)]
 pub(crate) struct Sample {
+    slow_from: Duration,
     looks: usize,
     slow: usize,
 }
 
+impl Default for Sample {
+    fn default() -> Sample {
+        Sample::slow_from(SLOW_CALL)
+    }
+}
+
 impl Sample {
+    /// Counts a look as slow that takes this long.
+    pub(crate) fn slow_from(slow_from: Duration) -> Sample {
+        Sample { slow_from, looks: 0, slow: 0 }
+    }
+
     pub(crate) fn time<T>(&mut self, look: impl FnOnce() -> T) -> T {
         let start = Instant::now();
         let seen = look();
         self.looks += 1;
-        self.slow += usize::from(start.elapsed() >= SLOW_CALL);
+        self.slow += usize::from(start.elapsed() >= self.slow_from);
         seen
     }
 
