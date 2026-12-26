@@ -264,12 +264,14 @@ fn update(name: &str, acts: &[Act], args: &[&str], env: &[(&str, &str)]) -> Inst
     Installed { what: "update", out: Out { code, stdout, stderr }, server, took: started.elapsed(), mirror }
 }
 
+#[cfg(unix)]
 fn script(name: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     fs::read_to_string(root.join("scripts").join(name)).unwrap().replace("\r\n", "\n")
 }
 
 /// `text` with `from`, which is there once, as `to`.
+#[cfg(unix)]
 fn replaced(text: &str, from: &str, to: &str) -> String {
     assert_eq!(text.matches(from).count(), 1, "{from}");
     text.replace(from, to)
