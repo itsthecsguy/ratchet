@@ -260,11 +260,52 @@ fn finding(rule: &Rule, path: &str, line: Option<u32>, observed: Option<String>,
     }
 }
 
+#[derive(Clone)]
+struct LinePattern {
+    re: Regex,
+    skip_comments: bool,
+}
+
+impl LinePattern {
+    /// True when the changed line `text` is a finding. `hash`: `#` starts a
+    /// comment in its file.
+    fn finds(&self, text: &str, hash: bool) -> bool {
+        (!self.skip_comments || !is_comment_line(text, hash)) && self.re.is_match(text)
+    }
+}
+
+#[derive(Clone)]
 enum CompiledCheck {
-    Line { re: Regex, skip_comments: bool },
+    Line(LinePattern),
     Diff(DiffCheck),
 }
 
+/// The line rules that read one file: see [`CompiledArtifactSet::line_filter`].
+#[derive(Clone)]
+pub struct LineFilter<'a> {
+    set: &'a CompiledArtifactSet,
+    /// The place of each rule in the set.
+    rules: Vec<usize>,
+    hash: bool,
+}
+
+impl LineFilter<'_> {
+    /// True when [`CompiledArtifactSet::evaluate_files`] has a finding for
+    /// the changed line `text` of the file.
+    pub fn finds(&self, text: &str) -> bool {
+        self.rules
+            .iter()
+            .any(|i| matches!(&self.set.rules[*i].check, CompiledCheck::Line(pattern) if pattern.finds(text, self.hash)))
+    }
+
+    /// The same filter with the rules of `clone`, a clone of its set: threads
+    /// that share a `Regex` wait for each other.
+    pub fn on_clone<'b>(&self, clone: &'b CompiledArtifactSet) -> LineFilter<'b> {
+        LineFilter { set: clone, rules: self.rules.clone(), hash: self.hash }
+    }
+}
+
+#[derive(Clone)]
 struct CompiledArtifactRule {
     rule: Rule,
     scope: ScopeMatcher,
@@ -273,6 +314,7 @@ struct CompiledArtifactRule {
 
 /// Precompiled artifact rules (line regexes, diff checks, and scope `GlobSet`s)
 /// ready for repeated evaluation across many commits without recompiling.
+#[derive(Clone)]
 pub struct CompiledArtifactSet {
     rules: Vec<CompiledArtifactRule>,
 }
@@ -290,7 +332,7 @@ impl CompiledArtifactSet {
                     rules.push(CompiledArtifactRule {
                         rule: rule.clone(),
                         scope,
-                        check: CompiledCheck::Line { re, skip_comments },
+                        check: CompiledCheck::Line(LinePattern { re, skip_comments }),
                     });
                 }
                 Some(ArtifactCheck::Diff(check)) => {
@@ -312,7 +354,7 @@ impl CompiledArtifactSet {
     }
 
     fn line_scopes(&self) -> impl Iterator<Item = &ScopeMatcher> {
-        self.rules.iter().filter(|r| matches!(r.check, CompiledCheck::Line { .. })).map(|r| &r.scope)
+        self.rules.iter().filter(|r| matches!(r.check, CompiledCheck::Line(_))).map(|r| &r.scope)
     }
 
     /// True when a rule reads the added lines of files, not only which files
@@ -332,6 +374,16 @@ impl CompiledArtifactSet {
         self.line_scopes().any(|scope| scope.matches(path))
     }
 
+    /// The line rules that read the file at `path`, for a caller that keeps
+    /// of its changed lines only those with a finding: `evaluate_files` says
+    /// the same of these as of all of them. `None` when no line rule reads
+    /// the file.
+    pub fn line_filter(&self, path: &str) -> Option<LineFilter<'_>> {
+        let reads = |r: &CompiledArtifactRule| matches!(r.check, CompiledCheck::Line(_)) && r.scope.matches(path);
+        let rules: Vec<usize> = self.rules.iter().enumerate().filter(|(_, r)| reads(r)).map(|(i, _)| i).collect();
+        (!rules.is_empty()).then(|| LineFilter { set: self, rules, hash: hash_comments(path) })
+    }
+
     /// True when some line rule has no scope at all, and so reads every file.
     pub fn reads_every_file(&self) -> bool {
         self.line_scopes().any(|scope| scope.include.is_none() && scope.exclude.is_empty())
@@ -346,17 +398,17 @@ impl CompiledArtifactSet {
         }
         for entry in &self.rules {
             match &entry.check {
-                CompiledCheck::Line { re, skip_comments } => {
+                CompiledCheck::Line(pattern) => {
                     for file in files {
-                        if file.binary || file.status == FileStatus::Deleted || !entry.scope.matches(&file.path) {
+                        if file.lines.is_empty()
+                            || file.binary
+                            || file.status == FileStatus::Deleted
+                            || !entry.scope.matches(&file.path)
+                        {
                             continue;
                         }
                         let hash = hash_comments(&file.path);
-                        for line in file
-                            .lines
-                            .iter()
-                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text, hash)) && re.is_match(&l.text))
-                        {
+                        for line in file.lines.iter().filter(|l| pattern.finds(&l.text, hash)) {
                             let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
                             out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
                         }
@@ -546,6 +598,26 @@ mod tests {
         assert_eq!(found[0].observed.as_deref(), Some("console.log(2)"));
         assert_eq!((found[0].source.as_str(), found[0].source_line), ("SKILL.md", Some(3)));
         assert_eq!(evaluate_artifacts(&p, &changes), found);
+    }
+
+    /// The filter of a file and the evaluation agree on every line.
+    #[test]
+    fn a_line_filter_finds_what_the_rules_find() {
+        let set = CompiledArtifactSet::new(&plan(vec![
+            line_rule("log", Level::Warn, &["src/**"], "console\\.log"),
+            line_rule("todo", Level::Warn, &["src/**/*.py", "docs/**"], "TODO"),
+            rule("names", Level::Warn, &[], &[], ArtifactCheck::Diff(DiffCheck { added: true, ..DiffCheck::default() })),
+        ]));
+        let texts = ["console.log(1)", "// console.log(1)", "# console.log(1)", "#[console.log]", "# TODO", "* TODO", "a", ""];
+        for path in ["src/a.ts", "./src/a.ts", "src/a.py", "docs/a.md", "docs/Makefile"] {
+            let filter = set.line_filter(path).unwrap();
+            for text in texts {
+                let found = set.evaluate_files(&[file(path, FileStatus::Modified, &[(1, text)])]);
+                assert_eq!(filter.finds(text), !found.is_empty(), "{path}: {text}");
+            }
+        }
+        assert!(set.line_filter("lib/a.ts").is_none());
+        assert_eq!(set.clone().evaluate_files(&[file("src/a.ts", FileStatus::Added, &[(1, texts[0])])]).len(), 2);
     }
 
     #[test]
