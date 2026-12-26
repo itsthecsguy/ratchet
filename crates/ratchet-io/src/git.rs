@@ -1342,9 +1342,9 @@ fn diff_files(root: &Path, sides: &[&str], paths: &[String], deadline: Instant) 
 /// with both added and deleted files the patch has all of these too: `-M`
 /// pairs them, and given all of them it finds the pairs it finds in a patch
 /// of everything, as a modified file is never one of a pair. `None` when one
-/// patch of everything is needed or is as cheap: every file is wanted, or too
-/// many to name on a command line; a submodule or a file that became a link,
-/// which a patch prints in its own way; and anything unexpected.
+/// patch of everything is needed or is as cheap: every file is wanted, or it
+/// takes too many names to tell git which are; a submodule or a file that
+/// became a link, which a patch prints in its own way; and anything unexpected.
 fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, deadline: Instant) -> Option<Vec<FileChange>> {
     if rules.reads_every_file() {
         return None;
@@ -1358,23 +1358,25 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
     let pairs = has(FileStatus::Added) && has(FileStatus::Deleted);
 
     let mut asked = std::collections::BTreeMap::new();
-    let mut specs = Vec::new();
-    let mut bytes = 0;
+    let mut rest = Vec::new();
     for (i, (file, new_content)) in files.iter().enumerate() {
         let in_pairs = pairs && file.status != FileStatus::Modified;
         if in_pairs || (*new_content && rules.reads_lines_of(&file.path)) {
-            let spec = format!(":(top,literal){}", file.path);
-            bytes += spec.len() + 1;
-            specs.push(spec);
             asked.insert(file.path.clone(), i);
+        } else {
+            rest.push(file.path.as_str());
         }
     }
-    if specs.len() > MAX_NAMED_FILES || bytes > MAX_PATHSPEC_BYTES || specs.len() == files.len() {
+    if rest.is_empty() {
         return None;
     }
     // Files that are the old side of a pair, and so not changes of their own.
     let mut moved = std::collections::BTreeSet::new();
-    if !specs.is_empty() {
+    if !asked.is_empty() {
+        // Without a pair the size of the repository does not count: one patch
+        // of everything can be more than git may print.
+        let most = if pairs { most_names(root) } else { MAX_NAMED_FILES };
+        let specs = pathspecs(&asked, &rest, most)?;
         for file in diff_files(root, sides, &specs, deadline).ok()? {
             let mut listed_as = file.status;
             if let Some(old) = &file.old_path {
@@ -1397,6 +1399,25 @@ fn changes_read_by(root: &Path, sides: &[&str], rules: &CompiledArtifactSet, dea
         }
     }
     Some(files.into_iter().enumerate().filter(|(i, _)| !moved.contains(i)).map(|(_, (file, _))| file).collect())
+}
+
+/// What tells git to print the files of `asked` and not those of `rest`: the
+/// names of the ones or of the others, whichever are fewer. A few of `asked`
+/// are always named, as git then opens only their folders. `None` when there
+/// are more than `most` or they are too long for a command line.
+fn pathspecs(asked: &std::collections::BTreeMap<String, usize>, rest: &[&str], most: usize) -> Option<Vec<String>> {
+    let named = asked.keys().map(|path| format!(":(top,literal){path}")).collect::<Vec<_>>();
+    let others = rest.iter().map(|path| format!(":(top,exclude,literal){path}"));
+    let without = std::iter::once(":(top)".to_owned()).chain(others).collect::<Vec<_>>();
+    let fits = |specs: &Vec<String>| specs.len() <= most && specs.iter().map(|s| s.len() + 1).sum::<usize>() <= MAX_PATHSPEC_BYTES;
+    [named, without].into_iter().filter(fits).min_by_key(|specs| specs.len().max(FEW_NAMES))
+}
+
+/// How many names git is given in this repository, from the size of its index:
+/// see `NAMES_TIMES_INDEX_BYTES`.
+fn most_names(root: &Path) -> usize {
+    let index = git_dir(root).and_then(|dir| std::fs::metadata(dir.join("index")).ok()).map_or(0, |meta| meta.len());
+    usize::try_from(NAMES_TIMES_INDEX_BYTES / index.max(1)).unwrap_or(MAX_NAMED_FILES).clamp(FEW_NAMES, MAX_NAMED_FILES)
 }
 
 /// Parses `git diff --raw -z --no-abbrev --no-renames` into files without
@@ -2138,10 +2159,15 @@ fn read_cat_file_answer(out: &mut impl BufRead, oid: &str, max: u64) -> Option<B
 /// How many bytes of paths one git child is given as arguments: a command
 /// line on Windows holds 32,767 characters.
 const MAX_PATHSPEC_BYTES: usize = 24 * 1024;
-/// How many files `changes_read_by` names to `git diff`, which holds every
-/// changed file against every name: 300 names cost it about 1 ms more, 1,000
-/// more than 10 ms.
+/// How many names `changes_read_by` gives `git diff` at most.
 const MAX_NAMED_FILES: usize = 300;
+/// The most names times the size of the index in a change with a possible
+/// pair. Git holds every file of the index, or of each folder with a change,
+/// against every name: 290 names cost it 0.2 to 0.5 s in a repository of
+/// 60,000 files. Up to this product they cost it about 10 ms at most.
+const NAMES_TIMES_INDEX_BYTES: u64 = 32 * 1024 * 1024;
+/// So few names cost little next to what git does in any repository.
+const FEW_NAMES: usize = 8;
 
 /// True for a clone made with `--filter`: git fetches what it does not have
 /// when a command asks for it.
@@ -3269,7 +3295,8 @@ index 587be6b..0000000
         );
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (2, true));
         git(&dir, &["reset", "-q", "--hard"]);
-        // More files than are named one by one.
+        // Up to the most files that are named, and more: the lockfile is
+        // named then, as one to leave out.
         for i in 0..MAX_NAMED_FILES {
             write(&dir, &format!("src/many/{i}.ts"), "TODO\n");
         }
@@ -3278,7 +3305,20 @@ index 587be6b..0000000
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES, true));
         write(&dir, "src/one-more.ts", "TODO\n");
         git(&dir, &["add", "."]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, true));
+        // Too many of both.
+        for i in 0..MAX_NAMED_FILES {
+            write(&dir, &format!("dist/{i}.js"), "TODO\n");
+        }
+        git(&dir, &["add", "."]);
         assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (MAX_NAMED_FILES + 1, false));
+        // A folder that moves, next to one line of a lockfile.
+        git(&dir, &["reset", "-q", "app.lock", "dist"]);
+        git(&dir, &["commit", "-qm", "many"]);
+        git(&dir, &["mv", "src/many", "src/moved"]);
+        git(&dir, &["add", "app.lock"]);
+        assert_eq!(assert_same_as_whole_patch(&dir, &["--cached"], &rules), (0, true));
+        git(&dir, &["reset", "-q", "--soft", "HEAD~1"]);
         git(&dir, &["reset", "-q", "--hard"]);
         // A submodule.
         git(&dir, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,src/sub"]);
@@ -3291,6 +3331,31 @@ index 587be6b..0000000
         let oid = list_tree(&dir, "HEAD", &["target"], far()).unwrap().remove(0).oid;
         git(&dir, &["update-index", "--cacheinfo", &format!("120000,{oid},src/a.ts")]);
         assert!(!assert_same_as_whole_patch(&dir, &["--cached"], &rules).1);
+    }
+
+    /// Git holds every file of a repository against every name it is given.
+    #[test]
+    fn git_is_given_few_names() {
+        let asked: std::collections::BTreeMap<_, _> = (0..290).map(|i| (format!("src/{i}.ts"), i)).collect();
+        assert_eq!(pathspecs(&asked, &["a.lock"], FEW_NAMES).unwrap(), [":(top)", ":(top,exclude,literal)a.lock"]);
+        assert_eq!(pathspecs(&[("a.ts".to_owned(), 0)].into(), &["a.lock", "b.js"], FEW_NAMES).unwrap(), [":(top,literal)a.ts"]);
+        let few: std::collections::BTreeMap<_, _> = asked.clone().into_iter().take(FEW_NAMES).collect();
+        assert_eq!(pathspecs(&few, &["a.lock"], FEW_NAMES).unwrap().len(), FEW_NAMES);
+        let rest: Vec<&str> = asked.keys().map(String::as_str).collect();
+        assert_eq!(pathspecs(&asked, &rest, MAX_NAMED_FILES).unwrap().len(), 290);
+        assert_eq!(pathspecs(&asked, &rest, 289), None);
+        // Fewer names, but too long for a command line.
+        let long = "x".repeat(MAX_PATHSPEC_BYTES);
+        assert_eq!(pathspecs(&asked, &[&long], MAX_NAMED_FILES).unwrap().len(), 290);
+
+        let dir = repo("git-few-names");
+        assert_eq!(most_names(&dir), MAX_NAMED_FILES);
+        let index = std::fs::File::create(dir.join(".git/index")).unwrap();
+        index.set_len(NAMES_TIMES_INDEX_BYTES / 20).unwrap();
+        assert_eq!(most_names(&dir), 20);
+        index.set_len(NAMES_TIMES_INDEX_BYTES).unwrap();
+        assert_eq!(most_names(&dir), FEW_NAMES);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `check` stops where git prints more than `MAX_CHILD_OUTPUT`.
