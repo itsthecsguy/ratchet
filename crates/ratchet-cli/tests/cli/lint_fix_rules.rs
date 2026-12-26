@@ -21,7 +21,10 @@ fn only_the_blocks_that_conflict_across_files_are_skipped() {
     skill(&repo, "a", "- Never commit with --no-verify.\n- Use pnpm, never npm or yarn.\n");
     skill(&repo, "b", "- Never run `pnpm publish`.\n- Use npm, never pnpm or yarn.\n- Never edit files in `gen/`.\n");
     skill(&repo, "c", "- Never run `npm publish`.\n");
-    skill(&repo, "d", "- Never run `cargo publish`.\n- Never force-push.\n");
+    skill(&repo, "d", "- Never force-push.\n- Never run `cargo publish`.\n");
+    // After a file that ends with a skipped block: what was tried there must
+    // not count against this one.
+    skill(&repo, "e", "- Never run `gem push`.\n");
     repo.write(
         "AGENTS.md",
         "# A\n\n## Yarn\n\nCareful.\n\n```rule\nid: no-yarn-publish\nwhen: run\ndeny: yarn publish\nok: cargo publish\nbad: yarn publish\n```\n",
@@ -39,7 +42,7 @@ fn only_the_blocks_that_conflict_across_files_are_skipped() {
         skipped,
         [
             ".claude/skills/b/SKILL.md:11 npm-only: error[E005]: `ok` example of `pnpm-only` is caught by `npm-only` (.claude/skills/b/SKILL.md:27): pnpm install",
-            ".claude/skills/d/SKILL.md:10 no-cargo-publish: error[E005]: `ok` example of `no-yarn-publish` is caught by `no-cargo-publish` (.claude/skills/d/SKILL.md:13): cargo publish",
+            ".claude/skills/d/SKILL.md:11 no-cargo-publish: error[E005]: `ok` example of `no-yarn-publish` is caught by `no-cargo-publish` (.claude/skills/d/SKILL.md:27): cargo publish",
         ]
     );
     let details: Vec<&str> = dry["details"].as_array().unwrap().iter().map(|d| d.as_str().unwrap()).collect();
@@ -51,7 +54,8 @@ fn only_the_blocks_that_conflict_across_files_are_skipped() {
             ".claude/skills/b/SKILL.md:10: inserted rule `no-pnpm-publish`",
             ".claude/skills/b/SKILL.md:12: inserted rule `no-edit-gen`",
             ".claude/skills/c/SKILL.md:10: inserted rule `no-npm-publish`",
-            ".claude/skills/d/SKILL.md:11: inserted rule `no-force-push`",
+            ".claude/skills/d/SKILL.md:10: inserted rule `no-force-push`",
+            ".claude/skills/e/SKILL.md:10: inserted rule `no-gem-push`",
         ]
     );
 
@@ -64,6 +68,7 @@ fn only_the_blocks_that_conflict_across_files_are_skipped() {
         ("b", &["no-pnpm-publish", "no-edit-gen"]),
         ("c", &["no-npm-publish"]),
         ("d", &["no-force-push"]),
+        ("e", &["no-gem-push"]),
     ] {
         let text = repo.read(&format!(".claude/skills/{name}/SKILL.md"));
         let found: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("id: ")).collect();
