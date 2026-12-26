@@ -31,6 +31,9 @@ Cases:
                                 not the work of one call, sets the time
   lint 400 rules                `ratchet lint` on one file of 400 rules, which
                                 are all compared with one another
+  check 1000 ignored            `ratchet check` in a repository of 5,000 files
+                                with 1,000 ignored ones beside them, as a build
+                                in the source tree leaves them
 
 Python 3.8 or later, standard library only. Nothing is written outside a
 temporary directory.
@@ -98,6 +101,24 @@ def rules_repo(work, count):
                 f"pattern: forbidden{i}\\(\nok: log(x)\nbad: forbidden{i}(1)\n```\n"
             )
     init_repo(repo)
+    return repo
+
+
+def ignored_repo(work, count, ignored):
+    repo = os.path.join(work, "ignored")
+    os.makedirs(repo)
+    with open(os.path.join(repo, "AGENTS.md"), "w") as f:
+        f.write("# Rules\n\n## no-todo\n\nNever commit a TODO.\n\n```rule\nwhen: commit\nlevel: warn\npattern: TODO\nok: done\nbad: TODO\n```\n")
+    with open(os.path.join(repo, ".gitignore"), "w") as f:
+        f.write("*.o\n")
+    names = [os.path.join(repo, "src", f"part{i // 20}", f"file{i}") for i in range(count)]
+    for i, name in enumerate(names):
+        os.makedirs(os.path.dirname(name), exist_ok=True)
+        with open(name + ".c", "w") as f:
+            f.write(f"int f{i};\n")
+    init_repo(repo)
+    for name in names[:ignored]:
+        open(name + ".o", "w").close()
     return repo
 
 
@@ -175,6 +196,7 @@ def main():
         skills = skills_repo(work, 300)
         many = skills_repo(work, 2000)
         rules = rules_repo(work, 400)
+        ignored = ignored_repo(work, 5000, 1000)
         slow = max(20, opts.runs // 20)
         # (name, arguments, repository, standard input, runs, text the output must have)
         cases = [
@@ -187,6 +209,7 @@ def main():
             ("hook 2000 skills", ["hook", "PreToolUse"], many, payload(many, "npm install zod"), opts.runs // 2, '"deny"'),
             ("check --ci 2000 skills", ["check", "--ci", "--base", "main"], many, None, slow // 2, "0 undeclared weakenings"),
             ("lint 400 rules", ["lint"], rules, None, slow // 2, "400 rules"),
+            ("check 1000 ignored", ["check"], ignored, None, slow, "Result:"),
         ]
         envs = []
         for i, _ in enumerate(binaries):
