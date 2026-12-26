@@ -198,7 +198,7 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     // leaves no token in the workspace's git config.
     assert!(
         printed.contains("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1")
-            && printed.contains("fetch-depth: 0\n          persist-credentials: false\n"),
+            && printed.contains("fetch-depth: 2\n          persist-credentials: false\n"),
         "{printed}"
     );
     assert!(printed.contains("permissions:") && printed.contains("contents: read"), "{printed}");

@@ -226,6 +226,71 @@ fn run_reading<T: Send + 'static>(
     }
 }
 
+/// `git fetch` from `origin`, for a CI job: it takes the time it needs, and
+/// what git has to say goes to stderr. `history` is `--depth=<n>` or
+/// `--unshallow`; without it a shallow clone stays as deep as it is.
+pub fn fetch_origin(root: &Path, history: Option<&str>, refspecs: &[String]) -> Result<()> {
+    let mut args = vec!["fetch", "-q", "--no-tags", "--no-recurse-submodules"];
+    args.extend(history);
+    args.push("origin");
+    args.extend(refspecs.iter().map(String::as_str));
+    let status = git_command(root, &args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .context("git fetch: could not start")?;
+    if !status.success() {
+        bail!("git fetch from origin: {status}");
+    }
+    Ok(())
+}
+
+/// `merge_base` of the tip of `branch` at `origin` and `head`, whatever a
+/// shallow clone at `root` has of the history. All commits of both, without
+/// any file, are fetched into a repository of their own inside the git
+/// directory, which is removed again: the clone itself is not touched. It is
+/// tried once, without a word: the caller has another way.
+pub fn merge_base_at_origin(root: &Path, branch: &str, head: &str) -> Result<String> {
+    let far = || Instant::now() + Duration::from_secs(120);
+    let url = run(root, &["config", "--get", "remote.origin.url"], far())?.text();
+    let dir = git_dir(root).context("no git directory")?.join("ratchet-commits");
+    // A job that was killed may have left it.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let base = merge_base_in(&dir, &format!("remote.origin.url={url}"), branch, head, far);
+    let _ = std::fs::remove_dir_all(&dir);
+    base
+}
+
+fn merge_base_in(dir: &Path, origin: &str, branch: &str, head: &str, far: impl Fn() -> Instant) -> Result<String> {
+    if !run(dir, &["init", "-q", "--bare", "--template="], far())?.ok() {
+        bail!("git init failed");
+    }
+    let tip = format!("+refs/heads/{branch}:refs/heads/{branch}");
+    // No housekeeping in the background: the directory is about to go.
+    let quiet = ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", origin];
+    let fetch = ["fetch", "-q", "--no-tags", "--filter=tree:0", "origin", tip.as_str(), head];
+    let status = git_command(dir, &[&quiet[..], &fetch].concat())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("git fetch: could not start")?;
+    if !status.success() {
+        bail!("git fetch of the commits: {status}");
+    }
+    merge_base(dir, &format!("refs/heads/{branch}"), head, far())
+}
+
+/// Has `origin/<branch>` name `commit`.
+pub fn set_origin_branch(root: &Path, branch: &str, commit: &str) -> Result<()> {
+    let out = run(root, &["update-ref", &format!("refs/remotes/origin/{branch}"), commit], Instant::now() + Duration::from_secs(120))?;
+    if !out.ok() {
+        bail!("git update-ref: exit {:?}", out.code);
+    }
+    Ok(())
+}
+
 fn is_hex_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

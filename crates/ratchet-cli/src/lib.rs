@@ -64,6 +64,9 @@ pub(crate) enum CiAction {
         #[arg(long)]
         force: bool,
     },
+    /// In a CI job: fetch the history `ratchet check --ci` needs and a short
+    /// checkout (`fetch-depth: 2`) does not have.
+    Fetch,
 }
 
 /// `ratchet lint --format`.
