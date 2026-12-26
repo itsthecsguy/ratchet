@@ -1036,6 +1036,13 @@ impl Stat {
     }
 }
 
+/// The folder with the settings of the user for git, when `~/.gitconfig` is
+/// not where they are.
+fn user_git_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    Some(xdg.or_else(|| Some(paths::home_dir()?.join(".config")))?.join("git"))
+}
+
 /// When the last of `files` was changed. A device has no settings, and on
 /// macOS `/dev/null` has a new time whenever some program writes to it.
 fn last_change(files: &[PathBuf]) -> Option<IndexTime> {
@@ -1283,23 +1290,26 @@ impl Settled {
         Some(Settled { git_dir, own, modified, secs: since.as_secs(), copy })
     }
 
+    /// The files with attributes that are not in the checkout.
+    fn attribute_files(&self) -> Vec<PathBuf> {
+        let info = common_dir(&self.git_dir).join("info");
+        let mut files = vec![info.join("attributes"), "/etc/gitattributes".into()];
+        // The folder has a new time when the file is removed.
+        files.push(info);
+        files.extend(user_git_dir().map(|dir| dir.join("attributes")));
+        files
+    }
+
     /// Whether there is a copy, no older than any of the files with settings
     /// and attributes for the whole repository. By a change there git can say
     /// something else about a file it reads, and on a copy it reads fewer.
     fn has_copy(&self) -> bool {
         let Ok(made) = std::fs::metadata(&self.copy).and_then(|meta| meta.modified()) else { return false };
-        let common = common_dir(&self.git_dir);
-        let mut files = vec![common.join("config"), self.git_dir.join("config.worktree")];
-        // The folder has a new time when the file is removed.
-        files.extend([common.join("info"), common.join("info/attributes")]);
-        files.extend(["/etc/gitconfig", "/etc/gitattributes"].map(PathBuf::from));
+        let mut files = self.attribute_files();
+        files.extend([common_dir(&self.git_dir).join("config"), self.git_dir.join("config.worktree"), "/etc/gitconfig".into()]);
         files.extend(std::env::var_os("GIT_CONFIG_GLOBAL").map(PathBuf::from));
-        let home = paths::home_dir();
-        files.extend(home.iter().map(|home| home.join(".gitconfig")));
-        let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        if let Some(dir) = xdg.or_else(|| Some(home?.join(".config"))) {
-            files.extend([dir.join("git/config"), dir.join("git/attributes")]);
-        }
+        files.extend(paths::home_dir().map(|home| home.join(".gitconfig")));
+        files.extend(user_git_dir().map(|dir| dir.join("config")));
         index_time(made).is_some_and(|made| last_change(&files).is_none_or(|changed| changed < made))
     }
 
@@ -1324,7 +1334,13 @@ impl Settled {
         if is_recent(&self.copy.with_file_name(SETTLED_LOCK_FILE)) {
             return None;
         }
-        settled_by_clock(root, bytes, index_time(self.modified)?, deadline)?;
+        let written = index_time(self.modified)?;
+        // A filter that was at work in the checkout can be gone from them, and
+        // need not have changed the size of a file.
+        if last_change(&self.attribute_files()).is_some_and(|changed| changed >= written) {
+            return None;
+        }
+        settled_by_clock(root, bytes, written, deadline)?;
         // Replaced since: these bytes may not be those of that time.
         if std::fs::metadata(&self.own).and_then(|meta| meta.modified()).ok()? != self.modified {
             return None;
@@ -3316,21 +3332,26 @@ index 587be6b..0000000
     #[cfg(unix)]
     fn just_checked_out(name: &str, line: &str, config: &[&str]) -> (PathBuf, PathBuf) {
         let dir = repo(name);
+        check_out(&dir, line, config);
+        (dir, temp_dir(&format!("{name}-state")))
+    }
+
+    #[cfg(unix)]
+    fn check_out(dir: &Path, line: &str, config: &[&str]) {
         for _ in 0..50 {
             for i in 0..40 {
-                write(&dir, &long_name(i), &format!("{i}{line}").repeat(45_000 / line.len()));
+                write(dir, &long_name(i), &format!("{i}{line}").repeat(45_000 / line.len()));
             }
             // One that is older, as most of a long checkout are.
-            write(&dir, "older.txt", "older\n");
+            write(dir, "older.txt", "older\n");
             touch(&dir.join("older.txt"), SystemTime::now() - Duration::from_secs(100));
             std::thread::sleep(Duration::from_millis(15));
-            git(&dir, &[config, &["add", "-A"]].concat());
-            git(&dir, &[config, &["commit", "-qm", "x", "--allow-empty"]].concat());
+            git(dir, &[config, &["add", "-A"]].concat());
+            git(dir, &[config, &["commit", "-qm", "x", "--allow-empty"]].concat());
             let time_of = |path: &Path| index_time(std::fs::metadata(path).unwrap().modified().unwrap()).unwrap();
             let (index, first) = (time_of(&dir.join(".git/index")), time_of(&dir.join(long_name(0))));
             if first.0 == index.0 && index.1 != 0 && first.1 != 0 {
-                next_second();
-                return (dir, temp_dir(&format!("{name}-state")));
+                return next_second();
             }
         }
         panic!("no second long enough, or a file system that keeps whole seconds");
@@ -3453,14 +3474,38 @@ index 587be6b..0000000
         ] {
             let (dir, keep_in) = just_checked_out("git-clock-attributes", line, &[]);
             for (attributes, expected) in cases {
-                std::fs::write(dir.join(".git/info/attributes"), attributes).unwrap();
+                std::fs::write(dir.join(".gitattributes"), attributes).unwrap();
                 let plain = session_changes(&dir, "HEAD", None, far()).unwrap();
                 assert_eq!(by_clock(&dir, &keep_in), *expected, "{attributes}");
+                if *expected {
+                    // The call below is not made on it: the attributes are new.
+                    let copy = keep_in.join(&names_in(&keep_in)[0]);
+                    let args = [&DIFF_ARGS[..], &["HEAD", "--"]].concat();
+                    let (on_copy, own) = (run_on_index(&dir, &args, Some(&copy), far()), run(&dir, &args, far()));
+                    assert_eq!(on_copy.unwrap().stdout, own.unwrap().stdout, "{attributes}");
+                }
                 assert_eq!(kept(&dir, &keep_in), plain, "{attributes}");
                 for name in names_in(&keep_in) {
                     std::fs::remove_file(keep_in.join(name)).unwrap();
                 }
             }
+        }
+    }
+
+    /// A filter that keeps the size of a file, used for the checkout and gone
+    /// since: git shows every file it wrote through it as changed.
+    #[cfg(unix)]
+    #[test]
+    fn the_clock_does_not_hide_what_a_filter_made() {
+        let (dir, keep_in) = (repo("git-clock-filter"), temp_dir("git-clock-filter-state"));
+        let attributes = dir.join(".git/info/attributes");
+        std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+        std::fs::write(&attributes, "long-name-* filter=up\n").unwrap();
+        check_out(&dir, " line\n", &["-c", "filter.up.clean=tr l L"]);
+        std::fs::remove_file(&attributes).unwrap();
+        assert!(!by_clock(&dir, &keep_in));
+        for _ in 0..2 {
+            assert_eq!(kept(&dir, &keep_in).files.len(), 40);
         }
     }
 
