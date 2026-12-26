@@ -492,10 +492,10 @@ mod tests {
     #[test]
     fn a_line_check_answers_as_its_regex_alone() {
         const PATTERNS: &[&str] = &[
-            r"\bconsole\.log\(", r"\bas any\b", r"(?i)\btask\b", r"(?i:password)\s*=", r"\bTODO\b|\bFIXME\b", r"(?i)É?skip\b",
-            r"(?i)straße", r"\bcafé\b", r"設定.*ok", r"(?i)ключ|key", r"\w+ask\w*$", r"(?-i:Task)s?", r"^\s*as\b.*\bany",
+            r"\bconsole\.log\(", r"\bas any\b", r"(?i)\btask\b", r"(?i:\bpassword)\s*=", r"\bTODO\b|\bFIXME\b", r"(?i)É?skip\b",
+            r"(?i)straße", r"\bcafé\b", r"設定.*\bok", r"(?i)ключ|key", r"\w+ask\b$", r"(?-i:Task)s?", r"^\s*as\b.*\bany",
             // No literal, and one over the size limit of an action rule.
-            r"\b[A-Z]{4}\b", r"\d*–\d+", r"key-\w{24}", r"(?i)\u{212A}ey",
+            r"\b[A-Z]{4}\b", r"\d*–\d+", r"\bkey-\w{24}", r"(?i)\u{212A}ey",
             // Several literals: an ASCII line is not searched for them.
             r"(?i)\b(foo|task|key|cafe|ok|skip)\b",
         ];
