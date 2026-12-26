@@ -171,12 +171,31 @@ fn a_file_of_ratchet_that_cannot_be_fetched_is_not_a_missing_one() {
     }
 }
 
-/// A session in a clone that has `src` and the files of the root, after a
-/// pull that changed `docs` too. The remote is gone by then: a hook that
-/// fetches has no changes to judge, and lets everything through.
 #[test]
 fn a_session_after_a_pull_needs_nothing_of_the_remote() {
-    let repo = TestRepo::new("partial", "session");
+    session_after_a_pull("session", None);
+}
+
+/// `sparse-checkout check-rules` came with git 2.41. The answers are the same
+/// without it.
+#[cfg(unix)]
+#[test]
+fn a_session_after_a_pull_with_an_older_git() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = TestRepo::new("partial", "older-git");
+    let paths = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
+    let git = paths.iter().map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
+    bin.write("git", &format!("#!/bin/sh\nfor arg; do [ \"$arg\" = check-rules ] && exit 129; done\nexec '{}' \"$@\"\n", git.display()));
+    std::fs::set_permissions(bin.dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    session_after_a_pull("session-older-git", Some(&bin.dir));
+}
+
+/// A session in a clone that has `src` and the files of the root, after a
+/// pull that changed `docs` too. The remote is gone by then: a hook that
+/// fetches has no changes to judge, and lets everything through. `other_git` is
+/// the folder of the git to run.
+fn session_after_a_pull(tag: &str, other_git: Option<&Path>) {
+    let repo = TestRepo::new("partial", tag);
     repo.write(
         "AGENTS.md",
         "# Rules\n\n## tests-first\n\n```rule\nwhen: finish\nlevel: enforce\nrequire: cargo test\nafter: src/**, docs/**\nbefore: git push\n\
@@ -184,18 +203,22 @@ fn a_session_after_a_pull_needs_nothing_of_the_remote() {
     );
     repo.write("src/a.rs", "fn a() {}\n");
     repo.write("docs/a.md", "one\n");
+    repo.write("docs/gone.md", "gone\n");
+    repo.write("README.md", "read me\n");
     repo.commit("base");
     repo.git(&["config", "uploadpack.allowFilter", "true"]);
     repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
     let clone = blobless(&repo, "sparse", &["--sparse"]);
     git(&clone, &["sparse-checkout", "set", "src"]);
 
+    let path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(other_git.map(Path::to_owned).into_iter().chain(std::env::split_paths(&path))).unwrap();
     let trace = repo.base.join("trace");
     let hook = |event: &str, rest: Value| {
         let mut payload = json!({ "session_id": "s1", "cwd": clone, "hook_event_name": event });
         payload.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
         let mut cmd = repo.cmd_in(&clone, &["hook", event]);
-        feed(cmd.env("GIT_TRACE", &trace).env("RATCHET_DEADLINE_SCALE", "20"), &payload.to_string())
+        feed(cmd.env("PATH", &path).env("GIT_TRACE", &trace).env("RATCHET_DEADLINE_SCALE", "20"), &payload.to_string())
     };
     let push = |id: &str| is_deny(&hook("PreToolUse", json!({ "tool_name": "Bash", "tool_use_id": id, "tool_input": { "command": "git push" } })));
     let stop = || hook("Stop", json!({ "stop_hook_active": false })).code;
@@ -211,6 +234,7 @@ fn a_session_after_a_pull_needs_nothing_of_the_remote() {
     repo.write("src/b.rs", "fn b() {}\n");
     repo.write("docs/a.md", "two\n");
     repo.write("docs/b.md", "new\n");
+    std::fs::remove_file(repo.dir.join("docs/gone.md")).unwrap();
     repo.commit("upstream");
     git(&clone, &["pull", "-q", "--ff-only"]);
     git(&clone, &["remote", "set-url", "origin", "file:///no/such/repository"]);
@@ -220,6 +244,12 @@ fn a_session_after_a_pull_needs_nothing_of_the_remote() {
     assert!(push("p1"));
     tested();
     assert!(!push("p2"));
+    assert_eq!(stop(), 0);
+    // What happens outside of the rule's files is no edit of them.
+    std::fs::remove_file(clone.join("README.md")).unwrap();
+    std::fs::write(clone.join("NOTES.md"), "new\n").unwrap();
+    git(&clone, &["add", "-A"]);
+    assert!(!push("p2-deleted"));
     assert_eq!(stop(), 0);
     // A commit is no edit, and an edit is one.
     git(&clone, &["commit", "-qam", "mine"]);
@@ -315,4 +345,42 @@ fn a_file_moved_after_the_sparse_checkout_was_turned_off_has_no_new_lines() {
     let base = [("src/old/a.md", page("a")), ("docs/b.md", page("b"))];
     let (code, out) = stop_after_a_pull("off", &base, &|repo| repo.write("docs/c.md", "new\n"), &moved);
     assert_eq!(code, 0, "{out}");
+}
+
+/// Files that are alike, as those that start with the same licence are, and
+/// of which some are moved: git takes the pair that is most alike of all
+/// files, also of those that are not checked out.
+#[test]
+fn a_moved_file_is_not_taken_for_another_that_is_like_it() {
+    let licence: String = (0..12).map(|n| format!("// line {n} of the licence\n")).collect();
+    let source = |name: &str| licence.clone() + &(0..8).map(|n| format!("fn {name}_{n}() {{}}\n")).collect::<String>();
+    let remove = |dir: &Path| std::fs::remove_file(dir.join("src/old.rs")).unwrap();
+
+    // `src/y.rs` is `docs/x.rs`, not `src/old.rs`: its TODO is an old one.
+    let base = [("src/old.rs", source("old")), ("docs/x.rs", source("x") + "// TODO from before\n")];
+    let moved_in = |repo: &TestRepo| {
+        repo.git(&["mv", "docs/x.rs", "src/y.rs"]);
+        repo.write("src/y.rs", &(source("x") + "// TODO from before\nfn more() {}\n"));
+    };
+    let both = |repo: &TestRepo| {
+        remove(&repo.dir);
+        moved_in(repo);
+    };
+    let (code, out) = stop_after_a_pull("alike-upstream", &base, &both, &|_| {});
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = stop_after_a_pull("alike-here", &base, &moved_in, &remove);
+    assert_eq!(code, 0, "{out}");
+
+    // `src/old.rs` is `docs/new.rs` now, not `src/y.rs`: that one is new.
+    let base = [("src/old.rs", source("old") + "// TODO from before\n")];
+    let moved_out = |repo: &TestRepo| {
+        remove(&repo.dir);
+        repo.write("docs/new.rs", &(source("old") + "// TODO from before\nfn more() {}\n"));
+    };
+    let add = |clone: &Path| {
+        std::fs::write(clone.join("src/y.rs"), source("y") + "// TODO from before\n").unwrap();
+        git(clone, &["add", "-A"]);
+    };
+    let (code, out) = stop_after_a_pull("alike-new", &base, &moved_out, &add);
+    assert!(code == 2 && out.contains("src/y.rs:21"), "{code} {out}");
 }
