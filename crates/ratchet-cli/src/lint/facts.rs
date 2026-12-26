@@ -339,8 +339,8 @@ fn listed_as_written(base: &Path, rel: &str) -> bool {
     true
 }
 
-/// Names kept of one directory where one that is not among them is asked for
-/// by itself anyway. A name counted as `EXACT_NAMES` needs all of them.
+/// Names kept of one directory. One that is not among them is asked for by
+/// itself.
 const MAX_KNOWN_NAMES: usize = 4096;
 
 /// What one lint run knows of its repositories' directories. A guidance file
@@ -356,15 +356,22 @@ pub struct KnownPaths {
     roots: RwLock<BTreeMap<OsString, Arc<KnownRoot>>>,
 }
 
-/// The names in a directory (none when it cannot be listed); `None` for a
-/// directory that is not there.
-type Names = Option<Arc<HashSet<OsString>>>;
+/// What a directory lists; `None` for one that is not there.
+type Names = Option<Arc<Listed>>;
+
+struct Listed {
+    /// Up to `MAX_KNOWN_NAMES` of them, and none when it cannot be listed.
+    names: HashSet<OsString>,
+    /// There are more.
+    more: bool,
+}
 
 /// By path: repo-relative, plain names between slashes, `""` for the root.
 #[derive(Default)]
 struct KnownRoot {
     dirs: RwLock<HashMap<String, Names>>,
-    /// The paths looked for on disk, and whether they were there.
+    /// The paths looked for on disk, and whether they were there: listed as
+    /// they are written, if that counts and the known names left it open.
     looked: RwLock<HashMap<String, bool>>,
 }
 
@@ -381,7 +388,7 @@ impl KnownPaths {
     fn exists(&self, root: &Path, rel: &str, exact: bool) -> bool {
         let known = self.roots.read().unwrap().get(root.as_os_str()).cloned();
         let known = known.unwrap_or_else(|| self.roots.write().unwrap().entry(root.into()).or_default().clone());
-        known.may_have(root, rel, exact) && known.on_disk(root, rel)
+        known.may_have(root, rel, exact) && known.on_disk(root, rel, false)
     }
 }
 
@@ -389,15 +396,15 @@ impl KnownRoot {
     /// False when `path` is not there.
     fn may_have(&self, root: &Path, path: &str, exact: bool) -> bool {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        self.names_in(root, dir, exact).is_some_and(|names| self.has(root, &names, name, path, exact))
+        self.names_in(root, dir, exact).is_some_and(|listed| self.has(root, &listed, name, path, exact))
     }
 
-    /// Is `name`, the last one of `path`, in its directory, which has `names`?
+    /// Is `name`, the last one of `path`, in its directory, which has `listed`?
     /// One that is not listed may still be: a drive that takes `readme` for
-    /// `README`, a directory too large to list or closed to it. Unless the
-    /// name has to be `exact`, the disk is asked about it.
-    fn has(&self, root: &Path, names: &HashSet<OsString>, name: &str, path: &str, exact: bool) -> bool {
-        names.contains(OsStr::new(name)) || (!exact && self.on_disk(root, path))
+    /// `README`, a directory too large to list or closed to it. The disk is
+    /// asked about it, unless the name has to be `exact` and all are listed.
+    fn has(&self, root: &Path, listed: &Listed, name: &str, path: &str, exact: bool) -> bool {
+        listed.names.contains(OsStr::new(name)) || ((!exact || listed.more) && self.on_disk(root, path, exact))
     }
 
     fn names_in(&self, root: &Path, dir: &str, exact: bool) -> Names {
@@ -405,9 +412,9 @@ impl KnownRoot {
             return known.clone();
         }
         let list = |dir: &str| {
-            let entries = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
-            let names = entries.take(if exact { usize::MAX } else { MAX_KNOWN_NAMES }).map(|entry| entry.file_name());
-            Some(Arc::new(names.collect()))
+            let mut entries = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
+            let names = entries.by_ref().take(MAX_KNOWN_NAMES).map(|entry| entry.file_name()).collect();
+            Some(Arc::new(Listed { names, more: entries.next().is_some() }))
         };
         if dir.is_empty() {
             return self.learn(dir, list(dir));
@@ -430,11 +437,12 @@ impl KnownRoot {
         self.dirs.write().unwrap().entry(dir.to_owned()).or_insert(names).clone()
     }
 
-    fn on_disk(&self, root: &Path, path: &str) -> bool {
+    /// `as_written`: its directory has to list it, too.
+    fn on_disk(&self, root: &Path, path: &str, as_written: bool) -> bool {
         if let Some(there) = self.looked.read().unwrap().get(path) {
             return *there;
         }
-        let there = root.join(path).symlink_metadata().is_ok();
+        let there = root.join(path).symlink_metadata().is_ok() && (!as_written || listed_as_written(root, path));
         self.looked.write().unwrap().insert(path.to_owned(), there);
         there
     }
@@ -1474,6 +1482,8 @@ mod tests {
             let known = KnownPaths::default();
             assert!(names.iter().all(|name| known.exists(&root, name, exact)), "{exact}");
             assert!(known.exists(&root, "large/below/x.md", exact) && !known.exists(&root, "large/g1", exact));
+            let root = &known.roots.read().unwrap()[root.as_os_str()];
+            assert_eq!(root.dirs.read().unwrap()["large"].as_ref().unwrap().names.len(), MAX_KNOWN_NAMES, "no more are kept");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
