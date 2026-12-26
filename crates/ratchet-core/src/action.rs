@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use memchr::memmem;
+use memchr::{memchr2_iter, memchr_iter, memmem};
 
 use crate::glob::{strip_dot_slash, FastGlob, GlobSet};
 use crate::pattern::{self, Pattern};
@@ -1281,6 +1281,19 @@ fn candidate_score(lits: &[String]) -> (bool, std::cmp::Reverse<usize>, usize, u
     (min_len >= 4, std::cmp::Reverse(lits.len()), min_len, total_len)
 }
 
+/// How common a byte is in prose and code, roughly: 0 for one that is rare.
+const COMMONNESS: [u8; 256] = {
+    let most_common_first = b" etaoinsrlcdupmfhg.(\"'/-_=byv,w:k)xj;01{}qz";
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < most_common_first.len() {
+        table[most_common_first[i] as usize] = (most_common_first.len() - i) as u8;
+        i += 1;
+    }
+    table
+};
+
+/// True when `haystack` has `needle_lower` in it, in any ASCII case.
 fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
@@ -1290,18 +1303,17 @@ fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
     if n.len() > h.len() {
         return false;
     }
-    let first = n[0];
-    let end = h.len() - n.len();
-    let mut i = 0;
-    while i <= end {
-        if h[i].to_ascii_lowercase() == first
-            && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
-        {
-            return true;
-        }
-        i += 1;
+    // Go from one place of the needle's rarest byte to the next, and compare
+    // the whole needle there. Which byte it is changes the speed only.
+    let at = (0..n.len()).min_by_key(|&i| COMMONNESS[n[i] as usize]).unwrap_or(0);
+    let area = &h[at..=h.len() - n.len() + at];
+    let is_here = |i: usize| h[i..i + n.len()].eq_ignore_ascii_case(n);
+    let (lower, upper) = (n[at], n[at].to_ascii_uppercase());
+    if lower == upper {
+        memchr_iter(lower, area).any(is_here)
+    } else {
+        memchr2_iter(lower, upper, area).any(is_here)
     }
-    false
 }
 
 /// True when `text` holds one of the two characters outside ASCII that a
@@ -4070,6 +4082,39 @@ mod tests {
             let lines: Vec<_> =
                 evaluate_write_content(&plan(vec![write]), "Write", "src/a.ts", &content).iter().map(|f| f.line).collect();
             assert_eq!(lines, if hit { vec![Some(2)] } else { vec![] }, "write: {text}");
+        }
+    }
+
+    #[test]
+    fn the_literal_search_finds_what_a_plain_comparison_finds() {
+        fn plain(haystack: &str, needle: &str) -> bool {
+            haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        }
+        const BYTES: &[&str] = &["a", "A", "k", "K", "e", "-", "0", "(", "\u{212A}", "é", " ", "zz", "Z"];
+        let mut seed = 0x5eed_0028_u64;
+        let mut text = |most: usize| -> String {
+            let mut below = |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as usize % n
+            };
+            (0..below(most + 1)).map(|_| BYTES[below(BYTES.len())]).collect()
+        };
+        let (mut found, mut not_found) = (0, 0);
+        for _ in 0..40_000 {
+            let needle: String = text(3).chars().filter(char::is_ascii).collect::<String>().to_ascii_lowercase();
+            let haystack = text(if found % 2 == 0 { 6 } else { 90 });
+            if needle.is_empty() {
+                continue;
+            }
+            let expected = plain(&haystack, &needle);
+            assert_eq!(contains_ascii_case_insensitive(&haystack, &needle), expected, "{needle:?} in {haystack:?}");
+            *(if expected { &mut found } else { &mut not_found }) += 1;
+        }
+        assert!(found > 5_000 && not_found > 5_000, "{found} found, {not_found} not");
+        for (haystack, needle) in [("Key", "key"), ("xxKEY", "key"), ("KEYxx", "key"), ("k", "k"), ("=0", "=0"), ("ke", "key"), ("", "k")] {
+            assert_eq!(contains_ascii_case_insensitive(haystack, needle), plain(haystack, needle), "{needle:?} in {haystack:?}");
         }
     }
 
