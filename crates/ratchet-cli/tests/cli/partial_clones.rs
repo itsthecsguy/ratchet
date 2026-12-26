@@ -233,3 +233,52 @@ fn a_session_after_a_pull_needs_nothing_of_the_remote() {
     let log = Out::from_output(repo.cmd_in(&clone, &["log"]).output().unwrap());
     assert!(!log.stdout.contains("fail-open") && !log.stdout.contains("not held back"), "{}", log.stdout);
 }
+
+/// Stop in a clone that has `src` and the files of the root, with a line rule
+/// for `src`, after a pull of what `upstream` changed and what
+/// `then` did in the clone. The exit status and what Stop printed.
+fn stop_after_a_pull(tag: &str, base: &[(&str, String)], upstream: &dyn Fn(&TestRepo), then: &dyn Fn(&Path)) -> (i32, String) {
+    let repo = TestRepo::new("partial", tag);
+    repo.write("AGENTS.md", &rule("no-todo", "in: src/**\nsay: See {{file}}:{{line}}\n"));
+    repo.write("src/a.rs", "fn a() {}\n");
+    for (rel, text) in base {
+        repo.write(rel, text);
+    }
+    repo.commit("base");
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = blobless(&repo, "sparse", &["--sparse"]);
+    git(&clone, &["sparse-checkout", "set", "src"]);
+    let hook = |event: &str, rest: Value| {
+        let mut payload = json!({ "session_id": "s1", "cwd": clone, "hook_event_name": event });
+        payload.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        let mut cmd = repo.cmd_in(&clone, &["hook", event]);
+        feed(cmd.env("RATCHET_DEADLINE_SCALE", "20"), &payload.to_string())
+    };
+    assert_eq!(hook("SessionStart", json!({ "source": "startup" })).code, 0);
+    upstream(&repo);
+    repo.commit("upstream");
+    git(&clone, &["pull", "-q", "--ff-only"]);
+    then(&clone);
+    let out = hook("Stop", json!({ "stop_hook_active": false }));
+    let log = Out::from_output(repo.cmd_in(&clone, &["log"]).output().unwrap());
+    assert!(!log.stdout.contains("fail-open"), "{tag}: {}", log.stdout);
+    (out.code, out.combined())
+}
+
+fn page(name: &str) -> String {
+    (0..30).map(|n| format!("{name} {n}\n")).collect::<String>() + "TODO from before\n"
+}
+
+#[test]
+fn a_file_moved_after_the_sparse_checkout_was_turned_off_has_no_new_lines() {
+    let moved = |clone: &Path| {
+        git(clone, &["sparse-checkout", "disable"]);
+        git(clone, &["mv", "src/old", "src/new"]);
+        std::fs::write(clone.join("src/new/a.md"), page("a") + "one more\n").unwrap();
+        git(clone, &["mv", "docs/b.md", "src/b.md"]);
+    };
+    let base = [("src/old/a.md", page("a")), ("docs/b.md", page("b"))];
+    let (code, out) = stop_after_a_pull("off", &base, &|repo| repo.write("docs/c.md", "new\n"), &moved);
+    assert_eq!(code, 0, "{out}");
+}

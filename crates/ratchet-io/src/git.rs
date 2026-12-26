@@ -1325,7 +1325,7 @@ impl NotCheckedOut {
     /// `git diff --raw` lists something `parse_raw_diff` does not know, and
     /// when the checked-out files are too many to name.
     fn of(root: &Path, base_rev: &str, keep_in: Option<&Path>, deadline: Instant) -> Option<NotCheckedOut> {
-        if !git_dir(root)?.join("info/sparse-checkout").is_file() || !is_partial_clone(root) {
+        if !has_sparse_checkout(root) || !is_partial_clone(root) {
             return None;
         }
         let args = [&RAW_ARGS[..], &[base_rev, "--"]].concat();
@@ -1364,6 +1364,26 @@ impl NotCheckedOut {
         files.append(&mut self.files);
         Ok(files)
     }
+}
+
+/// Whether the repository has a sparse checkout now: git leaves its patterns
+/// in place when it is turned off. `git sparse-checkout` writes the setting
+/// to the configuration of the worktree, which goes before the common one.
+fn has_sparse_checkout(root: &Path) -> bool {
+    let Some(gd) = git_dir(root) else { return false };
+    if !gd.join("info/sparse-checkout").is_file() {
+        return false;
+    }
+    let mut on = false;
+    for config in [common_dir(&gd).join("config"), gd.join("config.worktree")] {
+        let Ok(text) = std::fs::read_to_string(config) else { continue };
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            if key.trim().eq_ignore_ascii_case("sparsecheckout") {
+                on = value.trim().eq_ignore_ascii_case("true");
+            }
+        }
+    }
+    on
 }
 
 /// True when there is nothing at `path`; false when that cannot be told.
