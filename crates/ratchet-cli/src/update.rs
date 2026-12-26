@@ -475,11 +475,16 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
 /// The limits of a download, which install.sh and install.ps1 share: a try
 /// that has no connection after `CONNECT_SECONDS`, or gets less than
 /// `STALL_BYTES_PER_SECOND` for `STALL_SECONDS`, is given up for the next one.
+/// After a try that got no further the next one waits twice as long: a server
+/// or a proxy may need its time before the file comes.
 const CONNECT_SECONDS: u64 = 15;
 const STALL_SECONDS: u64 = 15;
 const STALL_BYTES_PER_SECOND: u64 = 1000;
 /// Tries in a row that got no further before the download fails.
 const IDLE_TRIES: u32 = 3;
+/// What a try has to add to have got further. A few bytes to keep the line
+/// open are not the file.
+const PROGRESS_BYTES: u64 = 10_000;
 /// How long one file may take, whatever arrives.
 const DOWNLOAD_SECONDS: u64 = 30 * 60;
 
@@ -503,16 +508,17 @@ enum NextTry {
     FromStart,
 }
 
-/// `code` is curl's exit code and `http` the status of the last answer.
+/// `code` is curl's exit code and `http` the status of the last answer, which
+/// goes first: curl's code for a 404 is not the same everywhere.
 fn next_try(code: Option<i32>, http: &str) -> NextTry {
+    match http {
+        "408" | "429" => return NextTry::Resume,
+        "416" => return NextTry::FromStart,
+        _ if http.starts_with('5') => return NextTry::Resume,
+        _ if http.starts_with('4') => return NextTry::None,
+        _ => {}
+    }
     match code {
-        // -f: an HTTP status of 400 or more.
-        Some(22) => match http {
-            "408" | "429" => NextTry::Resume,
-            "416" => NextTry::FromStart,
-            _ if http.starts_with('5') => NextTry::Resume,
-            _ => NextTry::None,
-        },
         Some(33 | 36) => NextTry::FromStart,
         // No name, no connection, a short answer, a stall, TLS, a cut line.
         Some(6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => NextTry::Resume,
@@ -531,15 +537,16 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
     }
     require_cmd("curl")?;
     let end = Instant::now() + Duration::from_secs(DOWNLOAD_SECONDS);
+    let size = || fs::metadata(dest).map_or(0, |m| m.len());
     let (mut best, mut idle, mut resume) = (0, 0, true);
     loop {
         let left = end.saturating_duration_since(Instant::now()).as_secs().max(1);
         let mut curl = Command::new("curl");
         curl.args(["-fsSL", "--connect-timeout", &CONNECT_SECONDS.to_string()])
             .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
-            .args(["--speed-time", &stall_seconds().to_string()])
+            .args(["--speed-time", &(stall_seconds() << idle).to_string()])
             .args(["--max-time", &left.to_string(), "-w", "%{http_code}"]);
-        if resume {
+        if resume && size() > 0 {
             curl.args(["-C", "-"]);
         }
         let out = curl.arg("-o").arg(dest).arg(url).output().with_context(|| format!("running curl for {url}"))?;
@@ -550,9 +557,8 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
         if next == NextTry::FromStart {
             resume = false;
         }
-        let size = fs::metadata(dest).map_or(0, |m| m.len());
-        if size > best {
-            best = size;
+        if size() >= best + PROGRESS_BYTES {
+            best = size();
             idle = 0;
         } else {
             idle += 1;
@@ -943,15 +949,15 @@ mod tests {
 
     #[test]
     fn a_download_is_tried_again_only_where_the_answer_can_change() {
-        for (code, http) in [(6, "000"), (7, "000"), (18, "200"), (28, "206"), (35, "000"), (52, "000"), (56, "200"), (92, "200"), (22, "503"), (22, "500"), (22, "429"), (22, "408")] {
+        for (code, http) in [(6, "000"), (7, "000"), (18, "200"), (28, "206"), (35, "000"), (52, "000"), (56, "200"), (92, "200"), (22, "503"), (22, "500"), (22, "429"), (22, "408"), (56, "503")] {
             assert_eq!(next_try(Some(code), http), NextTry::Resume, "{code} {http}");
         }
-        for (code, http) in [(33, "200"), (36, "000"), (22, "416")] {
+        for (code, http) in [(33, "200"), (36, "000"), (22, "416"), (56, "416")] {
             assert_eq!(next_try(Some(code), http), NextTry::FromStart, "{code} {http}");
         }
         // A missing release, one that may not be read, a bad certificate, a
         // full disk, an option this curl does not have, a signal.
-        for (code, http) in [(22, "404"), (22, "403"), (22, "401"), (60, "000"), (23, "200"), (2, ""), (3, "")] {
+        for (code, http) in [(22, "404"), (22, "403"), (22, "401"), (56, "404"), (60, "000"), (23, "200"), (2, ""), (3, "")] {
             assert_eq!(next_try(Some(code), http), NextTry::None, "{code} {http}");
         }
         assert_eq!(next_try(None, "200"), NextTry::None);

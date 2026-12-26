@@ -3,7 +3,8 @@
 //! resume a download or has another file on the next try.
 //!
 //! The server is a thread of the test and the client is the real one (curl,
-//! PowerShell), with a stall counted after two seconds and not fifteen.
+//! PowerShell), with a stall counted after two seconds and not fifteen (and
+//! after four and eight in the tries that follow one that got no further).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -23,6 +24,10 @@ enum Act {
     Whole,
     /// The same, in 16 parts over four seconds.
     Slowly,
+    /// Nothing for this many milliseconds, then the same.
+    Late(u64),
+    /// A byte every 200 ms for this many milliseconds, then the rest.
+    Dribble(u64),
     /// No answer at all.
     Mute,
     /// This many bytes, then silence.
@@ -129,6 +134,9 @@ fn answer(
     if let Act::Mute = act {
         return wait_for_the_client(stream);
     }
+    if let Act::Late(ms) = act {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     let range = from.map_or(String::new(), |at| format!("Content-Range: bytes {at}-{}/{}\r\n", file.len() - 1, file.len()));
     write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range}Connection: close\r\n\r\n", body.len())?;
     match act {
@@ -142,6 +150,14 @@ fn answer(
                 stream.write_all(part)?;
                 std::thread::sleep(Duration::from_millis(250));
             }
+        }
+        Act::Dribble(ms) => {
+            let (few, rest) = body.split_at((ms / 200) as usize);
+            for byte in few {
+                stream.write_all(&[*byte])?;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            stream.write_all(rest)?;
         }
         _ => stream.write_all(body)?,
     }
@@ -209,15 +225,13 @@ fn has(program: &str) -> bool {
     Command::new(program).arg("--version").output().is_ok()
 }
 
-fn update(name: &str, acts: &[Act], args: &[&str]) -> Installed {
+fn update(name: &str, acts: &[Act], args: &[&str], env: &[(&str, &str)]) -> Installed {
     let mirror = Mirror::new(name);
     mirror.publish_release("v9.9.9", &release_script(), false);
     let server = Server::start(&mirror.root, acts);
+    let own = [("RATCHET_UPDATE_URL", server.url.as_str()), ("RATCHET_UPDATE_STALL_SECONDS", "2"), ("NO_PROXY", "127.0.0.1")];
     let started = Instant::now();
-    let (code, stdout, stderr) = mirror.run_env(
-        args,
-        &[("RATCHET_UPDATE_URL", &server.url), ("RATCHET_UPDATE_STALL_SECONDS", "2"), ("NO_PROXY", "127.0.0.1")],
-    );
+    let (code, stdout, stderr) = mirror.run_env(args, &[&own[..], env].concat());
     Installed { what: "update", out: Out { code, stdout, stderr }, server, took: started.elapsed(), mirror }
 }
 
@@ -237,7 +251,7 @@ fn install_sh(name: &str, acts: &[Act], env: &[(&str, &str)]) -> Installed {
     let mirror = Mirror::new(name);
     mirror.publish_release("v9.9.9", &release_script(), false);
     let server = Server::start(&mirror.root, acts);
-    let text = replaced(&script("install.sh"), "--speed-time 15", "--speed-time 2").replace("https://github.com/${REPO}/releases", &format!("{}/releases", server.url));
+    let text = replaced(&script("install.sh"), "$((15 << idle))", "$((2 << idle))").replace("https://github.com/${REPO}/releases", &format!("{}/releases", server.url));
     let path = mirror.scratch.write("install.sh", &text);
     let started = Instant::now();
     let out = Command::new("sh")
@@ -255,14 +269,19 @@ fn install_sh(name: &str, acts: &[Act], env: &[(&str, &str)]) -> Installed {
 
 /// The same release from the same kind of server, with each command.
 fn each_way(name: &str, acts: &[Act]) -> Vec<Installed> {
+    each_way_with(name, acts, &[])
+}
+
+/// The same, with more environment.
+fn each_way_with(name: &str, acts: &[Act], env: &[(&str, &str)]) -> Vec<Installed> {
     if !has("curl") {
         return Vec::new();
     }
     std::thread::scope(|s| {
         let ways = [
-            s.spawn(|| update(&format!("{name}-update"), acts, &["update", "--version", "v9.9.9"])),
+            s.spawn(|| update(&format!("{name}-update"), acts, &["update", "--version", "v9.9.9"], env)),
             #[cfg(unix)]
-            s.spawn(|| install_sh(&format!("{name}-install"), acts, &[("RATCHET_VERSION", "v9.9.9")])),
+            s.spawn(|| install_sh(&format!("{name}-install"), acts, &[&[("RATCHET_VERSION", "v9.9.9")], env].concat())),
         ];
         ways.into_iter().map(|w| w.join().unwrap()).collect()
     })
@@ -309,6 +328,31 @@ fn a_slow_line_that_lives_finishes_in_one_try() {
     }
 }
 
+/// A server or a proxy that needs longer than a stall may take before the file
+/// comes, each time it is asked, gets the time in a later try. The few bytes
+/// it may send to keep the line open are no progress.
+#[test]
+fn a_server_that_is_late_each_time_gets_more_time() {
+    for (name, act) in [("late", Act::Late(3000)), ("dribble", Act::Dribble(3000))] {
+        for run in each_way(name, &[act]) {
+            run.is_the_release();
+            assert!((2..=3).contains(&run.server.asked().len()), "{}", run.context());
+        }
+    }
+}
+
+/// Options in the user's curlrc that curl refuses together with a resume.
+#[test]
+fn a_curlrc_that_cannot_resume_still_downloads() {
+    let home = crate::common::ScratchDir::new("stalled-downloads", "curlrc");
+    home.write(if cfg!(windows) { "_curlrc" } else { ".curlrc" }, "remove-on-error\n");
+    let env = [("CURL_HOME", home.path.to_str().unwrap())];
+    for run in each_way_with("curlrc", &[Act::Drop(PART), Act::Whole], &env) {
+        run.is_the_release();
+        assert_eq!(run.server.asked().len(), 2, "{}", run.context());
+    }
+}
+
 /// The parts of two different files are refused as any other wrong archive.
 #[test]
 fn a_file_that_changed_between_two_tries_fails_the_checksum() {
@@ -332,6 +376,20 @@ fn a_missing_file_is_asked_for_once_and_a_busy_server_again() {
     }
 }
 
+/// Some versions of curl call a 404 a failed connection (56) and not 22.
+#[cfg(unix)]
+#[test]
+fn a_missing_file_is_asked_for_once_whatever_curl_calls_it() {
+    let bin = crate::common::ScratchDir::new("stalled-downloads", "curl-56");
+    let text = "#!/bin/sh\nPATH=\"${PATH#*:}\"\ncode=0\ncurl \"$@\" || code=$?\n[ \"$code\" -ne 22 ] || code=56\nexit \"$code\"\n";
+    crate::common::write_executable(&bin.path.join("curl"), text);
+    let path = format!("{}:{}", bin.path.display(), std::env::var("PATH").unwrap());
+    for run in each_way_with("missing-56", &[Act::Status(404)], &[("PATH", &path)]) {
+        run.is_as_before();
+        assert_eq!(run.server.asked().len(), 1, "{}", run.context());
+    }
+}
+
 /// On a good line: the same requests and the same words as before there were
 /// any limits.
 #[test]
@@ -347,7 +405,7 @@ fn a_good_line_has_one_request_for_each_file_and_no_other_output() {
         assert_eq!(run.out.stderr, "", "{}", run.context());
         run.is_the_release();
     };
-    let run = update("good-update", &[Act::Whole], &["update"]);
+    let run = update("good-update", &[Act::Whole], &["update"], &[]);
     archive(&run);
     assert_eq!(
         run.out.stdout,
@@ -413,6 +471,9 @@ fn install_ps1_resumes_starts_over_and_gives_up_as_install_sh_does() {
         // The answer has the whole file, so no other request is needed.
         ("ps1-no-range", &[Act::Drop(PART), Act::WholeForAnyRange], true, &[None, part]),
         ("ps1-slow", &[Act::Slowly], true, &[None]),
+        // Longer than the first try waits, each time.
+        ("ps1-late", &[Act::Late(4500)], true, &[None, None]),
+        ("ps1-dribble", &[Act::Dribble(3000)], true, &[None]),
         ("ps1-busy", &[Act::Status(503), Act::Whole], true, &[None, None]),
         ("ps1-missing", &[Act::Status(404)], false, &[None]),
         ("ps1-mute", &[Act::Mute], false, &[None, None, None]),

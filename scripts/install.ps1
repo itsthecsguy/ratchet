@@ -19,8 +19,10 @@ $ErrorActionPreference = "Stop"
 # Downloads a file with the limits of install.sh and `ratchet update`: a try
 # ends when there is no answer within 15 seconds or when nothing arrives for
 # 15 seconds, and the next one goes on from the bytes that are there. A server
-# that cannot do that sends the file from its start. Three tries in a row that
-# get no further end it, and so do 30 minutes. An answer such as 404 is not
+# that cannot do that sends the file from its start. After a try that got no
+# further the next one waits twice as long, for a server or a proxy that needs
+# its time before the file comes. Three such tries in a row end it (10,000
+# bytes more are further), and so do 30 minutes. An answer such as 404 is not
 # asked for twice. The checksum is taken of the whole file, whatever tries it
 # came from. (HttpWebRequest is what Windows PowerShell and PowerShell 7 both
 # have, and what can go on inside a file.)
@@ -40,8 +42,8 @@ function Get-RatchetFile([string]$Uri, [string]$OutFile) {
         $Request = [System.Net.WebRequest]::Create($Uri)
         try {
             $Request.UserAgent = "ratchet-install"
-            $Request.Timeout = $StallMs
-            $Request.ReadWriteTimeout = $StallMs
+            $Request.Timeout = $StallMs -shl $Idle
+            $Request.ReadWriteTimeout = $StallMs -shl $Idle
             if ($Have -gt 0) { $Request.AddRange($Have) }
             $Response = $Request.GetResponse()
             if ([int]$Response.StatusCode -ne 206) { $Have = [long]0 }
@@ -73,7 +75,7 @@ function Get-RatchetFile([string]$Uri, [string]$OutFile) {
         if ($Status -eq 416) { $Resume = $false }
         $Again = $Status -in 0, 408, 416, 429 -or $Status -ge 500
         $Size = if (Test-Path -LiteralPath $OutFile) { (Get-Item -LiteralPath $OutFile).Length } else { 0 }
-        if ($Size -gt $Best) {
+        if ($Size -ge $Best + 10000) {
             $Best = $Size
             $Idle = 0
         } else {

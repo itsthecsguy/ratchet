@@ -32,8 +32,10 @@ need tar
 # fetch URL FILE. A try ends when there is no connection after 15 seconds or
 # when less than 1,000 bytes a second arrive for 15 seconds, and the next one
 # goes on from the bytes that are there. A server that cannot do that sends the
-# file from its start. Three tries in a row that get no further end it, and so
-# do 30 minutes. An answer such as 404 is not asked for twice. The checksum is
+# file from its start. After a try that got no further the next one waits twice
+# as long, for a server or a proxy that needs its time before the file comes.
+# Three such tries in a row end it (10,000 bytes more are further), and so do
+# 30 minutes. An answer such as 404 is not asked for twice. The checksum is
 # taken of the whole file, whatever tries it came from. `ratchet update` and
 # install.ps1 have the same limits.
 fetch() {
@@ -45,26 +47,30 @@ fetch() {
     resume="-C -"
     while :; do
         code=0
+        part=""
+        [ ! -s "$file" ] || part="$resume"
         # shellcheck disable=SC2086 # two words, or none
-        answer="$(curl -fsSL --connect-timeout 15 --speed-limit 1000 --speed-time 15 \
-            --max-time $((end - $(date +%s))) $resume -w '%{http_code}' -o "$file" "$url")" || code=$?
+        answer="$(curl -fsSL --connect-timeout 15 --speed-limit 1000 --speed-time $((15 << idle)) \
+            --max-time $((end - $(date +%s))) $part -w '%{http_code}' -o "$file" "$url")" || code=$?
         [ "$code" -ne 0 ] || return 0
-        case "$code" in
-            22)
-                case "$answer" in
-                    408|429|5??) ;;
-                    416) resume="" ;;
+        # The status first: curl's code for a 404 is not the same everywhere.
+        case "$answer" in
+            408|429|5??) ;;
+            416) resume="" ;;
+            4??) break ;;
+            *)
+                case "$code" in
+                    33|36) resume="" ;;
+                    # No name, no connection, a short answer, a stall, TLS, a
+                    # cut line.
+                    6|7|16|18|28|35|52|55|56|92) ;;
                     *) break ;;
                 esac
                 ;;
-            33|36) resume="" ;;
-            # No name, no connection, a short answer, a stall, TLS, a cut line.
-            6|7|16|18|28|35|52|55|56|92) ;;
-            *) break ;;
         esac
         size=0
         [ ! -f "$file" ] || size=$(($(wc -c <"$file")))
-        if [ "$size" -gt "$best" ]; then
+        if [ "$size" -ge $((best + 10000)) ]; then
             best="$size"
             idle=0
         else
