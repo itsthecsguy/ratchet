@@ -36,6 +36,10 @@ export RATCHET_CONFIG_DIR="$work/config"
 export RATCHET_BIN="$bin"
 unset RATCHET GITHUB_ACTIONS GITHUB_BASE_REF CI_MERGE_REQUEST_DIFF_BASE_SHA CI_MERGE_REQUEST_TARGET_BRANCH_NAME BUILDKITE_PULL_REQUEST_BASE_BRANCH
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+# A hook that reaches its deadline (100 ms for a command) lets the call through,
+# and a CI machine can stand still for longer than that. The checks of the
+# deadline itself run without this.
+export RATCHET_DEADLINE_SCALE=10
 export GIT_AUTHOR_NAME=e2e GIT_AUTHOR_EMAIL=e2e@example.invalid GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@example.invalid
 
 pass=0
@@ -407,7 +411,7 @@ cp "$work/checks.good" "$repo/.ratchet/checks.yaml"
 
 echo "== a stdin that never closes"
 t0=$(date +%s%N)
-(cd "$repo" && "$bin" hook PreToolUse < <(sleep 3)) >/dev/null 2>&1; code=$?
+(cd "$repo" && env -u RATCHET_DEADLINE_SCALE "$bin" hook PreToolUse < <(sleep 3)) >/dev/null 2>&1; code=$?
 t1=$(date +%s%N)
 expect_code "hanging stdin exits 0" 0 "$code"
 check "hanging stdin ends at the watchdog deadline (< 1 s)" test "$(( (t1 - t0) / 1000000 ))" -lt 1000
@@ -418,7 +422,7 @@ printf '#!/bin/sh\nsleep 5\n' > "$work/slowbin/git"; chmod +x "$work/slowbin/git
 for ev in Stop SessionStart; do
   if [ "$ev" = Stop ]; then payload="$(stop sSlow false 'Done.')"; else payload="$(session_start sSlow2)"; fi
   t0=$(date +%s%N)
-  o="$(printf '%s' "$payload" | (cd "$repo" && PATH="$work/slowbin:$PATH" "$bin" hook "$ev") 2>&1)"; code=$?
+  o="$(printf '%s' "$payload" | (cd "$repo" && PATH="$work/slowbin:$PATH" env -u RATCHET_DEADLINE_SCALE "$bin" hook "$ev") 2>&1)"; code=$?
   t1=$(date +%s%N)
   expect_code "$ev with a hanging git exits 0" 0 "$code" "$o"
   expect_empty "$ev with a hanging git prints nothing" "$o"
