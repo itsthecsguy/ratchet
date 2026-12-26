@@ -55,7 +55,9 @@ mod tests {
         TestEvidence, Waiver, MAX_APPEND_BYTES, MAX_RECENT_DENIES,
     };
 
-    use super::events::{append_events_rotating, maybe_rotate_events, prune_events, EVENTS_FILE};
+    use super::events::{
+        append_events_rotating, maybe_rotate_events, prune_events, EVENTS_FILE, EVENTS_LOCK_FILE, EVENTS_LOCK_STALE_SECS,
+    };
     use super::io::{read_lines_back, read_log, session_file, APPENDS, BACK_BLOCK_BYTES, READ_BACK};
     use super::overrides::OVERRIDES_FILE;
     use super::*;
@@ -412,19 +414,68 @@ mod tests {
     fn events_written_while_the_log_is_pruned_are_kept() {
         let dir = temp_dir("state-prune-meanwhile");
         let path = dir.join(EVENTS_FILE);
-        let at = |ts: u64| Event { ts, ..event("npm i") };
+        let at = |ts: u64| Event { ts, ..event(&"x".repeat(200)) };
         let kept = || read_events(&dir).unwrap().iter().map(|e| e.ts).collect::<Vec<_>>();
-        append_events(&dir, (0..100).map(at)).unwrap();
-        prune_events(&path, || append_events(&dir, (100..103).map(at)).unwrap()).unwrap();
-        assert_eq!(kept(), (51..103).collect::<Vec<_>>());
+        let line = |ts: u64| serde_json::to_string(&at(ts)).unwrap() + "\n";
+        // At the first call the new file can still take the lines, at the
+        // second one the look at the log is over. Each ends within a line.
+        for keep_open in [true, false] {
+            fs::write(&path, (0..100).map(line).collect::<String>() + &line(100)[..50]).unwrap();
+            let old = std::cell::RefCell::new(fs::File::options().append(true).open(&path).unwrap());
+            let write = |text: &str| std::io::Write::write_all(&mut *old.borrow_mut(), text.as_bytes()).unwrap();
+            let mut call = 0;
+            prune_events(&path, keep_open, || {
+                call += 1;
+                let (from, to) = [(100, 140), (140, 200)][call - 1];
+                write(&line(from)[50..]);
+                (from + 1..to).for_each(|ts| write(&line(ts)));
+                write(&line(to)[..50]);
+            })
+            .unwrap();
+            let last = if keep_open { 200 } else { 140 };
+            assert_eq!(kept(), (51..last).collect::<Vec<_>>());
+            assert!(fs::read(&path).unwrap().ends_with(b"\n"), "no part of a line");
+        }
         // Another one has pruned it first and gone on: that file stays.
-        prune_events(&path, || {
-            prune_events(&path, || ()).unwrap();
-            append_event(&dir, &at(103)).unwrap();
+        fs::write(&path, (0..100).map(line).collect::<String>()).unwrap();
+        let mut first = true;
+        prune_events(&path, true, || {
+            if std::mem::take(&mut first) {
+                prune_events(&path, true, || ()).unwrap();
+                append_event(&dir, &at(100)).unwrap();
+            }
         })
         .unwrap();
-        assert_eq!(kept(), (78..104).collect::<Vec<_>>());
+        assert_eq!(kept(), (51..101).collect::<Vec<_>>());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+    }
+
+    /// Two that prune at once could each replace the other's file, with what
+    /// was appended to it.
+    #[test]
+    fn one_hook_at_a_time_prunes_the_log() {
+        let dir = temp_dir("state-prune-lock");
+        let (path, lock) = (dir.join(EVENTS_FILE), dir.join(EVENTS_LOCK_FILE));
+        append_events(&dir, (0..100).map(|ts| Event { ts, ..event("npm i") })).unwrap();
+        let full = fs::read(&path).unwrap();
+        fs::write(&lock, "").unwrap();
+        maybe_rotate_events(&dir, 1024);
+        assert!(fs::read(&path).unwrap() == full);
+        assert!(lock.exists(), "the lock is another hook's");
+        // One left behind, also by a clock that was ahead, is taken over.
+        let stale = Duration::from_secs(EVENTS_LOCK_STALE_SECS + 1);
+        let now = std::time::SystemTime::now();
+        for taken in [now - stale, now + 2 * stale] {
+            fs::write(&path, &full).unwrap();
+            fs::write(&lock, "").unwrap();
+            fs::File::options().write(true).open(&lock).unwrap().set_modified(taken).unwrap();
+            maybe_rotate_events(&dir, 1024);
+            assert_eq!(read_events(&dir).unwrap().len(), 49);
+            assert!(!lock.exists());
+        }
+        // A log that is small enough costs no lock.
+        maybe_rotate_events(&dir, 1 << 20);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     /// Numbers that are the same in every run.

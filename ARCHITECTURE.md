@@ -234,6 +234,7 @@ State directory: `$RATCHET_STATE_DIR/<repo-id>` (tests), else `$XDG_STATE_HOME/r
 ```text
 events.jsonl                 one Event per line: {"ts","kind","session_id","surface","rule_id","detail","duration_ms"?}
                              kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
+events.lock                  held by the one hook that prunes the log at 48 MB or moves it away; appends do not look at it. After 10 s it counts as left behind
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
 plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6

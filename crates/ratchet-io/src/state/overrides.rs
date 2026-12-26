@@ -18,7 +18,8 @@ const MAX_RECENT_WAIVER_CALLS: usize = 8;
 const LOCK_STALE_SECS: u64 = 5;
 const LOCK_WAIT_LIMIT: Duration = Duration::from_secs(2);
 
-struct LockGuard(PathBuf);
+/// Removes the lock file when it goes out of scope.
+pub(super) struct LockGuard(pub(super) PathBuf);
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
