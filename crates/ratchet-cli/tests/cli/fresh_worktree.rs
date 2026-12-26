@@ -28,6 +28,10 @@ bad: edit src/a.rs -> run git push
 ```
 ";
 
+/// The sessions that have begun before the edit. A session's second Stop for
+/// the same content is let through, so Stops side by side need one each.
+const SESSIONS: [&str; 4] = ["s1", "s2", "s3", "s4"];
+
 /// A repository with 2 MB of files as old as its index, one of them edited
 /// since, and a `git` that first looks at `$GIT_SHIM`.
 struct Fresh {
@@ -71,8 +75,10 @@ fn fresh(tag: &str) -> Fresh {
     write_executable(&bin.join("git"), &shim);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
 
-    let start = json!({ "session_id": "s1", "cwd": repo.path(), "hook_event_name": "SessionStart", "source": "startup" });
-    assert_eq!(repo.hook("SessionStart", &[], &start).code, 0);
+    for session in SESSIONS {
+        let start = json!({ "session_id": session, "cwd": repo.path(), "hook_event_name": "SessionStart", "source": "startup" });
+        assert_eq!(repo.hook("SessionStart", &[], &start).code, 0);
+    }
     repo.write("src/edited.rs", "fn a() {}\n");
     Fresh { repo, path, log }
 }
@@ -86,7 +92,7 @@ impl Fresh {
             "heavy" => "8",
             _ => "20",
         };
-        let mut payload = json!({ "session_id": "s1", "cwd": self.repo.path(), "hook_event_name": event });
+        let mut payload = json!({ "session_id": SESSIONS[0], "cwd": self.repo.path(), "hook_event_name": event });
         payload.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
         let out = self.repo.hook_raw(event, &[], &payload.to_string(), &[("PATH", Some(&self.path)), ("GIT_SHIM", Some(shim)), ("RATCHET_DEADLINE_SCALE", Some(scale))]);
         out.code == 2 || out.stdout.contains("\"deny\"") || out.stdout.contains("\"block\"")
@@ -101,7 +107,11 @@ impl Fresh {
     }
 
     fn stop(&self) -> bool {
-        self.held("Stop", "", json!({ "stop_hook_active": false }))
+        self.stop_in(SESSIONS[0])
+    }
+
+    fn stop_in(&self, session: &str) -> bool {
+        self.held("Stop", "", json!({ "session_id": session, "stop_hook_active": false }))
     }
 
     fn tested(&self, shim: &str) {
@@ -155,7 +165,7 @@ fn hooks_side_by_side_make_one_copy_and_all_answer() {
         let calls: Vec<_> = (0..8)
             .map(|i| {
                 let fresh = &fresh;
-                scope.spawn(move || if i % 2 == 0 { fresh.push(i) } else { fresh.stop() })
+                scope.spawn(move || if i % 2 == 0 { fresh.push(i) } else { fresh.stop_in(SESSIONS[i / 2]) })
             })
             .collect();
         calls.into_iter().map(|call| call.join().unwrap()).filter(|held| *held).count()
