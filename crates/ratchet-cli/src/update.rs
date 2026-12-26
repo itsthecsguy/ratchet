@@ -13,11 +13,12 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::style::outln;
+use crate::style::{errln, outln};
 
 const DEFAULT_REPO_URL: &str = "https://github.com/itsthecsguy/ratchet";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -471,6 +472,57 @@ fn resolve_latest_tag(base_url: &str) -> Result<String> {
     refuse_prerelease_as_latest(normalize_tag(raw_tag)?)
 }
 
+/// The limits of a download, which install.sh and install.ps1 share: a try
+/// that has no connection after `CONNECT_SECONDS`, or gets less than
+/// `STALL_BYTES_PER_SECOND` for `STALL_SECONDS`, is given up for the next one.
+const CONNECT_SECONDS: u64 = 15;
+const STALL_SECONDS: u64 = 15;
+const STALL_BYTES_PER_SECOND: u64 = 1000;
+/// Tries in a row that got no further before the download fails.
+const IDLE_TRIES: u32 = 3;
+/// How long one file may take, whatever arrives.
+const DOWNLOAD_SECONDS: u64 = 30 * 60;
+
+/// `STALL_SECONDS`, which a debug build lets the tests make shorter.
+fn stall_seconds() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var("RATCHET_UPDATE_STALL_SECONDS").ok().and_then(|s| s.parse().ok()) {
+        return seconds;
+    }
+    STALL_SECONDS
+}
+
+/// What a failed try of curl says about the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextTry {
+    /// The answer would be the same.
+    None,
+    /// The connection failed: go on from the bytes that are there.
+    Resume,
+    /// The server cannot go on from there: from the start of the file.
+    FromStart,
+}
+
+/// `code` is curl's exit code and `http` the status of the last answer.
+fn next_try(code: Option<i32>, http: &str) -> NextTry {
+    match code {
+        // -f: an HTTP status of 400 or more.
+        Some(22) => match http {
+            "408" | "429" => NextTry::Resume,
+            "416" => NextTry::FromStart,
+            _ if http.starts_with('5') => NextTry::Resume,
+            _ => NextTry::None,
+        },
+        Some(33 | 36) => NextTry::FromStart,
+        // No name, no connection, a short answer, a stall, TLS, a cut line.
+        Some(6 | 7 | 16 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => NextTry::Resume,
+        _ => NextTry::None,
+    }
+}
+
+/// Downloads `url` to `dest`, over as many connections as it takes within the
+/// limits above. The bytes of several tries make one file, and nothing here
+/// says that they belong together: the caller's checksum of the whole does.
 fn download_file(url: &str, dest: &Path) -> Result<()> {
     if let Some(src_path) = url.strip_prefix("file://") {
         fs::copy(src_path, dest)
@@ -478,24 +530,41 @@ fn download_file(url: &str, dest: &Path) -> Result<()> {
         return Ok(());
     }
     require_cmd("curl")?;
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "120",
-            url,
-            "-o",
-        ])
-        .arg(dest)
-        .output()
-        .with_context(|| format!("running curl for {url}"))?;
-    if !out.status.success() {
+    let end = Instant::now() + Duration::from_secs(DOWNLOAD_SECONDS);
+    let (mut best, mut idle, mut resume) = (0, 0, true);
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).as_secs().max(1);
+        let mut curl = Command::new("curl");
+        curl.args(["-fsSL", "--connect-timeout", &CONNECT_SECONDS.to_string()])
+            .args(["--speed-limit", &STALL_BYTES_PER_SECOND.to_string()])
+            .args(["--speed-time", &stall_seconds().to_string()])
+            .args(["--max-time", &left.to_string(), "-w", "%{http_code}"]);
+        if resume {
+            curl.args(["-C", "-"]);
+        }
+        let out = curl.arg("-o").arg(dest).arg(url).output().with_context(|| format!("running curl for {url}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let next = next_try(out.status.code(), String::from_utf8_lossy(&out.stdout).trim());
+        if next == NextTry::FromStart {
+            resume = false;
+        }
+        let size = fs::metadata(dest).map_or(0, |m| m.len());
+        if size > best {
+            best = size;
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+        let pause = Duration::from_secs(u64::from(idle) + 1);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("download failed for {url}: {}", stderr.trim());
+        if next == NextTry::None || idle >= IDLE_TRIES || Instant::now() + pause >= end {
+            bail!("download failed for {url}: {}", stderr.trim());
+        }
+        errln!("ratchet: the download stopped, trying again ({})", stderr.trim());
+        std::thread::sleep(pause);
     }
-    Ok(())
 }
 
 fn parse_expected_sha256(sums_text: &str, archive_name: &str) -> Result<String> {
@@ -870,6 +939,22 @@ mod tests {
             let err = refuse_unchecked(&Provenance::NotChecked(why.into()), name, true).unwrap_err().to_string();
             assert!(err.contains(&format!("was not checked: {why}.")) && err.contains("Nothing was installed: RATCHET_REQUIRE_ATTESTATION is set"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_download_is_tried_again_only_where_the_answer_can_change() {
+        for (code, http) in [(6, "000"), (7, "000"), (18, "200"), (28, "206"), (35, "000"), (52, "000"), (56, "200"), (92, "200"), (22, "503"), (22, "500"), (22, "429"), (22, "408")] {
+            assert_eq!(next_try(Some(code), http), NextTry::Resume, "{code} {http}");
+        }
+        for (code, http) in [(33, "200"), (36, "000"), (22, "416")] {
+            assert_eq!(next_try(Some(code), http), NextTry::FromStart, "{code} {http}");
+        }
+        // A missing release, one that may not be read, a bad certificate, a
+        // full disk, an option this curl does not have, a signal.
+        for (code, http) in [(22, "404"), (22, "403"), (22, "401"), (60, "000"), (23, "200"), (2, ""), (3, "")] {
+            assert_eq!(next_try(Some(code), http), NextTry::None, "{code} {http}");
+        }
+        assert_eq!(next_try(None, "200"), NextTry::None);
     }
 
     #[test]
