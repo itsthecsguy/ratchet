@@ -1024,6 +1024,13 @@ fn index_time(time: SystemTime) -> Option<IndexTime> {
     Some((u32::try_from(since.as_secs()).ok()?, since.subsec_nanos()))
 }
 
+/// The second a file written from now on has at the least. Just after a second
+/// began the kernel can still give out the one before (`MTIME_SLACK_MS`).
+fn file_secs() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    now.saturating_sub(Duration::from_millis(MTIME_SLACK_MS)).as_secs()
+}
+
 /// What git compares to tell whether a file is as it was.
 #[derive(PartialEq, Clone, Copy)]
 struct Stat {
@@ -1322,7 +1329,7 @@ impl Settled {
     /// reads them all: too long, on a busy machine, for the copy that git
     /// makes to ever have its turn.
     fn make_by_clock(&self, root: &Path, deadline: Instant) -> Option<()> {
-        let now = crate::state::now_secs();
+        let now = file_secs();
         // Not at once again after a copy that could not be used.
         if now <= self.secs || is_recent(&self.copy.with_file_name(SETTLED_LOCK_FILE)) {
             return None;
@@ -1355,7 +1362,7 @@ impl Settled {
     fn make(&self, root: &Path, deadline: Instant) -> Option<()> {
         // Written this second it can be written again without a new time, and
         // git would be left with the same doubt.
-        let now = crate::state::now_secs();
+        let now = file_secs();
         if now <= self.secs {
             return None;
         }
@@ -1396,7 +1403,7 @@ impl Settled {
         // with a later one it would trust the entries it has to look at.
         file.set_modified(self.modified).ok()?;
         drop(file);
-        let now = crate::state::now_secs() as u32;
+        let now = file_secs() as u32;
         // A hook of the repository for a written index is not for this one.
         let args = [
             "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
@@ -3193,12 +3200,12 @@ index 587be6b..0000000
         if cfg!(unix) {
             // The rest of a second is time enough, but for a busy machine.
             next_second();
-            let started = crate::state::now_secs();
+            let started = file_secs();
             touch(&dir.join(long_name(1)), then);
             git(&dir, &["update-index", "-q", "--refresh"]);
             touch(&dir.join(".git/index"), then);
             kept(&dir, &keep_in);
-            assert!(names_in(&keep_in).is_empty() || crate::state::now_secs() > started);
+            assert!(names_in(&keep_in).is_empty() || file_secs() > started);
             next_second();
         }
         assert!(kept(&dir, &keep_in).files.is_empty());
@@ -3293,8 +3300,8 @@ index 587be6b..0000000
     }
 
     fn next_second() {
-        let started = crate::state::now_secs();
-        while crate::state::now_secs() == started {
+        let started = file_secs();
+        while file_secs() == started {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -3344,7 +3351,7 @@ index 587be6b..0000000
         assert_eq!(kept(&dir, &keep_in), plain);
         // The copy of the call before, or git would have written another.
         let copy = keep_in.join(&names_in(&keep_in)[0]);
-        assert_eq!(std::fs::read(&copy).unwrap(), before.0);
+        assert!(std::fs::read(&copy).unwrap() == before.0);
         std::fs::remove_file(&copy).unwrap();
         assert!(by_clock(&dir, &keep_in) && copy.exists());
         assert_eq!(kept(&dir, &keep_in), plain);
