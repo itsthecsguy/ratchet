@@ -1,8 +1,9 @@
 //! Repository filesystem facts (`RepoFacts`, `DiskFacts`) and per-run cache (`Cached`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use ratchet_core::skill::{MAX_SKILL_BYTES, SKILL_FILE_NAME};
 use ratchet_io::skills;
@@ -29,6 +30,11 @@ pub enum Makefile {
 pub trait RepoFacts: Sync {
     /// Does this repo-relative path exist (file or directory)?
     fn path_exists(&self, root: &Path, rel: &str) -> bool;
+    /// `path_exists`, with what the earlier questions of this run found out
+    /// (`KnownPaths`). The answer is the same.
+    fn path_exists_knowing(&self, root: &Path, rel: &str, _known: &KnownPaths) -> bool {
+        self.path_exists(root, rel)
+    }
     /// Script names of the root `package.json` and of every `package.json`
     /// below it (a workspace script is run from its package); `None` when
     /// the root has no readable `package.json` (then no script reference
@@ -309,14 +315,18 @@ fn object_keys(value: &serde_json::Value, key: &str, out: &mut BTreeSet<String>)
     }
 }
 
-/// Case-exact existence check for `base.join(rel)`. On case-insensitive
-/// filesystems (macOS APFS / Windows NTFS), verifies every path component
-/// against the actual directory entries so case mismatches are still caught.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// Whether a name counts only as its directory lists it. The file systems of
+/// macOS and Windows find `readme.md` for `README.md`, and a reference in the
+/// wrong case is broken everywhere else.
+const EXACT_NAMES: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+/// Case-exact existence check for `base.join(rel)`.
 fn path_exists_exact(base: &Path, rel: &str) -> bool {
-    if base.join(rel).symlink_metadata().is_err() {
-        return false;
-    }
+    base.join(rel).symlink_metadata().is_ok() && (!EXACT_NAMES || listed_as_written(base, rel))
+}
+
+/// Is every component of `rel` in the list of the directory above it?
+fn listed_as_written(base: &Path, rel: &str) -> bool {
     let mut cur = base.to_path_buf();
     for comp in Path::new(rel).components() {
         let std::path::Component::Normal(seg) = comp else { continue };
@@ -329,15 +339,114 @@ fn path_exists_exact(base: &Path, rel: &str) -> bool {
     true
 }
 
-/// Case-exact existence check for `base.join(rel)` on case-sensitive Unix.
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn path_exists_exact(base: &Path, rel: &str) -> bool {
-    base.join(rel).symlink_metadata().is_ok()
+/// Names kept of one directory where one that is not among them is asked for
+/// by itself anyway. A name counted as `EXACT_NAMES` needs all of them.
+const MAX_KNOWN_NAMES: usize = 4096;
+
+/// What one lint run knows of its repositories' directories. A guidance file
+/// is checked against every directory above it, and most of the places it
+/// could mean are not there: a repository of 300 guides asks 80,000 times
+/// about 1,400 directories. Each is listed once here, and a path is looked
+/// for on disk only when the lists do not rule it out.
+///
+/// For one run and no longer: `ratchet lint --fix` lints again after it has
+/// changed the files.
+#[derive(Default)]
+pub struct KnownPaths {
+    roots: RwLock<BTreeMap<OsString, Arc<KnownRoot>>>,
+}
+
+/// The names in a directory (none when it cannot be listed); `None` for a
+/// directory that is not there.
+type Names = Option<Arc<HashSet<OsString>>>;
+
+/// By path: repo-relative, plain names between slashes, `""` for the root.
+#[derive(Default)]
+struct KnownRoot {
+    dirs: RwLock<HashMap<String, Names>>,
+    /// The paths looked for on disk, and whether they were there.
+    looked: RwLock<HashMap<String, bool>>,
+}
+
+/// Is `rel` one or more plain names between slashes? `under_root` takes more
+/// (`./a`, `a//b`, `a/`), but the checks do not write a path like that.
+fn is_plain(rel: &str) -> bool {
+    let plain = |name: &str| !matches!(name, "" | "." | "..") && !(cfg!(windows) && name.contains(['\\', ':']));
+    rel.split('/').all(plain)
+}
+
+impl KnownPaths {
+    /// `path_exists_exact(root, rel)` for a plain path. The lists only ever
+    /// say no: the last word on a yes is the disk's.
+    fn exists(&self, root: &Path, rel: &str, exact: bool) -> bool {
+        let known = self.roots.read().unwrap().get(root.as_os_str()).cloned();
+        let known = known.unwrap_or_else(|| self.roots.write().unwrap().entry(root.into()).or_default().clone());
+        known.may_have(root, rel, exact) && known.on_disk(root, rel)
+    }
+}
+
+impl KnownRoot {
+    /// False when `path` is not there.
+    fn may_have(&self, root: &Path, path: &str, exact: bool) -> bool {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        self.names_in(root, dir, exact).is_some_and(|names| self.has(root, &names, name, path, exact))
+    }
+
+    /// Is `name`, the last one of `path`, in its directory, which has `names`?
+    /// One that is not listed may still be: a drive that takes `readme` for
+    /// `README`, a directory too large to list or closed to it. Unless the
+    /// name has to be `exact`, the disk is asked about it.
+    fn has(&self, root: &Path, names: &HashSet<OsString>, name: &str, path: &str, exact: bool) -> bool {
+        names.contains(OsStr::new(name)) || (!exact && self.on_disk(root, path))
+    }
+
+    fn names_in(&self, root: &Path, dir: &str, exact: bool) -> Names {
+        if let Some(known) = self.dirs.read().unwrap().get(dir) {
+            return known.clone();
+        }
+        let list = |dir: &str| {
+            let entries = std::fs::read_dir(root.join(dir)).into_iter().flatten().flatten();
+            let names = entries.take(if exact { usize::MAX } else { MAX_KNOWN_NAMES }).map(|entry| entry.file_name());
+            Some(Arc::new(names.collect()))
+        };
+        if dir.is_empty() {
+            return self.learn(dir, list(dir));
+        }
+        // From the root down, and no further than the first that is missing.
+        let mut names = self.names_in(root, "", exact);
+        let mut from = 0;
+        for end in dir.match_indices('/').map(|(at, _)| at).chain([dir.len()]) {
+            let Some(above) = names else { break };
+            let (path, name) = (&dir[..end], &dir[from..end]);
+            let known = self.dirs.read().unwrap().get(path).cloned();
+            names = known.unwrap_or_else(|| self.learn(path, self.has(root, &above, name, path, exact).then(|| list(path)).flatten()));
+            from = end + 1;
+        }
+        self.learn(dir, names)
+    }
+
+    /// Keeps what is known of `dir`; the first answer stands.
+    fn learn(&self, dir: &str, names: Names) -> Names {
+        self.dirs.write().unwrap().entry(dir.to_owned()).or_insert(names).clone()
+    }
+
+    fn on_disk(&self, root: &Path, path: &str) -> bool {
+        if let Some(there) = self.looked.read().unwrap().get(path) {
+            return *there;
+        }
+        let there = root.join(path).symlink_metadata().is_ok();
+        self.looked.write().unwrap().insert(path.to_owned(), there);
+        there
+    }
 }
 
 impl RepoFacts for DiskFacts {
     fn path_exists(&self, root: &Path, rel: &str) -> bool {
         under_root(root, rel).is_some() && path_exists_exact(root, rel)
+    }
+
+    fn path_exists_knowing(&self, root: &Path, rel: &str, known: &KnownPaths) -> bool {
+        if is_plain(rel) { known.exists(root, rel, EXACT_NAMES) } else { self.path_exists(root, rel) }
     }
 
     fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
@@ -852,6 +961,7 @@ type CodeCache = BTreeMap<(PathBuf, String), Option<Arc<Vec<String>>>>;
 /// can run in parallel via `std::thread::scope`.
 pub(super) struct Cached<'a> {
     pub(super) inner: &'a dyn RepoFacts,
+    known: KnownPaths,
     root_packages: Mutex<BTreeMap<PathBuf, Option<PackageInfo>>>,
     packages: Mutex<BTreeMap<PathBuf, PackageInfo>>,
     makefiles: Mutex<BTreeMap<(PathBuf, String), Makefile>>,
@@ -874,6 +984,7 @@ impl<'a> Cached<'a> {
     pub(super) fn new(inner: &'a dyn RepoFacts) -> Cached<'a> {
         Cached {
             inner,
+            known: KnownPaths::default(),
             root_packages: Mutex::default(),
             packages: Mutex::default(),
             makefiles: Mutex::default(),
@@ -890,6 +1001,11 @@ impl<'a> Cached<'a> {
             dirs: Mutex::default(),
             code: Mutex::default(),
         }
+    }
+
+    /// `RepoFacts::path_exists`, with each directory listed once.
+    pub(super) fn path_exists(&self, root: &Path, rel: &str) -> bool {
+        self.inner.path_exists_knowing(root, rel, &self.known)
     }
 
     /// Does a file under `dir` that is not prose name `leaf`, as a whole
@@ -937,7 +1053,7 @@ impl<'a> Cached<'a> {
             }
         };
         match index {
-            Some(index) => index.holds(&clean, |path| self.inner.path_exists(root, path)),
+            Some(index) => index.holds(&clean, |path| self.path_exists(root, path)),
             None => self.inner.exists_somewhere(root, rel),
         }
     }
@@ -991,7 +1107,7 @@ impl<'a> Cached<'a> {
     /// page that is gone cost 300 listings and not 90,000 looks.
     pub(super) fn neighbour_has(&self, root: &Path, parent: &str, path: &str) -> bool {
         let under = |name: &str, rel: &str| if parent.is_empty() { format!("{name}/{rel}") } else { format!("{parent}/{name}/{rel}") };
-        let has = |name: &String| self.inner.path_exists(root, &under(name, path));
+        let has = |name: &String| self.path_exists(root, &under(name, path));
         let first = path.split('/').next().unwrap_or(path);
         let Some((dir, leaf)) = path.rsplit_once('/') else {
             return self.neighbours_with(root, parent, first).iter().any(has);
@@ -1008,7 +1124,7 @@ impl<'a> Cached<'a> {
                     for name in self.neighbours_with(root, parent, first) {
                         let dir = under(&name, dir);
                         let entries = self.inner.list_dir(root, &dir);
-                        if entries.len() >= LIST_DIR_LIMIT || (entries.is_empty() && self.inner.path_exists(root, &dir)) {
+                        if entries.len() >= LIST_DIR_LIMIT || (entries.is_empty() && self.path_exists(root, &dir)) {
                             found.unlisted.push(name);
                         }
                         found.names.extend(entries);
@@ -1278,7 +1394,10 @@ impl<'a> Cached<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{names_path, Cached, DiskFacts, RepoFacts, LIST_DIR_LIMIT, LOOKS_BEFORE_LISTING, PROBE_FILES};
+    use super::{
+        is_plain, listed_as_written, names_path, Cached, DiskFacts, KnownPaths, RepoFacts, EXACT_NAMES, LIST_DIR_LIMIT, LOOKS_BEFORE_LISTING,
+        MAX_KNOWN_NAMES, PROBE_FILES,
+    };
 
     fn tree(name: &str, files: &[&str]) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("ratchet-lint-facts-{name}-{}", std::process::id()));
@@ -1289,6 +1408,99 @@ mod tests {
             std::fs::write(path, "x\n").unwrap();
         }
         root
+    }
+
+    /// What a run remembers of the directories changes no answer, whatever
+    /// the path is written like and in whatever order it is asked.
+    #[test]
+    fn a_path_exists_as_it_does_without_the_lists() {
+        let root = tree("known", &["README.md", "docs/guide.md", "docs/api/index.md", "src/a/b/c.ts", "shut/in/file.md", "seen/file.md"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            symlink("docs", root.join("linked")).unwrap();
+            symlink("nowhere", root.join("dangling")).unwrap();
+            symlink("loop", root.join("loop")).unwrap();
+            // One can be entered and not listed, one listed and not entered.
+            for (dir, mode) in [("shut", 0o311), ("seen", 0o644)] {
+                std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        let mut asks: Vec<String> = Vec::new();
+        for path in [
+            "", ".", "README.md", "readme.md", "README.md/x", "docs", "Docs", "docs/guide.md", "docs/Guide.md", "Docs/guide.md",
+            "docs/none.md", "docs/none/deeper/still.md", "docs/api/index.md", "docs/guide.md/x/y", "src/a/b/c.ts", "src/a/x/c.ts",
+            "linked", "linked/guide.md", "linked/api/index.md", "linked/none", "dangling", "dangling/x", "loop", "loop/x", "shut",
+            "shut/in", "shut/in/file.md", "shut/none", "shut/none/x", "seen/file.md", "seen/none", "gone", "gone/a/b", "with space/é",
+        ] {
+            asks.push(path.to_owned());
+            asks.extend([format!("{path}/"), format!("./{path}"), path.replace('/', "//"), path.replace('/', "/./"), format!("{path}/.")]);
+        }
+        asks.extend(["../x", "docs/../README.md", "/etc", "/"].map(str::to_owned));
+        // As long as a line of a guide can be.
+        asks.push("a/".repeat(100_000) + "b");
+        let plain: Vec<bool> = asks.iter().map(|rel| DiskFacts.path_exists(&root, rel)).collect();
+        assert!(plain.iter().filter(|there| **there).count() > 40 && plain.iter().filter(|there| !**there).count() > 40);
+        let known = KnownPaths::default();
+        for round in 0..2 {
+            for (rel, there) in asks.iter().zip(&plain).rev() {
+                assert_eq!(DiskFacts.path_exists_knowing(&root, rel, &known), *there, "round {round}: `{rel}`");
+            }
+        }
+        // The other way of counting names, on this system too.
+        let (listed, any) = (KnownPaths::default(), KnownPaths::default());
+        for rel in asks.iter().filter(|rel| is_plain(rel)) {
+            let there = root.join(rel).symlink_metadata().is_ok();
+            assert_eq!(listed.exists(&root, rel, true), there && listed_as_written(&root, rel), "`{rel}` as it is written");
+            assert_eq!(any.exists(&root, rel, false), there, "`{rel}` as the disk finds it");
+        }
+        assert!(!listed.exists(&root, "docs/Guide.md", true) && listed.exists(&root, "docs/guide.md", true));
+        assert_eq!(any.exists(&root, "docs/Guide.md", false), root.join("docs/Guide.md").exists());
+        #[cfg(unix)]
+        for dir in ["shut", "seen"] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join(dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A directory with more names than are kept has all of its files.
+    #[test]
+    fn a_directory_of_too_many_names_to_keep_has_them_all() {
+        let root = tree("known-large", &["large/below/x.md"]);
+        let names: Vec<String> = (0..MAX_KNOWN_NAMES + 20).map(|i| format!("large/f{i}")).collect();
+        names.iter().for_each(|name| std::fs::write(root.join(name), "").unwrap());
+        for exact in [false, true] {
+            let known = KnownPaths::default();
+            assert!(names.iter().all(|name| known.exists(&root, name, exact)), "{exact}");
+            assert!(known.exists(&root, "large/below/x.md", exact) && !known.exists(&root, "large/g1", exact));
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A run lists a directory once and asks the disk no second time about a
+    /// path. The next run starts from nothing: `lint --fix` changes files
+    /// between two.
+    #[test]
+    fn a_run_remembers_and_the_next_one_looks_again() {
+        let root = tree("known-once", &["docs/guide.md", "docs/old.md"]);
+        let facts = DiskFacts;
+        let cached = Cached::new(&facts);
+        assert!(cached.path_exists(&root, "docs/old.md") && !cached.path_exists(&root, "docs/new.md"));
+        assert!(!cached.path_exists(&root, "more/deep/page.md"));
+        std::fs::remove_file(root.join("docs/old.md")).unwrap();
+        for new in ["docs/new.md", "more/deep/page.md", "more/deep/other.md"] {
+            std::fs::create_dir_all(root.join(new).parent().unwrap()).unwrap();
+            std::fs::write(root.join(new), "x").unwrap();
+        }
+        assert!(cached.path_exists(&root, "docs/old.md") && !cached.path_exists(&root, "docs/new.md"));
+        // Not asked before, but its directory was not there.
+        assert!(!cached.path_exists(&root, "more/deep/other.md"));
+        let next = Cached::new(&facts);
+        assert!(!next.path_exists(&root, "docs/old.md"));
+        assert!(["docs/new.md", "more/deep/page.md", "more/deep/other.md"].iter().all(|new| next.path_exists(&root, new)));
+        assert!(next.path_exists(&root, "docs/New.md") != EXACT_NAMES || !root.join("docs/New.md").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Looking a path up in the list of the repository gives the answer
