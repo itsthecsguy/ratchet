@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::common::write_executable;
 use crate::common::{ratchet, Out, ScratchDir, BIN};
 
-fn current_target() -> &'static str {
+pub(super) fn current_target() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
@@ -33,15 +33,15 @@ fn binary_filename() -> &'static str {
     }
 }
 
-struct Mirror {
-    scratch: ScratchDir,
-    root: PathBuf,
+pub(super) struct Mirror {
+    pub(super) scratch: ScratchDir,
+    pub(super) root: PathBuf,
     install_dir: PathBuf,
-    target_bin: PathBuf,
+    pub(super) target_bin: PathBuf,
 }
 
 impl Mirror {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let scratch = ScratchDir::new("update-test", name);
         let base = &scratch.path;
         let root = base.join("mirror");
@@ -56,7 +56,7 @@ impl Mirror {
         Self { root, install_dir, target_bin, scratch }
     }
 
-    fn publish_release(&self, tag: &str, binary_script: &str, corrupt_sha: bool) {
+    pub(super) fn publish_release(&self, tag: &str, binary_script: &str, corrupt_sha: bool) {
         let target = current_target();
         let rel_dir = self.root.join("releases").join("download").join(tag);
         fs::create_dir_all(&rel_dir).unwrap();
@@ -141,7 +141,7 @@ impl Mirror {
         self.run_env(args, &[])
     }
 
-    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
+    pub(super) fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String, String) {
         let base = &self.scratch.path;
         let out = ratchet(base, base, args)
             .env("RATCHET_UPDATE_URL", format!("file://{}", self.root.display()))
@@ -155,7 +155,7 @@ impl Mirror {
         (code, stdout, stderr)
     }
 
-    fn installed_bytes(&self) -> Vec<u8> {
+    pub(super) fn installed_bytes(&self) -> Vec<u8> {
         fs::read(&self.target_bin).unwrap()
     }
 
@@ -163,7 +163,7 @@ impl Mirror {
         fs::read_to_string(&self.target_bin).unwrap()
     }
 
-    fn no_temp_files_in_install_dir(&self) -> bool {
+    pub(super) fn no_temp_files_in_install_dir(&self) -> bool {
         let expected = binary_filename();
         fs::read_dir(&self.install_dir)
             .unwrap()

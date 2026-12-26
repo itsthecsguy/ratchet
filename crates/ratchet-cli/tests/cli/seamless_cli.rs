@@ -210,6 +210,9 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     assert!(printed.contains(&format!("RATCHET_VERSION: {tag}\n")), "{printed}");
     assert!(printed.contains("ratchet/$RATCHET_VERSION/scripts/install.sh") && !printed.contains("/main/"), "{printed}");
+    // A connection that stalls does not hold the job.
+    assert!(printed.contains("- name: Install ratchet\n        timeout-minutes: 10\n"), "{printed}");
+    assert!(printed.contains("curl -fsSL --max-time 60 --retry 3 \"https://raw."), "{printed}");
     // `gh` has a token, so the build provenance is verified, and the step
     // fails when it cannot be; the pinned release is installed whatever
     // `ratchet` the runner has.
