@@ -1499,13 +1499,24 @@ fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: I
 /// `git diff` with `args` on `copy`, or on the repository's own index when git
 /// cannot read the copy or the copy did not stay in place: one that is gone is
 /// an empty index to git, in which every file was deleted.
+///
+/// A diff that finds files with a new time and the old content has git write
+/// the copy again, with their new times. It is made once more on that copy,
+/// which has nothing left to read, and not on the own index with all of its
+/// files in doubt.
 fn diff_on_copy(root: &Path, args: &[&str], copy: &Path, deadline: Instant) -> Result<Output> {
     let written = || std::fs::metadata(copy).and_then(|m| m.modified()).ok();
-    let before = written();
-    let diff = run_on_index(root, args, Some(copy), deadline);
-    let stayed = before.is_some() && written() == before;
-    if stayed && !diff.as_ref().is_ok_and(|diff| !diff.ok()) {
-        return diff;
+    let mut stayed = false;
+    for _ in 0..2 {
+        let Some(before) = written() else { break };
+        let diff = run_on_index(root, args, Some(copy), deadline);
+        stayed = written() == Some(before);
+        if stayed && !diff.as_ref().is_ok_and(|diff| !diff.ok()) {
+            return diff;
+        }
+        if stayed {
+            break;
+        }
     }
     let own = run(root, args, deadline)?;
     // Only the copy was at fault.
@@ -3290,6 +3301,9 @@ index 587be6b..0000000
             for i in 0..40 {
                 write(&dir, &long_name(i), &format!("{i}{line}").repeat(45_000 / line.len()));
             }
+            // One that is older, as most of a long checkout are.
+            write(&dir, "older.txt", "older\n");
+            touch(&dir.join("older.txt"), SystemTime::now() - Duration::from_secs(100));
             std::thread::sleep(Duration::from_millis(15));
             git(&dir, &[config, &["add", "-A"]].concat());
             git(&dir, &[config, &["commit", "-qm", "x", "--allow-empty"]].concat());
@@ -3337,6 +3351,41 @@ index 587be6b..0000000
         std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replacen("line", "LINE", 1)).unwrap();
         touch(&file, time);
         assert_eq!(kept(&dir, &keep_in).files.len(), 5);
+    }
+
+    /// Files with a new time and the old content, as an edit that was undone
+    /// leaves them, before the first call and between two. The diff is not
+    /// made on the own index for that: there may be no time left for it.
+    #[cfg(unix)]
+    #[test]
+    fn touched_files_do_not_cost_the_diff_on_the_copy() {
+        let (dir, keep_in) = just_checked_out("git-clock-touched", " line\n", &[]);
+        let own = dir.join(".git/index");
+        let state = || (std::fs::read(&own).unwrap(), std::fs::metadata(&own).unwrap().modified().unwrap());
+        let before = state();
+        let all: Vec<String> = (0..40).map(long_name).collect();
+        for (at, touched) in [vec![long_name(3)], vec!["older.txt".to_owned()], all.clone(), all].into_iter().enumerate() {
+            for name in touched {
+                touch(&dir.join(name), SystemTime::now() - Duration::from_secs(50 + at as u64));
+            }
+            next_second();
+            for _ in 0..2 {
+                assert!(kept(&dir, &keep_in).files.is_empty());
+            }
+            // A diff on this index would have written it.
+            assert!(state() == before, "{at}");
+            let names = names_in(&keep_in);
+            assert_eq!(names.len(), 1, "{names:?}");
+            if at < 2 {
+                std::fs::remove_file(keep_in.join(&names[0])).unwrap();
+            }
+        }
+        // An edit after that with the old size and time is still seen.
+        let file = dir.join(long_name(3));
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replacen("line", "LINE", 1)).unwrap();
+        touch(&file, time);
+        assert_eq!(kept(&dir, &keep_in).files.len(), 1);
     }
 
     /// An edit of the same size, in the second the index was written in or
