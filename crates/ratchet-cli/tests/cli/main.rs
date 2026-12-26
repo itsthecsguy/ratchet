@@ -15,6 +15,7 @@ mod block_rules;
 #[cfg(unix)]
 mod check_script;
 mod evals;
+mod event_log;
 #[cfg(unix)]
 mod fresh_worktree;
 #[cfg(unix)]

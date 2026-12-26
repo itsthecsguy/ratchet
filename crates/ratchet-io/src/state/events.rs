@@ -3,16 +3,33 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratchet_core::types::{normalize_deny_subject, Event, EventKind, MAX_APPEND_BYTES};
 use serde::{Deserialize, Serialize};
 
-use super::io::{append_bytes, cut, now_secs, read_lines, write_atomic, write_atomic_nosync, MAX_LOG_BYTES};
+use crate::git::take_lock;
+
+use super::io::{
+    append_bytes, cut, now_secs, read_lines, read_lines_back, write_atomic_checked, write_atomic_nosync,
+    BACK_BLOCK_BYTES, MAX_LOG_BYTES,
+};
+use super::overrides::LockGuard;
 
 pub(super) const EVENTS_FILE: &str = "events.jsonl";
 const EVENTS_ROTATED_FILE: &str = "events.jsonl.1";
+/// Held by the one hook that prunes or rotates the log.
+pub(super) const EVENTS_LOCK_FILE: &str = "events.lock";
+/// The age at which that lock counts as left behind, as by a hook that was
+/// ended at its deadline.
+pub(super) const EVENTS_LOCK_STALE_SECS: u64 = 10;
+/// How long nothing more may come to a log that was replaced before the hook
+/// that pruned it goes on.
+const LATE_QUIET_MILLIS: u32 = 5;
 const LAST_BLOCKED_FILE: &str = "last-blocked.json";
 /// When `events.jsonl` reaches this size, prune its oldest half atomically
 /// (or rotate to `events.jsonl.1` if already past `MAX_LOG_BYTES`) so
@@ -21,39 +38,166 @@ const EVENTS_ROTATE_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Keeps `events.jsonl` below `max_bytes`: if it is already larger than
 /// `MAX_LOG_BYTES`, rotates it to `events.jsonl.1`; otherwise prunes the oldest
-/// half of complete lines atomically so recent history is preserved.
+/// half of complete lines atomically so recent history is preserved. One hook
+/// at a time does that; the others go on appending and do not wait for it.
 pub(super) fn maybe_rotate_events(state_dir: &Path, rotate_at: u64) {
     let path = state_dir.join(EVENTS_FILE);
-    let Ok(meta) = fs::metadata(&path) else { return };
-    if meta.len() < rotate_at {
+    let len = || fs::metadata(&path).map_or(0, |meta| meta.len());
+    if len() < rotate_at {
         return;
     }
-    if meta.len() > MAX_LOG_BYTES {
+    let lock = state_dir.join(EVENTS_LOCK_FILE);
+    if !take_lock(&lock, EVENTS_LOCK_STALE_SECS) {
+        return;
+    }
+    let _guard = LockGuard(lock);
+    // Again: another hook may have pruned it just before the lock was taken.
+    let len = len();
+    if len < rotate_at {
+        return;
+    }
+    if len > MAX_LOG_BYTES {
         let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
         return;
     }
-    let Ok(bytes) = fs::read(&path) else {
+    if prune_events(&path, true, || ()).or_else(|_| prune_events(&path, false, || ())).is_err() {
         let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
-        return;
-    };
+    }
+}
+
+/// Replaces the log by its newer half. The other hooks do not wait for that,
+/// and what they append meanwhile is not lost: it is taken over into the new
+/// file until that takes the log's place, and what still went to the old one
+/// then is appended after it. When the log has been replaced meanwhile, after
+/// the lock was taken for one left behind, that file stays.
+///
+/// `meanwhile` is called before the last look at the log and after it, for a
+/// test. With `keep_open` false the log is closed before it is replaced, for a
+/// Windows volume that cannot replace an open file: lines written in that
+/// instant are not taken over.
+pub(super) fn prune_events(path: &Path, keep_open: bool, mut meanwhile: impl FnMut()) -> Result<()> {
+    let mut log = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    log.read_to_end(&mut bytes)?;
     let half = bytes.len() / 2;
-    let cut_at = match bytes[half..].iter().position(|b| *b == b'\n') {
-        Some(rel) => half + rel + 1,
-        None => {
-            // Single oversized line or no newline in second half: rotate away.
-            let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
-            return;
+    let from = half + 1 + memchr::memchr(b'\n', &bytes[half..]).context("no line ends in the newer half")?;
+    // Another hook may be in the middle of its append: whole lines only.
+    let to = 1 + memchr::memrchr(b'\n', &bytes).context("no line ends")?;
+    let mut late = LateLines { log: Some(log), begun: bytes[to..].to_vec() };
+    let mut replaced = false;
+    write_atomic_checked(path, &bytes[from..to], |new| {
+        meanwhile();
+        for _ in 0..4 {
+            new.write_all(&late.read()?)?;
         }
-    };
-    let kept = &bytes[cut_at..];
-    if write_atomic(&path, kept).is_err() {
-        let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
+        if !keep_open {
+            late.log = None;
+        }
+        meanwhile();
+        replaced = fs::metadata(path)?.len() >= bytes.len() as u64;
+        Ok(replaced)
+    })?;
+    if !replaced || !keep_open {
+        return Ok(());
+    }
+    // A hook that opened the log before it was replaced writes to the old file.
+    // On a busy machine that can take a few milliseconds.
+    let mut quiet = 0;
+    for _ in 0..20 {
+        let Ok(lines) = late.read() else { break };
+        if !lines.is_empty() {
+            append_whole_lines(path, &lines);
+            quiet = 0;
+        } else if quiet == LATE_QUIET_MILLIS {
+            break;
+        } else {
+            quiet += 1;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(())
+}
+
+/// Appends `lines` as other hooks do, with up to `MAX_APPEND_BYTES` at a time.
+fn append_whole_lines(path: &Path, mut lines: &[u8]) {
+    while !lines.is_empty() {
+        let most = &lines[..lines.len().min(MAX_APPEND_BYTES)];
+        // A line that is too long for one append is not one of an event.
+        let end = memchr::memrchr(b'\n', most).or_else(|| memchr::memchr(b'\n', lines)).map_or(lines.len(), |at| at + 1);
+        let _ = append_bytes(path, &lines[..end]);
+        lines = &lines[end..];
+    }
+}
+
+/// What is written to a log after its first read.
+struct LateLines {
+    log: Option<fs::File>,
+    /// The part of a line that has been read.
+    begun: Vec<u8>,
+}
+
+impl LateLines {
+    /// The lines that have been finished since the last time.
+    fn read(&mut self) -> Result<Vec<u8>> {
+        let Some(log) = &mut self.log else { return Ok(Vec::new()) };
+        let mut lines = std::mem::take(&mut self.begun);
+        log.read_to_end(&mut lines)?;
+        self.begun = lines.split_off(memchr::memrchr(b'\n', &lines).map_or(0, |newline| newline + 1));
+        Ok(lines)
     }
 }
 
 /// Appends one event to `events.jsonl`, creating the directory if needed.
 /// Rotates or prunes the oldest half when approaching `MAX_LOG_BYTES`.
 pub fn append_event(state_dir: &Path, event: &Event) -> Result<()> {
+    append_lines(state_dir, &event_line(event)?, EVENTS_ROTATE_BYTES)
+}
+
+/// `append_event` for each of `events`, with as many whole lines in one
+/// append as `MAX_APPEND_BYTES` allows. The file is opened for every append and
+/// its size looked at after it, as for a single event, so that no file is held
+/// open while another process replaces it. An append that fails does not keep
+/// the ones after it from being tried; the first error is returned.
+pub fn append_events(state_dir: &Path, events: impl IntoIterator<Item = Event>) -> Result<()> {
+    append_events_rotating(state_dir, events, EVENTS_ROTATE_BYTES)
+}
+
+pub(super) fn append_events_rotating(
+    state_dir: &Path,
+    events: impl IntoIterator<Item = Event>,
+    rotate_at: u64,
+) -> Result<()> {
+    let mut result = Ok(());
+    let mut lines: Vec<u8> = Vec::new();
+    for event in events {
+        let line = match event_line(&event) {
+            Ok(line) => line,
+            Err(e) => {
+                result = result.and(Err(e));
+                continue;
+            }
+        };
+        if !lines.is_empty() && lines.len() + line.len() > MAX_APPEND_BYTES {
+            result = result.and(append_lines(state_dir, &lines, rotate_at));
+            lines.clear();
+        }
+        lines.extend_from_slice(&line);
+    }
+    if !lines.is_empty() {
+        result = result.and(append_lines(state_dir, &lines, rotate_at));
+    }
+    result
+}
+
+/// One append of whole lines, and the check of the size after it.
+fn append_lines(state_dir: &Path, lines: &[u8], rotate_at: u64) -> Result<()> {
+    append_bytes(&state_dir.join(EVENTS_FILE), lines)?;
+    maybe_rotate_events(state_dir, rotate_at);
+    Ok(())
+}
+
+/// The line of `event` with its newline, cut to `MAX_APPEND_BYTES`.
+fn event_line(event: &Event) -> Result<Vec<u8>> {
     let mut line = serde_json::to_vec(event)?;
     if line.len() + 1 > MAX_APPEND_BYTES {
         // Only `detail` is unbounded; cut it until the line fits.
@@ -66,15 +210,39 @@ pub fn append_event(state_dir: &Path, event: &Event) -> Result<()> {
         }
     }
     line.push(b'\n');
-    let path = state_dir.join(EVENTS_FILE);
-    append_bytes(&path, &line)?;
-    maybe_rotate_events(state_dir, EVENTS_ROTATE_BYTES);
-    Ok(())
+    Ok(line)
 }
 
 /// Reads every parseable event, oldest first. A missing file is empty.
 pub fn read_events(state_dir: &Path) -> Result<Vec<Event>> {
     read_lines(&state_dir.join(EVENTS_FILE))
+}
+
+/// Gives `each` the events `read_events` returns, newest first, until it
+/// breaks: only that much of the end of the log is read. Events recorded
+/// before `since` (Unix seconds) are left out. The first of them does not end
+/// the walk, since a clock that was set back leaves newer ones above it.
+pub fn read_events_back(state_dir: &Path, since: u64, mut each: impl FnMut(Event) -> ControlFlow<()>) -> Result<()> {
+    read_lines_back(&state_dir.join(EVENTS_FILE), BACK_BLOCK_BYTES, |line| {
+        if leading_ts(line).is_some_and(|ts| ts < since) {
+            return ControlFlow::Continue(());
+        }
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event) if event.ts >= since => each(event),
+            _ => ControlFlow::Continue(()),
+        }
+    })
+}
+
+/// The time of a line that begins as `append_event` writes it, without
+/// parsing the rest.
+fn leading_ts(line: &[u8]) -> Option<u64> {
+    let rest = line.strip_prefix(b"{\"ts\":")?;
+    let digits = &rest[..rest.iter().position(|b| *b == b',')?];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Records a hook or `check: command` rule that completed without timing out
@@ -256,12 +424,24 @@ pub struct LastBlocked {
 /// The most recent `PreToolUse` violation or ask, with every rule (and exact
 /// per-call `(subject, tool_kind)` targets when recorded) that blocked it.
 pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
-    let events = read_events(state_dir)?;
-    let Some(last) = events.iter().rev().find(|e| {
+    let blocked = |e: &Event| {
         e.surface == "PreToolUse"
             && matches!(e.kind, EventKind::Violation | EventKind::Ask)
             && !e.detail.trim().is_empty()
-    }) else {
+    };
+    // Newest first, down to the first event that is too old to belong to the
+    // blocked call: nothing below reads further than that.
+    let mut events: Vec<Event> = Vec::new();
+    let mut last_ts = None;
+    read_events_back(state_dir, 0, |event| {
+        if last_ts.is_none() && blocked(&event) {
+            last_ts = Some(event.ts);
+        }
+        let past = last_ts.is_some_and(|ts| ts.saturating_sub(event.ts) > 1);
+        events.push(event);
+        if past { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })?;
+    let Some(last) = events.iter().find(|e| blocked(e)) else {
         return Ok(None);
     };
     let last_norm = normalize_deny_subject(&last.detail);
@@ -291,7 +471,6 @@ pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
     }
     let distinct_rules: BTreeSet<&str> = events
         .iter()
-        .rev()
         .take_while(|e| last.ts.saturating_sub(e.ts) <= 1)
         .filter(|e| {
             e.surface == "PreToolUse"

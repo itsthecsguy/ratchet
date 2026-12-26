@@ -26,8 +26,8 @@ pub use breaker::{
     note_replaced_rules, record_fail_open, take_label,
 };
 pub use events::{
-    append_event, last_blocked_call, last_blocked_pre_tool_use, read_events, record_last_blocked,
-    record_slow_hook, BlockedTarget, LastBlocked,
+    append_event, append_events, last_blocked_call, last_blocked_pre_tool_use, read_events, read_events_back,
+    record_last_blocked, record_slow_hook, BlockedTarget, LastBlocked,
 };
 pub use io::{
     auto_sync_stamp_path, clear_auto_sync_stamp, now_millis, now_secs, remove_state,
@@ -47,6 +47,7 @@ pub use session::{
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::ops::ControlFlow;
     use std::time::Duration;
 
     use ratchet_core::types::{
@@ -54,8 +55,10 @@ mod tests {
         TestEvidence, Waiver, MAX_APPEND_BYTES, MAX_RECENT_DENIES,
     };
 
-    use super::events::{maybe_rotate_events, EVENTS_FILE};
-    use super::io::session_file;
+    use super::events::{
+        append_events_rotating, maybe_rotate_events, prune_events, EVENTS_FILE, EVENTS_LOCK_FILE, EVENTS_LOCK_STALE_SECS,
+    };
+    use super::io::{read_lines_back, read_log, session_file, APPENDS, BACK_BLOCK_BYTES, READ_BACK};
     use super::overrides::OVERRIDES_FILE;
     use super::*;
     use crate::testutil::temp_dir;
@@ -406,6 +409,301 @@ mod tests {
         assert!(after.windows(2).all(|w| w[0].ts < w[1].ts));
     }
 
+    /// Other hooks do not wait while one prunes the log.
+    #[test]
+    fn events_written_while_the_log_is_pruned_are_kept() {
+        let dir = temp_dir("state-prune-meanwhile");
+        let path = dir.join(EVENTS_FILE);
+        let at = |ts: u64| Event { ts, ..event(&"x".repeat(200)) };
+        let kept = || read_events(&dir).unwrap().iter().map(|e| e.ts).collect::<Vec<_>>();
+        let line = |ts: u64| serde_json::to_string(&at(ts)).unwrap() + "\n";
+        // At the first call the new file can still take the lines, at the
+        // second one the look at the log is over. Each ends within a line.
+        for keep_open in [true, false] {
+            fs::write(&path, (0..100).map(line).collect::<String>() + &line(100)[..50]).unwrap();
+            let old = std::cell::RefCell::new(fs::File::options().append(true).open(&path).unwrap());
+            let write = |text: &str| std::io::Write::write_all(&mut *old.borrow_mut(), text.as_bytes()).unwrap();
+            let mut call = 0;
+            prune_events(&path, keep_open, || {
+                call += 1;
+                let (from, to) = [(100, 140), (140, 200)][call - 1];
+                write(&line(from)[50..]);
+                (from + 1..to).for_each(|ts| write(&line(ts)));
+                write(&line(to)[..50]);
+            })
+            .unwrap();
+            let last = if keep_open { 200 } else { 140 };
+            assert_eq!(kept(), (51..last).collect::<Vec<_>>());
+            assert!(fs::read(&path).unwrap().ends_with(b"\n"), "no part of a line");
+        }
+        // Another one has pruned it first and gone on: that file stays.
+        fs::write(&path, (0..100).map(line).collect::<String>()).unwrap();
+        let mut first = true;
+        prune_events(&path, true, || {
+            if std::mem::take(&mut first) {
+                prune_events(&path, true, || ()).unwrap();
+                append_event(&dir, &at(100)).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(kept(), (51..101).collect::<Vec<_>>());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+    }
+
+    /// Two that prune at once could each replace the other's file, with what
+    /// was appended to it.
+    #[test]
+    fn one_hook_at_a_time_prunes_the_log() {
+        let dir = temp_dir("state-prune-lock");
+        let (path, lock) = (dir.join(EVENTS_FILE), dir.join(EVENTS_LOCK_FILE));
+        append_events(&dir, (0..100).map(|ts| Event { ts, ..event("npm i") })).unwrap();
+        let full = fs::read(&path).unwrap();
+        fs::write(&lock, "").unwrap();
+        maybe_rotate_events(&dir, 1024);
+        assert!(fs::read(&path).unwrap() == full);
+        assert!(lock.exists(), "the lock is another hook's");
+        // One left behind, also by a clock that was ahead, is taken over.
+        let stale = Duration::from_secs(EVENTS_LOCK_STALE_SECS + 1);
+        let now = std::time::SystemTime::now();
+        for taken in [now - stale, now + 2 * stale] {
+            fs::write(&path, &full).unwrap();
+            fs::write(&lock, "").unwrap();
+            fs::File::options().write(true).open(&lock).unwrap().set_modified(taken).unwrap();
+            maybe_rotate_events(&dir, 1024);
+            assert_eq!(read_events(&dir).unwrap().len(), 49);
+            assert!(!lock.exists());
+        }
+        // A log that is small enough costs no lock.
+        maybe_rotate_events(&dir, 1 << 20);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Numbers that are the same in every run.
+    fn numbers(mut seed: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % below
+        }
+    }
+
+    /// Every line, wherever the blocks end: in a line, on its newline, in a
+    /// character, or many times in one line.
+    #[test]
+    fn the_lines_from_the_end_are_the_lines_from_the_start() {
+        let path = temp_dir("state-back-lines").join("log");
+        let mut next = numbers(7);
+        let back = |block: usize| {
+            let mut lines: Vec<Vec<u8>> = Vec::new();
+            read_lines_back(&path, block, |line| {
+                lines.push(line.to_vec());
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            lines.reverse();
+            lines
+        };
+        assert_eq!(back(8), Vec::<Vec<u8>>::new(), "no file");
+        for round in 0..300 {
+            let mut text = String::new();
+            for _ in 0..next(12) {
+                let long = if next(8) == 0 { 200 } else { 20 };
+                text.push_str(&"a\u{e9}\u{1f980}".repeat(next(long)));
+                text.push_str(["\n", "\n", "\r\n", "\n\n", ""][next(5)]);
+            }
+            fs::write(&path, &text).unwrap();
+            let want: Vec<&[u8]> = text.as_bytes().split(|b| *b == b'\n').collect();
+            for block in [1, 2, 3, 7, 16, 64, 1000, 1 << 20] {
+                assert_eq!(back(block), want, "round {round}, block {block}: {text:?}");
+            }
+        }
+    }
+
+    /// The events are those of `read_events`, newest first, also of a damaged
+    /// log and one whose clock was set back; and they stop where asked.
+    #[test]
+    fn the_events_from_the_end_are_those_of_the_whole_log() {
+        let dir = temp_dir("state-back-events");
+        let mut next = numbers(11);
+        let back = |since: u64, most: usize| {
+            let mut events = Vec::new();
+            read_events_back(&dir, since, |event| {
+                events.push(event);
+                if events.len() < most { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+            })
+            .unwrap();
+            events
+        };
+        assert!(back(0, 9).is_empty());
+        let mut text = Vec::new();
+        while text.len() < 5 * BACK_BLOCK_BYTES {
+            let mut ev = event(&"x\u{e9}\"\\\n".repeat(next(60)));
+            ev.ts = 1000 + next(500) as u64;
+            let line = serde_json::to_string(&ev).unwrap();
+            let ts = ev.ts;
+            text.extend_from_slice(match next(14) {
+                0 => "not json".into(),
+                1 => line[..next(line.len()).min(20)].to_owned(),
+                2 => format!(r#"{{ "kind":"warn", "ts" : {ts} }}"#),
+                3 => format!(r#"{{"ts":{ts},"kind":"nope"}}"#),
+                4 => format!(r#"{{"ts":{ts}.5,"kind":"warn"}}"#),
+                5 => format!(r#"{{"ts":{ts},"kind":"warn","ts":1}}"#),
+                6 => r#"{"ts":99999999999999999999999,"kind":"warn"}"#.into(),
+                7 => format!("{line}\r"),
+                _ => line,
+            }.as_bytes());
+            text.extend_from_slice(if next(40) == 0 { b"\xff\xc3\n" } else { b"\n" });
+        }
+        for tail in ["", "{\"ts\":1400,\"kind\":\"viol", "{\"ts\":1400,\"kind\":\"warn\"}"] {
+            fs::write(dir.join(EVENTS_FILE), [&text, tail.as_bytes()].concat()).unwrap();
+            let mut all = read_events(&dir).unwrap();
+            all.reverse();
+            assert!(all.len() > 500);
+            for since in [0, 1000, 1250, 1499, 1500] {
+                let want: Vec<Event> = all.iter().filter(|e| e.ts >= since).cloned().collect();
+                assert_eq!(back(since, usize::MAX), want, "since {since}");
+                for most in [1, 2, 50] {
+                    assert_eq!(back(since, most), want[..most.min(want.len())], "since {since}, {most} events");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_newest_events_cost_no_read_of_the_whole_log() {
+        let dir = temp_dir("state-back-cost");
+        let line = serde_json::to_string(&event(&"x".repeat(100))).unwrap() + "\n";
+        fs::write(dir.join(EVENTS_FILE), line.repeat(4_000_000 / line.len())).unwrap();
+        let read = |run: &dyn Fn()| {
+            READ_BACK.with(|read| read.set(0));
+            run();
+            READ_BACK.with(std::cell::Cell::get)
+        };
+        let block = BACK_BLOCK_BYTES as u64;
+        assert_eq!(read(&|| read_events_back(&dir, 0, |_| ControlFlow::Break(())).unwrap()), block);
+        // Every other event is of the same second as the blocked call.
+        assert!(read(&|| assert!(last_blocked_call(&dir).unwrap().is_some())) > 3_900_000);
+        let mut newest = event("npm i");
+        newest.ts = 100;
+        append_event(&dir, &newest).unwrap();
+        assert_eq!(read(&|| assert_eq!(last_blocked_call(&dir).unwrap().unwrap().detail, "npm i")), block);
+    }
+
+    /// The errors are those of a read of the whole file.
+    #[test]
+    fn a_log_that_cannot_be_read_from_the_end_is_an_error() {
+        let dir = temp_dir("state-back-errors");
+        let path = dir.join(EVENTS_FILE);
+        let back = || read_events_back(&dir, 0, |_| ControlFlow::Continue(())).map_err(|e| e.to_string());
+        fs::create_dir(&path).unwrap();
+        assert_eq!(back(), read_log(&path).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(back().is_err() && last_blocked_call(&dir).is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::File::create(&path).unwrap().set_len(super::io::MAX_LOG_BYTES + 1).unwrap();
+        assert_eq!(back(), read_log(&path).map(|_| ()).map_err(|e| e.to_string()));
+        assert!(back().unwrap_err().contains("too large"));
+    }
+
+    /// The rules of a blocked call are looked for from the end of the log down
+    /// to the first event more than a second older, whatever that event is.
+    #[test]
+    fn the_rules_of_the_last_blocked_call_end_at_the_first_older_event() {
+        let dir = temp_dir("state-last-window");
+        let blocked = |ts: u64, rule: &str| Event { ts, rule_id: Some(rule.into()), ..event("npm i") };
+        let warn = |ts: u64| Event { ts, kind: EventKind::Warn, surface: "Stop".into(), ..event("src/a.ts:1") };
+        let rules = |events: &[Event]| {
+            let _ = fs::remove_file(dir.join(EVENTS_FILE));
+            for ev in events {
+                append_event(&dir, ev).unwrap();
+            }
+            let last = last_blocked_call(&dir).unwrap().unwrap();
+            assert_eq!(last.last_rule.as_deref(), Some("z"));
+            (last.rule_id, last.rules.join(" "))
+        };
+        let one = |id: &str| Some(id.to_owned());
+        assert_eq!(rules(&[blocked(8, "a"), blocked(9, "c"), blocked(9, "b"), blocked(10, "z")]), (None, "b c z".into()));
+        assert_eq!(rules(&[blocked(8, "a"), blocked(10, "z")]), (one("z"), "z".into()));
+        // An event of any kind ends it, and one from a clock ahead does not.
+        assert_eq!(rules(&[blocked(10, "a"), warn(8), blocked(10, "z")]), (one("z"), "z".into()));
+        assert_eq!(rules(&[blocked(10, "a"), warn(99), blocked(10, "z"), warn(99)]), (None, "a z".into()));
+        // The clock was set back after the call: the window ends above it.
+        assert_eq!(rules(&[blocked(10, "a"), blocked(10, "z"), warn(3)]), (one("z"), String::new()));
+    }
+
+    /// Events written together are the bytes of events written one by one.
+    #[test]
+    fn events_written_together_are_the_same_lines_in_fewer_appends() {
+        let (one, all) = (temp_dir("state-one-by-one"), temp_dir("state-together"));
+        let mut next = numbers(3);
+        let mut events: Vec<Event> = (0..2000)
+            .map(|i| event(&format!("src/{i}.ts:{}{}", next(900), "\u{e9}\"".repeat(if next(50) == 0 { next(9000) } else { 0 }))))
+            .collect();
+        // No cut of the detail makes this line fit: it alone is not written.
+        events[1000].session_id = "s".repeat(MAX_APPEND_BYTES);
+        let failed = events.iter().filter(|ev| append_event(&one, ev).is_err()).count();
+        assert_eq!(failed, 1);
+        APPENDS.with(|sizes| sizes.borrow_mut().clear());
+        assert!(append_events(&all, events.iter().cloned()).is_err());
+        let sizes = APPENDS.with(|sizes| sizes.borrow().clone());
+        let bytes = fs::read(all.join(EVENTS_FILE)).unwrap();
+        assert!(bytes == fs::read(one.join(EVENTS_FILE)).unwrap());
+        assert_eq!(read_events(&all).unwrap().len(), 1999);
+        assert!(sizes.iter().all(|size| *size <= MAX_APPEND_BYTES));
+        assert!(sizes.len() < 1999 / 10, "{} appends", sizes.len());
+        // Whole lines in each.
+        let mut end = 0;
+        assert!(sizes.iter().all(|size| {
+            end += size;
+            bytes[end - 1] == b'\n'
+        }));
+
+        append_events(&all.join("none"), []).unwrap();
+        assert!(!all.join("none").exists());
+        append_events(&all.join("new/state"), [event("a"), event("b")]).unwrap();
+        assert_eq!(read_events(&all.join("new/state")).unwrap(), [event("a"), event("b")]);
+    }
+
+    /// More events than the log may hold: it is pruned on the way, and the
+    /// newest are kept.
+    #[test]
+    fn events_written_together_rotate_the_log_on_the_way() {
+        let dir = temp_dir("state-together-rotate");
+        let events = (0..20_000u64).map(|ts| Event { ts, ..event("src/a.ts:1") });
+        append_events_rotating(&dir, events, 100_000).unwrap();
+        assert!(fs::metadata(dir.join(EVENTS_FILE)).unwrap().len() < 100_000);
+        let kept: Vec<u64> = read_events(&dir).unwrap().iter().map(|e| e.ts).collect();
+        assert!(kept.len() > 200, "{}", kept.len());
+        assert_eq!(kept, (20_000 - kept.len() as u64..20_000).collect::<Vec<_>>());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    /// Several writers at once: every line is whole and there, and those of
+    /// one writer are in its order.
+    #[test]
+    fn events_written_together_by_several_at_once_are_all_whole() {
+        let dir = temp_dir("state-together-race");
+        std::thread::scope(|scope| {
+            for writer in 0..6 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let of = |ts: u64| Event { ts, session_id: format!("w{writer}"), ..event(&"x".repeat(ts as usize % 700)) };
+                    for batch in 0..10 {
+                        append_events(dir, (0..200).map(|i| of(batch * 1000 + i))).unwrap();
+                        append_event(dir, &of(batch * 1000 + 200)).unwrap();
+                    }
+                });
+            }
+        });
+        let events = read_events(&dir).unwrap();
+        assert_eq!(events.len(), 6 * 10 * 201);
+        assert_eq!(fs::read_to_string(dir.join(EVENTS_FILE)).unwrap().lines().count(), events.len());
+        for writer in 0..6 {
+            let id = format!("w{writer}");
+            let own: Vec<u64> = events.iter().filter(|e| e.session_id == id).map(|e| e.ts).collect();
+            assert_eq!(own.len(), 2010);
+            assert!(own.is_sorted());
+        }
+    }
+
     #[test]
     fn unwritable_state_never_panics() {
         // A file where the directory should be.
@@ -414,6 +712,7 @@ mod tests {
         fs::write(&dir, b"x").unwrap();
         record_fail_open(&dir, "s", "Stop", "x", None);
         assert!(append_event(&dir, &event("x")).is_err());
+        assert!(append_events(&dir, [event("x")]).is_err());
         assert!(!breaker_tripped(&dir, "s"));
         assert_eq!(take_label(&dir, "s"), None);
         assert_eq!(load_overrides(&dir), Overrides::default());

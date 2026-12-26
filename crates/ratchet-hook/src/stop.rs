@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cmd_runner::evaluate_artifact_commands;
-use crate::runtime::{arm_watchdog_if_needed, log_event, log_finding, user_output, Ctx};
+use crate::runtime::{arm_watchdog_if_needed, log_event, log_findings, user_output, Ctx};
 
 /// Key an adapter sets to `true` on the translated `tool_response` when the
 /// harness reported neither an error nor an exit status for a shell call.
@@ -614,11 +614,8 @@ pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
     let blocked = matches!(decision.outcome, StopOutcome::Block { .. });
 
     // Hits are recorded once per digest, plus the findings of a block.
-    for finding in &findings {
-        if !same_digest || (blocked && finding.level == Level::Enforce) {
-            log_finding(ctx, session_id, HookEventName::Stop, finding);
-        }
-    }
+    let recorded = findings.iter().filter(|f| !same_digest || (blocked && f.level == Level::Enforce));
+    log_findings(ctx, session_id, HookEventName::Stop, recorded);
 
     let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).collect();
     // The record carries the block key. If it cannot be written, the same

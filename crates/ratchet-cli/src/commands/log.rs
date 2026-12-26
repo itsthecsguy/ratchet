@@ -1,5 +1,7 @@
 //! `ratchet log`: inspect recent events from `events.jsonl` with filters.
 
+use std::ops::ControlFlow;
+
 use anyhow::{Context, Result};
 use ratchet_core::types::{Event, EventKind};
 use ratchet_io::{paths, state};
@@ -41,31 +43,17 @@ pub(crate) fn log_events(opts: LogOptions<'_>) -> Result<i32> {
         None => None,
     };
 
-    let events = state::read_events(&state_dir)
-        .with_context(|| format!("cannot read the recorded events in {}", state_dir.display()))?;
-    let filtered: Vec<&Event> = events
-        .iter()
-        .filter(|e| {
-            if let Some(id) = opts.rule {
-                if e.rule_id.as_deref() != Some(id) {
-                    return false;
-                }
-            }
-            if let Some(kind) = kind_filter {
-                if e.kind != kind {
-                    return false;
-                }
-            }
-            if let Some(min_ts) = cutoff {
-                if e.ts < min_ts {
-                    return false;
-                }
-            }
-            true
-        })
-        .rev()
-        .take(opts.limit)
-        .collect();
+    let wanted = |e: &Event| {
+        opts.rule.is_none_or(|id| e.rule_id.as_deref() == Some(id)) && kind_filter.is_none_or(|kind| e.kind == kind)
+    };
+    let mut filtered: Vec<Event> = Vec::new();
+    state::read_events_back(&state_dir, cutoff.unwrap_or(0), |event| {
+        if filtered.len() < opts.limit && wanted(&event) {
+            filtered.push(event);
+        }
+        if filtered.len() < opts.limit { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    })
+    .with_context(|| format!("cannot read the recorded events in {}", state_dir.display()))?;
 
     if opts.json {
         let items: Vec<serde_json::Value> = filtered
@@ -129,7 +117,7 @@ pub(crate) fn log_events(opts: LogOptions<'_>) -> Result<i32> {
         .map(|e| e.rule_id.as_deref().unwrap_or("-").len())
         .max()
         .unwrap_or(1);
-    for e in filtered {
+    for e in &filtered {
         let id = e.rule_id.as_deref().unwrap_or("-");
         let detail: String = e.detail.chars().take(100).collect();
         let dur_part = match e.duration_ms {

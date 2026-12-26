@@ -1082,7 +1082,7 @@ impl Settled {
             return None;
         }
         let lock = self.copy.with_file_name(SETTLED_LOCK_FILE);
-        if !take_settled_lock(&lock) {
+        if !take_lock(&lock, SETTLED_TMP_SECS) {
             return None;
         }
         // Another call may have made it since this one looked for it.
@@ -1124,8 +1124,9 @@ impl Settled {
     }
 }
 
-/// Whether this call is the one to make a copy (`SETTLED_LOCK_FILE`).
-fn take_settled_lock(lock: &Path) -> bool {
+/// Whether this call is the one to do what `lock` stands for. A lock that is
+/// `stale_secs` old was left behind and is taken over.
+pub(crate) fn take_lock(lock: &Path, stale_secs: u64) -> bool {
     let take = || std::fs::File::options().write(true).create_new(true).open(lock).is_ok();
     if take() {
         return true;
@@ -1133,7 +1134,7 @@ fn take_settled_lock(lock: &Path) -> bool {
     let left_behind = std::fs::metadata(lock).and_then(|meta| meta.modified()).is_ok_and(|taken| {
         // A time in the future, after the clock was set back, never gets old.
         let age = SystemTime::now().duration_since(taken).unwrap_or_else(|e| e.duration());
-        age.as_secs() >= SETTLED_TMP_SECS
+        age.as_secs() >= stale_secs
     });
     left_behind && std::fs::remove_file(lock).is_ok() && take()
 }

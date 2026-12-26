@@ -159,7 +159,9 @@ pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 // state.rs
 pub fn now_secs() -> u64;                                   // implemented
 pub fn append_event(state_dir: &Path, event: &Event) -> Result<()>;
+pub fn append_events(state_dir: &Path, events: impl IntoIterator<Item = Event>) -> Result<()>; // several lines to an append
 pub fn read_events(state_dir: &Path) -> Result<Vec<Event>>;
+pub fn read_events_back(state_dir: &Path, since: u64, each: impl FnMut(Event) -> ControlFlow<()>) -> Result<()>; // newest first, from the end of the file
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()>;
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState>;
 pub fn list_sessions(state_dir: &Path) -> Result<Vec<String>>;
@@ -232,6 +234,7 @@ State directory: `$RATCHET_STATE_DIR/<repo-id>` (tests), else `$XDG_STATE_HOME/r
 ```text
 events.jsonl                 one Event per line: {"ts","kind","session_id","surface","rule_id","detail","duration_ms"?}
                              kind: violation | ask | warn | shadow_hit | approved | fail_open | deferral | dispute | slow_hook
+events.lock                  held by the one hook that prunes the log at 48 MB or moves it away; appends do not look at it. After 10 s it counts as left behind
 overrides.json               {"wrong":[ids],"tripped_sessions":n,"disabled":bool,"force_level":level?}   force_level: model-test sandboxes only
 plan.cache.json              the compiled plan with a stamp (mtime, size) per input file and directory; see docs/SKILL-FORMAT.md section 6
 plan.lock                    process id of the one hook that compiles a changed plan, while others wait for it; see docs/SKILL-FORMAT.md section 6

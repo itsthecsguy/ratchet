@@ -1557,21 +1557,43 @@ pub(crate) fn log_event(
     rule_id: Option<&str>,
     detail: String,
 ) {
-    let _ = state::append_event(
-        ctx.state_dir,
-        &Event {
-            ts: state::now_secs(),
-            kind,
-            session_id: session_id.to_owned(),
-            surface: surface.as_str().to_owned(),
-            rule_id: rule_id.map(str::to_owned),
-            detail,
-            duration_ms: None,
-        },
-    );
+    let _ = state::append_event(ctx.state_dir, &new_event(kind, session_id, surface, rule_id, detail));
+}
+
+fn new_event(
+    kind: EventKind,
+    session_id: &str,
+    surface: HookEventName,
+    rule_id: Option<&str>,
+    detail: String,
+) -> Event {
+    Event {
+        ts: state::now_secs(),
+        kind,
+        session_id: session_id.to_owned(),
+        surface: surface.as_str().to_owned(),
+        rule_id: rule_id.map(str::to_owned),
+        detail,
+        duration_ms: None,
+    }
 }
 
 pub(crate) fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding: &Finding) {
+    let _ = state::append_event(ctx.state_dir, &finding_event(session_id, surface, finding));
+}
+
+/// The events of a whole Stop, written together: a session that adds
+/// generated code can have thousands of findings.
+pub(crate) fn log_findings<'f>(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    surface: HookEventName,
+    findings: impl Iterator<Item = &'f Finding>,
+) {
+    let _ = state::append_events(ctx.state_dir, findings.map(|f| finding_event(session_id, surface, f)));
+}
+
+fn finding_event(session_id: &str, surface: HookEventName, finding: &Finding) -> Event {
     let kind = match finding.level {
         Level::Enforce => EventKind::Violation,
         Level::Ask => EventKind::Ask,
@@ -1585,7 +1607,7 @@ pub(crate) fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventNam
         (_, None, _, Some(observed)) => observed.clone(),
         (_, None, _, None) => String::new(),
     };
-    log_event(ctx, kind, session_id, surface, Some(&finding.rule_id), detail);
+    new_event(kind, session_id, surface, Some(&finding.rule_id), detail)
 }
 
 /// User-only output: `lines` plus the pending once-per-session lines (the
