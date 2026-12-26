@@ -160,6 +160,7 @@ pub fn parse_diff(diff: &[u8]) -> Vec<FileChange>;
 pub fn now_secs() -> u64;                                   // implemented
 pub fn append_event(state_dir: &Path, event: &Event) -> Result<()>;
 pub fn read_events(state_dir: &Path) -> Result<Vec<Event>>;
+pub fn read_events_back(state_dir: &Path, since: u64, each: impl FnMut(Event) -> ControlFlow<()>) -> Result<()>; // newest first, from the end of the file
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()>;
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState>;
 pub fn list_sessions(state_dir: &Path) -> Result<Vec<String>>;

@@ -3,13 +3,17 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use anyhow::Result;
 use ratchet_core::types::{normalize_deny_subject, Event, EventKind, MAX_APPEND_BYTES};
 use serde::{Deserialize, Serialize};
 
-use super::io::{append_bytes, cut, now_secs, read_lines, write_atomic, write_atomic_nosync, MAX_LOG_BYTES};
+use super::io::{
+    append_bytes, cut, now_secs, read_lines, read_lines_back, write_atomic, write_atomic_nosync, BACK_BLOCK_BYTES,
+    MAX_LOG_BYTES,
+};
 
 pub(super) const EVENTS_FILE: &str = "events.jsonl";
 const EVENTS_ROTATED_FILE: &str = "events.jsonl.1";
@@ -75,6 +79,33 @@ pub fn append_event(state_dir: &Path, event: &Event) -> Result<()> {
 /// Reads every parseable event, oldest first. A missing file is empty.
 pub fn read_events(state_dir: &Path) -> Result<Vec<Event>> {
     read_lines(&state_dir.join(EVENTS_FILE))
+}
+
+/// Gives `each` the events `read_events` returns, newest first, until it
+/// breaks: only that much of the end of the log is read. Events recorded
+/// before `since` (Unix seconds) are left out. The first of them does not end
+/// the walk, since a clock that was set back leaves newer ones above it.
+pub fn read_events_back(state_dir: &Path, since: u64, mut each: impl FnMut(Event) -> ControlFlow<()>) -> Result<()> {
+    read_lines_back(&state_dir.join(EVENTS_FILE), BACK_BLOCK_BYTES, |line| {
+        if leading_ts(line).is_some_and(|ts| ts < since) {
+            return ControlFlow::Continue(());
+        }
+        match serde_json::from_slice::<Event>(line) {
+            Ok(event) if event.ts >= since => each(event),
+            _ => ControlFlow::Continue(()),
+        }
+    })
+}
+
+/// The time of a line that begins as `append_event` writes it, without
+/// parsing the rest.
+fn leading_ts(line: &[u8]) -> Option<u64> {
+    let rest = line.strip_prefix(b"{\"ts\":")?;
+    let digits = &rest[..rest.iter().position(|b| *b == b',')?];
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// Records a hook or `check: command` rule that completed without timing out
@@ -256,12 +287,24 @@ pub struct LastBlocked {
 /// The most recent `PreToolUse` violation or ask, with every rule (and exact
 /// per-call `(subject, tool_kind)` targets when recorded) that blocked it.
 pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
-    let events = read_events(state_dir)?;
-    let Some(last) = events.iter().rev().find(|e| {
+    let blocked = |e: &Event| {
         e.surface == "PreToolUse"
             && matches!(e.kind, EventKind::Violation | EventKind::Ask)
             && !e.detail.trim().is_empty()
-    }) else {
+    };
+    // Newest first, down to the first event that is too old to belong to the
+    // blocked call: nothing below reads further than that.
+    let mut events: Vec<Event> = Vec::new();
+    let mut last_ts = None;
+    read_events_back(state_dir, 0, |event| {
+        if last_ts.is_none() && blocked(&event) {
+            last_ts = Some(event.ts);
+        }
+        let past = last_ts.is_some_and(|ts| ts.saturating_sub(event.ts) > 1);
+        events.push(event);
+        if past { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    })?;
+    let Some(last) = events.iter().find(|e| blocked(e)) else {
         return Ok(None);
     };
     let last_norm = normalize_deny_subject(&last.detail);
@@ -291,7 +334,6 @@ pub fn last_blocked_call(state_dir: &Path) -> Result<Option<LastBlocked>> {
     }
     let distinct_rules: BTreeSet<&str> = events
         .iter()
-        .rev()
         .take_while(|e| last.ts.saturating_sub(e.ts) <= 1)
         .filter(|e| {
             e.surface == "PreToolUse"
