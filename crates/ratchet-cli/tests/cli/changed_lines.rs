@@ -160,3 +160,37 @@ message: \"The data does not validate.\"
         ]
     );
 }
+
+/// A file that was moved into a sparse checkout and edited is one changed
+/// file, and only its new lines are looked at.
+#[cfg(unix)]
+#[test]
+fn check_tells_a_file_moved_into_a_sparse_checkout() {
+    use crate::common::{git, Out};
+
+    let dir = TestRepo::new("changed-lines", "sparse");
+    let (scoped, _) = RULES.split_once("## no-new-lockfile").unwrap();
+    dir.write("AGENTS.md", scoped);
+    dir.write("src/a.ts", "fine\n");
+    let old = "a line of the page\n".repeat(30) + "FORBIDDEN\n";
+    dir.write("docs/page.md", &old);
+    dir.commit("base");
+    let base = dir.git(&["rev-parse", "HEAD"]);
+    dir.git(&["config", "uploadpack.allowFilter", "true"]);
+    dir.git(&["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let clone = dir.base.join("clone");
+    let url = format!("file://{}", dir.dir.display());
+    git(&dir.base, &["clone", "-q", "--filter=blob:none", "--sparse", &url, clone.to_str().unwrap()]);
+    git(&clone, &["sparse-checkout", "set", "src"]);
+
+    dir.git(&["mv", "docs/page.md", "src/page.md"]);
+    dir.write("src/page.md", &format!("{old}FORBIDDEN too\n"));
+    dir.commit("moved");
+    git(&clone, &["pull", "-q", "--ff-only"]);
+    let out = Out::from_output(dir.cmd_in(&clone, &["check", "--base", base.trim(), "--json"]).output().unwrap());
+    let doc = out.json();
+    assert_eq!(doc["files_changed"], 1, "{}", out.combined());
+    let findings = doc["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{}", out.combined());
+    assert_eq!((&findings[0]["path"], &findings[0]["line"]), (&json!("src/page.md"), &json!(32)));
+}
