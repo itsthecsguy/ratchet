@@ -682,7 +682,7 @@ struct InputErrors {
 
 impl InputErrors {
     fn new(input: LintInput) -> InputErrors {
-        let of_file = input.files.iter().map(file_errors).collect();
+        let of_file = par_map(input.files.iter().collect(), file_errors);
         InputErrors { input, of_file }
     }
 
@@ -1068,7 +1068,9 @@ mod tests {
             // E001 of the parser, of a fence nobody reads, and of a target.
             "## e\n\n```rule\ndenny: x\n```\n\n1. step\n\n    ```rule\n    when: run\n    ```\n\n```scenario\nrule: nowhere\ntask: t\n```\n".to_owned(),
             "---\nname: \"x\n---\n\nText.\n".to_owned(),
+            block("f", "gem push", "gem list", "gem push"),
         ];
+        assert!(texts.len() >= PARALLEL_FILE_THRESHOLD, "enough files for the threads");
         let path = |i: usize| format!("skills/s{i}/SKILL.md");
         let all = with_sidecar(texts.iter().enumerate().map(|(i, text)| in_repo(&path(i), text)).collect(), SIDECAR);
         let found = errors(&run_lint(&all));
