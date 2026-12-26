@@ -925,11 +925,13 @@ impl<'a> PrefilterParser<'a> {
         let mut kept: Vec<String> = Vec::with_capacity(all_lits.len());
         for lit in all_lits {
             if !kept.iter().any(|shorter| lit.contains(shorter.as_str())) {
+                // Here and not after the loop: a list of thousands of words
+                // would be compared word by word to be dropped at the end.
+                if kept.len() == MAX_PREFILTER_LITERALS {
+                    return Ok(None);
+                }
                 kept.push(lit);
             }
-        }
-        if kept.len() > MAX_PREFILTER_LITERALS {
-            return Ok(None);
         }
         Ok(Some(kept))
     }
@@ -4172,6 +4174,15 @@ mod tests {
         ] {
             assert_eq!(extract_required_literals(pat), None, "expected None for {pat:?}");
         }
+
+        // A list of words up to the cap; a word that holds another counts for nothing.
+        let words = |n: usize| (0..n).map(|i| format!("w{i:04}")).collect::<Vec<_>>();
+        let list = |words: &[String]| extract_required_literals(&format!(r"\b({})\b", words.join("|")));
+        assert_eq!(list(&words(32)), Some(words(32)));
+        assert_eq!(list(&words(33)), None);
+        assert_eq!(list(&words(5_000)), None);
+        let longer: Vec<_> = words(32).iter().flat_map(|w| [w.clone(), format!("{w}x"), format!("{w}y")]).collect();
+        assert_eq!(list(&longer), Some(words(32)));
 
         // Flag-scoped groups, named groups, and character classes with tricky `]`.
         assert_eq!(extract_required_literals(r"(?i:FOO)"), Some(strs(&["foo"])));
