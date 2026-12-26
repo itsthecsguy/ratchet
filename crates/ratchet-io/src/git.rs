@@ -1371,8 +1371,11 @@ impl Settled {
 
     /// The diff ran out of time, perhaps for files it read in vain. The next
     /// calls take the index `as_it_is`, until one has more time or a minute is
-    /// over.
+    /// over. Where it was the copy that took the time, that is noted already.
     fn no_time(&mut self) {
+        if self.failed_lately() {
+            return;
+        }
         self.look_first();
         let _ = std::fs::write(self.failed(), self.time.as_millis().to_string());
     }
