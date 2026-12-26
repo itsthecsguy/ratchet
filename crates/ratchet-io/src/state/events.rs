@@ -3,16 +3,17 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratchet_core::types::{normalize_deny_subject, Event, EventKind, MAX_APPEND_BYTES};
 use serde::{Deserialize, Serialize};
 
 use super::io::{
-    append_bytes, cut, now_secs, read_lines, read_lines_back, write_atomic, write_atomic_nosync, BACK_BLOCK_BYTES,
-    MAX_LOG_BYTES,
+    append_bytes, cut, now_secs, read_lines, read_lines_back, write_atomic_checked, write_atomic_nosync,
+    BACK_BLOCK_BYTES, MAX_LOG_BYTES,
 };
 
 pub(super) const EVENTS_FILE: &str = "events.jsonl";
@@ -36,23 +37,36 @@ pub(super) fn maybe_rotate_events(state_dir: &Path, rotate_at: u64) {
         let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
         return;
     }
-    let Ok(bytes) = fs::read(&path) else {
-        let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
-        return;
-    };
-    let half = bytes.len() / 2;
-    let cut_at = match bytes[half..].iter().position(|b| *b == b'\n') {
-        Some(rel) => half + rel + 1,
-        None => {
-            // Single oversized line or no newline in second half: rotate away.
-            let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
-            return;
-        }
-    };
-    let kept = &bytes[cut_at..];
-    if write_atomic(&path, kept).is_err() {
+    if prune_events(&path, || ()).is_err() {
         let _ = fs::rename(&path, state_dir.join(EVENTS_ROTATED_FILE));
     }
+}
+
+/// Replaces the log by its newer half. The other hooks do not wait for that:
+/// what they append until the new file is ready (`meanwhile`, in a test) is
+/// taken over into it, and when one of them has pruned the log first, its file
+/// stays. Without a lock, only the instant between that last look and the
+/// rename is left.
+pub(super) fn prune_events(path: &Path, meanwhile: impl FnOnce()) -> Result<()> {
+    let mut log = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    log.read_to_end(&mut bytes)?;
+    let half = bytes.len() / 2;
+    let rel = memchr::memchr(b'\n', &bytes[half..]).context("no line ends in the newer half")?;
+    write_atomic_checked(path, &bytes[half + rel + 1..], |new| {
+        meanwhile();
+        // Closed at the end of this, before the new file takes its place.
+        let mut log = log;
+        // Once more for what came while the last of it was copied.
+        for _ in 0..4 {
+            let mut more = Vec::new();
+            if log.read_to_end(&mut more)? == 0 {
+                break;
+            }
+            new.write_all(&more)?;
+        }
+        Ok(fs::metadata(path)?.len() >= bytes.len() as u64)
+    })
 }
 
 /// Appends one event to `events.jsonl`, creating the directory if needed.

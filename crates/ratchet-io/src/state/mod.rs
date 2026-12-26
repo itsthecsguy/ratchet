@@ -55,7 +55,7 @@ mod tests {
         TestEvidence, Waiver, MAX_APPEND_BYTES, MAX_RECENT_DENIES,
     };
 
-    use super::events::{append_events_rotating, maybe_rotate_events, EVENTS_FILE};
+    use super::events::{append_events_rotating, maybe_rotate_events, prune_events, EVENTS_FILE};
     use super::io::{read_lines_back, read_log, session_file, APPENDS, BACK_BLOCK_BYTES, READ_BACK};
     use super::overrides::OVERRIDES_FILE;
     use super::*;
@@ -405,6 +405,26 @@ mod tests {
         assert_eq!(after.last(), before.last());
         // Monotonic timestamps preserved.
         assert!(after.windows(2).all(|w| w[0].ts < w[1].ts));
+    }
+
+    /// Other hooks do not wait while one prunes the log.
+    #[test]
+    fn events_written_while_the_log_is_pruned_are_kept() {
+        let dir = temp_dir("state-prune-meanwhile");
+        let path = dir.join(EVENTS_FILE);
+        let at = |ts: u64| Event { ts, ..event("npm i") };
+        let kept = || read_events(&dir).unwrap().iter().map(|e| e.ts).collect::<Vec<_>>();
+        append_events(&dir, (0..100).map(at)).unwrap();
+        prune_events(&path, || append_events(&dir, (100..103).map(at)).unwrap()).unwrap();
+        assert_eq!(kept(), (51..103).collect::<Vec<_>>());
+        // Another one has pruned it first and gone on: that file stays.
+        prune_events(&path, || {
+            prune_events(&path, || ()).unwrap();
+            append_event(&dir, &at(103)).unwrap();
+        })
+        .unwrap();
+        assert_eq!(kept(), (78..104).collect::<Vec<_>>());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
     }
 
     /// Numbers that are the same in every run.

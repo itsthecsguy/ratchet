@@ -181,7 +181,14 @@ thread_local! {
     pub(super) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+/// `ready` sees the new file before it takes the place of `path`, may add to it,
+/// and says whether it still should.
+fn write_atomic_impl(
+    path: &Path,
+    bytes: &[u8],
+    sync: bool,
+    ready: impl FnOnce(&mut fs::File) -> Result<bool>,
+) -> Result<()> {
     let parent = path.parent().context("path has no parent directory")?;
     fs::create_dir_all(parent)?;
     let name = path.file_name().context("path has no file name")?.to_string_lossy();
@@ -208,8 +215,13 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
             SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
             file.sync_all()?;
         }
+        let replace = ready(&mut file)?;
         // Close handle before renaming so Windows never fails with ERROR_SHARING_VIOLATION.
         drop(file);
+        if !replace {
+            let _ = fs::remove_file(&tmp);
+            return Ok(());
+        }
         if let Ok(meta) = fs::metadata(path) {
             let _ = fs::set_permissions(&tmp, meta.permissions());
         }
@@ -226,7 +238,17 @@ fn write_atomic_impl(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
 /// rename, keeping the permissions of an existing file. Use for durable configs
 /// (`checks.yaml`, harness settings, `overrides.json`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_impl(path, bytes, true)
+    write_atomic_impl(path, bytes, true, |_| Ok(true))
+}
+
+/// `write_atomic` with a last look, once `bytes` are on the disk: `ready` may
+/// add to the new file, and `path` stays as it is when it returns `false`.
+pub(super) fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&mut fs::File) -> Result<bool>,
+) -> Result<()> {
+    write_atomic_impl(path, bytes, true, ready)
 }
 
 /// `write_atomic` for a file of the user's, which may be a symbolic link to
@@ -254,7 +276,7 @@ fn linked_file(path: &Path) -> Option<PathBuf> {
 /// hot path (`plan.cache.json`, `last-blocked.json`, `auto-sync-*.stamp`), and
 /// for `overrides.json` when a hook takes a use of an approval.
 pub fn write_atomic_nosync(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_impl(path, bytes, false)
+    write_atomic_impl(path, bytes, false, |_| Ok(true))
 }
 
 /// Path to the per-harness hook auto-resync debounce stamp file.
