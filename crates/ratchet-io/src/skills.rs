@@ -392,33 +392,6 @@ fn record_absent(
 /// Below this many entries of one directory a walk goes on alone.
 const SHARED_ENTRIES: usize = 8;
 
-/// `look` at each of `items`, on up to `threads` threads, and what they find
-/// put into `out` and `stamps`. `look` is also told how many threads it may
-/// use itself: a list that is shared out leaves one to each part.
-fn look_at_each<T: Sync>(
-    threads: usize,
-    items: &[T],
-    out: &mut Discovery,
-    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
-    look: impl Fn(&T, usize, &mut Discovery, &mut Option<&mut BTreeMap<String, InputStamp>>) + Sync,
-) {
-    if threads <= 1 || items.len() < SHARED_ENTRIES {
-        for item in items {
-            look(item, threads, out, stamps);
-        }
-        return;
-    }
-    let stamped = stamps.is_some();
-    let parts = waits::side_by_side(threads, items, |item| {
-        let mut found = Found::new(stamped);
-        look(item, 1, &mut found.out, &mut found.stamps.as_mut());
-        found
-    });
-    for part in parts {
-        part.add_to(out, stamps);
-    }
-}
-
 /// What one part of a walk that is shared out has found.
 struct Found {
     out: Discovery,
@@ -446,80 +419,71 @@ impl Found {
     }
 }
 
-/// Lists `dir` (repo-relative `rel`) and the directories below it for `SKILL.md`.
-/// The caller has already recorded `rel`'s `InputStamp` before calling this.
-fn walk_skills(
+/// Lists the directory `rel` and the ones below it (up to `MAX_SKILL_DEPTH`,
+/// no symlink following) for files with a `wanted` name, on up to `threads`
+/// threads. The caller has already recorded `rel`'s `InputStamp`.
+///
+/// A listed entry keeps its directory open, so a thread is done with all of
+/// one directory before it goes into the next: it holds one open and not one
+/// for each level, and many threads stay far below what a process may open.
+fn walk_guides(
     root: &Path,
     rel: &str,
+    wanted: &(dyn Fn(&str) -> bool + Sync),
     depth: usize,
     threads: usize,
     out: &mut Discovery,
     stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
 ) {
     let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
+    let mut entries = entries.flatten();
     out.dirs.push(rel.to_owned());
-    let entries: Vec<_> = entries.flatten().collect();
-    look_at_each(threads, &entries, out, stamps, |entry, threads, out, stamps| {
-        let Ok(kind) = entry.file_type() else { return };
+    // Records a guide, or stamps and returns a directory to go into.
+    let look = |entry: &std::fs::DirEntry, out: &mut Discovery, stamps: &mut Option<&mut BTreeMap<String, InputStamp>>| {
+        let kind = entry.file_type().ok()?;
         if kind.is_symlink() {
-            return;
+            return None;
         }
         let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { return };
-        if kind.is_dir() {
-            if SKIP_DIRS.contains(&name) {
-                return;
-            }
-            if depth < MAX_SKILL_DEPTH {
-                let path = format!("{rel}/{name}");
-                if let Some(map) = stamps.as_deref_mut() {
-                    if let Ok(meta) = entry_meta(entry) {
-                        map.insert(path.clone(), plan::stamp_from_meta(&meta));
-                    }
-                }
-                walk_skills(root, &path, depth + 1, threads, out, stamps);
-            }
-        } else if kind.is_file() && name == SKILL_FILE_NAME {
+        let name = fname.to_str()?;
+        if kind.is_file() && wanted(name) {
             record_file(entry, format!("{rel}/{name}"), out, stamps);
         }
-    });
+        if !kind.is_dir() || depth >= MAX_SKILL_DEPTH || SKIP_DIRS.contains(&name) {
+            return None;
+        }
+        let path = format!("{rel}/{name}");
+        if let Some(map) = stamps.as_deref_mut() {
+            if let Ok(meta) = entry_meta(entry) {
+                map.insert(path.clone(), plan::stamp_from_meta(&meta));
+            }
+        }
+        Some(path)
+    };
+    let to_share: Vec<_> = if threads > 1 { entries.by_ref().collect() } else { Vec::new() };
+    if to_share.len() >= SHARED_ENTRIES {
+        let stamped = stamps.is_some();
+        let parts = waits::side_by_side(threads, &to_share, |entry| {
+            let mut found = Found::new(stamped);
+            let mut own = found.stamps.as_mut();
+            if let Some(below) = look(entry, &mut found.out, &mut own) {
+                walk_guides(root, &below, wanted, depth + 1, 1, &mut found.out, &mut own);
+            }
+            found
+        });
+        for part in parts {
+            part.add_to(out, stamps);
+        }
+        return;
+    }
+    let below: Vec<String> = to_share.into_iter().chain(entries).filter_map(|entry| look(&entry, out, stamps)).collect();
+    for rel in below {
+        walk_guides(root, &rel, wanted, depth + 1, threads, out, stamps);
+    }
 }
 
-/// Recursively lists files matching `suffixes` inside a rules directory (up to
-/// `MAX_SKILL_DEPTH`, no symlink following).
-fn walk_rules_dir(
-    root: &Path,
-    rel: &str,
-    suffixes: &[&str],
-    depth: usize,
-    threads: usize,
-    out: &mut Discovery,
-    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
-) {
-    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
-    out.dirs.push(rel.to_owned());
-    let entries: Vec<_> = entries.flatten().collect();
-    look_at_each(threads, &entries, out, stamps, |entry, threads, out, stamps| {
-        let Ok(kind) = entry.file_type() else { return };
-        if kind.is_symlink() {
-            return;
-        }
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { return };
-        if kind.is_file() {
-            if has_suffix(name, suffixes) {
-                record_file(entry, format!("{rel}/{name}"), out, stamps);
-            }
-        } else if kind.is_dir() && depth < MAX_SKILL_DEPTH && !SKIP_DIRS.contains(&name) {
-            let sub = format!("{rel}/{name}");
-            if let Some(map) = stamps.as_deref_mut() {
-                if let Ok(meta) = entry_meta(entry) {
-                    map.insert(sub.clone(), plan::stamp_from_meta(&meta));
-                }
-            }
-            walk_rules_dir(root, &sub, suffixes, depth + 1, threads, out, stamps);
-        }
-    });
+fn is_skill_file(name: &str) -> bool {
+    name == SKILL_FILE_NAME
 }
 
 /// The metadata of a listed entry that is not a symlink, as a later `stat` of
@@ -689,9 +653,9 @@ fn scan_guidance_dir(root: &Path, rel: &str, out: &mut Discovery, stamps: &mut O
         Place::Found(meta) if meta.is_dir() => {
             record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
             if rel.ends_with("/skills") {
-                walk_skills(root, rel, 0, 1, out, stamps);
+                walk_guides(root, rel, &is_skill_file, 0, 1, out, stamps);
             } else {
-                walk_rules_dir(root, rel, &[".md"], 0, 1, out, stamps);
+                walk_guides(root, rel, &|name| has_suffix(name, &[".md"]), 0, 1, out, stamps);
             }
         }
         other => record_absent(root, rel, &other, out, stamps),
@@ -994,7 +958,7 @@ fn discover_inner(
         match place {
             Place::Found(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
-                walk_skills(root, dir, 0, threads, &mut out, &mut stamps);
+                walk_guides(root, dir, &is_skill_file, 0, threads, &mut out, &mut stamps);
             }
             other => record_absent(root, dir, &other, &mut out, &mut stamps),
         }
@@ -1003,7 +967,7 @@ fn discover_inner(
         match place {
             Place::Found(meta) if meta.is_dir() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
-                walk_rules_dir(root, dir, suffixes, 0, threads, &mut out, &mut stamps);
+                walk_guides(root, dir, &|name| has_suffix(name, suffixes), 0, threads, &mut out, &mut stamps);
             }
             Place::Found(meta) if dir == ".clinerules" && meta.is_file() => {
                 record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
@@ -1555,6 +1519,38 @@ mod tests {
                 assert_eq!(walk_nested_within(&root, entries, threads, &mut Discovery::default(), &mut None), spent, "{threads} {entries}");
             }
         }
+    }
+
+    /// Many threads may be in deep directories at once, and a process may have
+    /// only so many files open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_holds_one_directory_open_for_each_thread() {
+        use std::sync::Mutex;
+        let root = temp_dir("skills-open");
+        for i in 0..40 {
+            write(&root, &format!("skills/s{i:02}/a/b/c/d/e/SKILL.md"), RULE);
+        }
+        write(&root, "few/a/b/c/d/e/f/SKILL.md", RULE);
+        let walk = |rel: &str, threads: usize| {
+            let (open, seen) = (AtomicUsize::new(0), Mutex::new(BTreeSet::new()));
+            let wanted = |name: &str| {
+                // Not the ones of the other tests of this process.
+                let fds = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+                let ours = fds.filter(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(&root))).count();
+                open.fetch_max(ours, Ordering::Relaxed);
+                seen.lock().unwrap().insert(format!("{:?}", std::thread::current().id()));
+                std::thread::sleep(Duration::from_millis(2));
+                is_skill_file(name)
+            };
+            let mut out = Discovery::default();
+            walk_guides(&root, rel, &wanted, 0, threads, &mut out, &mut Some(&mut BTreeMap::new()));
+            (out.files.len(), open.into_inner(), seen.into_inner().unwrap().len())
+        };
+        assert_eq!(walk("skills", 1), (40, 1, 1));
+        assert_eq!(walk("few", waits::THREADS), (1, 1, 1));
+        let (files, open, threads) = walk("skills", waits::THREADS);
+        assert!(files == 40 && threads > 4 && open <= threads + 1, "{files} files, {open} open, {threads} threads");
     }
 
     #[test]
