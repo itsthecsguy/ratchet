@@ -6,35 +6,35 @@
 //!   "version": 1,
 //!   "hooks": {
 //!     "sessionStart": [
-//!       { "command": "'/abs/ratchet' hook SessionStart --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook SessionStart --harness cursor --stamp 0123456789abcdef",
 //!         "timeout": 5,
 //!         "failClosed": false }
 //!     ],
 //!     "beforeShellExecution": [
-//!       { "command": "'/abs/ratchet' hook PreToolUse --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook PreToolUse --harness cursor --stamp 0123456789abcdef",
 //!         "timeout": 5,
 //!         "failClosed": false }
 //!     ],
 //!     "preToolUse": [
-//!       { "command": "'/abs/ratchet' hook PreToolUse --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook PreToolUse --harness cursor --stamp 0123456789abcdef",
 //!         "matcher": "Write|Edit|StrReplace|Delete|MultiEdit|NotebookEdit",
 //!         "timeout": 5,
 //!         "failClosed": false }
 //!     ],
 //!     "postToolUse": [
-//!       { "command": "'/abs/ratchet' hook PostToolUse --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook PostToolUse --harness cursor --stamp 0123456789abcdef",
 //!         "matcher": "Shell",
 //!         "timeout": 5,
 //!         "failClosed": false }
 //!     ],
 //!     "postToolUseFailure": [
-//!       { "command": "'/abs/ratchet' hook PostToolUseFailure --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook PostToolUseFailure --harness cursor --stamp 0123456789abcdef",
 //!         "matcher": "Shell",
 //!         "timeout": 5,
 //!         "failClosed": false }
 //!     ],
 //!     "stop": [
-//!       { "command": "'/abs/ratchet' hook Stop --harness cursor --stamp 0123456789abcdef",
+//!       { "command": "exec '/abs/ratchet' hook Stop --harness cursor --stamp 0123456789abcdef",
 //!         "timeout": 15,
 //!         "failClosed": false }
 //!     ]
@@ -46,6 +46,8 @@
 //! never block the user. Foreign keys and user hooks in the same file are
 //! preserved, and the user's original bytes are backed up in the state
 //! directory for byte-identical restoration on `remove`.
+//!
+//! Outside Windows the commands start with `exec`; `command_line` says why.
 
 use std::path::{Path, PathBuf};
 
@@ -119,8 +121,17 @@ pub fn detect(root: &Path) -> bool {
     root.join(CURSOR_DIR).is_dir() || root.join(CURSORRULES_FILE).is_file()
 }
 
+/// The local hook command. Cursor evaluates it in a bash or zsh that first
+/// restores the state of the user's shell and afterwards writes that state
+/// out again: functions, variables and options, through a dozen processes,
+/// which takes longer than the hook. With `exec` the shell becomes Ratchet
+/// and there is nothing left to write out; Cursor then keeps the state it
+/// has. Exit status and output are those of the plain command, also for a
+/// binary that is missing (127) or cannot be run (126). Windows has no such
+/// `exec`, and the committed `--shared` form may be read there.
 fn command_line(binary: &str, event: HookEventName, stamp: &str) -> String {
-    format_hook_command(binary, event.as_str(), HARNESS_ARG, stamp)
+    let command = format_hook_command(binary, event.as_str(), HARNESS_ARG, stamp);
+    if cfg!(windows) { command } else { format!("exec {command}") }
 }
 
 fn shared_command_line(event: HookEventName, stamp: &str) -> String {
@@ -401,7 +412,7 @@ mod tests {
         let p = plan(&[ACTION, WRITE, FRESH]);
         let (doc, count) = apply_hooks_block(&json!({}), &p, "/abs/ratchet", "0123456789abcdef");
         assert_eq!(count, 6);
-        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "'/abs/ratchet'" };
+        let bin = if cfg!(windows) { "\"/abs/ratchet\"" } else { "exec '/abs/ratchet'" };
         let cmd = |ev: &str| format!("{bin} hook {ev} --harness cursor --stamp 0123456789abcdef");
         assert_eq!(
             doc,
@@ -446,6 +457,50 @@ mod tests {
         );
         assert_eq!(find_stamp(&doc).as_deref(), Some("0123456789abcdef"));
         assert_eq!(find_binaries(&doc), vec!["/abs/ratchet".to_owned()]);
+    }
+
+    /// The block of 0.8.0 and older, with the plain command, is recognized,
+    /// brought up to date and taken out like the one written now.
+    #[test]
+    fn a_block_of_an_older_version_is_recognized_updated_and_removed() {
+        let state = temp_dir("cursor-older-state");
+        let root = temp_dir("cursor-older");
+        let p = plan(&[ACTION, WRITE, FRESH]);
+        let original = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"stop\": [\n      {\"command\": \"exec my-audit-hook\"}\n    ]\n  }\n}";
+        write(&root, HOOKS_PATH, original);
+        let bin = temp_dir("cursor-older-bin").join("o'neil ratchet");
+        std::fs::write(&bin, "").unwrap();
+        sync_in(&root, &p, &bin, &state).unwrap();
+        let current = std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap();
+        let older = current.replace("exec '", "'");
+        assert_eq!(older == current, cfg!(windows), "{current}");
+
+        let adapter = crate::harness::adapter(crate::harness::HarnessId::Cursor);
+        let refresh = || crate::harness::refresh_local_hooks(adapter, &root, &p, &bin, &state, &hook_stamp(&p));
+        for text in [&older, &current] {
+            write(&root, HOOKS_PATH, text);
+            assert_eq!(stamp(&root).unwrap().as_deref(), Some(hook_stamp(&p).as_str()));
+            assert_eq!(installed_binaries(&root), [bin.to_string_lossy()]);
+            assert_eq!(refresh(), *text != current);
+            assert_eq!(std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap(), current);
+        }
+        for text in [&older, &current] {
+            write(&root, HOOKS_PATH, original);
+            sync_in(&root, &p, &bin, &state).unwrap();
+            write(&root, HOOKS_PATH, text);
+            assert!(remove_in(&root, &state).unwrap());
+            assert_eq!(std::fs::read_to_string(root.join(HOOKS_PATH)).unwrap(), original);
+        }
+    }
+
+    /// The committed form is read on every system and stays as it is.
+    #[test]
+    fn the_shared_command_does_not_start_with_exec() {
+        let (doc, count) = apply_shared_hooks_block(&json!({}), &plan(&[ACTION]), "0123456789abcdef");
+        assert_eq!(count, 1);
+        let command = doc["hooks"]["beforeShellExecution"][0]["command"].as_str().unwrap();
+        assert_eq!(command, format_shared_command("PreToolUse", HARNESS_ARG, "0123456789abcdef"));
+        assert!(command.starts_with(crate::settings::SHARED_HOOK_PREFIX));
     }
 
     #[test]

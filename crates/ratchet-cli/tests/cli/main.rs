@@ -14,6 +14,8 @@ mod approve_and_ask;
 mod block_rules;
 #[cfg(unix)]
 mod check_script;
+#[cfg(unix)]
+mod cursor_hook_shell;
 mod evals;
 #[cfg(unix)]
 mod fresh_worktree;
