@@ -2,10 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use ratchet_io::{githook, paths, state};
+use ratchet_io::{git, githook, paths, state};
 
+use crate::commands::check;
 use crate::commands::harness::Manifest;
 use crate::commands::shared::{find_root, plural};
 use crate::style::{self, errln, out, outln};
@@ -194,7 +196,78 @@ pub(crate) fn ci_cmd(action: CiAction) -> Result<i32> {
             let root = find_root()?;
             ci_init_in(&root, false, force, false)
         }
+        CiAction::Fetch => match ci_fetch(&find_root()?) {
+            Ok(()) => Ok(0),
+            Err(e) => {
+                errln!("ratchet ci fetch: {e:#}");
+                Ok(check::EXIT_COULD_NOT_EVALUATE)
+            }
+        },
     }
+}
+
+/// Makes a short checkout as good as a full one for `check --ci`.
+///
+/// `check --ci` compares with the merge-base of the target branch and HEAD.
+/// When the tip of that branch is in the history of HEAD, it is that
+/// merge-base, however much of the history is there: this is the merge
+/// commit GitHub makes for a pull request, whose first parent is the tip.
+/// Then the tip is all there is to fetch. In every other case (the branch
+/// moved on or was rewritten, the job checked out something else, no
+/// variable names a target) the whole history is fetched, as `fetch-depth: 0`
+/// does, and `check --ci` finds the base in it. So it is for a rule that runs
+/// a command: the command may read the history itself (`git log`).
+fn ci_fetch(root: &Path) -> Result<()> {
+    let why = match check::target_branch() {
+        None => "no variable names the target branch of a change".to_owned(),
+        Some(branch) => match fetch_tip(root, &branch) {
+            Some(tip) => {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                if !git::is_ancestor(root, &tip, "HEAD", deadline).unwrap_or(false) {
+                    format!("this checkout does not start at the tip of {branch}")
+                } else if [tip.as_str(), "HEAD"].iter().any(|rev| check::may_run_commands(root, rev, deadline)) {
+                    "a rule runs a command, which may read it".to_owned()
+                } else {
+                    outln!("ratchet ci fetch: this change starts at the tip of {branch}; no more history is needed.");
+                    return Ok(());
+                }
+            }
+            None => format!("the tip of {branch} could not be fetched by itself"),
+        },
+    };
+    outln!("ratchet ci fetch: fetching the whole history ({why}).");
+    let mut refspecs = vec!["+refs/heads/*:refs/remotes/origin/*".to_owned(), "+refs/tags/*:refs/tags/*".to_owned()];
+    let shallow = git::is_shallow_repo(root);
+    if shallow {
+        // Only what is asked for gets its history, and the commits of a pull
+        // request are on no branch of the repository.
+        let head = git::head(root, Instant::now() + Duration::from_secs(120))?.context("the checkout has no commit")?;
+        refspecs.push(head);
+    }
+    fetch_with_retries(root, shallow.then_some("--unshallow"), &refspecs)
+        .context("the history `ratchet check --ci` needs could not be fetched")
+}
+
+/// Fetches the tip of `branch` and names it: `origin/<branch>`. In a shallow
+/// clone it comes without its history.
+fn fetch_tip(root: &Path, branch: &str) -> Option<String> {
+    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let depth = git::is_shallow_repo(root).then_some("--depth=1");
+    fetch_with_retries(root, depth, &[refspec]).ok()?;
+    Some(format!("refs/remotes/origin/{branch}"))
+}
+
+/// A connection may drop: `actions/checkout` tries three times as well.
+fn fetch_with_retries(root: &Path, history: Option<&str>, refspecs: &[String]) -> Result<()> {
+    let mut result = git::fetch_origin(root, history, refspecs);
+    for _ in 0..2 {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        result = git::fetch_origin(root, history, refspecs);
+    }
+    result
 }
 
 /// True when some harness has a Ratchet hooks block in this repository.

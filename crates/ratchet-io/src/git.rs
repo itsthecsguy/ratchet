@@ -226,6 +226,25 @@ fn run_reading<T: Send + 'static>(
     }
 }
 
+/// `git fetch` from `origin`, for a CI job: it takes the time it needs, and
+/// what git has to say goes to stderr. `history` is `--depth=<n>` or
+/// `--unshallow`; without it a shallow clone stays as deep as it is.
+pub fn fetch_origin(root: &Path, history: Option<&str>, refspecs: &[String]) -> Result<()> {
+    let mut args = vec!["fetch", "-q", "--no-tags", "--no-recurse-submodules"];
+    args.extend(history);
+    args.push("origin");
+    args.extend(refspecs.iter().map(String::as_str));
+    let status = git_command(root, &args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .context("git fetch: could not start")?;
+    if !status.success() {
+        bail!("git fetch from origin: {status}");
+    }
+    Ok(())
+}
+
 fn is_hex_id(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

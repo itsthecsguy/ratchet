@@ -20,7 +20,7 @@ use crate::style::{self, outln};
 
 const EXIT_CLEAN: i32 = 0;
 const EXIT_FINDINGS: i32 = 1;
-const EXIT_COULD_NOT_EVALUATE: i32 = 3;
+pub(crate) const EXIT_COULD_NOT_EVALUATE: i32 = 3;
 
 pub(crate) fn check(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Option<&str>) -> i32 {
     match check_inner(ci, staged, json, base, head) {
@@ -44,6 +44,20 @@ fn is_zero_sha(s: &str) -> bool {
 /// The variables a CI system names the target branch of a change in.
 const TARGET_BRANCH_VARS: [&str; 3] =
     ["GITHUB_BASE_REF", "CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "BUILDKITE_PULL_REQUEST_BASE_BRANCH"];
+
+/// The target branch of the change this CI job is for.
+pub(crate) fn target_branch() -> Option<String> {
+    TARGET_BRANCH_VARS.iter().find_map(|var| env_nonempty(var))
+}
+
+/// Whether a rule at `rev` runs a command of its own in `check --ci`. So it
+/// is when the rules cannot be read.
+pub(crate) fn may_run_commands(root: &Path, rev: &str, deadline: Instant) -> bool {
+    let plan = Commit::new(root, rev, deadline).and_then(|commit| commit.load_plan());
+    plan.map_or(true, |loaded| {
+        loaded.is_some_and(|l| l.plan.rules_of(Kind::Artifact).any(|r| matches!(r.artifact(), Some(ArtifactCheck::Command(_)))))
+    })
+}
 
 /// Where the rules of the base are read when the merge-base has none: the
 /// revision the merge-base was found from, then the target branch of the
@@ -463,6 +477,17 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         };
         bail!("no base revision found (tried {}); pass --base <rev>{shallow_hint}", tried.join(", "));
     };
+    // The commit before a push may be older than a shallow clone goes back.
+    // Where no other candidate is older than the commit under check, there is
+    // no range to look at: that is an error, not a clean result.
+    if let Some(before) = env_nonempty("GITHUB_EVENT_BEFORE").filter(|before| tried.contains(before)) {
+        if git::is_shallow_repo(&root) && git::is_ancestor(&root, head, &mb, deadline)? {
+            bail!(
+                "{} (GITHUB_EVENT_BEFORE) is not in this shallow clone, and {base_name} is the commit under check: set `fetch-depth: 0` in actions/checkout, or run `ratchet ci fetch` first",
+                short_rev(before.trim())
+            );
+        }
+    }
 
     let base_commit = Commit::new(&root, &mb, deadline).context("the rules at the base commit")?;
     let base_loaded = base_commit.load_plan().context("the rules at the base commit")?;
