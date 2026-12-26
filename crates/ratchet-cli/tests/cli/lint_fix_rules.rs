@@ -1,5 +1,6 @@
 //! `ratchet lint --fix --rules` with many files: what it keeps and skips
-//! when blocks conflict across files.
+//! when blocks conflict across files, and that trying a block asks git
+//! nothing.
 
 use crate::common::TestRepo;
 
@@ -69,4 +70,35 @@ fn only_the_blocks_that_conflict_across_files_are_skipped() {
         assert_eq!(found, ids, "{text}");
     }
     assert_eq!(repo.found("E005", &[]), []);
+}
+
+/// The errors a block could bring all come from the text. Each file and each
+/// block used to be tried with a whole lint, which asked git about every
+/// path the guide names and the repository does not have.
+#[cfg(unix)]
+#[test]
+fn trying_the_blocks_of_more_files_starts_no_more_git() {
+    let path = std::env::var("PATH").unwrap_or_default();
+    let real_git = std::env::split_paths(&path).map(|d| d.join("git")).find(|p| p.is_file()).expect("git on PATH");
+    let calls = |guides: usize| -> usize {
+        let repo = TestRepo::new("fix-rules", "git-calls");
+        for i in 0..guides {
+            repo.write(&format!("packages/p{i}/src/a.ts"), "");
+            repo.write(
+                &format!("packages/p{i}/AGENTS.md"),
+                &format!("# P\n\nThe helpers are in `src/gone{i}.ts`.\n\n## Rules\n\n- Never run `tool{i} publish`.\n"),
+            );
+        }
+        let (bin, log) = (repo.base.join("bin"), repo.base.join("git-calls"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = format!("#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n", log.display(), real_git.display());
+        crate::common::write_executable(&bin.join("git"), &shim);
+        let out = repo.cmd(&["lint", "--fix", "--rules"]).env("PATH", format!("{}:{path}", bin.display())).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("Inserted {guides} rule blocks across {guides} files:")), "{text}");
+        std::fs::read_to_string(&log).unwrap().lines().count()
+    };
+    let few = calls(2);
+    assert!(few > 0);
+    assert_eq!(calls(9), few);
 }
