@@ -1428,8 +1428,7 @@ fn is_recent(lock: &Path) -> bool {
 
 /// Removes the copies of earlier states of the index from `dir`, except the
 /// newest, which a call that began before the index changed may be reading,
-/// and what a hook that was ended while it made one left there. Then the old
-/// copies in the state directories beside it.
+/// and what a hook that was ended while it made one left there.
 fn remove_settled(dir: &Path, now: u64) {
     let mut copies = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -1449,9 +1448,18 @@ fn remove_settled(dir: &Path, now: u64) {
     for (_, copy) in copies {
         let _ = std::fs::remove_file(copy);
     }
-    let old = UNIX_EPOCH + Duration::from_secs(now.saturating_sub(SETTLED_UNUSED_SECS));
+}
+
+/// Removes the old copies in the state directories beside `dir`. There can be
+/// thousands of those, so the diff of a call comes before this, and the rest
+/// is for another call at `deadline`.
+fn remove_unused(dir: &Path, deadline: Instant) {
+    let old = UNIX_EPOCH + Duration::from_secs(crate::state::now_secs().saturating_sub(SETTLED_UNUSED_SECS));
     let is_id = |name: &std::ffi::OsStr| name.len() == 16 && name.to_str().is_some_and(|name| name.bytes().all(|b| b.is_ascii_hexdigit()));
     for state in dir.parent().and_then(|root| std::fs::read_dir(root).ok()).into_iter().flatten().flatten() {
+        if Instant::now() >= deadline {
+            return;
+        }
         if !is_id(&state.file_name()) || Some(state.file_name().as_os_str()) == dir.file_name() {
             continue;
         }
@@ -1484,14 +1492,23 @@ fn worktree_diff(root: &Path, args: &[&str], keep_in: Option<&Path>, deadline: I
         let now = Instant::now();
         in_doubt.as_ref().is_some_and(|bytes| settled.make_by_clock(root, bytes, now + half_from(now)).is_some())
     };
+    let clean_up = || {
+        let now = Instant::now();
+        settled.copy.parent().map(|dir| remove_unused(dir, now + half_from(now)))
+    };
     if has_copy {
-        return Ok((diff_on_copy(root, args, &settled.copy, deadline)?, Some(settled.copy)));
+        let diff = diff_on_copy(root, args, &settled.copy, deadline)?;
+        // Made by this call.
+        if in_doubt.is_some() {
+            clean_up();
+        }
+        return Ok((diff, Some(settled.copy)));
     }
     let started = Instant::now();
     let diff = run(root, args, deadline)?;
     let now = Instant::now();
     if let Some(bytes) = in_doubt.filter(|_| diff.ok() && half_from(now) > (now - started) * 6 / 5) {
-        settled.make(root, &bytes, now + half_from(now));
+        settled.make(root, &bytes, now + half_from(now)).and_then(|()| clean_up());
     }
     Ok((diff, None))
 }
@@ -3272,6 +3289,8 @@ index 587be6b..0000000
                 touch(&folder.join(name), now - Duration::from_secs(days * 24 * 60 * 60));
             }
         }
+        remove_unused(&folders[0], Instant::now());
+        assert_eq!(names_in(&folders[1]).len(), 3, "no time left");
         kept(&dir, &folders[0]);
         // Its own: the newest from before, and the one just made.
         let own = names_in(&folders[0]);
