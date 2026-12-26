@@ -3,6 +3,7 @@
 //! time goes by in waiting and not in the processor, so many calls can be
 //! under way at once, whatever the number of processors.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// A look at a file that takes this long has waited: a local disk answers in
@@ -38,9 +39,39 @@ impl Sample {
     }
 }
 
+/// `look` of each of `items`, in the order of `items`, on up to `threads`
+/// threads with this one. What a thread did not bring back (it could not be
+/// started, it panicked) is looked at here, so nothing is left out.
+pub(crate) fn side_by_side<T: Sync, R: Send>(threads: usize, items: &[T], look: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = threads.min(items.len());
+    if threads <= 1 {
+        return items.iter().map(look).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut seen = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(i) else { return seen };
+            seen.push((i, look(item)));
+        }
+    };
+    let mut all: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let others: Vec<_> =
+            (1..threads).map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+        let own = work();
+        for (i, seen) in own.into_iter().chain(others.into_iter().filter_map(|t| t.join().ok()).flatten()) {
+            all[i] = Some(seen);
+        }
+    });
+    items.iter().zip(all).map(|(item, seen)| seen.unwrap_or_else(|| look(item))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn a_file_system_waits_when_half_of_the_first_looks_did() {
@@ -55,5 +86,38 @@ mod tests {
         };
         assert!(sample(4, 4) && sample(8, 0) && sample(7, 6));
         assert!(!sample(0, 0) && !sample(7, 0) && !sample(3, 5) && !sample(6, 7));
+    }
+
+    #[test]
+    fn side_by_side_gives_what_one_after_the_other_gives() {
+        let items: Vec<usize> = (0..100).collect();
+        let threads = Mutex::new(std::collections::HashSet::new());
+        let look = |i: &usize| {
+            std::thread::sleep(Duration::from_millis(1));
+            threads.lock().unwrap().insert(std::thread::current().id());
+            i * 2
+        };
+        let doubled: Vec<usize> = items.iter().map(|i| i * 2).collect();
+        assert_eq!(side_by_side(1, &items, look), doubled);
+        assert_eq!(threads.lock().unwrap().len(), 1);
+        assert_eq!(side_by_side(THREADS, &items, look), doubled);
+        assert!(threads.lock().unwrap().len() > 4);
+        assert_eq!(side_by_side(THREADS, &items[..0], look), Vec::<usize>::new());
+        assert_eq!(side_by_side(THREADS, &items[..3], look), [0, 2, 4]);
+    }
+
+    #[test]
+    fn what_a_thread_does_not_bring_back_is_looked_at_again() {
+        let items: Vec<usize> = (0..64).collect();
+        let me = std::thread::current().id();
+        let seen = side_by_side(8, &items, |i| {
+            std::thread::sleep(Duration::from_millis(1));
+            // Not a panic: that would print into the output of the tests.
+            if std::thread::current().id() != me && i % 5 == 0 {
+                std::panic::resume_unwind(Box::new("lost"));
+            }
+            *i
+        });
+        assert_eq!(seen, items);
     }
 }

@@ -552,7 +552,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
     // each watched directory is stamped before read_dir, and each discovered
     // file is stamped before load_skill_set reads its contents.
     let checks_stamp = stamp(root, paths::CHECKS_FILE);
-    let (found, mut inputs) = skills::discover_with_stamps(root)?;
+    let (found, mut inputs, threads) = skills::discover_with_stamps(root)?;
     inputs.insert(paths::CHECKS_FILE.to_owned(), checks_stamp);
     // The opt-in list and every file it names, existing or not.
     // The list itself was stamped before it was read (`load_from`).
@@ -567,7 +567,7 @@ fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
         })
         .collect();
     let checks = read_checks(root)?;
-    let (set, hashes) = compile_files(root, &found.files);
+    let (set, hashes) = compile_files(root, &found.files, threads);
     let user_hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let user_set = skills::load_skill_set(&user.files, &|source| {
         let text = user_guidance::read_with(source, user.home.as_deref())?;
@@ -600,8 +600,10 @@ fn thread_count() -> usize {
 /// Reads, hashes and compiles the guidance files `files` of the working
 /// tree. A long list is shared out between threads in runs of consecutive
 /// files that are put together in order, so the result is that of one
-/// thread. A hook compiles the plan inside its deadline.
-fn compile_files(root: &Path, files: &[String]) -> (SkillSet, BTreeMap<String, String>) {
+/// thread. A hook compiles the plan inside its deadline. `threads` is 1 on a
+/// file system that answers at once (`skills::discover_with_stamps`): the
+/// work is then for the processors to do, and there are only so many.
+fn compile_files(root: &Path, files: &[String], threads: usize) -> (SkillSet, BTreeMap<String, String>) {
     let part = |files: &[String]| {
         let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
         let set = skills::load_skill_set(files, &|rel| {
@@ -611,7 +613,7 @@ fn compile_files(root: &Path, files: &[String]) -> (SkillSet, BTreeMap<String, S
         });
         (set, hashes.into_inner())
     };
-    let threads = if files.len() < PARALLEL_FILES { 1 } else { thread_count() };
+    let threads = if threads == 1 && files.len() >= PARALLEL_FILES { thread_count() } else { threads };
     let mut parts = files.chunks(files.len().div_ceil(threads).max(1));
     let first = parts.next().unwrap_or_default();
     std::thread::scope(|scope| {
@@ -2463,8 +2465,11 @@ bad: yarn add ms
             Some(text)
         });
         assert!(files.len() > PARALLEL_FILES);
-        assert_eq!(compile_files(&root, &files), (one, hashes.into_inner()));
-        assert_eq!(compile_files(&root, &[]), (SkillSet::default(), BTreeMap::new()));
+        let one = (one, hashes.into_inner());
+        for threads in [1, waits::THREADS] {
+            assert_eq!(compile_files(&root, &files, threads), one, "{threads}");
+            assert_eq!(compile_files(&root, &[], threads), (SkillSet::default(), BTreeMap::new()));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 
