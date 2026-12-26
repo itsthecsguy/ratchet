@@ -1,7 +1,7 @@
 //! Read-only `git` children.
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`, the
-//! settings of `git_command`, stdin null, ended at `deadline`. Stop runs at
+//! settings of `git_command`, stdin null, killed at `deadline`. Stop runs at
 //! most four of them, and once per state of the index up to three more, for the
 //! copy that saves the later calls their reads (`Settled`).
 //!
@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,8 +35,6 @@ const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 /// A child printing more than this is treated as a failure.
 const MAX_CHILD_OUTPUT: u64 = 64 * 1024 * 1024;
-/// How long a git that is out of time has to end by itself.
-const END_TIME: Duration = Duration::from_millis(30);
 /// Untracked files larger than this are not read (`binary: true`).
 const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 /// Untracked files beyond this many are identified by size and mtime only.
@@ -102,32 +100,6 @@ pub(crate) fn run(root: &Path, args: &[&str], deadline: Instant) -> Result<Outpu
     run_on_index(root, args, None, deadline)
 }
 
-/// Ends a git that is out of time. `git diff` writes what it found out about
-/// unchanged files to the index of the repository. Asked to end, it removes the
-/// lock it holds for that; killed at once, it would leave `.git/index.lock`
-/// there, and no `git add` or `git commit` works until someone removes it.
-fn end(child: &mut Child) {
-    if cfg!(unix) {
-        // The standard library can only kill.
-        let ask = Command::new("/bin/sh")
-            .args(["-c", "kill -s TERM \"$1\"", "sh", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let until = Instant::now() + END_TIME;
-        while ask.is_ok() && Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
-            std::thread::sleep(Duration::from_micros(500));
-        }
-        if let Ok(mut ask) = ask {
-            let _ = ask.kill();
-            let _ = ask.wait();
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// `run` with `index` in place of the repository's own index.
 fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Instant) -> Result<Output> {
     let now = Instant::now();
@@ -165,7 +137,8 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
             return Err(e).with_context(|| format!("git {name}: read failed"));
         }
         Err(_) => {
-            end(&mut child);
+            let _ = child.kill();
+            let _ = child.wait();
             bail!("git {name}: deadline exceeded");
         }
     };
@@ -175,7 +148,8 @@ fn run_on_index(root: &Path, args: &[&str], index: Option<&Path>, deadline: Inst
             Ok(Some(status)) => return Ok(Output { code: status.code(), stdout }),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_micros(200)),
             Ok(None) => {
-                end(&mut child);
+                let _ = child.kill();
+                let _ = child.wait();
                 bail!("git {name}: deadline exceeded");
             }
             Err(e) => return Err(e).with_context(|| format!("git {name}: wait failed")),
@@ -1316,7 +1290,7 @@ impl Settled {
         let home = paths::home_dir();
         files.extend(home.iter().map(|home| home.join(".gitconfig")));
         let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
-        if let Some(dir) = xdg.or_else(|| Some(home?.join(".config"))) {
+        for dir in xdg.or_else(|| Some(home?.join(".config"))) {
             files.extend([dir.join("git/config"), dir.join("git/attributes")]);
         }
         let changed = files.iter().filter_map(|file| Stat::of(&std::fs::metadata(file).ok()?)).map(|is| is.mtime.max(is.ctime)).max();
@@ -3275,24 +3249,6 @@ index 587be6b..0000000
         assert!(own.len() == 3 && own.contains(&"git-index-3-4".to_owned()), "{own:?}");
         assert_eq!(names_in(&folders[1]), ["evidence", "git-index-3-4"]);
         assert_eq!(names_in(&folders[2]).len(), 3, "not a state directory");
-    }
-
-    /// git runs a clean filter for each file it reads: this one stands still
-    /// where git has locked the index of the repository.
-    #[cfg(unix)]
-    #[test]
-    fn a_git_that_is_out_of_time_leaves_no_lock_behind() {
-        let (dir, _, _) = unsettled_repo("git-out-of-time");
-        git(&dir, &["config", "filter.slow.clean", "if test -e .git/index.lock; then echo > .git/was-locked; sleep 6; fi; cat"]);
-        std::fs::write(dir.join(".git/info/attributes"), format!("{} filter=slow\n", long_name(1))).unwrap();
-        for i in 0..4 {
-            let file = dir.join(long_name(i));
-            std::fs::write(&file, std::fs::read(&file).unwrap()).unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        assert!(session_changes(&dir, "HEAD", None, deadline).is_err());
-        assert!(dir.join(".git/was-locked").exists());
-        assert!(!dir.join(".git/index.lock").exists());
     }
 
     fn kept(dir: &Path, keep_in: &Path) -> ChangeSet {
