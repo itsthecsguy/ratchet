@@ -9,7 +9,7 @@ use ratchet_core::types::{
     Level, LineCheck, Provenance, Rule, RuleSpec, Scope, TraceFixture, TraceStep,
 };
 use ratchet_syntax::guidance::Sentence;
-use ratchet_syntax::ja;
+use ratchet_syntax::{ja, tr};
 use regex::bytes::Regex as BytesRegex;
 
 use crate::detect::{js_lockfiles_disagree, Language, Toolchain, LOCKFILES};
@@ -2686,6 +2686,9 @@ impl<'a> Builder<'a> {
             type Ban = (Option<String>, Vec<String>, usize, usize, usize);
             let mut bans: Vec<Ban> = Vec::new();
             let english = TEMPLATE.is_match(bytes);
+            // Turkish has the command first and the ban in the verb's ending:
+            // `` `git push -f` kullanma ``, `` `rm -rf` yasak ``.
+            let tr_bans = if english { Vec::new() } else { tr::command_bans(&text) };
             if english {
                 for caps in TEMPLATE.captures_iter(bytes).take(4) {
                     let whole = caps.get(0).unwrap();
@@ -2703,6 +2706,13 @@ impl<'a> Builder<'a> {
                         last.4 = whole.start();
                     }
                     bans.push((verb, commands, whole.start(), cursor, bytes.len()));
+                }
+            } else if !tr_bans.is_empty() {
+                for ban in tr_bans.iter().take(4) {
+                    if let Some(last) = bans.last_mut() {
+                        last.4 = ban.start;
+                    }
+                    bans.push((Some(ban.verb.to_string()), ban.commands.clone(), ban.start, ban.end, bytes.len()));
                 }
             } else if let Some(caps) = JA_TEMPLATE.captures(bytes) {
                 let start = caps.get(0).unwrap().start();
@@ -2736,6 +2746,8 @@ impl<'a> Builder<'a> {
                     .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
                     .map(|s| s.trim().to_string())
                     .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
+                let tr_ban = tr_bans.iter().find(|b| b.start == match_start);
+                let inline_alt = inline_alt.or_else(|| tr_ban.and_then(|b| b.instead.clone()));
 
                 // Where the ban holds, as far as the sentence says. "before
                 // `pnpm test` passes", "without `-d`", "except when ...",
@@ -2766,6 +2778,8 @@ impl<'a> Builder<'a> {
                         !AGENT_SUBJECTS.contains(&head.as_str())
                     });
                     (conditional, scoped || paired || main_tree || subject)
+                } else if let Some(ban) = tr_ban {
+                    (ban.sometimes, false)
                 } else {
                     (JA_RUN_CONDITION.is_match(&bytes[..match_start]), false)
                 };

@@ -1502,6 +1502,32 @@ mod tests {
     }
 
     #[test]
+    fn w102_turkish() {
+        // (line, column in characters); 0 = no claim.
+        let cases: &[(&str, u32)] = &[
+            ("- Testleri atlama.", 12),
+            ("- **ASLA `git push` çalıştırma.**", 5),
+            ("- `any` kullanılmaz.", 9),
+            ("- Commit'ten önce testler çalıştırılmalı.", 27),
+            ("- Inline style yasaktır.", 16),
+            ("- Mümkünse küçük PR aç.", 0),
+            ("- Testleri çalıştır.", 0),
+            ("- Bu komut Windows'ta çalışmaz.", 0),
+            ("- Dosya silme", 0),
+            // The sentence's language picks the rules.
+            ("- Bu değişken never tipini döndürür.", 0),
+            ("- Never translate \"kullanma\" in the UI.", 3),
+            // The word in the code span is no Turkish.
+            ("- Set `yasak` to false.", 0),
+        ];
+        for (line, col) in cases {
+            let report = one_file(&format!("# Proje\n\n{line}\n"));
+            let want: Vec<String> = if *col == 0 { Vec::new() } else { vec![format!("3:{col} W102")] };
+            assert_eq!(at(&report, &[Code::W102]), want, "{line}");
+        }
+    }
+
+    #[test]
     fn w102_where_it_is_not_raised() {
         let rule = "```rule\nwhen: run\ndeny: npm\nok: pnpm i\nbad: npm i\n```\n";
         // (name, markdown, expected diagnostics)

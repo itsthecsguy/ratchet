@@ -149,6 +149,11 @@ fn joined_words(text: &str) -> String {
 }
 
 fn classify(text: &str) -> (bool, bool) {
+    // Turkish guides are full of English nouns that are verbs in English:
+    // `Test adımları aşağıda` (the test steps are below) is no "Test ...".
+    if crate::tr::is_turkish(text) {
+        return crate::tr::classify(text);
+    }
     let (normative, hedged) = classify_english(text);
     let (ja_normative, ja_hedged) = crate::ja::classify(text);
     (normative || ja_normative, hedged || ja_hedged)
@@ -608,6 +613,23 @@ mod tests {
         }
         assert!(split_sentences(".claude/rules/git.md", "- Use a.\n")[0].alone);
         assert!(!split_sentences(".claude/rules/red-lines.md", "- Use a.\n")[0].alone);
+    }
+
+    #[test]
+    fn turkish_sentences() {
+        let text = "## Kurallar\n- Testleri atlama. Mümkünse küçük PR aç.\n- Proje React ile yazıldı.\n- npm kullanma\n- Test çalıştırma adımları aşağıda.\n";
+        let sentences = split_sentences("CLAUDE.md", text);
+        let got: Vec<(u32, &str, bool, bool)> = sentences.iter().map(|s| (s.line, s.text.as_str(), s.normative, s.hedged)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (2, "Testleri atlama.", true, false),
+                (2, "Mümkünse küçük PR aç.", true, true),
+                (3, "Proje React ile yazıldı.", false, false),
+                (4, "npm kullanma", true, false),
+                (5, "Test çalıştırma adımları aşağıda.", false, false),
+            ]
+        );
     }
 
     #[test]

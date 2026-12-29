@@ -167,6 +167,9 @@ pub(super) fn find_absolute(sentence: &str) -> Option<(usize, &'static str)> {
     if ratchet_syntax::ja::is_japanese_sentence(sentence) {
         return ratchet_syntax::ja::find_absolute(sentence);
     }
+    if ratchet_syntax::tr::is_turkish(sentence) {
+        return ratchet_syntax::tr::find_absolute(sentence);
+    }
     let lower = sentence.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'\'';
@@ -297,7 +300,9 @@ pub(super) fn check_unchecked_claims_with_prose(
     let abs_re = absolutes_prefilter_re();
     for line in prose {
         if covered_sections.contains(&line.section)
-            || (!abs_re.is_match(&line.text) && !ratchet_syntax::ja::is_japanese(&line.text))
+            || (!abs_re.is_match(&line.text)
+                && !ratchet_syntax::ja::is_japanese(&line.text)
+                && !ratchet_syntax::tr::may_be_turkish(&line.text))
             || file.is_advice(line.section, line.line)
         {
             continue;
