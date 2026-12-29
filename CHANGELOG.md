@@ -4,6 +4,9 @@ All notable changes to Ratchet are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Turkish guidance.** `ratchet lint` reports unchecked claims (W102) in Turkish sentences (`testleri atlama`, `main'e push yapılmaz`, `inline style yasaktır`, `her zaman pnpm kullan`), and `ratchet init` proposes a rule for a quoted command that one forbids (``ASLA `git push` çalıştırma``). A Turkish file used to lint almost clean however many rules it had. The other `init` templates do not read Turkish yet. How sentences are read is in [SKILL-FORMAT](docs/SKILL-FORMAT.md).
+
 ## [0.8.3] - 2026-12-28
 
 Finish rules hold in more of the cases where they used to be skipped, and the GitHub check no longer downloads the whole history of a large repository.

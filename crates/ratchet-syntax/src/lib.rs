@@ -6,6 +6,7 @@ pub mod checks;
 pub mod guidance;
 pub mod ja;
 pub mod skill;
+pub mod tr;
 pub mod weaken;
 
 pub use checks::{Diagnostic, Severity};

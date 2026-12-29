@@ -2,7 +2,7 @@
 //! or a command line holds may end `ratchet` with an internal error.
 //!
 //! The text is built from the words the checks look for (the verbs and nouns
-//! of the `init` templates in English and Japanese, paths, commands, rule
+//! of the `init` templates in English, Japanese and Turkish, paths, commands, rule
 //! keys, markdown) set against each other with and without a space, so an
 //! ASCII word stands directly against a Japanese character, a path against
 //! punctuation, a fence inside a list. That is where an index into a line
@@ -65,6 +65,13 @@ const JAPANESE: &[&str] = &[
     "（", "）", "「", "」", "・", "：", "〜", "ー", "①", "🙂", "ｎｐｍ", "ﾃｽﾄ",
 ];
 
+const TURKISH: &[&str] = &[
+    "asla", "ASLA", "her zaman", "hiçbir", "kesinlikle", "sakın", "mümkünse", "kullanma", "KULLANMA", "kullanmayın", "kullanılmaz",
+    "çalıştırma", "çalıştırmadan", "çalıştırılmalı", "yapma", "yapılmaz", "yasak", "yasaktır", "zorunlu", "gerekir", "değil", "mı",
+    "kullan", "çalıştır", "yerine", "komutunu", "onay almadan", "hariç", "ve", "veya", "bu projede", "testleri", "dosyayı", "İ", "ı",
+    "'i", "\u{2019}yi", "i\u{307}", "s\u{327}",
+];
+
 const CODE: &[&str] = &[
     "npm", "pnpm", "yarn", "bun", "npx", "uv", "pip", "poetry", "cargo", "make", "git", "`npm install`", "`pnpm install`",
     "`yarn add x`", "`uv add`", "`pip install`", "`git push --force`", "`--force-with-lease`", "`--no-verify`", "`git commit -n`",
@@ -97,7 +104,8 @@ fn line(rng: &mut Rng) -> String {
     for _ in 0..1 + rng.below(12) {
         let piece = match rng.below(10) {
             0..=2 => rng.pick(ENGLISH),
-            3..=5 => rng.pick(JAPANESE),
+            3..=4 => rng.pick(JAPANESE),
+            5 => rng.pick(TURKISH),
             6..=8 => rng.pick(CODE),
             _ => rng.pick(MARKS),
         };

@@ -800,6 +800,28 @@ mod tests {
     }
 
     #[test]
+    fn never_run_turkish() {
+        let tc = pnpm();
+        let text = "- `git reset --hard` kullanma.\n- **ASLA `docker compose down -v` çalıştırma.**\n- `terraform apply` yasak.\n\
+                    - `git add -A` / `git add .` kullanılmaz.\n- `sudo` komutunu kullanmayın.\n\
+                    - Onay almadan `kubectl delete ns` çalıştırma.\n- `git clean -fdx` çalıştırma, yerine `git status` kullan.\n\
+                    - `push` yapma.\n- `any` kullanılmaz.\n- `git status` çalıştırıp farka bak.\n- `make check` çalıştırmayı unutma.\n\
+                    - `make lint` çalıştırmadan commit atma.\n- `make deps` yasak değil.\n- CI'da `make seed` çalıştırma.\n\
+                    - Testler geçmeden `make dist` çalıştırma.\n- `make bench` çalıştırma (yayın dalı hariç).\n- Mümkünse `make docs` çalıştırma.\n\
+                    - `make fmt` yasak mı?\n- `make clean` artık kullanılmaz.\n- ` ` kullanma.\n";
+        let p = propose(&ratchet_syntax::guidance::split_sentences("CLAUDE.md", text), &tc);
+        let ids: Vec<&str> = p.proposals.iter().map(|p| p.rule.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "no-git-reset-hard", "no-docker-compose-down-v", "no-terraform-apply", "no-git-add-a", "no-git-add", "no-sudo",
+                "no-kubectl-delete-ns", "no-git-clean-fdx",
+            ]
+        );
+        assert_eq!(p.proposals[7].rule.fix.as_deref(), Some("Use `git status` instead."));
+    }
+
+    #[test]
     fn never_run_ignores_empty_backticks_without_panicking() {
         let tc = pnpm();
         let p = propose(
